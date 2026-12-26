@@ -2,6 +2,7 @@
 //! preview content.
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -364,6 +365,11 @@ impl PreviewView {
         self.details.clear();
         self.details_scroll = ScrollState::default();
         self.openable = false;
+        if is_still_image(&entry.path) {
+            let kind = media_kind(&entry.path);
+            let dimensions = still_header_dimensions(&entry.path);
+            self.details = file_details(&entry.path, kind, dimensions);
+        }
         self.content = PreviewContent::Loading { frame: 0 };
         self.start_loading(entry);
     }
@@ -384,6 +390,94 @@ impl Drop for PreviewView {
     fn drop(&mut self) {
         self.cancel_loading();
     }
+}
+
+/// Read image dimensions from the PNG, GIF or JPEG header without decoding.
+fn still_header_dimensions(path: &str) -> Option<(u32, u32)> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut head = [0u8; 32];
+    let read = file.read(&mut head).ok()?;
+    let bytes = &head[..read];
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) && read >= 24 {
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if width > 0 && height > 0 {
+            return Some((width, height));
+        }
+        return None;
+    }
+    if (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) && read >= 10 {
+        let width = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+        let height = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+        if width > 0 && height > 0 {
+            return Some((width, height));
+        }
+        return None;
+    }
+    if bytes.starts_with(&[0xff, 0xd8]) {
+        let mut all = Vec::with_capacity(64 * 1024);
+        all.extend_from_slice(bytes);
+        let mut extra = vec![0u8; 256 * 1024];
+        let count = file.read(&mut extra).ok()?;
+        all.extend_from_slice(&extra[..count]);
+        return jpeg_header_dimensions(&all);
+    }
+    None
+}
+
+fn jpeg_header_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut index = 2usize;
+    while index + 4 <= bytes.len() {
+        if bytes[index] != 0xff {
+            index += 1;
+            continue;
+        }
+        let mut marker_index = index + 1;
+        while marker_index < bytes.len() && bytes[marker_index] == 0xff {
+            marker_index += 1;
+        }
+        if marker_index >= bytes.len() {
+            break;
+        }
+        let marker = bytes[marker_index];
+        index = marker_index + 1;
+        match marker {
+            0xd8 | 0x01 | 0xd0..=0xd7 => continue,
+            0xd9 | 0xda => break,
+            _ => {}
+        }
+        if index + 2 > bytes.len() {
+            break;
+        }
+        let segment_length = usize::from(u16::from_be_bytes([bytes[index], bytes[index + 1]]));
+        if segment_length < 2 || index + segment_length > bytes.len() {
+            break;
+        }
+        if matches!(
+            marker,
+            0xc0 | 0xc1
+                | 0xc2
+                | 0xc3
+                | 0xc5
+                | 0xc6
+                | 0xc7
+                | 0xc9
+                | 0xca
+                | 0xcb
+                | 0xcd
+                | 0xce
+                | 0xcf
+        ) && segment_length >= 7
+        {
+            let height = u32::from(u16::from_be_bytes([bytes[index + 3], bytes[index + 4]]));
+            let width = u32::from(u16::from_be_bytes([bytes[index + 5], bytes[index + 6]]));
+            if width > 0 && height > 0 {
+                return Some((width, height));
+            }
+        }
+        index += segment_length;
+    }
+    None
 }
 
 fn load_preview_payload(entry: &DirEntry, cancel: &AtomicBool) -> Option<PreviewPayload> {

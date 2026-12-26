@@ -10,6 +10,7 @@ pub mod fs;
 pub mod listing;
 pub mod preview;
 pub mod render;
+pub mod session;
 pub mod state;
 pub mod style;
 pub mod window;

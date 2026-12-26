@@ -1,23 +1,30 @@
 //! Files app state, window registry, lazily started listing results and
 //! promptd completion.
 
+use std::collections::BTreeSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use cairo::ImageSurface;
+use tinshell_app::session::{
+    CloseMode, PlacementWindow, STATE_WRITE_DEBOUNCE_MS, WindowGeometry, WindowRecord,
+    WindowSession, resolve_placement,
+};
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, PointerKind, Service, ServiceError, ServiceHooks,
-    TouchPhase, WindowApplication, WindowBinding, WindowEvent, register_config_commands,
+    AppEnv, AppError, CommandRegistry, ConfigApp, OutputEvent, OutputInfo, PointerKind, Service,
+    ServiceError, ServiceHooks, TouchPhase, WindowApplication, WindowBinding, WindowEvent,
+    register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_draw::{Point, Rect};
 use tinshell_ui::input::{Key, Modifiers};
 use tinshell_ui::{CursorRole, WidgetId};
-use tinshell_window::WindowAppId;
+use tinshell_window::{WindowAppId, WindowSpec};
 
 use crate::actions::{
     ProcessRunner, PromptRequest, RowAction, RunResult, SystemRunner, confirm_accepted,
@@ -32,6 +39,7 @@ use crate::config;
 use crate::fs::{SortKey, SortPolicy, absolute_path};
 use crate::listing::ListingHub;
 use crate::preview::{PREVIEW_SNAP_SHUT_WIDTH, PreviewMode, PreviewSettings, PreviewStore};
+use crate::session::{FILES_PLACEMENT_POLL_MS, FilesSession, FilesWindowPayload};
 use crate::state::{FilesState, migrate_legacy_view_keys};
 use crate::style::FilesStyle;
 
@@ -80,6 +88,12 @@ pub struct FilesApp {
     pub config: ConfigStore,
     pub state: FilesState,
     pub preview_store: PreviewStore,
+    pub session: FilesSession,
+    pub hypr: Box<dyn tinshell_app::HyprlandBridge>,
+    pub outputs: Vec<OutputInfo>,
+    now: u64,
+    last_session: WindowSession,
+    snapshot_deadline: Option<u64>,
     preview_dirty: Arc<AtomicBool>,
     pub registry: BrowserRegistry,
     pub hub: ListingHub,
@@ -93,11 +107,40 @@ pub struct FilesApp {
     column_drag: Option<ColumnDrag>,
     preview_touch: Option<(u64, f64, f64)>,
     status_rename_drag: Option<(u64, usize)>,
+    path_edit_drag: Option<(u64, usize)>,
     last_row_press: Option<(u64, usize, Instant)>,
     prompt_inflight: Option<(PendingPrompt, Receiver<Result<RunResult, String>>)>,
 }
 
 const PROMPT_TIMEOUT_MS: u64 = 600_000;
+
+#[cfg(not(test))]
+fn default_hyprland() -> Box<dyn tinshell_app::HyprlandBridge> {
+    Box::<tinshell_app::SystemHyprland>::default()
+}
+
+#[cfg(test)]
+fn default_hyprland() -> Box<dyn tinshell_app::HyprlandBridge> {
+    Box::new(UnavailableHyprland)
+}
+
+#[cfg(test)]
+struct UnavailableHyprland;
+
+#[cfg(test)]
+impl tinshell_app::HyprlandBridge for UnavailableHyprland {
+    fn eval(&mut self, _code: &str) -> Result<(), String> {
+        Err("hyprland unavailable".to_string())
+    }
+
+    fn clients(&mut self) -> Result<Vec<tinshell_app::HyprClient>, String> {
+        Err("hyprland unavailable".to_string())
+    }
+
+    fn dispatch(&mut self, _lua: &str) -> Result<(), String> {
+        Err("hyprland unavailable".to_string())
+    }
+}
 
 const POINTER_PRIMARY: u32 = 0x110;
 const HIT_PATH_ENTRY: u64 = 9;
@@ -109,6 +152,7 @@ const HIT_SEGMENT_BASE: u64 = 100;
 const HIT_COLUMN_HEADER: u64 = 200;
 const HIT_PREVIEW_OPEN: u64 = 300;
 const HIT_PREVIEW_DIVIDER: u64 = 400;
+const HIT_HEADER_ABSORB: u64 = crate::render::HEADER_ABSORB_HIT_ID;
 const HIT_BREADCRUMB_MENU: u64 = crate::render::BREADCRUMB_MENU_HIT_ID;
 const HIT_BREADCRUMB_ROW_BASE: u64 = crate::render::BREADCRUMB_ROW_HIT_BASE;
 const HIT_ROW_BASE: u64 = 1000;
@@ -120,6 +164,8 @@ impl FilesApp {
         let mut config = config::open(&env.paths);
         let mut state = FilesState::for_paths(&env.paths);
         migrate_legacy_view_keys(&mut config, &mut state);
+        let last_session = state.session();
+        let app_id = env.identity.app_id(WindowAppId::Files);
         let preview_store = PreviewStore::for_paths(&env.paths);
         let preview_dirty = Arc::new(AtomicBool::new(false));
         let dirty_flag = Arc::clone(&preview_dirty);
@@ -131,6 +177,12 @@ impl FilesApp {
             config,
             state,
             preview_store,
+            session: FilesSession::new(app_id),
+            hypr: default_hyprland(),
+            outputs: Vec::new(),
+            now: 0,
+            last_session,
+            snapshot_deadline: None,
             preview_dirty,
             registry: BrowserRegistry::new(),
             hub: ListingHub::new(),
@@ -144,6 +196,7 @@ impl FilesApp {
             column_drag: None,
             preview_touch: None,
             status_rename_drag: None,
+            path_edit_drag: None,
             last_row_press: None,
             prompt_inflight: None,
         };
@@ -171,6 +224,10 @@ impl FilesApp {
 
     pub fn set_runner(&mut self, runner: Box<dyn ProcessRunner>) {
         self.runner = runner;
+    }
+
+    pub fn set_hyprland(&mut self, hypr: Box<dyn tinshell_app::HyprlandBridge>) {
+        self.hypr = hypr;
     }
 
     pub fn show_hidden(&self) -> bool {
@@ -229,13 +286,32 @@ impl FilesApp {
         }
     }
 
+    fn allocate_window_id(&mut self) -> u64 {
+        loop {
+            let candidate = self.registry.next_id();
+            let key = format!("files-{candidate}");
+            if !self
+                .registry
+                .windows()
+                .iter()
+                .any(|window| window.key == key)
+            {
+                return candidate;
+            }
+        }
+    }
+
     /// Create one browser window at `path` and start its listing.
     pub fn create_window(&mut self, path: &str) -> u64 {
-        let id = self.registry.next_id();
+        let id = self.allocate_window_id();
+        let key = format!("files-{id}");
         let mut window = BrowserWindow::new(id, path, self.window_options());
+        window.key = key.clone();
+        window.title = key.clone();
         window.frame.present();
         window.start_listing(&self.hub);
         self.registry.push(window);
+        self.session.track_window(&key, key.clone(), None, self.now);
         id
     }
 
@@ -265,19 +341,30 @@ impl FilesApp {
     }
 
     pub fn close_active_window(&mut self) -> bool {
-        let closed = self.registry.close_active();
-        if closed && self.registry.is_empty() {
-            self.unload_requested = true;
-        }
-        closed
+        let Some(id) = self.registry.active().map(|window| window.id) else {
+            return false;
+        };
+        self.close_window(id)
     }
 
     /// Close one browser window by id through its teardown path.
     pub fn close_window(&mut self, id: u64) -> bool {
+        self.close_window_with_mode(id, CloseMode::User)
+    }
+
+    /// Close one window, removing its persisted record only for a user close.
+    pub fn close_window_with_mode(&mut self, id: u64, mode: CloseMode) -> bool {
         let Some(mut window) = self.registry.remove(id) else {
             return false;
         };
+        let key = window.key.clone();
         window.teardown();
+        if mode.removes_record() {
+            let _ = self.session.untrack_window(&key, self.hypr.as_mut());
+            self.persist_session_now();
+        } else {
+            let _ = self.session.untrack_window(&key, self.hypr.as_mut());
+        }
         if self.registry.is_empty() {
             self.unload_requested = true;
         }
@@ -289,11 +376,23 @@ impl FilesApp {
         std::mem::take(&mut self.unload_requested)
     }
 
-    /// Close every window and release its listing, monitor and preview state.
+    /// Close every window and preserve its session record for restore.
     pub fn close_all_windows(&mut self) {
+        if !self.registry.is_empty() {
+            self.flush_session_now();
+        }
+        self.session.reset();
+        self.snapshot_deadline = None;
+        self.last_session = self.state.session();
         self.registry.close_all();
         self.pending_prompts.clear();
         self.prompt_inflight = None;
+        self.preview_touch = None;
+        self.column_drag = None;
+        self.divider_dragging = false;
+        self.divider_snapped = false;
+        self.status_rename_drag = None;
+        self.path_edit_drag = None;
     }
 
     /// Apply config, state and preview settings to every open window.
@@ -379,6 +478,7 @@ impl FilesApp {
 
     /// Advance monitor, debounce and preview loading state for every window.
     pub fn tick(&mut self, now_ms: u64) {
+        self.now = now_ms;
         self.sync_preview_from_store();
         self.poll_listings();
         self.poll_previews();
@@ -389,6 +489,111 @@ impl FilesApp {
         }
         self.poll_listings();
         self.poll_previews();
+        let session_tick = self
+            .session
+            .tick(now_ms, self.hypr.as_mut(), FILES_PLACEMENT_POLL_MS);
+        if session_tick.dirty {
+            self.persist_session_now();
+        }
+        self.schedule_session_snapshot(now_ms);
+    }
+
+    fn session_deadlines(&self) -> impl Iterator<Item = u64> {
+        [
+            self.snapshot_deadline,
+            self.session.poll_deadline(),
+            self.session.write_deadline(),
+            self.session.failsafe_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn has_session_work(&self) -> bool {
+        self.snapshot_deadline.is_some()
+            || self.session.poll_deadline().is_some()
+            || self.session.write_deadline().is_some()
+            || self.session.failsafe_deadline().is_some()
+    }
+
+    fn build_session(&self) -> WindowSession {
+        let context = self.session.context();
+        let mut windows = Vec::new();
+        for window in self
+            .registry
+            .windows()
+            .iter()
+            .filter(|window| !window.destroyed)
+        {
+            let mut geometry = self
+                .session
+                .geometry(&window.key)
+                .cloned()
+                .filter(WindowGeometry::is_valid)
+                .unwrap_or_else(|| {
+                    WindowGeometry::new(0.0, 0.0, window.width.max(1.0), window.height.max(1.0))
+                });
+            if geometry.output_name.is_none() && geometry.output_description.is_none() {
+                let output = context
+                    .outputs
+                    .iter()
+                    .find(|output| output.center_inside(&geometry))
+                    .or_else(|| {
+                        context
+                            .outputs
+                            .iter()
+                            .find(|output| output.contains(&geometry))
+                    });
+                if let Some(output) = output {
+                    geometry.output_name = output.name.clone();
+                    geometry.output_description = output.description.clone();
+                }
+            }
+            let payload = FilesWindowPayload::capture(window);
+            windows.push(
+                WindowRecord::new(window.key.clone(), window.title.clone(), geometry)
+                    .with_state(payload.to_value()),
+            );
+        }
+        let active = self
+            .registry
+            .active()
+            .filter(|window| !window.destroyed)
+            .map(|window| window.key.clone());
+        WindowSession { windows, active }
+    }
+
+    fn schedule_session_snapshot(&mut self, now_ms: u64) {
+        let snapshot = self.build_session();
+        if snapshot == self.last_session {
+            self.snapshot_deadline = None;
+            return;
+        }
+        match self.snapshot_deadline {
+            None => {
+                self.snapshot_deadline = Some(now_ms.saturating_add(STATE_WRITE_DEBOUNCE_MS));
+            }
+            Some(deadline) if now_ms >= deadline => {
+                self.persist_session_now();
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Write the current window session to the validated state store.
+    pub(crate) fn persist_session_now(&mut self) {
+        let session = self.build_session();
+        if session != self.last_session || self.state.session() != session {
+            let _ = self.state.set_session(&session);
+        }
+        self.last_session = session;
+        self.snapshot_deadline = None;
+    }
+
+    /// Sample live geometry and write the session synchronously.
+    pub(crate) fn flush_session_now(&mut self) {
+        self.session.flush(self.hypr.as_mut());
+        self.persist_session_now();
     }
 
     pub fn queue_prompt(&mut self, request: PromptRequest) -> u64 {
@@ -557,7 +762,7 @@ impl FilesApp {
                     app.process_prompts();
                 })
                 .with_tick(|app: &mut Self, now_ms: u64| {
-                    if !app.registry.is_empty() {
+                    if !app.registry.is_empty() || app.has_session_work() {
                         app.tick(now_ms);
                     }
                 }),
@@ -573,8 +778,7 @@ impl FilesApp {
         Ok(service)
     }
 
-    /// Next monitor scan or debounce deadline so the host wakes for pending
-    /// directory checks and reloads.
+    /// Next monitor scan, debounce, snapshot or placement deadline.
     pub fn next_deadline_ms(&self) -> Option<u64> {
         self.registry
             .windows()
@@ -587,6 +791,11 @@ impl FilesApp {
                 ]
             })
             .flatten()
+            .chain(self.session_deadlines())
+            .chain(
+                (self.build_session() != self.last_session && self.snapshot_deadline.is_none())
+                    .then_some(0),
+            )
             .min()
     }
 
@@ -621,6 +830,7 @@ impl FilesApp {
                 menu.arrow_index.hash(&mut hasher);
                 menu.parent.hash(&mut hasher);
                 menu.scroll_offset.to_bits().hash(&mut hasher);
+                menu.horizontal_scroll_offset.to_bits().hash(&mut hasher);
                 for entry in &menu.entries {
                     entry.label.hash(&mut hasher);
                     entry.path.hash(&mut hasher);
@@ -697,6 +907,7 @@ impl FilesApp {
                 crate::preview::PreviewContent::Placeholder { .. } => 3u8.hash(&mut hasher),
             }
             window.tooltip.map(BrowserControl::id).hash(&mut hasher);
+            window.path_tooltip.hash(&mut hasher);
             window.path_bar.is_editing().hash(&mut hasher);
             window.path_bar.input().text().hash(&mut hasher);
             window.path_bar.input().cursor().hash(&mut hasher);
@@ -844,14 +1055,26 @@ impl FilesApp {
                 if let Some((owner, anchor)) = self.status_rename_drag
                     && owner == window_id
                 {
-                    let index = self.registry.get(window_id).and_then(|window| {
-                        let layout = crate::render::compute_layout(window);
-                        crate::render::status_rename_index_at(window, &layout, x)
-                    });
-                    if let (Some(window), Some(index)) = (self.registry.get_mut(window_id), index)
-                        && let Some(rename) = window.status_rename.as_mut()
+                    let layout = self
+                        .registry
+                        .get(window_id)
+                        .map(crate::render::compute_layout);
+                    if let (Some(window), Some(layout)) = (self.registry.get_mut(window_id), layout)
                     {
-                        rename.input.set_selection(anchor, index);
+                        crate::render::status_rename_drag_to(window, &layout, x, anchor);
+                    }
+                    return true;
+                }
+                if let Some((owner, anchor)) = self.path_edit_drag
+                    && owner == window_id
+                {
+                    let layout = self
+                        .registry
+                        .get(window_id)
+                        .map(crate::render::compute_layout);
+                    if let (Some(window), Some(layout)) = (self.registry.get_mut(window_id), layout)
+                    {
+                        crate::render::path_edit_drag_to(window, &layout, x, anchor);
                     }
                     return true;
                 }
@@ -861,8 +1084,13 @@ impl FilesApp {
                         .get(window_id)
                         .and_then(|window| Self::control_for_id(window, id.0))
                 });
-                let row = hit
-                    .and_then(|id| (id.0 >= HIT_ROW_BASE).then(|| (id.0 - HIT_ROW_BASE) as usize));
+                let row = if self.column_drag.is_some() || self.divider_dragging {
+                    None
+                } else {
+                    hit.and_then(|id| {
+                        (id.0 >= HIT_ROW_BASE).then(|| (id.0 - HIT_ROW_BASE) as usize)
+                    })
+                };
                 let segment = hit.and_then(|id| {
                     (HIT_SEGMENT_BASE..=199)
                         .contains(&id.0)
@@ -901,6 +1129,10 @@ impl FilesApp {
                         window.tooltip = None;
                         window.tooltip_since = control.map(|_| Instant::now());
                     }
+                    if window.hover_segment != segment {
+                        window.path_tooltip = None;
+                        window.path_tooltip_since = segment.map(|_| Instant::now());
+                    }
                     window.hover_control = control;
                     window.hover_row = row;
                     window.hover_segment = segment;
@@ -917,10 +1149,14 @@ impl FilesApp {
                 true
             }
             PointerKind::Leave => {
+                self.status_rename_drag = None;
+                self.path_edit_drag = None;
                 if let Some(window) = self.registry.get_mut(window_id) {
                     window.hover_control = None;
                     window.tooltip = None;
                     window.tooltip_since = None;
+                    window.path_tooltip = None;
+                    window.path_tooltip_since = None;
                     window.hover_row = None;
                     window.hover_segment = None;
                     window.hover_column = None;
@@ -934,6 +1170,8 @@ impl FilesApp {
                 if let Some(window) = self.registry.get_mut(window_id) {
                     window.tooltip = None;
                     window.tooltip_since = None;
+                    window.path_tooltip = None;
+                    window.path_tooltip_since = None;
                 }
                 let hit = self.pointer_hit(window_id, x, y);
                 if self
@@ -968,19 +1206,27 @@ impl FilesApp {
                     .get(window_id)
                     .is_some_and(|window| window.status_rename.is_some())
                 {
-                    let rename_hit = self.registry.get(window_id).and_then(|window| {
-                        let layout = crate::render::compute_layout(window);
-                        let area = crate::render::status_rename_area(&layout);
-                        (x >= area.x && x < area.right() && y >= area.y && y < area.bottom())
-                            .then(|| crate::render::status_rename_index_at(window, &layout, x))
-                            .flatten()
-                    });
-                    if let Some(index) = rename_hit {
-                        if let Some(window) = self.registry.get_mut(window_id)
-                            && let Some(rename) = window.status_rename.as_mut()
-                        {
-                            rename.input.set_cursor(index);
-                        }
+                    let layout = self
+                        .registry
+                        .get(window_id)
+                        .map(crate::render::compute_layout);
+                    let rename_hit = self.registry.get(window_id).zip(layout.as_ref()).and_then(
+                        |(window, layout)| {
+                            let area = crate::render::status_rename_area(layout);
+                            (x >= area.x && x < area.right() && y >= area.y && y < area.bottom())
+                                .then(|| crate::render::status_rename_index_at(window, layout, x))
+                                .flatten()
+                        },
+                    );
+                    if let Some(target) = rename_hit {
+                        let index = self
+                            .registry
+                            .get_mut(window_id)
+                            .zip(layout.as_ref())
+                            .and_then(|(window, layout)| {
+                                crate::render::status_rename_press_at(window, layout, x)
+                            })
+                            .unwrap_or(target);
                         self.status_rename_drag = Some((window_id, index));
                         self.registry.focus(window_id);
                         return true;
@@ -1008,7 +1254,7 @@ impl FilesApp {
                 if id.0 == HIT_STATUS {
                     return true;
                 }
-                if id.0 == HIT_PREVIEW_DETAILS {
+                if id.0 == HIT_PREVIEW_DETAILS || id.0 == HIT_HEADER_ABSORB {
                     return true;
                 }
                 if let Some(boundary) = ColumnBoundary::from_id(id.0) {
@@ -1079,6 +1325,28 @@ impl FilesApp {
                     return true;
                 }
                 if id.0 == HIT_PATH_ENTRY {
+                    let editing = self
+                        .registry
+                        .get(window_id)
+                        .is_some_and(|window| window.path_bar.is_editing());
+                    if editing {
+                        let layout = self
+                            .registry
+                            .get(window_id)
+                            .map(crate::render::compute_layout);
+                        let index = self
+                            .registry
+                            .get_mut(window_id)
+                            .zip(layout.as_ref())
+                            .and_then(|(window, layout)| {
+                                crate::render::path_edit_press_at(window, layout, x)
+                            });
+                        if let Some(index) = index {
+                            self.path_edit_drag = Some((window_id, index));
+                            self.registry.focus(window_id);
+                            return true;
+                        }
+                    }
                     if let Some(window) = self.registry.get_mut(window_id)
                         && !window.path_bar.is_editing()
                     {
@@ -1095,6 +1363,13 @@ impl FilesApp {
                     .is_some_and(|(owner, _)| owner == window_id)
                 {
                     self.status_rename_drag = None;
+                    return true;
+                }
+                if self
+                    .path_edit_drag
+                    .is_some_and(|(owner, _)| owner == window_id)
+                {
+                    self.path_edit_drag = None;
                     return true;
                 }
                 if self.divider_dragging {
@@ -1160,10 +1435,16 @@ impl FilesApp {
                 }
                 true
             }
-            PointerKind::Axis { dy, .. } => {
+            PointerKind::Axis { dx, dy } => {
                 if matches!(
                     self.pointer_hit(window_id, x, y),
-                    Some(id) if id.0 == HIT_STATUS || id.0 == HIT_STATUS_NAME
+                    Some(id) if id.0 == HIT_STATUS
+                        || id.0 == HIT_STATUS_NAME
+                        || id.0 == HIT_HEADER_ABSORB
+                        || id.0 == HIT_COLUMN_HEADER
+                        || matches!(id.0, 500..=502)
+                        || (1..=9).contains(&id.0)
+                        || (HIT_SEGMENT_BASE..=199).contains(&id.0)
                 ) {
                     return true;
                 }
@@ -1176,16 +1457,16 @@ impl FilesApp {
                         return false;
                     };
                     let layout = crate::render::compute_layout(window);
-                    if let Some(menu_layout) = layout.breadcrumb_menu {
-                        let offset = (window
-                            .breadcrumb_menu
-                            .as_ref()
-                            .map(|menu| menu.scroll_offset)
-                            .unwrap_or(0.0)
-                            + dy)
-                            .clamp(0.0, menu_layout.max_scroll);
-                        if let Some(menu) = window.breadcrumb_menu.as_mut() {
-                            menu.scroll_offset = offset;
+                    if let Some(menu_layout) = layout.breadcrumb_menu
+                        && let Some(menu) = window.breadcrumb_menu.as_mut()
+                    {
+                        if dx != 0.0 && menu_layout.max_horizontal_scroll > 0.0 {
+                            menu.horizontal_scroll_offset = (menu.horizontal_scroll_offset + dx)
+                                .clamp(0.0, menu_layout.max_horizontal_scroll);
+                        }
+                        if dy != 0.0 {
+                            menu.scroll_offset =
+                                (menu.scroll_offset + dy).clamp(0.0, menu_layout.max_scroll);
                         }
                     }
                     return true;
@@ -1424,14 +1705,190 @@ impl FilesApp {
         self.preview_store.settings()
     }
 
+    /// True when durable state records an existing restorable folder.
+    pub fn restore_signal(&self) -> bool {
+        self.state.restore_signal()
+    }
+
+    pub fn restore_wanted(&self) -> bool {
+        self.state.restore_signal()
+    }
+
+    /// Lazy mount hook: reload state and restore recorded browser windows.
     pub fn mount_lazy(&mut self) -> Result<(), String> {
         self.state.reload();
         self.preview_store.reload();
+        self.last_session = self.state.session();
+        self.restore_once(self.now);
         Ok(())
+    }
+
+    /// Restore recorded windows once at their saved view and placement.
+    pub fn restore(&mut self) -> Result<(), String> {
+        self.mount_lazy()
+    }
+
+    /// Restore recorded windows once at their saved view and placement.
+    pub fn restore_once(&mut self, now_ms: u64) {
+        self.now = now_ms;
+        if self.session.is_restored() {
+            return;
+        }
+        let stored = self.state.session();
+        let mut valid_records = Vec::new();
+        let mut payloads = Vec::new();
+        for record in &stored.windows {
+            let Some(payload) = FilesWindowPayload::parse(&record.state) else {
+                continue;
+            };
+            if !Path::new(&payload.path).is_dir() {
+                continue;
+            }
+            valid_records.push(record.clone());
+            payloads.push(payload);
+        }
+        let active = stored
+            .active
+            .clone()
+            .filter(|key| valid_records.iter().any(|record| &record.key == key));
+        let saved_placement: Vec<PlacementWindow> = valid_records
+            .iter()
+            .map(|record| {
+                PlacementWindow::new(
+                    record.key.clone(),
+                    record.title.clone(),
+                    record.geometry.clone(),
+                )
+            })
+            .collect();
+        let _ = self
+            .session
+            .restore_begin(saved_placement, self.hypr.as_mut());
+        let context = self.session.context();
+        for record in &valid_records {
+            let resolved = resolve_placement(&record.geometry, &context).geometry;
+            self.session.set_geometry(record.key.clone(), resolved);
+        }
+        let pruned = WindowSession {
+            windows: valid_records.clone(),
+            active: active.clone(),
+        };
+        if pruned != stored {
+            let _ = self.state.set_session(&pruned);
+        }
+        self.last_session = pruned;
+        if valid_records.is_empty() {
+            return;
+        }
+        let mut used_titles = BTreeSet::new();
+        for (record, payload) in valid_records.iter().zip(payloads.iter()) {
+            self.restore_window(record, payload, now_ms, &mut used_titles);
+        }
+        if let Some(active) = active
+            && let Some(id) = self
+                .registry
+                .windows()
+                .iter()
+                .find(|window| window.key == active)
+                .map(|window| window.id)
+        {
+            self.registry.focus(id);
+        }
+        self.session
+            .restore_started(now_ms, FILES_PLACEMENT_POLL_MS);
+    }
+
+    fn restore_window(
+        &mut self,
+        record: &WindowRecord,
+        payload: &FilesWindowPayload,
+        now_ms: u64,
+        used_titles: &mut BTreeSet<String>,
+    ) {
+        let context = self.session.context();
+        let resolved = resolve_placement(&record.geometry, &context);
+        let geometry = resolved.geometry;
+        let saved_width = if payload.width.is_finite() && payload.width > 0.0 {
+            payload.width
+        } else {
+            geometry.w
+        };
+        let saved_height = if payload.height.is_finite() && payload.height > 0.0 {
+            payload.height
+        } else {
+            geometry.h
+        };
+        let width = if resolved.clamped_output {
+            saved_width.min(geometry.w)
+        } else {
+            saved_width
+        };
+        let height = if resolved.clamped_output {
+            saved_height.min(geometry.h)
+        } else {
+            saved_height
+        };
+        let mut options = self.window_options();
+        options.width = width.max(1.0);
+        options.height = height.max(1.0);
+        let id = match record
+            .key
+            .strip_prefix("files-")
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|id| *id > 0 && self.registry.get(*id).is_none())
+        {
+            Some(id) => {
+                self.registry.reserve_id(id);
+                id
+            }
+            None => self.allocate_window_id(),
+        };
+        let mut window = BrowserWindow::new(id, &payload.path, options.clone());
+        window.key = record.key.clone();
+        let title = if !record.title.is_empty() && used_titles.insert(record.title.clone()) {
+            record.title.clone()
+        } else if used_titles.insert(record.key.clone()) {
+            record.key.clone()
+        } else {
+            let mut candidate = format!("{}-{id}", record.key);
+            while !used_titles.insert(candidate.clone()) {
+                candidate.push('-');
+            }
+            candidate
+        };
+        window.title = title.clone();
+        window.width = width;
+        window.height = height;
+        window.back_stack = payload.back_stack.clone();
+        window.forward_stack = payload.forward_stack.clone();
+        window.order = payload.sort_order();
+        window.column_widths = payload.widths();
+        window.pending_selection_path = payload.selected_path.clone();
+        window.pending_selection_row = payload.selected_row;
+        window.pending_scroll_offset = Some(payload.scroll_offset);
+        window.pending_preview_item = payload.preview.item.clone();
+        window.preview_session = payload.preview.session();
+        window.preview_settings = payload.preview.settings(options.preview_settings);
+        window.sync_preview_layout();
+        window.frame.present();
+        window.start_listing(&self.hub);
+        self.registry.push(window);
+        self.session
+            .track_window(&record.key, title, Some(geometry), now_ms);
     }
 
     pub fn unmount_lazy(&mut self) {
         self.close_all_windows();
+    }
+}
+
+impl FilesApp {
+    fn window_id_for_key(&self, key: &str) -> Option<u64> {
+        self.registry
+            .windows()
+            .iter()
+            .find(|window| window.key == key)
+            .map(|window| window.id)
     }
 }
 
@@ -1443,19 +1900,18 @@ impl WindowApplication for FilesApp {
             .iter()
             .filter(|window| !window.destroyed)
             .map(|window| {
-                WindowBinding::new(
-                    format!("files-{}", window.id),
-                    window.frame.window_spec(identity, WindowAppId::Files),
-                )
+                let spec = WindowSpec::xdg(
+                    identity.app_id(WindowAppId::Files),
+                    window.title.clone(),
+                    window.frame.spec().size_rules(),
+                );
+                WindowBinding::new(window.key.clone(), spec)
             })
             .collect()
     }
 
     fn window_event(&mut self, key: &str, event: &WindowEvent) {
-        let Some(id) = key
-            .strip_prefix("files-")
-            .and_then(|value| value.parse::<u64>().ok())
-        else {
+        let Some(id) = self.window_id_for_key(key) else {
             return;
         };
         match event {
@@ -1538,10 +1994,7 @@ impl WindowApplication for FilesApp {
         if self.divider_dragging || self.column_drag.is_some() {
             return CursorRole::EwResize;
         }
-        let Some(id) = key
-            .strip_prefix("files-")
-            .and_then(|value| value.parse::<u64>().ok())
-        else {
+        let Some(id) = self.window_id_for_key(key) else {
             return CursorRole::Default;
         };
         let Some(window) = self.registry.get(id) else {
@@ -1558,16 +2011,31 @@ impl WindowApplication for FilesApp {
         _height: u32,
         scale: f64,
     ) -> Result<ImageSurface, String> {
-        let Some(id) = key
-            .strip_prefix("files-")
-            .and_then(|value| value.parse::<u64>().ok())
-        else {
-            return Err(format!("bad files window key '{key}'"));
+        let Some(id) = self.window_id_for_key(key) else {
+            return Err(format!("files window '{key}' is not open"));
         };
         let Some(window) = self.registry.get(id) else {
             return Err(format!("files window '{key}' is not open"));
         };
         crate::render::render_browser_surface(window, scale).map_err(|error| error.to_string())
+    }
+
+    fn output_event(&mut self, event: &OutputEvent) {
+        if event.change == tinshell_app::event::OutputChange::Removed {
+            self.outputs.retain(|output| output.id != event.output.id);
+        } else if let Some(existing) = self
+            .outputs
+            .iter_mut()
+            .find(|output| output.id == event.output.id)
+        {
+            *existing = event.output.clone();
+        } else {
+            self.outputs.push(event.output.clone());
+        }
+        self.session
+            .set_context(tinshell_app::session::PlacementContext::from_outputs(
+                &self.outputs,
+            ));
     }
 }
 
@@ -2766,6 +3234,20 @@ mod tests {
             hits.hit(Point::new(details.x + 1.0, center.1)),
             Some(WidgetId(HIT_PREVIEW_DIVIDER))
         );
+        let thumb = preview_layout.details_scrollbar.unwrap();
+        let thumb_point = (thumb.x + thumb.width / 2.0, thumb.y + thumb.height / 2.0);
+        assert_eq!(
+            hits.hit(Point::new(thumb_point.0, thumb_point.1)),
+            Some(WidgetId(HIT_PREVIEW_DETAILS))
+        );
+        assert_eq!(
+            hits.scroll_target(Point::new(thumb_point.0, thumb_point.1)),
+            Some(WidgetId(HIT_PREVIEW_DETAILS))
+        );
+        assert_eq!(
+            hits.cursor_at(Point::new(thumb_point.0, thumb_point.1)),
+            CursorRole::Default
+        );
 
         let selection = app.registry.get(id).unwrap().selection;
         assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), center.0, center.1));
@@ -2777,9 +3259,37 @@ mod tests {
         ));
         assert_eq!(app.registry.get(id).unwrap().selection, selection);
         assert!(app.registry.get(id).unwrap().status_rename.is_none());
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            thumb_point.0,
+            thumb_point.1
+        ));
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            thumb_point.0,
+            thumb_point.1
+        ));
+        assert_eq!(app.registry.get(id).unwrap().selection, selection);
+        assert!(app.registry.get(id).unwrap().status_rename.is_none());
 
         let list_scroll = app.registry.get(id).unwrap().scroll.offset;
         let notch = tinshell_ui::scroll::WHEEL_NOTCH_PX;
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Axis { dx: 0.0, dy: notch },
+            thumb_point.0,
+            thumb_point.1
+        ));
+        assert!((app.registry.get(id).unwrap().preview.details_scroll.offset - notch).abs() < 1e-6);
+        assert_eq!(app.registry.get(id).unwrap().scroll.offset, list_scroll);
+        app.registry
+            .get_mut(id)
+            .unwrap()
+            .preview
+            .details_scroll
+            .offset = 0.0;
         assert!(app.handle_pointer(
             id,
             PointerKind::Axis { dx: 0.0, dy: notch },
@@ -2826,6 +3336,10 @@ mod tests {
             x,
             y,
         };
+        app.window_event(&key, &touch(TouchPhase::Down, thumb_point.0, thumb_point.1));
+        assert!(app.preview_touch.is_some());
+        app.window_event(&key, &touch(TouchPhase::Up, thumb_point.0, thumb_point.1));
+        assert!(app.preview_touch.is_none());
         app.window_event(&key, &touch(TouchPhase::Down, center.0, center.1));
         assert!(app.preview_touch.is_some());
         app.window_event(&key, &touch(TouchPhase::Motion, center.0, center.1 - 30.0));
@@ -3096,6 +3610,155 @@ mod tests {
         );
         assert!(app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), end_x, y));
         assert!(app.status_rename_drag.is_none());
+        let trailing = {
+            let window = app.registry.get(id).unwrap();
+            let layout = crate::render::compute_layout(window);
+            let area = crate::render::status_rename_area(&layout);
+            (area.right() - 1.0, area.y + area.height / 2.0, text_len)
+        };
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            trailing.0,
+            trailing.1
+        ));
+        assert_eq!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .status_rename
+                .as_ref()
+                .unwrap()
+                .input
+                .cursor(),
+            trailing.2
+        );
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            trailing.0,
+            trailing.1
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn header_path_edit_click_places_caret_and_drag_selects_text() {
+        let dir = scratch("path-edit-click");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("alpha.txt"), b"a").unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        app.registry.get_mut(id).unwrap().path_bar.begin_edit();
+        let text_len = app.registry.get(id).unwrap().path_bar.input().char_count();
+        for target in [0usize, 3, text_len / 2, text_len] {
+            let (x, y, area) = {
+                let window = app.registry.get_mut(id).unwrap();
+                window.path_bar.input_mut().set_cursor(target);
+                let layout = crate::render::compute_layout(window);
+                let caret = crate::render::path_edit_caret_x(window, &layout, target).unwrap();
+                let area = crate::render::path_edit_text_rect(&layout);
+                let x = if target == 0 {
+                    caret + 0.25
+                } else if caret + 1.0 < area.right() {
+                    caret + 1.0
+                } else {
+                    caret - 0.25
+                };
+                (x, area.y + area.height / 2.0, area)
+            };
+            assert!(
+                x > area.x && x < area.right(),
+                "target {target} x {x} area {area:?}"
+            );
+            assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), x, y));
+            assert_eq!(
+                app.registry.get(id).unwrap().path_bar.input().cursor(),
+                target
+            );
+            assert_eq!(app.path_edit_drag, Some((id, target)));
+            assert!(app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), x, y));
+            assert!(app.path_edit_drag.is_none());
+        }
+        let (start_x, end_x, y) = {
+            let window = app.registry.get_mut(id).unwrap();
+            window.path_bar.input_mut().set_cursor(0);
+            let layout = crate::render::compute_layout(window);
+            let area = crate::render::path_edit_text_rect(&layout);
+            (
+                crate::render::path_edit_caret_x(window, &layout, 1).unwrap() + 1.0,
+                crate::render::path_edit_caret_x(window, &layout, 5).unwrap() + 1.0,
+                area.y + area.height / 2.0,
+            )
+        };
+        assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), start_x, y));
+        assert!(app.handle_pointer(id, PointerKind::Motion, end_x, y));
+        assert_eq!(
+            app.registry.get(id).unwrap().path_bar.input().selection(),
+            Some((1, 5))
+        );
+        assert!(app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), end_x, y));
+        let (trailing_x, trailing_y, len) = {
+            let window = app.registry.get_mut(id).unwrap();
+            let len = window.path_bar.input().char_count();
+            window.path_bar.input_mut().set_cursor(len);
+            let layout = crate::render::compute_layout(window);
+            let area = crate::render::path_edit_text_rect(&layout);
+            (
+                area.right() - 1.0,
+                area.y + area.height / 2.0,
+                window.path_bar.input().char_count(),
+            )
+        };
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            trailing_x,
+            trailing_y
+        ));
+        assert_eq!(app.registry.get(id).unwrap().path_bar.input().cursor(), len);
+        app.registry.get_mut(id).unwrap().path_bar.end_edit();
+        app.registry.get_mut(id).unwrap().path_bar.begin_edit();
+        let long_path = format!("/tmp/{}", "long-directory-name/".repeat(12));
+        app.registry
+            .get_mut(id)
+            .unwrap()
+            .path_bar
+            .input_mut()
+            .set_text(&long_path);
+        let (inner, y, len) = {
+            let window = app.registry.get(id).unwrap();
+            let layout = crate::render::compute_layout(window);
+            let inner = crate::render::path_edit_text_rect(&layout);
+            (
+                inner,
+                inner.y + inner.height / 2.0,
+                window.path_bar.input().char_count(),
+            )
+        };
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            inner.right() - 1.0,
+            y
+        ));
+        assert_eq!(app.registry.get(id).unwrap().path_bar.input().cursor(), len);
+        app.registry
+            .get_mut(id)
+            .unwrap()
+            .path_bar
+            .input_mut()
+            .set_cursor(0);
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            inner.x + inner.width / 2.0,
+            y
+        ));
+        let mid = app.registry.get(id).unwrap().path_bar.input().cursor();
+        assert!(mid > 0 && mid < len, "mid index {mid}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3190,7 +3853,15 @@ mod tests {
             app.registry.get(id).unwrap().preview.content,
             crate::preview::PreviewContent::Loading { frame: 0 }
         ));
-        assert!(app.registry.get(id).unwrap().preview.details.is_empty());
+        assert!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .preview
+                .details
+                .iter()
+                .any(|row| row.label == "dimensions" && row.value == "2 × 2")
+        );
         assert!(!app.registry.get(id).unwrap().preview.openable);
         assert_eq!(
             app.handle_control(id, BrowserControl::Preview),
@@ -3250,6 +3921,12 @@ mod tests {
         for index in 0..15 {
             std::fs::create_dir_all(root.join(format!("zz-{index:02}"))).unwrap();
         }
+        std::fs::create_dir_all(
+            root.join(
+                "a-very-long-sibling-directory-name-that-overflows-the-breadcrumb-popup-width-0123456789abcdefghijklmnopqrstuvwxyz",
+            ),
+        )
+        .unwrap();
         let work_text = work.to_string_lossy().into_owned();
         let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
         let id = app.create_window(&work_text);
@@ -3281,7 +3958,7 @@ mod tests {
         );
         assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), arrow_x, arrow_y));
         assert!(app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), arrow_x, arrow_y));
-        let (menu_rect, alpha_index) = {
+        let (menu_rect, alpha_index, max_horizontal_scroll) = {
             let window = app.registry.get(id).unwrap();
             let menu = window.breadcrumb_menu.as_ref().unwrap();
             assert_eq!(menu.parent, root.to_string_lossy());
@@ -3316,7 +3993,7 @@ mod tests {
                     .iter()
                     .any(|row| row.index == beta && row.active)
             );
-            (menu_layout.rect, alpha)
+            (menu_layout.rect, alpha, menu_layout.max_horizontal_scroll)
         };
         let (menu_x, menu_y) = center(menu_rect);
         let notch = tinshell_ui::scroll::WHEEL_NOTCH_PX;
@@ -3324,6 +4001,64 @@ mod tests {
             .breadcrumb_menu
             .unwrap()
             .max_scroll;
+        assert!(max_horizontal_scroll > 0.0);
+        assert!(app.handle_pointer(id, PointerKind::Axis { dx: notch, dy: 0.0 }, menu_x, menu_y));
+        assert!(
+            (app.registry
+                .get(id)
+                .unwrap()
+                .breadcrumb_menu
+                .as_ref()
+                .unwrap()
+                .horizontal_scroll_offset
+                - notch)
+                .abs()
+                < 1e-6
+        );
+        assert_eq!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .breadcrumb_menu
+                .as_ref()
+                .unwrap()
+                .scroll_offset,
+            0.0
+        );
+        for _ in 0..200 {
+            app.handle_pointer(id, PointerKind::Axis { dx: notch, dy: 0.0 }, menu_x, menu_y);
+        }
+        assert_eq!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .breadcrumb_menu
+                .as_ref()
+                .unwrap()
+                .horizontal_scroll_offset,
+            max_horizontal_scroll
+        );
+        for _ in 0..200 {
+            app.handle_pointer(
+                id,
+                PointerKind::Axis {
+                    dx: -notch,
+                    dy: 0.0,
+                },
+                menu_x,
+                menu_y,
+            );
+        }
+        assert_eq!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .breadcrumb_menu
+                .as_ref()
+                .unwrap()
+                .horizontal_scroll_offset,
+            0.0
+        );
         assert!(app.handle_pointer(id, PointerKind::Axis { dx: 0.0, dy: notch }, menu_x, menu_y));
         assert!(
             (app.registry
@@ -3428,6 +4163,949 @@ mod tests {
         assert!(app.registry.get(id).unwrap().breadcrumb_menu.is_some());
         let _ = app.handle_key(id, Key::Escape, Modifiers::default());
         assert!(app.registry.get(id).unwrap().breadcrumb_menu.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn header_bar_absorbs_empty_pointer_and_wheel_and_keeps_targets() {
+        let dir = scratch("header-absorb");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(work.join("alpha-folder")).unwrap();
+        for index in 0..40 {
+            std::fs::write(work.join(format!("entry-{index:02}.txt")), b"x").unwrap();
+        }
+        let work_text = work.to_string_lossy().into_owned();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work_text);
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            window.width = 620.0;
+            window.select(Some(5));
+            window.scroll.offset = 20.0;
+            assert!(
+                window.rows[0].is_dir,
+                "folder row sits under the Size header"
+            );
+        }
+        let before_path = app
+            .registry
+            .get(id)
+            .unwrap()
+            .selected_path()
+            .unwrap()
+            .to_string();
+        let (
+            header_point,
+            size_header_point,
+            separator_point,
+            hidden_rect,
+            arrow_point,
+            home_point,
+        ) = {
+            let window = app.registry.get(id).unwrap();
+            let layout = crate::render::compute_layout(window);
+            let columns = layout.columns.as_ref().unwrap();
+            let row0 = crate::render::row_rect(layout.list.unwrap(), 0, window.scroll.offset);
+            let header_point = (300.0, layout.header.bottom() - 2.0);
+            let size = columns.size_header.unwrap();
+            let size_header_point = (size.x + size.width / 2.0, size.y + size.height / 2.0);
+            assert!(
+                row0.y < size_header_point.1 && row0.bottom() > size_header_point.1,
+                "folder row overlaps the header strip"
+            );
+            let separator_point = (columns.size_column.unwrap().x, size_header_point.1);
+            let hidden_rect = layout.control_rect(BrowserControl::Hidden).unwrap();
+            let arrow_point = layout
+                .segments
+                .iter()
+                .find(|segment| segment.target.is_empty() && segment.rect.x >= layout.path_area.x)
+                .map(|segment| center(segment.rect))
+                .unwrap();
+            let home_point = layout
+                .segments
+                .iter()
+                .find(|segment| segment.target == "/")
+                .map(|segment| center(segment.rect))
+                .unwrap();
+            (
+                header_point,
+                size_header_point,
+                separator_point,
+                hidden_rect,
+                arrow_point,
+                home_point,
+            )
+        };
+        let hits = {
+            let window = app.registry.get(id).unwrap();
+            let layout = crate::render::compute_layout(window);
+            layout.hit_map(window)
+        };
+        assert_eq!(
+            hits.hit(Point::new(header_point.0, header_point.1)),
+            Some(WidgetId(HIT_HEADER_ABSORB))
+        );
+        assert_eq!(
+            hits.hit(Point::new(size_header_point.0, size_header_point.1)),
+            Some(WidgetId(HIT_COLUMN_HEADER))
+        );
+        assert_eq!(
+            hits.cursor_at(Point::new(separator_point.0, separator_point.1)),
+            CursorRole::EwResize
+        );
+
+        app.handle_pointer(id, PointerKind::Motion, header_point.0, header_point.1);
+        {
+            let window = app.registry.get(id).unwrap();
+            assert_eq!(window.hover_row, None);
+            assert_eq!(window.hover_segment, None);
+            assert_eq!(window.hover_control, None);
+            assert_eq!(window.hover_column, None);
+            assert!(window.tooltip.is_none());
+        }
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            header_point.0,
+            header_point.1
+        ));
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            header_point.0,
+            header_point.1
+        ));
+        assert!(!app.registry.get(id).unwrap().path_bar.is_editing());
+        assert!(app.registry.get(id).unwrap().status_rename.is_none());
+        assert_eq!(
+            app.registry.get(id).unwrap().selected_path(),
+            Some(before_path.as_str())
+        );
+        let notch = tinshell_ui::scroll::WHEEL_NOTCH_PX;
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Axis { dx: 0.0, dy: notch },
+            header_point.0,
+            header_point.1
+        ));
+        assert_eq!(app.registry.get(id).unwrap().scroll.offset, 20.0);
+
+        app.handle_pointer(
+            id,
+            PointerKind::Motion,
+            size_header_point.0,
+            size_header_point.1,
+        );
+        {
+            let window = app.registry.get(id).unwrap();
+            assert_eq!(window.hover_row, None);
+            assert_eq!(window.hover_column, Some(SortKey::Size));
+        }
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Axis { dx: 0.0, dy: notch },
+            size_header_point.0,
+            size_header_point.1
+        ));
+        assert_eq!(app.registry.get(id).unwrap().scroll.offset, 20.0);
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            size_header_point.0,
+            size_header_point.1
+        ));
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            size_header_point.0,
+            size_header_point.1
+        ));
+        {
+            let window = app.registry.get(id).unwrap();
+            assert_eq!(window.order.key, SortKey::Size);
+            assert_eq!(window.selected_path(), Some(before_path.as_str()));
+            assert_ne!(
+                window.selected_path(),
+                window.rows.first().map(|e| e.path.as_str())
+            );
+        }
+
+        let size_before = crate::render::compute_layout(app.registry.get(id).unwrap())
+            .columns
+            .unwrap()
+            .size_column
+            .unwrap()
+            .width;
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            separator_point.0,
+            separator_point.1
+        ));
+        assert!(app.column_drag.is_some());
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Motion,
+            separator_point.0 - 24.0,
+            separator_point.1
+        ));
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            separator_point.0 - 24.0,
+            separator_point.1
+        ));
+        let size_after = crate::render::compute_layout(app.registry.get(id).unwrap())
+            .columns
+            .unwrap()
+            .size_column
+            .unwrap()
+            .width;
+        assert_ne!(size_after, size_before);
+
+        let (hx, hy) = center(hidden_rect);
+        assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), hx, hy));
+        assert!(app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), hx, hy));
+        assert!(app.show_hidden());
+
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            arrow_point.0,
+            arrow_point.1
+        ));
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            arrow_point.0,
+            arrow_point.1
+        ));
+        assert!(app.registry.get(id).unwrap().breadcrumb_menu.is_some());
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            header_point.0,
+            header_point.1
+        ));
+        assert!(app.registry.get(id).unwrap().breadcrumb_menu.is_none());
+        assert_eq!(
+            app.registry.get(id).unwrap().selected_path(),
+            Some(before_path.as_str())
+        );
+
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            home_point.0,
+            home_point.1
+        ));
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            home_point.0,
+            home_point.1
+        ));
+        assert_eq!(app.registry.get(id).unwrap().path, "/");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn home_path_slash_keeps_navigation_hover_and_tooltip() {
+        let dir = scratch("home-slash");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        app.registry.get_mut(id).unwrap().width = 1200.0;
+        let (home_index, home_point) = {
+            let window = app.registry.get(id).unwrap();
+            let layout = crate::render::compute_layout(window);
+            let index = layout
+                .segments
+                .iter()
+                .position(|segment| segment.target == "/")
+                .unwrap();
+            assert_eq!(layout.segments[index].label, "/");
+            (index, center(layout.segments[index].rect))
+        };
+        app.handle_pointer(id, PointerKind::Motion, home_point.0, home_point.1);
+        assert_eq!(
+            app.registry.get(id).unwrap().hover_segment,
+            Some(home_index)
+        );
+        assert!(app.registry.get(id).unwrap().path_tooltip.is_none());
+        assert!(app.registry.get(id).unwrap().path_tooltip_since.is_some());
+        app.registry.get_mut(id).unwrap().path_tooltip_since =
+            Some(Instant::now() - Duration::from_millis(400));
+        app.registry.get_mut(id).unwrap().update_tooltip();
+        assert_eq!(app.registry.get(id).unwrap().path_tooltip, Some(home_index));
+        {
+            let window = app.registry.get(id).unwrap();
+            let layout = crate::render::compute_layout(window);
+            let bounds = crate::render::header_tooltip_bounds(window, &layout).unwrap();
+            assert!(bounds.right() <= layout.surface.right() + 0.001);
+            assert!(bounds.bottom() <= layout.surface.bottom() + 0.001);
+        }
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            home_point.0,
+            home_point.1
+        ));
+        assert!(app.registry.get(id).unwrap().path_tooltip.is_none());
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            home_point.0,
+            home_point.1
+        ));
+        assert_eq!(app.registry.get(id).unwrap().path, "/");
+        let _ = app.wait_for_listings(Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeHypr {
+        inner: Arc<std::sync::Mutex<FakeHyprInner>>,
+    }
+
+    struct FakeHyprInner {
+        clients: Result<Vec<tinshell_app::HyprClient>, String>,
+        eval: Vec<String>,
+        dispatches: Vec<String>,
+    }
+
+    impl Default for FakeHyprInner {
+        fn default() -> Self {
+            Self {
+                clients: Ok(Vec::new()),
+                eval: Vec::new(),
+                dispatches: Vec::new(),
+            }
+        }
+    }
+
+    impl FakeHypr {
+        fn new(clients: Vec<tinshell_app::HyprClient>) -> Self {
+            Self {
+                inner: Arc::new(std::sync::Mutex::new(FakeHyprInner {
+                    clients: Ok(clients),
+                    ..FakeHyprInner::default()
+                })),
+            }
+        }
+
+        fn empty() -> Self {
+            Self::new(Vec::new())
+        }
+
+        fn eval_codes(&self) -> Vec<String> {
+            self.inner.lock().unwrap().eval.clone()
+        }
+    }
+
+    impl tinshell_app::HyprlandBridge for FakeHypr {
+        fn eval(&mut self, code: &str) -> Result<(), String> {
+            self.inner.lock().unwrap().eval.push(code.to_string());
+            Ok(())
+        }
+
+        fn clients(&mut self) -> Result<Vec<tinshell_app::HyprClient>, String> {
+            self.inner.lock().unwrap().clients.clone()
+        }
+
+        fn dispatch(&mut self, lua: &str) -> Result<(), String> {
+            self.inner.lock().unwrap().dispatches.push(lua.to_string());
+            Ok(())
+        }
+    }
+
+    fn payload_for(path: &Path) -> serde_json::Value {
+        FilesWindowPayload {
+            path: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        }
+        .to_value()
+    }
+
+    fn record_for(key: &str, title: &str, path: &Path, geometry: WindowGeometry) -> WindowRecord {
+        WindowRecord::new(key, title, geometry).with_state(payload_for(path))
+    }
+
+    fn add_files(dir: &Path, count: usize) {
+        std::fs::create_dir_all(dir).unwrap();
+        for index in 0..count {
+            std::fs::write(dir.join(format!("file-{index:02}.txt")), b"x").unwrap();
+        }
+    }
+
+    #[test]
+    fn restore_round_trips_multiple_windows_view_state_and_geometry() {
+        let dir = scratch("restore-roundtrip");
+        let work1 = dir.join("work-one");
+        let sub1 = work1.join("sub-one");
+        let sub2 = work1.join("sub-two");
+        add_files(&sub1, 20);
+        std::fs::create_dir_all(&sub2).unwrap();
+        let work2 = dir.join("work-two");
+        add_files(&work2, 2);
+
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        app.set_hyprland(Box::new(FakeHypr::empty()));
+        let id1 = app.create_window(&work1.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        {
+            let hub = &app.hub;
+            app.registry
+                .get_mut(id1)
+                .unwrap()
+                .navigate(&sub1.to_string_lossy(), hub);
+        }
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        {
+            let hub = &app.hub;
+            app.registry
+                .get_mut(id1)
+                .unwrap()
+                .navigate(&sub2.to_string_lossy(), hub);
+        }
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        {
+            let hub = &app.hub;
+            app.registry.get_mut(id1).unwrap().back(hub);
+        }
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        {
+            let window = app.registry.get_mut(id1).unwrap();
+            window.sort_by_column(SortKey::Size);
+            window.sort_by_column(SortKey::Size);
+            window.select(Some(12));
+            window.column_widths.size = Some(150.0);
+            window.column_widths.modified = Some(130.0);
+        }
+        app.window_event(
+            &format!("files-{id1}"),
+            &WindowEvent::Configure {
+                window: tinshell_app::WindowId(0),
+                width: 760,
+                height: 430,
+            },
+        );
+        app.preview_store.set_mode(PreviewMode::Full);
+        app.preview_store.set_width(320);
+        {
+            let store = &mut app.preview_store;
+            app.registry.get_mut(id1).unwrap().toggle_preview(store);
+        }
+        assert!(app.wait_for_previews(Duration::from_secs(2)));
+        let preview_item = {
+            let window = app.registry.get_mut(id1).unwrap();
+            let entry = window.rows[2].clone();
+            window.preview.follow(Some(&entry));
+            entry.path
+        };
+        let expected_path = sub1.to_string_lossy().into_owned();
+        let expected_selected = app
+            .registry
+            .get(id1)
+            .unwrap()
+            .selected_path()
+            .map(str::to_string);
+        let expected_scroll = app.registry.get(id1).unwrap().scroll.offset;
+        let expected_back = app.registry.get(id1).unwrap().back_stack.clone();
+        let expected_forward = app.registry.get(id1).unwrap().forward_stack.clone();
+        let geometry1 = WindowGeometry {
+            x: 50.0,
+            y: 60.0,
+            w: 760.0,
+            h: 430.0,
+            workspace_id: Some(3.0),
+            workspace_name: Some("three".into()),
+            output_name: None,
+            output_description: Some("BOE panel".into()),
+        };
+        app.session.set_geometry("files-1", geometry1.clone());
+
+        let id2 = app.create_window(&work2.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        {
+            let window = app.registry.get_mut(id2).unwrap();
+            window.width = 640.0;
+            window.height = 410.0;
+            window.preview_session.enabled = false;
+            window.preview_settings = PreviewSettings {
+                enabled: false,
+                mode: PreviewMode::Pane,
+                width: 260,
+            };
+            window.sync_preview_layout();
+            window.follow_preview();
+        }
+        let geometry2 = WindowGeometry {
+            x: 900.0,
+            y: 60.0,
+            w: 640.0,
+            h: 410.0,
+            workspace_id: Some(3.0),
+            workspace_name: Some("three".into()),
+            output_name: None,
+            output_description: Some("BOE panel".into()),
+        };
+        app.session.set_geometry("files-2", geometry2.clone());
+        app.registry.focus(id2);
+        app.registry.focus(id1);
+
+        app.tick(1000);
+        assert!(
+            app.state.session().windows.is_empty(),
+            "snapshot is debounced"
+        );
+        app.tick(1000 + STATE_WRITE_DEBOUNCE_MS);
+        let written = app.state.session();
+        assert_eq!(written.windows.len(), 2);
+        assert_eq!(written.active.as_deref(), Some("files-1"));
+        assert_eq!(written.windows[0].geometry, geometry1);
+        assert_eq!(written.windows[1].geometry, geometry2);
+        let reloaded = FilesState::for_paths(&app.env.paths);
+        assert_eq!(reloaded.session().windows.len(), 2);
+
+        let mut restored = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        restored.set_hyprland(Box::new(FakeHypr::empty()));
+        restored.mount_lazy().unwrap();
+        assert!(restored.wait_for_listings(Duration::from_secs(2)));
+        assert!(restored.wait_for_previews(Duration::from_secs(2)));
+        assert_eq!(restored.registry.windows().len(), 2);
+        assert_eq!(
+            restored.registry.active().map(|window| window.key.as_str()),
+            Some("files-1")
+        );
+        let window1 = restored.registry.get(1).unwrap();
+        assert_eq!(window1.key, "files-1");
+        assert_eq!(window1.path, expected_path);
+        assert_eq!(window1.back_stack, expected_back);
+        assert_eq!(window1.forward_stack, expected_forward);
+        assert_eq!(
+            window1.selected_path().map(str::to_string),
+            expected_selected
+        );
+        assert!((window1.scroll.offset - expected_scroll).abs() < 0.001);
+        assert_eq!(window1.order.key, SortKey::Size);
+        assert!(!window1.order.ascending);
+        assert_eq!(window1.column_widths.size, Some(150.0));
+        assert_eq!(window1.column_widths.modified, Some(130.0));
+        assert!(window1.preview_session.enabled);
+        assert!(window1.preview.enabled);
+        assert_eq!(window1.preview.mode, PreviewMode::Full);
+        assert_eq!(window1.preview.width, 320.0);
+        assert!(window1.preview.is_full());
+        assert_eq!(
+            window1
+                .preview
+                .current
+                .as_ref()
+                .map(|entry| entry.path.clone()),
+            Some(preview_item)
+        );
+        assert_eq!((window1.width, window1.height), (760.0, 430.0));
+        let window2 = restored.registry.get(2).unwrap();
+        assert_eq!(window2.key, "files-2");
+        assert_eq!(window2.path, work2.to_string_lossy());
+        assert!(!window2.preview_session.enabled);
+        assert!(!window2.preview.enabled);
+        assert_eq!((window2.width, window2.height), (640.0, 410.0));
+        assert!(restored.preview_store.settings().enabled);
+        assert_eq!(restored.preview_store.settings().width, 320);
+        assert_eq!(restored.session.geometry("files-1"), Some(&geometry1));
+        assert_eq!(restored.session.geometry("files-2"), Some(&geometry2));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn user_close_removes_record_while_unmount_preserves_it() {
+        let dir = scratch("close-modes");
+        let work = dir.join("work");
+        add_files(&work, 2);
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        app.set_hyprland(Box::new(FakeHypr::empty()));
+        let id1 = app.create_window(&work.to_string_lossy());
+        let id2 = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        app.tick(1000);
+        app.tick(1000 + STATE_WRITE_DEBOUNCE_MS);
+        assert_eq!(app.state.session().windows.len(), 2);
+
+        assert!(app.close_window(id1));
+        let after_one = app.state.session();
+        assert_eq!(after_one.windows.len(), 1);
+        assert_eq!(after_one.windows[0].key, "files-2");
+        assert_eq!(
+            FilesState::for_paths(&app.env.paths)
+                .session()
+                .windows
+                .len(),
+            1
+        );
+        assert!(app.close_window(id2));
+        assert!(app.state.session().windows.is_empty());
+        assert!(app.take_unload_request());
+        let mut empty = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        empty.set_hyprland(Box::new(FakeHypr::empty()));
+        assert!(!empty.restore_wanted());
+        empty.mount_lazy().unwrap();
+        assert!(empty.registry.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+
+        let dir = scratch("unmount-preserves");
+        let work = dir.join("work");
+        add_files(&work, 2);
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        app.set_hyprland(Box::new(FakeHypr::empty()));
+        let id1 = app.create_window(&work.to_string_lossy());
+        let _ = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        app.tick(1000);
+        app.tick(1000 + STATE_WRITE_DEBOUNCE_MS);
+        app.unmount_lazy();
+        assert!(app.registry.is_empty());
+        assert_eq!(app.state.session().windows.len(), 2);
+        assert_eq!(
+            FilesState::for_paths(&app.env.paths)
+                .session()
+                .windows
+                .len(),
+            2
+        );
+
+        let mut restored = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        restored.set_hyprland(Box::new(FakeHypr::empty()));
+        restored.mount_lazy().unwrap();
+        assert!(restored.wait_for_listings(Duration::from_secs(2)));
+        assert_eq!(restored.registry.windows().len(), 2);
+        let first_key = restored.registry.windows()[0].key.clone();
+        restored.window_event(&first_key, &WindowEvent::Close(tinshell_app::WindowId(0)));
+        let after_close = restored.state.session();
+        assert_eq!(after_close.windows.len(), 1);
+        assert_ne!(after_close.windows[0].key, first_key);
+        let _ = id1;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_prunes_missing_paths_and_drops_dangling_active() {
+        let dir = scratch("restore-missing");
+        let present = dir.join("present");
+        std::fs::create_dir_all(&present).unwrap();
+        let missing = dir.join("missing");
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let missing_record = record_for(
+            "files-1",
+            "files-1",
+            &missing,
+            WindowGeometry::new(0.0, 0.0, 620.0, 390.0),
+        );
+        let present_record = record_for(
+            "files-2",
+            "files-2",
+            &present,
+            WindowGeometry::new(20.0, 30.0, 620.0, 390.0),
+        );
+        assert!(
+            app.state
+                .set_windows(&[missing_record, present_record.clone()], Some("files-1"))
+        );
+        app.set_hyprland(Box::new(FakeHypr::empty()));
+        assert!(app.restore_wanted());
+        app.mount_lazy().unwrap();
+        assert_eq!(app.registry.windows().len(), 1);
+        assert_eq!(app.registry.windows()[0].key, "files-2");
+        assert_eq!(app.registry.windows()[0].path, present.to_string_lossy());
+        let pruned = app.state.session();
+        assert_eq!(pruned.windows, vec![present_record]);
+        assert_eq!(pruned.active, None);
+        assert_eq!(
+            FilesState::for_paths(&app.env.paths)
+                .session()
+                .windows
+                .len(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_clamps_absent_monitor_and_workspace_to_primary_and_current() {
+        use tinshell_app::session::{PlacementContext, PlacementOutput, PlacementWorkspace};
+
+        let dir = scratch("restore-clamp");
+        let present = dir.join("present");
+        std::fs::create_dir_all(&present).unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let saved_geometry = WindowGeometry {
+            x: 3000.0,
+            y: 100.0,
+            w: 1000.0,
+            h: 700.0,
+            workspace_id: Some(9.0),
+            workspace_name: Some("nine".into()),
+            output_name: Some("HDMI-A-9".into()),
+            output_description: Some("LG monitor".into()),
+        };
+        let payload = FilesWindowPayload {
+            path: present.to_string_lossy().into_owned(),
+            width: 1200.0,
+            height: 900.0,
+            ..Default::default()
+        };
+        let record =
+            WindowRecord::new("files-1", "files-1", saved_geometry).with_state(payload.to_value());
+        assert!(app.state.set_windows(&[record], None));
+        let hypr = FakeHypr::empty();
+        let handle = hypr.clone();
+        app.set_hyprland(Box::new(hypr));
+        app.session.set_context(PlacementContext {
+            outputs: vec![PlacementOutput {
+                name: Some("eDP-1".into()),
+                description: Some("BOE panel".into()),
+                x: 0.0,
+                y: 0.0,
+                w: 1400.0,
+                h: 900.0,
+                primary: true,
+            }],
+            workspaces: vec![
+                PlacementWorkspace {
+                    id: 1.0,
+                    name: Some("one".into()),
+                },
+                PlacementWorkspace {
+                    id: 2.0,
+                    name: Some("two".into()),
+                },
+            ],
+            current_workspace: Some(2.0),
+        });
+        app.mount_lazy().unwrap();
+        let geometry = app.session.geometry("files-1").unwrap().clone();
+        assert_eq!(geometry.x, 400.0);
+        assert_eq!(geometry.y, 100.0);
+        assert_eq!((geometry.w, geometry.h), (1000.0, 700.0));
+        assert_eq!(geometry.workspace_id, Some(2.0));
+        assert_eq!(geometry.workspace_name.as_deref(), Some("two"));
+        assert_eq!(geometry.output_name.as_deref(), Some("eDP-1"));
+        assert_eq!(geometry.output_description.as_deref(), Some("BOE panel"));
+        let window = app.registry.windows().first().unwrap();
+        assert_eq!((window.width, window.height), (1000.0, 700.0));
+        let rules = handle.eval_codes();
+        assert_eq!(rules.len(), 1);
+        assert!(rules[0].contains("class = \"^io\\\\.Astal\\\\.files"));
+        assert!(rules[0].contains("title = \"^files-1$\""));
+        assert!(
+            rules[0]
+                .contains("workspace = \"2 silent\", move = { 400, 100 }, size = { 1000, 700 }")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn window_keys_and_titles_stay_unique_and_stable() {
+        use tinshell_window::WindowKind;
+
+        let dir = scratch("unique-titles");
+        let work = dir.join("work");
+        add_files(&work, 1);
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        app.set_hyprland(Box::new(FakeHypr::empty()));
+        app.create_window(&work.to_string_lossy());
+        app.create_window(&work.to_string_lossy());
+        app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let bindings = app.window_bindings();
+        let mut keys: Vec<String> = bindings.iter().map(|binding| binding.key.clone()).collect();
+        keys.sort();
+        assert_eq!(keys, vec!["files-1", "files-2", "files-3"]);
+        let mut titles = Vec::new();
+        for binding in &bindings {
+            match &binding.spec.kind {
+                WindowKind::Xdg { title, .. } => titles.push(title.clone()),
+                other => panic!("expected xdg, got {other:?}"),
+            }
+        }
+        titles.sort();
+        assert_eq!(titles, vec!["files-1", "files-2", "files-3"]);
+        let _ = std::fs::remove_dir_all(dir);
+
+        let dir = scratch("unique-restored-titles");
+        let present = dir.join("present");
+        std::fs::create_dir_all(&present).unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let first = record_for(
+            "files-1",
+            "files",
+            &present,
+            WindowGeometry::new(0.0, 0.0, 620.0, 390.0),
+        );
+        let second = record_for(
+            "files-2",
+            "files",
+            &present,
+            WindowGeometry::new(40.0, 0.0, 620.0, 390.0),
+        );
+        assert!(app.state.set_windows(&[first, second], None));
+        app.set_hyprland(Box::new(FakeHypr::empty()));
+        app.mount_lazy().unwrap();
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let restored = app.window_bindings();
+        let mut restored_keys: Vec<String> =
+            restored.iter().map(|binding| binding.key.clone()).collect();
+        restored_keys.sort();
+        assert_eq!(restored_keys, vec!["files-1", "files-2"]);
+        let mut restored_titles = Vec::new();
+        for binding in &restored {
+            match &binding.spec.kind {
+                WindowKind::Xdg { title, .. } => restored_titles.push(title.clone()),
+                other => panic!("expected xdg, got {other:?}"),
+            }
+        }
+        assert_eq!(restored_titles.len(), 2);
+        let unique: BTreeSet<&String> = restored_titles.iter().collect();
+        assert_eq!(unique.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn column_separators_drag_from_mid_list_and_near_bottom_without_row_activation() {
+        let dir = scratch("column-full-height");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        for index in 0..20 {
+            std::fs::write(work.join(format!("file-{index:02}.txt")), b"content").unwrap();
+        }
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let key = format!("files-{id}");
+        app.registry.get_mut(id).unwrap().select(Some(0));
+        let (sep_x, mid_y, bottom_y) = {
+            let window = app.registry.get(id).unwrap();
+            let layout = crate::render::compute_layout(window);
+            let list = layout.list.unwrap();
+            let columns = layout.columns.unwrap();
+            (
+                columns.size_column.unwrap().x,
+                list.y
+                    + crate::browser::COLUMN_HEADER_HEIGHT
+                    + crate::browser::ROW_HEIGHT * 2.0
+                    + 20.0,
+                list.bottom() - 6.0,
+            )
+        };
+        for y in [mid_y, bottom_y] {
+            let x = crate::render::compute_layout(app.registry.get(id).unwrap())
+                .columns
+                .unwrap()
+                .size_column
+                .unwrap()
+                .x;
+            assert_eq!(app.pointer_hit(id, x, y), Some(WidgetId(500)));
+            assert_eq!(app.pointer_cursor(&key, x, y), CursorRole::EwResize);
+            let width_before = app
+                .registry
+                .get(id)
+                .and_then(|window| crate::render::compute_layout(window).columns)
+                .unwrap()
+                .size_column
+                .unwrap()
+                .width;
+            assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), x, y));
+            assert!(app.column_drag.is_some());
+            assert!(app.handle_pointer(id, PointerKind::Motion, x - 10.0, y));
+            assert!(app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), x - 10.0, y));
+            assert!(app.column_drag.is_none());
+            let width_after = app
+                .registry
+                .get(id)
+                .and_then(|window| crate::render::compute_layout(window).columns)
+                .unwrap()
+                .size_column
+                .unwrap()
+                .width;
+            assert!((width_after - width_before).abs() > 1.0);
+            assert_eq!(app.registry.get(id).unwrap().selection, Some(0));
+            assert_eq!(app.registry.get(id).unwrap().hover_row, None);
+        }
+        let row = crate::render::compute_layout(app.registry.get(id).unwrap())
+            .list
+            .map(|list| {
+                crate::render::row_rect(list, 1, app.registry.get(id).unwrap().scroll.offset)
+            })
+            .unwrap();
+        let (x, y) = center(row);
+        let click_x = x.min(200.0);
+        assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), click_x, y));
+        assert!(app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), click_x, y));
+        assert_eq!(app.registry.get(id).unwrap().selection, Some(1));
+        let _ = sep_x;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn breadcrumb_popup_idle_keeps_render_fingerprint_stable() {
+        let dir = scratch("popup-idle");
+        let root = dir.join("root");
+        let work = root.join("beta");
+        std::fs::create_dir_all(&work).unwrap();
+        for name in ["alpha", "gamma", "delta"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        app.registry.get_mut(id).unwrap().width = 1000.0;
+        let arrow_index = {
+            let layout = crate::render::compute_layout(app.registry.get(id).unwrap());
+            layout
+                .segments
+                .iter()
+                .position(|segment| {
+                    segment.target.is_empty() && segment.rect.x >= layout.path_area.x
+                })
+                .unwrap()
+        };
+        app.open_breadcrumb_menu(id, arrow_index);
+        assert!(app.registry.get(id).unwrap().breadcrumb_menu.is_some());
+        let stable = app.render_fingerprint();
+        app.poll_listings();
+        app.poll_previews();
+        app.tick(1000);
+        assert_eq!(app.render_fingerprint(), stable);
+        let _ = crate::render::render_browser_png(app.registry.get(id).unwrap(), 1.0);
+        assert_eq!(app.render_fingerprint(), stable);
+        let row_rect = crate::render::compute_layout(app.registry.get(id).unwrap())
+            .breadcrumb_menu
+            .unwrap()
+            .rows
+            .first()
+            .unwrap()
+            .rect;
+        let (row_x, row_y) = center(row_rect);
+        assert!(app.handle_pointer(id, PointerKind::Motion, row_x, row_y));
+        let hovered = app.render_fingerprint();
+        assert_ne!(hovered, stable);
+        assert!(app.handle_pointer(id, PointerKind::Motion, row_x + 2.0, row_y));
+        assert_eq!(app.render_fingerprint(), hovered);
+        let next_row = crate::render::compute_layout(app.registry.get(id).unwrap())
+            .breadcrumb_menu
+            .unwrap()
+            .rows
+            .get(1)
+            .unwrap()
+            .rect;
+        let (next_x, next_y) = center(next_row);
+        assert!(app.handle_pointer(id, PointerKind::Motion, next_x, next_y));
+        assert_ne!(app.render_fingerprint(), hovered);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

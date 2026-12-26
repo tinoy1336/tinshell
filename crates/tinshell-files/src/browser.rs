@@ -182,11 +182,14 @@ pub struct BreadcrumbMenu {
     pub parent: String,
     pub entries: Vec<BreadcrumbEntry>,
     pub scroll_offset: f64,
+    pub horizontal_scroll_offset: f64,
 }
 
 /// One browser window.
 pub struct BrowserWindow {
     pub id: u64,
+    pub key: String,
+    pub title: String,
     pub frame: CardFrame,
     pub width: f64,
     pub height: f64,
@@ -217,6 +220,10 @@ pub struct BrowserWindow {
     pub back_stack: Vec<String>,
     pub forward_stack: Vec<String>,
     pub pending_reveal: Option<String>,
+    pub pending_selection_path: Option<String>,
+    pub pending_selection_row: Option<usize>,
+    pub pending_scroll_offset: Option<f64>,
+    pub pending_preview_item: Option<String>,
     pub path_bar: PathBarState,
     pub scroll: tinshell_ui::ScrollState,
     pub preview: PreviewView,
@@ -227,6 +234,9 @@ pub struct BrowserWindow {
     pub pressed_control: Option<BrowserControl>,
     pub tooltip: Option<BrowserControl>,
     pub tooltip_since: Option<Instant>,
+    pub path_tooltip: Option<usize>,
+    pub path_tooltip_since: Option<Instant>,
+    pub(crate) menu_frost_cache: std::cell::RefCell<Option<crate::render::MenuFrostCache>>,
     pub status: CardStatusBar,
     pub monitor: DirectoryMonitor,
     pub debounce: ReloadDebounce,
@@ -250,8 +260,11 @@ impl BrowserWindow {
         let mut preview = PreviewView::new();
         preview.sync_layout(preview_session, options.preview_settings);
         let monitor = DirectoryMonitor::new(&path);
+        let key = format!("files-{id}");
         let mut window = Self {
             id,
+            key: key.clone(),
+            title: key,
             frame,
             width: options.width,
             height: options.height,
@@ -282,6 +295,10 @@ impl BrowserWindow {
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
             pending_reveal: None,
+            pending_selection_path: None,
+            pending_selection_row: None,
+            pending_scroll_offset: None,
+            pending_preview_item: None,
             path_bar,
             scroll: tinshell_ui::ScrollState::default(),
             preview,
@@ -292,6 +309,9 @@ impl BrowserWindow {
             pressed_control: None,
             tooltip: None,
             tooltip_since: None,
+            path_tooltip: None,
+            path_tooltip_since: None,
+            menu_frost_cache: std::cell::RefCell::new(None),
             status: CardStatusBar::new(),
             monitor,
             debounce: ReloadDebounce::new(options.reload_debounce_ms),
@@ -373,17 +393,20 @@ impl BrowserWindow {
                 .then_with(|| left.label.cmp(&right.label))
         });
         self.hover_breadcrumb_menu_row = None;
+        self.menu_frost_cache.borrow_mut().take();
         self.breadcrumb_menu = Some(BreadcrumbMenu {
             arrow_index,
             parent,
             entries,
             scroll_offset: 0.0,
+            horizontal_scroll_offset: 0.0,
         });
     }
 
     pub fn close_breadcrumb_menu(&mut self) {
         self.breadcrumb_menu = None;
         self.hover_breadcrumb_menu_row = None;
+        self.menu_frost_cache.borrow_mut().take();
     }
 
     /// Show a resolved path without touching history.
@@ -496,20 +519,42 @@ impl BrowserWindow {
         self.preview.next_deadline_ms()
     }
 
-    /// Reveal a hovered header control tooltip after the delay elapses.
+    /// Reveal a hovered header control or home path tooltip after the delay.
     pub fn update_tooltip(&mut self) {
-        let Some(control) = self.hover_control else {
-            self.tooltip = None;
+        if let Some(control) = self.hover_control {
+            self.path_tooltip = None;
+            if self.tooltip == Some(control) {
+                return;
+            }
+            if self
+                .tooltip_since
+                .is_some_and(|since| since.elapsed() >= Duration::from_millis(350))
+            {
+                self.tooltip = Some(control);
+            }
+            return;
+        }
+        self.tooltip = None;
+        let Some(index) = self.hover_segment else {
+            self.path_tooltip = None;
             return;
         };
-        if self.tooltip == Some(control) {
+        let is_home = matches!(
+            self.path_bar.items().get(index),
+            Some(tinshell_ui::card::PathBarItem::Segment(segment)) if segment.target == "/"
+        );
+        if !is_home {
+            self.path_tooltip = None;
+            return;
+        }
+        if self.path_tooltip == Some(index) {
             return;
         }
         if self
-            .tooltip_since
+            .path_tooltip_since
             .is_some_and(|since| since.elapsed() >= Duration::from_millis(350))
         {
-            self.tooltip = Some(control);
+            self.path_tooltip = Some(index);
         }
     }
 
@@ -582,6 +627,17 @@ impl BrowserWindow {
             return;
         }
         let prev_path = self.selected().map(|entry| entry.path.clone());
+        let consume_restore = !self.loading;
+        let restore_path = if consume_restore {
+            self.pending_selection_path.clone()
+        } else {
+            None
+        };
+        let restore_row = if consume_restore {
+            self.pending_selection_row
+        } else {
+            None
+        };
         let visible = self.policy.visible_columns();
         if !visible.contains(&self.order.key) {
             self.order.key = SortKey::Name;
@@ -603,6 +659,17 @@ impl BrowserWindow {
             next = self.rows.iter().position(|entry| entry.path == target);
         }
         if next.is_none()
+            && let Some(target) = restore_path.as_deref()
+        {
+            next = self.rows.iter().position(|entry| entry.path == target);
+        }
+        if next.is_none()
+            && let Some(row) = restore_row
+            && !self.rows.is_empty()
+        {
+            next = Some(row.min(self.rows.len() - 1));
+        }
+        if next.is_none()
             && let Some(prev) = prev_path
         {
             next = self.rows.iter().position(|entry| entry.path == prev);
@@ -613,7 +680,23 @@ impl BrowserWindow {
         self.selection = next;
         self.hover_row = None;
         self.update_scroll_bounds();
+        if consume_restore {
+            self.pending_selection_path = None;
+            self.pending_selection_row = None;
+            if let Some(offset) = self.pending_scroll_offset.take() {
+                self.scroll.scroll_to(offset.max(0.0));
+            }
+        }
         self.follow_preview();
+        if consume_restore {
+            let item = self.pending_preview_item.take();
+            if self.preview.enabled
+                && let Some(item) = item
+                && let Some(entry) = self.rows.iter().find(|entry| entry.path == item).cloned()
+            {
+                self.preview.follow(Some(&entry));
+            }
+        }
         self.update_status();
     }
 
@@ -1145,6 +1228,7 @@ impl BrowserWindow {
         self.cancel_listing();
         self.monitor.cancel();
         self.debounce.cancel();
+        self.menu_frost_cache.borrow_mut().take();
         self.preview.clear();
         self.items.clear();
         self.rows.clear();
@@ -1181,6 +1265,12 @@ impl BrowserRegistry {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    pub fn reserve_id(&mut self, id: u64) {
+        if id >= self.next_id {
+            self.next_id = id + 1;
+        }
     }
 
     pub fn push(&mut self, window: BrowserWindow) {

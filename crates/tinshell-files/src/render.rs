@@ -1,11 +1,19 @@
 //! Deterministic Cairo/Pango drawing for the file browser.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::OnceLock;
+
 use tinshell_draw::{
-    Canvas, CornerRadii, GskShadow, LayoutMetrics, Paint, Rect, TextStyle, TextStyleWeight,
+    Canvas, CornerRadii, Frost, GskShadow, LayoutMetrics, Paint, Rect, TextStyle, TextStyleWeight,
 };
 use tinshell_ui::headless::{HeadlessSurface, RenderTarget, UiError};
 use tinshell_ui::image::{fit_rect, paint_image};
 use tinshell_ui::pango::Layout;
+use tinshell_ui::scroll::{
+    SCROLLBAR_MIN_THUMB, SCROLLBAR_RIGHT_INSET, SCROLLBAR_THIN_ALPHA, SCROLLBAR_THIN_WIDTH,
+    ScrollState, Scrollbar, ScrollbarOrientation, ScrollbarSpec, ScrollbarVisibility,
+};
 use tinshell_ui::{CursorRole, HitMap, HitRegion, LIVE_INHERITED_FONT_SIZE, UiStyle, WidgetId};
 
 use crate::browser::{
@@ -39,8 +47,9 @@ const HEADER_BASELINE_NUDGE: f64 = 0.25;
 const COLUMN_TITLE_HEIGHT: f64 = 30.0;
 const COLUMN_TITLE_PAD_Y: f64 = 3.0;
 const COLUMN_TITLE_PAD_X: f64 = 6.0;
-const COLUMN_TITLE_SPACING: f64 = 6.0;
-const COLUMN_INDICATOR_WIDTH: f64 = 16.0;
+const COLUMN_INDICATOR_WIDTH: f64 = 12.0;
+const COLUMN_INDICATOR_GAP: f64 = 3.0;
+const FILES_CARET_INK: Paint = Paint::new(166.0 / 255.0, 166.0 / 255.0, 166.0 / 255.0, 1.0);
 const HEADER_BUTTON_EXTRA: f64 = 35.0;
 const META_CELL_EXTRA: f64 = 13.0;
 const CELL_PAD_X: f64 = 6.0;
@@ -53,6 +62,7 @@ const DIVIDER_HIT_WIDTH: f64 = 12.0;
 const COLUMN_SEPARATOR_HIT_WIDTH: f64 = 10.0;
 const HOVER_GLOW_BLUR: f64 = 10.0;
 const HOVER_GLOW_COLOUR: Paint = Paint::new(1.0, 1.0, 1.0, 0.9);
+const HOVER_GLOW_PEAK_ALPHA: f64 = 0.32;
 const COLUMN_SEPARATOR_INK: Paint = Paint::new(1.0, 1.0, 1.0, 0.12);
 const GAUSSIAN_SCALE: f64 = 1.879_971_205_973_250_4;
 const STATUS_FONT_SIZE: f64 = 12.0;
@@ -68,18 +78,39 @@ const TOOLTIP_BORDER: Paint = Paint::new(1.0, 1.0, 1.0, 0.14);
 pub const BREADCRUMB_MENU_ROW_HEIGHT: f64 = 24.0;
 const BREADCRUMB_MENU_FONT_SIZE: f64 = 12.0;
 const BREADCRUMB_MENU_PAD_X: f64 = 8.0;
-const BREADCRUMB_MENU_PAD_Y: f64 = 4.0;
+const BREADCRUMB_MENU_OUTER_PAD: f64 = 2.0;
 const BREADCRUMB_MENU_GAP: f64 = 4.0;
 const BREADCRUMB_MENU_MIN_WIDTH: f64 = 96.0;
 const BREADCRUMB_MENU_MAX_WIDTH: f64 = 260.0;
 const BREADCRUMB_MENU_MAX_HEIGHT: f64 = 240.0;
+pub const HEADER_ABSORB_HIT_ID: u64 = 15;
 pub const BREADCRUMB_MENU_HIT_ID: u64 = 14;
 pub const BREADCRUMB_ROW_HIT_BASE: u64 = 10_000;
-const BREADCRUMB_MENU_FILL: Paint = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.96);
-const BREADCRUMB_MENU_BORDER: Paint = Paint::new(1.0, 1.0, 1.0, 0.14);
+const BREADCRUMB_MENU_BLUR_RADIUS: f64 = 20.0;
 const EMPTY_FONT_SIZE: f64 = 14.0;
 const PANE_SPACING: f64 = 6.0;
 const PANE_DETAILS_PAD_X: f64 = 10.0;
+const PREVIEW_DETAILS_SCROLLBAR_SPEC: ScrollbarSpec = ScrollbarSpec {
+    orientation: ScrollbarOrientation::Vertical,
+    visibility: ScrollbarVisibility::OverflowOnly,
+    retractible: false,
+    interactive: false,
+    thin_width: SCROLLBAR_THIN_WIDTH,
+    wide_width: SCROLLBAR_THIN_WIDTH,
+    rest_radius: 1.0,
+    wide_radius: 1.0,
+    inset: SCROLLBAR_RIGHT_INSET,
+    margin: 0.0,
+    min_thumb_length: SCROLLBAR_MIN_THUMB,
+    colour: Paint::new(1.0, 1.0, 1.0, 1.0),
+    thin_alpha: SCROLLBAR_THIN_ALPHA,
+    wide_alpha: SCROLLBAR_THIN_ALPHA,
+    track: None,
+    transition_ms: 0.0,
+    proximity_px: 0.0,
+    retract_delay_ms: 0.0,
+    overlay_cue: false,
+};
 const PANE_DETAILS_COLUMN_SPACING: f64 = 10.0;
 const PANE_DETAILS_ROW_SPACING: f64 = 2.0;
 const PLACEHOLDER_GAP: f64 = 8.0;
@@ -118,6 +149,14 @@ pub struct SegmentPlacement {
     pub rect: Rect,
 }
 
+/// Cached blurred backdrop for the open breadcrumb popup.
+pub(crate) struct MenuFrostCache {
+    key: u64,
+    surface: std::rc::Rc<cairo::ImageSurface>,
+    left: i32,
+    top: i32,
+}
+
 /// Visible sibling-directory row in a breadcrumb popup.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BreadcrumbMenuRowLayout {
@@ -136,6 +175,10 @@ pub struct BreadcrumbMenuLayout {
     pub viewport_height: f64,
     pub max_scroll: f64,
     pub scroll_offset: f64,
+    pub content_width: f64,
+    pub label_viewport_width: f64,
+    pub max_horizontal_scroll: f64,
+    pub horizontal_scroll_offset: f64,
 }
 
 /// Listing column rectangles.
@@ -148,6 +191,59 @@ pub struct ColumnLayout {
     pub name_column: Rect,
     pub size_column: Option<Rect>,
     pub modified_column: Option<Rect>,
+    pub name_indicator: Rect,
+    pub size_indicator: Option<Rect>,
+    pub modified_indicator: Option<Rect>,
+}
+
+fn column_indicator_rect(cell: Rect, first: bool, title_width: f64) -> Rect {
+    let title_x = column_title_x(cell, first, title_width);
+    Rect::new(
+        title_x + title_width + COLUMN_INDICATOR_GAP,
+        cell.y + COLUMN_TITLE_PAD_Y,
+        COLUMN_INDICATOR_WIDTH,
+        (COLUMN_TITLE_HEIGHT - 2.0 * COLUMN_TITLE_PAD_Y).max(0.0),
+    )
+}
+
+fn column_header_title_width(title: &str) -> f64 {
+    static WIDTHS: OnceLock<(f64, f64, f64)> = OnceLock::new();
+    let widths = WIDTHS.get_or_init(|| {
+        let style = UiStyle::builtin();
+        (
+            text_width(
+                &style,
+                HEADER_TITLE_FONT_SIZE,
+                "name",
+                TextStyleWeight::Bold,
+            ),
+            text_width(
+                &style,
+                HEADER_TITLE_FONT_SIZE,
+                "size",
+                TextStyleWeight::Bold,
+            ),
+            text_width(
+                &style,
+                HEADER_TITLE_FONT_SIZE,
+                "modified",
+                TextStyleWeight::Bold,
+            ),
+        )
+    });
+    match title {
+        "name" => widths.0,
+        "size" => widths.1,
+        _ => widths.2,
+    }
+}
+
+fn column_title_x(cell: Rect, first: bool, text_width: f64) -> f64 {
+    let border = if first { 0.0 } else { CELL_BORDER_LEFT };
+    let min_x = cell.x + border + COLUMN_TITLE_PAD_X;
+    let max_x = (cell.right() - COLUMN_TITLE_PAD_X - text_width).max(min_x);
+    let centered = (cell.x + (cell.width - text_width) / 2.0).floor();
+    centered.clamp(min_x, max_x)
 }
 
 /// Preview pane geometry.
@@ -161,6 +257,7 @@ pub struct PreviewLayout {
     pub details_content: Option<Rect>,
     pub details_content_height: f64,
     pub details_scroll_offset: f64,
+    pub details_scrollbar: Option<Rect>,
     pub details_row_height: f64,
     pub details_label_width: f64,
     pub details_value_x: f64,
@@ -234,6 +331,52 @@ impl BrowserLayout {
     /// Hit map for controls, path segments, rows and the list scroll area.
     pub fn hit_map(&self, window: &BrowserWindow) -> HitMap {
         let mut map = HitMap::new();
+        if let Some(list) = self.list
+            && !window.rows.is_empty()
+        {
+            map.push(HitRegion::new(WidgetId(10), list).scrollable());
+            for index in self.visible_row_range(window) {
+                let row = row_rect(list, index, window.scroll.offset);
+                map.push(HitRegion::new(WidgetId(1000 + index as u64), row));
+            }
+        }
+        if let Some(preview) = &self.preview
+            && let Some(details) = preview.details
+            && details.width > 0.0
+            && details.height > 0.0
+        {
+            map.push(HitRegion::new(WidgetId(13), details).scrollable());
+        }
+        if let Some(divider_x) = self.divider_x {
+            let divider = Rect::new(
+                divider_x - DIVIDER_HIT_WIDTH / 2.0,
+                self.body.y,
+                DIVIDER_HIT_WIDTH,
+                self.body.height,
+            );
+            map.push(HitRegion::new(WidgetId(400), divider).cursor(CursorRole::EwResize));
+        }
+        if let Some(preview) = &self.preview
+            && let Some(button) = preview.open_button
+        {
+            map.push(HitRegion::new(WidgetId(300), button).focusable());
+        }
+        map.push(HitRegion::new(WidgetId(11), self.status));
+        if let Some(name) = self.status_name {
+            map.push(HitRegion::new(WidgetId(12), name).focusable());
+        }
+
+        map.push(HitRegion::new(
+            WidgetId(HEADER_ABSORB_HIT_ID),
+            Rect::new(0.0, 0.0, self.surface.width, HEADER_HEIGHT),
+        ));
+        if let Some(list) = self.list {
+            map.push(HitRegion::new(
+                WidgetId(HEADER_ABSORB_HIT_ID),
+                Rect::new(list.x, list.y, list.width, COLUMN_HEADER_HEIGHT),
+            ));
+        }
+
         for placement in &self.controls {
             map.push(HitRegion::new(WidgetId(placement.control.id()), placement.rect).focusable());
         }
@@ -279,11 +422,8 @@ impl BrowserLayout {
         } else {
             map.push(HitRegion::new(WidgetId(9), self.path_area).focusable());
         }
-        if let Some(list) = self.list
-            && !window.rows.is_empty()
-        {
-            map.push(HitRegion::new(WidgetId(10), list).scrollable());
-            if let Some(columns) = &self.columns {
+        if let Some(columns) = &self.columns {
+            if !window.rows.is_empty() {
                 for header in [
                     Some(columns.name_header),
                     columns.size_header,
@@ -295,18 +435,14 @@ impl BrowserLayout {
                     map.push(HitRegion::new(WidgetId(200), header).focusable());
                 }
             }
-            for index in self.visible_row_range(window) {
-                let row = row_rect(list, index, window.scroll.offset);
-                map.push(HitRegion::new(WidgetId(1000 + index as u64), row));
-            }
-        }
-        if let Some(columns) = &self.columns {
             let mut push_separator = |id: u64, x: f64| {
+                let top = columns.header.y + 4.0;
+                let bottom = columns.header.bottom() + columns.name_column.height - 4.0;
                 let rect = Rect::new(
                     x - COLUMN_SEPARATOR_HIT_WIDTH / 2.0,
-                    columns.header.y,
+                    top,
                     COLUMN_SEPARATOR_HIT_WIDTH,
-                    COLUMN_HEADER_HEIGHT,
+                    (bottom - top).max(COLUMN_HEADER_HEIGHT),
                 );
                 map.push(HitRegion::new(WidgetId(id), rect).cursor(CursorRole::EwResize));
             };
@@ -319,31 +455,6 @@ impl BrowserLayout {
                 (None, Some(modified)) => push_separator(502, modified.x),
                 (None, None) => {}
             }
-        }
-        if let Some(preview) = &self.preview
-            && let Some(details) = preview.details
-            && details.width > 0.0
-            && details.height > 0.0
-        {
-            map.push(HitRegion::new(WidgetId(13), details).scrollable());
-        }
-        if let Some(divider_x) = self.divider_x {
-            let divider = Rect::new(
-                divider_x - DIVIDER_HIT_WIDTH / 2.0,
-                self.body.y,
-                DIVIDER_HIT_WIDTH,
-                self.body.height,
-            );
-            map.push(HitRegion::new(WidgetId(400), divider).cursor(CursorRole::EwResize));
-        }
-        if let Some(preview) = &self.preview
-            && let Some(button) = preview.open_button
-        {
-            map.push(HitRegion::new(WidgetId(300), button).focusable());
-        }
-        map.push(HitRegion::new(WidgetId(11), self.status));
-        if let Some(name) = self.status_name {
-            map.push(HitRegion::new(WidgetId(12), name).focusable());
         }
         if let Some(menu) = &self.breadcrumb_menu {
             map.push(HitRegion::new(WidgetId(BREADCRUMB_MENU_HIT_ID), menu.rect).scrollable());
@@ -397,6 +508,13 @@ fn measure_canvas<R>(draw: impl FnOnce(&Canvas) -> R) -> R {
     drop(cr);
     drop(surface);
     out
+}
+
+fn entry_text_style(ui_style: &UiStyle, size: f64, colour: Paint) -> TextStyle {
+    let mut text_style = TextStyle::new(size, colour);
+    text_style.family = ui_style.font_family.clone();
+    text_style.weight = TextStyleWeight::Normal;
+    text_style
 }
 
 fn text_layout(
@@ -549,6 +667,23 @@ fn draw_text_shadow(
         let blur_radius = ((0.5 * radius as f64).ceil().max(1.0)) as usize;
         if let Ok(mut data) = surface.data() {
             blur_argb32(&mut data, width_px, height_px, blur_radius, 3);
+            let max_alpha = data
+                .chunks_exact(4)
+                .map(|pixel| pixel[3])
+                .max()
+                .unwrap_or(0);
+            if max_alpha > 0 {
+                let target = (HOVER_GLOW_PEAK_ALPHA * 255.0).round() as f32;
+                let scale = target / f32::from(max_alpha);
+                if (scale - 1.0).abs() > 0.01 {
+                    for pixel in data.chunks_exact_mut(4) {
+                        for channel in pixel.iter_mut() {
+                            *channel =
+                                (f32::from(*channel) * scale).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            }
         }
         surface.mark_dirty();
     }
@@ -561,43 +696,63 @@ fn draw_text_shadow(
 }
 
 fn blur_argb32(buffer: &mut [u8], width: usize, height: usize, radius: usize, iterations: usize) {
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || radius == 0 {
         return;
     }
     let kernel = 2 * radius + 1;
     let stride = width * 4;
     let mut tmp = vec![0u8; stride * height];
+    let max_x = width.saturating_sub(1) as isize;
+    let max_y = height.saturating_sub(1) as isize;
     for _ in 0..iterations {
         for y in 0..height {
             let row = y * stride;
-            for x in 0..width {
-                let mut sum = [0usize; 4];
-                for i in 0..kernel {
-                    let sx = (x + i).saturating_sub(radius).min(width - 1);
-                    let offset = row + sx * 4;
-                    for c in 0..4 {
-                        sum[c] += usize::from(buffer[offset + c]);
-                    }
+            let mut sums = [0usize; 4];
+            for offset in -(radius as isize)..=(radius as isize) {
+                let sx = offset.clamp(0, max_x) as usize;
+                let index = row + sx * 4;
+                for c in 0..4 {
+                    sums[c] += usize::from(buffer[index + c]);
                 }
+            }
+            for c in 0..4 {
+                tmp[row + c] = (sums[c] / kernel) as u8;
+            }
+            for x in 1..width {
+                let out_x = (x as isize - radius as isize - 1).clamp(0, max_x) as usize;
+                let in_x = (x as isize + radius as isize).clamp(0, max_x) as usize;
+                let out_index = row + out_x * 4;
+                let in_index = row + in_x * 4;
                 let dest = row + x * 4;
                 for c in 0..4 {
-                    tmp[dest + c] = (sum[c] / kernel) as u8;
+                    sums[c] -= usize::from(buffer[out_index + c]);
+                    sums[c] += usize::from(buffer[in_index + c]);
+                    tmp[dest + c] = (sums[c] / kernel) as u8;
                 }
             }
         }
         for x in 0..width {
-            for y in 0..height {
-                let mut sum = [0usize; 4];
-                for i in 0..kernel {
-                    let sy = (y + i).saturating_sub(radius).min(height - 1);
-                    let offset = sy * stride + x * 4;
-                    for c in 0..4 {
-                        sum[c] += usize::from(tmp[offset + c]);
-                    }
+            let mut sums = [0usize; 4];
+            for offset in -(radius as isize)..=(radius as isize) {
+                let sy = offset.clamp(0, max_y) as usize;
+                let index = sy * stride + x * 4;
+                for c in 0..4 {
+                    sums[c] += usize::from(tmp[index + c]);
                 }
+            }
+            for c in 0..4 {
+                buffer[x * 4 + c] = (sums[c] / kernel) as u8;
+            }
+            for y in 1..height {
+                let out_y = (y as isize - radius as isize - 1).clamp(0, max_y) as usize;
+                let in_y = (y as isize + radius as isize).clamp(0, max_y) as usize;
+                let out_index = out_y * stride + x * 4;
+                let in_index = in_y * stride + x * 4;
                 let dest = y * stride + x * 4;
                 for c in 0..4 {
-                    buffer[dest + c] = (sum[c] / kernel) as u8;
+                    sums[c] -= usize::from(tmp[out_index + c]);
+                    sums[c] += usize::from(tmp[in_index + c]);
+                    buffer[dest + c] = (sums[c] / kernel) as u8;
                 }
             }
         }
@@ -961,12 +1116,14 @@ fn compute_breadcrumb_menu_layout(
             )
         })
         .fold(0.0_f64, f64::max);
+    let available_width = (surface.width - 8.0).max(0.0);
+    let max_width = BREADCRUMB_MENU_MAX_WIDTH.min(available_width);
+    let min_width = BREADCRUMB_MENU_MIN_WIDTH.min(max_width);
     let width = (max_label_width + 2.0 * BREADCRUMB_MENU_PAD_X + 4.0)
-        .clamp(BREADCRUMB_MENU_MIN_WIDTH, BREADCRUMB_MENU_MAX_WIDTH)
-        .min((surface.width - 8.0).max(BREADCRUMB_MENU_MIN_WIDTH));
+        .clamp(min_width, max_width.max(min_width));
     let content_height = menu.entries.len() as f64 * BREADCRUMB_MENU_ROW_HEIGHT;
-    let max_inner =
-        (BREADCRUMB_MENU_MAX_HEIGHT - 2.0 * BREADCRUMB_MENU_PAD_Y).max(BREADCRUMB_MENU_ROW_HEIGHT);
+    let max_inner = (BREADCRUMB_MENU_MAX_HEIGHT - 2.0 * BREADCRUMB_MENU_OUTER_PAD)
+        .max(BREADCRUMB_MENU_ROW_HEIGHT);
     let viewport_height = content_height
         .min(max_inner)
         .max(if menu.entries.is_empty() {
@@ -974,7 +1131,7 @@ fn compute_breadcrumb_menu_layout(
         } else {
             BREADCRUMB_MENU_ROW_HEIGHT
         });
-    let panel_height = viewport_height + 2.0 * BREADCRUMB_MENU_PAD_Y;
+    let panel_height = viewport_height + 2.0 * BREADCRUMB_MENU_OUTER_PAD;
     let mut x = arrow.x.floor();
     let mut y = (arrow.bottom() + BREADCRUMB_MENU_GAP).round();
     if y + panel_height > surface.bottom() - 4.0 {
@@ -986,13 +1143,19 @@ fn compute_breadcrumb_menu_layout(
     y = y.clamp(4.0, max_y);
     let rect = Rect::new(x, y, width, panel_height);
     let inner = Rect::new(
-        rect.x,
-        rect.y + BREADCRUMB_MENU_PAD_Y,
-        rect.width,
+        rect.x + BREADCRUMB_MENU_OUTER_PAD,
+        rect.y + BREADCRUMB_MENU_OUTER_PAD,
+        (rect.width - 2.0 * BREADCRUMB_MENU_OUTER_PAD).max(0.0),
         viewport_height,
     );
     let max_scroll = (content_height - viewport_height).max(0.0);
     let scroll_offset = menu.scroll_offset.clamp(0.0, max_scroll);
+    let label_viewport_width = (inner.width - 12.0).max(0.0);
+    let content_width = max_label_width.max(0.0);
+    let max_horizontal_scroll = (content_width - label_viewport_width).max(0.0);
+    let horizontal_scroll_offset = menu
+        .horizontal_scroll_offset
+        .clamp(0.0, max_horizontal_scroll);
     let start = (scroll_offset / BREADCRUMB_MENU_ROW_HEIGHT)
         .floor()
         .max(0.0) as usize;
@@ -1004,12 +1167,7 @@ fn compute_breadcrumb_menu_layout(
         let y = inner.y + index as f64 * BREADCRUMB_MENU_ROW_HEIGHT - scroll_offset;
         rows.push(BreadcrumbMenuRowLayout {
             index,
-            rect: Rect::new(
-                rect.x + 2.0,
-                y,
-                (rect.width - 4.0).max(0.0),
-                BREADCRUMB_MENU_ROW_HEIGHT,
-            ),
+            rect: Rect::new(inner.x, y, inner.width, BREADCRUMB_MENU_ROW_HEIGHT),
             active: menu.entries[index].current,
         });
     }
@@ -1021,6 +1179,10 @@ fn compute_breadcrumb_menu_layout(
         viewport_height,
         max_scroll,
         scroll_offset,
+        content_width,
+        label_viewport_width,
+        max_horizontal_scroll,
+        horizontal_scroll_offset,
     }
 }
 
@@ -1030,13 +1192,14 @@ fn compute_segments(window: &BrowserWindow, area: Rect, style: &UiStyle) -> Vec<
     for item in items {
         match item {
             tinshell_ui::card::PathBarItem::Segment(segment) => {
-                let width = text_width(
-                    style,
-                    PATH_FONT_SIZE,
-                    &segment.label,
-                    TextStyleWeight::Normal,
-                ) + 2.0 * PATH_PAD_X;
-                entries.push((segment.label, segment.target, segment.current, width));
+                let label = if segment.target == "/" {
+                    "/".to_string()
+                } else {
+                    segment.label
+                };
+                let width = text_width(style, PATH_FONT_SIZE, &label, TextStyleWeight::Normal)
+                    + 2.0 * PATH_PAD_X;
+                entries.push((label, segment.target, segment.current, width));
             }
             tinshell_ui::card::PathBarItem::Separator => {
                 let width = text_width(
@@ -1104,6 +1267,11 @@ fn compute_columns(listing: Rect, window: &BrowserWindow) -> ColumnLayout {
         name_column,
         size_column,
         modified_column,
+        name_indicator: column_indicator_rect(name_header, true, column_header_title_width("name")),
+        size_indicator: size_header
+            .map(|rect| column_indicator_rect(rect, false, column_header_title_width("size"))),
+        modified_indicator: modified_header
+            .map(|rect| column_indicator_rect(rect, false, column_header_title_width("modified"))),
     }
 }
 
@@ -1149,6 +1317,27 @@ fn placeholder_layout_metrics(
         );
         (glyph_metrics, note_metrics)
     })
+}
+
+fn loading_placeholder_geometry(style: &UiStyle, note_size: f64, view: Rect, note: &str) -> Rect {
+    let (_, note_metrics) = measure_canvas(|canvas| {
+        text_layout(
+            canvas,
+            style,
+            note_size,
+            Paint::new(1.0, 1.0, 1.0, 1.0),
+            TextStyleWeight::Normal,
+            note,
+        )
+    });
+    let width = note_metrics.ink_width.max(1.0);
+    let height = note_metrics.ink_height.max(1.0);
+    Rect::new(
+        (view.x + (view.width - width) / 2.0).round(),
+        (view.y + (view.height - height) / 2.0).round(),
+        width,
+        height,
+    )
 }
 
 fn placeholder_geometry(
@@ -1245,7 +1434,7 @@ fn compute_preview_layout(
     let glyph_size = icon_size * 2.0;
     let (placeholder_glyph, placeholder_note) = preview_placeholder_content(preview);
     let compact_view = match &preview.content {
-        PreviewContent::Still { .. } => None,
+        PreviewContent::Still { .. } | PreviewContent::Loading { .. } => None,
         _ => {
             let (glyph_metrics, note_metrics) = placeholder_layout_metrics(
                 style,
@@ -1322,6 +1511,16 @@ fn compute_preview_layout(
     });
     let details_max_scroll = (natural_details_height - details_height).max(0.0);
     let details_scroll_offset = preview.details_scroll.offset.clamp(0.0, details_max_scroll);
+    let details_scrollbar = details.and_then(|rect| {
+        let state = ScrollState {
+            offset: details_scroll_offset,
+            content: natural_details_height,
+            viewport: rect.height,
+        };
+        Scrollbar::new(PREVIEW_DETAILS_SCROLLBAR_SPEC)
+            .layout(rect, &state)
+            .map(|layout| layout.thumb)
+    });
     let (details_label_width, details_value_x) = match details_content {
         Some(content) => {
             let label_width =
@@ -1334,18 +1533,28 @@ fn compute_preview_layout(
         }
         None => (0.0, 0.0),
     };
-    let (placeholder_glyph_ink, placeholder_label_ink) = if compact_view.is_some() {
-        let (glyph_rect, note_rect) = placeholder_geometry(
-            style,
-            glyph_size,
-            note_size,
-            view,
-            placeholder_glyph,
-            placeholder_note,
-        );
-        (Some(glyph_rect), Some(note_rect))
-    } else {
-        (None, None)
+    let (placeholder_glyph_ink, placeholder_label_ink) = match &preview.content {
+        PreviewContent::Loading { .. } => (
+            None,
+            Some(loading_placeholder_geometry(
+                style,
+                note_size,
+                view,
+                placeholder_note,
+            )),
+        ),
+        _ if compact_view.is_some() => {
+            let (glyph_rect, note_rect) = placeholder_geometry(
+                style,
+                glyph_size,
+                note_size,
+                view,
+                placeholder_glyph,
+                placeholder_note,
+            );
+            (Some(glyph_rect), Some(note_rect))
+        }
+        _ => (None, None),
     };
     PreviewLayout {
         pane,
@@ -1356,6 +1565,7 @@ fn compute_preview_layout(
         details_content,
         details_content_height: natural_details_height,
         details_scroll_offset,
+        details_scrollbar,
         details_row_height: row_height,
         details_label_width,
         details_value_x,
@@ -1416,6 +1626,342 @@ pub fn draw_browser(canvas: &Canvas, window: &BrowserWindow) {
     draw_window_outline(canvas, layout.surface);
 }
 
+/// Frost fill requested by the breadcrumb sibling-directory popup.
+pub fn breadcrumb_menu_frost(style: &UiStyle) -> Frost {
+    Frost {
+        colour: style.panel,
+        radius: BREADCRUMB_MENU_BLUR_RADIUS,
+        ignore_alpha: 0.2,
+    }
+}
+
+/// Shared glass surface tokens used by the breadcrumb popup.
+pub fn breadcrumb_menu_surface(style: &UiStyle) -> (Frost, CornerRadii, Paint) {
+    (
+        breadcrumb_menu_frost(style),
+        CornerRadii::uniform(style.panel_radius),
+        style.hairline,
+    )
+}
+
+fn hash_paint(hasher: &mut DefaultHasher, paint: Paint) {
+    paint.r.to_bits().hash(hasher);
+    paint.g.to_bits().hash(hasher);
+    paint.b.to_bits().hash(hasher);
+    paint.a.to_bits().hash(hasher);
+}
+
+fn breadcrumb_menu_cache_key(
+    window: &BrowserWindow,
+    layout: &BrowserLayout,
+    menu_layout: &BreadcrumbMenuLayout,
+    ui_style: &UiStyle,
+    scale_x: f64,
+    scale_y: f64,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    menu_layout.rect.x.to_bits().hash(&mut hasher);
+    menu_layout.rect.y.to_bits().hash(&mut hasher);
+    menu_layout.rect.width.to_bits().hash(&mut hasher);
+    menu_layout.rect.height.to_bits().hash(&mut hasher);
+    layout.surface.width.to_bits().hash(&mut hasher);
+    layout.surface.height.to_bits().hash(&mut hasher);
+    scale_x.to_bits().hash(&mut hasher);
+    scale_y.to_bits().hash(&mut hasher);
+    window.id.hash(&mut hasher);
+    window.width.to_bits().hash(&mut hasher);
+    window.height.to_bits().hash(&mut hasher);
+    window.path.hash(&mut hasher);
+    window.generation.hash(&mut hasher);
+    window.loading.hash(&mut hasher);
+    window.error.hash(&mut hasher);
+    window.rows.len().hash(&mut hasher);
+    for row in &window.rows {
+        row.name.hash(&mut hasher);
+        row.display_name.hash(&mut hasher);
+        row.path.hash(&mut hasher);
+        row.is_dir.hash(&mut hasher);
+        row.is_symlink.hash(&mut hasher);
+        row.is_executable.hash(&mut hasher);
+        row.hidden.hash(&mut hasher);
+        row.size.hash(&mut hasher);
+        row.modified_ms.hash(&mut hasher);
+    }
+    window.selection.hash(&mut hasher);
+    window.hover_row.hash(&mut hasher);
+    window.hover_segment.hash(&mut hasher);
+    window
+        .hover_column
+        .map(|key| match key {
+            SortKey::Name => 0u8,
+            SortKey::Size => 1,
+            SortKey::Modified => 2,
+        })
+        .hash(&mut hasher);
+    window.hover_status_name.hash(&mut hasher);
+    window
+        .hover_control
+        .map(BrowserControl::id)
+        .hash(&mut hasher);
+    window
+        .pressed_control
+        .map(BrowserControl::id)
+        .hash(&mut hasher);
+    window.show_hidden.hash(&mut hasher);
+    window.order.ascending.hash(&mut hasher);
+    let order_key = match window.order.key {
+        SortKey::Name => 0u8,
+        SortKey::Size => 1,
+        SortKey::Modified => 2,
+    };
+    order_key.hash(&mut hasher);
+    window.policy.dirs_first.hash(&mut hasher);
+    window.policy.show_size.hash(&mut hasher);
+    window.policy.show_modified.hash(&mut hasher);
+    window.scroll.offset.to_bits().hash(&mut hasher);
+    window
+        .column_widths
+        .size
+        .map(f64::to_bits)
+        .hash(&mut hasher);
+    window
+        .column_widths
+        .modified
+        .map(f64::to_bits)
+        .hash(&mut hasher);
+    window
+        .status_rename
+        .as_ref()
+        .map(|rename| {
+            (
+                rename.target_path.as_str(),
+                rename.input.text(),
+                rename.input.cursor(),
+                rename.input.selection(),
+            )
+        })
+        .hash(&mut hasher);
+    window
+        .free_space
+        .map(|space| (space.free, space.total))
+        .hash(&mut hasher);
+    window.path_bar.is_editing().hash(&mut hasher);
+    window.path_bar.input().text().hash(&mut hasher);
+    window.path_bar.input().cursor().hash(&mut hasher);
+    window.path_bar.input().selection().hash(&mut hasher);
+    window.preview.enabled.hash(&mut hasher);
+    let preview_mode = match window.preview.mode {
+        PreviewMode::Pane => 0u8,
+        PreviewMode::Full => 1,
+    };
+    preview_mode.hash(&mut hasher);
+    window.preview.width.to_bits().hash(&mut hasher);
+    window
+        .preview
+        .current
+        .as_ref()
+        .map(|entry| &entry.path)
+        .hash(&mut hasher);
+    window.preview.identity.hash(&mut hasher);
+    window.preview.openable.hash(&mut hasher);
+    match &window.preview.content {
+        PreviewContent::Empty => 0u8.hash(&mut hasher),
+        PreviewContent::Loading { frame } => {
+            1u8.hash(&mut hasher);
+            frame.hash(&mut hasher);
+        }
+        PreviewContent::Still { .. } => 2u8.hash(&mut hasher),
+        PreviewContent::Placeholder { .. } => 3u8.hash(&mut hasher),
+    }
+    window.preview.details.len().hash(&mut hasher);
+    window
+        .preview
+        .details_scroll
+        .offset
+        .to_bits()
+        .hash(&mut hasher);
+    window.tooltip.map(BrowserControl::id).hash(&mut hasher);
+    window.path_tooltip.hash(&mut hasher);
+    window.header_state.hovered.map(|id| id.0).hash(&mut hasher);
+    window
+        .pending_scroll_offset
+        .map(f64::to_bits)
+        .hash(&mut hasher);
+    window.pending_preview_item.hash(&mut hasher);
+    if let Some(menu) = &window.breadcrumb_menu {
+        menu.arrow_index.hash(&mut hasher);
+        menu.parent.hash(&mut hasher);
+    }
+    hash_paint(&mut hasher, window.style.card);
+    hash_paint(&mut hasher, window.style.ink);
+    hash_paint(&mut hasher, window.style.text);
+    hash_paint(&mut hasher, window.style.icon);
+    hash_paint(&mut hasher, window.style.muted);
+    hash_paint(&mut hasher, window.style.dim);
+    hash_paint(&mut hasher, window.style.accent);
+    hash_paint(&mut hasher, window.style.selection);
+    hash_paint(&mut hasher, window.style.hover);
+    hash_paint(&mut hasher, window.style.hairline);
+    window.style.font_size.to_bits().hash(&mut hasher);
+    window.style.icon_size.to_bits().hash(&mut hasher);
+    window.style.meta_size.to_bits().hash(&mut hasher);
+    hash_paint(&mut hasher, ui_style.panel);
+    hash_paint(&mut hasher, ui_style.hairline);
+    ui_style.panel_radius.to_bits().hash(&mut hasher);
+    hasher.finish()
+}
+
+fn build_backdrop_blur(
+    canvas: &Canvas,
+    rect: Rect,
+    blur: f64,
+    fill: Paint,
+    underlay: Paint,
+) -> Option<(std::rc::Rc<cairo::ImageSurface>, i32, i32)> {
+    let cr = canvas.context();
+    let target = cr.target();
+    target.flush();
+    let mapped = target.map_to_image(None).ok()?;
+    let surface_width = mapped.width();
+    let surface_height = mapped.height();
+    let stride = mapped.stride();
+    if surface_width <= 0 || surface_height <= 0 || stride <= 0 {
+        return None;
+    }
+    let (x0, y0) = cr.user_to_device(rect.x, rect.y);
+    let (x1, y1) = cr.user_to_device(rect.right(), rect.bottom());
+    let left = (x0.floor() as i32).clamp(0, surface_width);
+    let top = (y0.floor() as i32).clamp(0, surface_height);
+    let right = (x1.ceil() as i32).clamp(left, surface_width);
+    let bottom = (y1.ceil() as i32).clamp(top, surface_height);
+    let width = right - left;
+    let height = bottom - top;
+    if width <= 1 || height <= 1 {
+        return None;
+    }
+    let stride_usize = stride as usize;
+    let row_bytes = width as usize * 4;
+    let mut region = vec![0u8; row_bytes * height as usize];
+    let read = mapped
+        .with_data(|data| {
+            for row in 0..height as usize {
+                let source = (top as usize + row) * stride_usize + left as usize * 4;
+                let destination = row * row_bytes;
+                region[destination..destination + row_bytes]
+                    .copy_from_slice(&data[source..source + row_bytes]);
+            }
+        })
+        .is_ok();
+    drop(mapped);
+    if !read {
+        return None;
+    }
+    let scale = cr
+        .user_to_device_distance(1.0, 1.0)
+        .map(|(sx, _)| sx.abs())
+        .unwrap_or(1.0);
+    let radius = ((blur * scale).round() as usize)
+        .max(1)
+        .min((width.min(height) / 2).max(1) as usize);
+    blur_argb32(&mut region, width as usize, height as usize, radius, 3);
+    let fill_alpha = fill.a.clamp(0.0, 1.0);
+    let out_alpha = fill_alpha * 255.0;
+    let max_channel = out_alpha;
+    let fill_premul = [
+        fill.b * fill_alpha * 255.0,
+        fill.g * fill_alpha * 255.0,
+        fill.r * fill_alpha * 255.0,
+    ];
+    let base_premul = [
+        underlay.b * underlay.a * 255.0,
+        underlay.g * underlay.a * 255.0,
+        underlay.r * underlay.a * 255.0,
+    ];
+    for pixel in region.chunks_exact_mut(4) {
+        for channel in 0..3 {
+            let delta = (f64::from(pixel[channel]) - base_premul[channel]).max(0.0);
+            pixel[channel] = (fill_premul[channel] + delta)
+                .clamp(0.0, max_channel)
+                .round() as u8;
+        }
+        pixel[3] = out_alpha.round() as u8;
+    }
+    let blurred = cairo::ImageSurface::create_for_data(
+        region,
+        cairo::Format::ARgb32,
+        width,
+        height,
+        width * 4,
+    )
+    .ok()?;
+    Some((std::rc::Rc::new(blurred), left, top))
+}
+
+fn paint_blurred_backdrop(
+    canvas: &Canvas,
+    rect: Rect,
+    radii: CornerRadii,
+    surface: &cairo::ImageSurface,
+    left: i32,
+    top: i32,
+) {
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.new_path();
+    canvas.rounded_rect_path(rect, radii);
+    cr.clip();
+    let _ = cr.save();
+    cr.identity_matrix();
+    cr.set_operator(cairo::Operator::Source);
+    let _ = cr.set_source_surface(surface, left as f64, top as f64);
+    let _ = cr.paint();
+    let _ = cr.restore();
+    let _ = cr.restore();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_backdrop_blur(
+    canvas: &Canvas,
+    window: &BrowserWindow,
+    layout: &BrowserLayout,
+    menu_layout: &BreadcrumbMenuLayout,
+    radii: CornerRadii,
+    blur: f64,
+    fill: Paint,
+    underlay: Paint,
+    ui_style: &UiStyle,
+) -> bool {
+    let cr = canvas.context();
+    let (scale_x, scale_y) = cr
+        .user_to_device_distance(1.0, 1.0)
+        .map(|(sx, sy)| (sx.abs(), sy.abs()))
+        .unwrap_or((1.0, 1.0));
+    let key = breadcrumb_menu_cache_key(window, layout, menu_layout, ui_style, scale_x, scale_y);
+    let cached = window
+        .menu_frost_cache
+        .borrow()
+        .as_ref()
+        .filter(|cache| cache.key == key)
+        .map(|cache| (cache.surface.clone(), cache.left, cache.top));
+    let (surface, left, top) = if let Some(cached) = cached {
+        cached
+    } else if let Some((surface, left, top)) =
+        build_backdrop_blur(canvas, menu_layout.rect, blur, fill, underlay)
+    {
+        *window.menu_frost_cache.borrow_mut() = Some(MenuFrostCache {
+            key,
+            surface: surface.clone(),
+            left,
+            top,
+        });
+        (surface, left, top)
+    } else {
+        return false;
+    };
+    paint_blurred_backdrop(canvas, menu_layout.rect, radii, surface.as_ref(), left, top);
+    true
+}
+
 fn draw_breadcrumb_menu(
     canvas: &Canvas,
     window: &BrowserWindow,
@@ -1425,9 +1971,21 @@ fn draw_breadcrumb_menu(
     let (Some(menu_layout), Some(menu)) = (&layout.breadcrumb_menu, &window.breadcrumb_menu) else {
         return;
     };
-    let radii = CornerRadii::uniform(8.0);
-    canvas.fill_rounded_rect_masked(menu_layout.rect, radii, BREADCRUMB_MENU_FILL);
-    canvas.stroke_rounded_rect(menu_layout.rect, radii, BREADCRUMB_MENU_BORDER, 1.0);
+    let (frost, radii, border) = breadcrumb_menu_surface(ui_style);
+    if !paint_backdrop_blur(
+        canvas,
+        window,
+        layout,
+        menu_layout,
+        radii,
+        frost.radius,
+        frost.colour,
+        window.style.card,
+        ui_style,
+    ) {
+        let _ = canvas.fill_frost(menu_layout.rect, radii, &frost);
+    }
+    canvas.stroke_rounded_rect(menu_layout.rect, radii, border, 1.0);
     let cr = canvas.context();
     let _ = cr.save();
     cr.rectangle(
@@ -1441,25 +1999,15 @@ fn draw_breadcrumb_menu(
         let Some(entry) = menu.entries.get(row.index) else {
             continue;
         };
-        if row.active {
-            canvas.fill_rounded_rect_masked(
-                row.rect,
-                CornerRadii::uniform(6.0),
-                window.style.selection,
-            );
-        } else if window.hover_breadcrumb_menu_row == Some(row.index) {
-            canvas.fill_rounded_rect_masked(
-                row.rect,
-                CornerRadii::uniform(6.0),
-                window.style.hover,
-            );
-        }
+        let hovered = window.hover_breadcrumb_menu_row == Some(row.index);
+        let glow = row.active || hovered;
         let colour = if row.active {
-            window.style.accent
+            ui_style.accent
         } else {
-            window.style.ink
+            ui_style.ink
         };
-        let label_width = (row.rect.width - 12.0).max(0.0);
+        let label_width = menu_layout.label_viewport_width;
+        let horizontal_overflow = menu_layout.max_horizontal_scroll > 0.0;
         let (label_layout, metrics) = styled_layout(
             canvas,
             ui_style,
@@ -1468,12 +2016,39 @@ fn draw_breadcrumb_menu(
                 size: BREADCRUMB_MENU_FONT_SIZE,
                 colour,
                 weight: TextStyleWeight::Normal,
-                wrap_width: Some(label_width),
-                ellipsize: true,
+                wrap_width: (!horizontal_overflow).then_some(label_width),
+                ellipsize: !horizontal_overflow,
             },
         );
-        let label = Rect::new(row.rect.x + 6.0, row.rect.y, label_width, row.rect.height);
-        draw_aligned(canvas, label, &label_layout, &metrics, 0.0, 0.5);
+        let clip_rect = Rect::new(row.rect.x + 6.0, row.rect.y, label_width, row.rect.height);
+        let label = Rect::new(
+            clip_rect.x - menu_layout.horizontal_scroll_offset,
+            row.rect.y,
+            label_width,
+            row.rect.height,
+        );
+        let _ = cr.save();
+        cr.rectangle(
+            clip_rect.x,
+            clip_rect.y,
+            clip_rect.width.max(0.0),
+            clip_rect.height.max(0.0),
+        );
+        cr.clip();
+        if glow {
+            draw_aligned_with_glow(
+                canvas,
+                label,
+                &label_layout,
+                &metrics,
+                0.0,
+                0.5,
+                Some((&label_layout, &metrics)),
+            );
+        } else {
+            draw_aligned(canvas, label, &label_layout, &metrics, 0.0, 0.5);
+        }
+        let _ = cr.restore();
     }
     let _ = cr.restore();
 }
@@ -1491,11 +2066,21 @@ fn place_tooltip(anchor: Rect, surface: Rect, width: f64, height: f64) -> Rect {
     Rect::new(x, y, width, height)
 }
 
-/// Bounds of the visible header tooltip, if any.
+fn tooltip_anchor_text(
+    window: &BrowserWindow,
+    layout: &BrowserLayout,
+) -> Option<(Rect, &'static str)> {
+    if let Some(control) = window.tooltip {
+        return Some((layout.control_rect(control)?, control.tooltip()));
+    }
+    let index = window.path_tooltip?;
+    let segment = layout.segments.get(index)?;
+    (segment.target == "/").then_some((segment.rect, "Home"))
+}
+
+/// Bounds of the visible header or home-path tooltip, if any.
 pub fn header_tooltip_bounds(window: &BrowserWindow, layout: &BrowserLayout) -> Option<Rect> {
-    let control = window.tooltip?;
-    let anchor = layout.control_rect(control)?;
-    let text = control.tooltip();
+    let (anchor, text) = tooltip_anchor_text(window, layout)?;
     let (width, height) = measure_canvas(|canvas| {
         let ui_style = UiStyle::builtin();
         let (_, metrics) = text_layout(
@@ -1520,10 +2105,7 @@ fn draw_tooltip(
     layout: &BrowserLayout,
     ui_style: &UiStyle,
 ) {
-    let Some(control) = window.tooltip else {
-        return;
-    };
-    let Some(anchor) = layout.control_rect(control) else {
+    let Some((anchor, text)) = tooltip_anchor_text(window, layout) else {
         return;
     };
     let (text_layout, metrics) = text_layout(
@@ -1532,7 +2114,7 @@ fn draw_tooltip(
         TOOLTIP_FONT_SIZE,
         window.style.ink,
         TextStyleWeight::Normal,
-        control.tooltip(),
+        text,
     );
     let width = natural_width(&metrics) + 2.0 * TOOLTIP_PAD_X;
     let height = natural_height(&metrics) + 2.0 * TOOLTIP_PAD_Y;
@@ -1712,12 +2294,17 @@ fn draw_path_segments(
             } else {
                 window.style.dim
             };
+            let weight = if hovered {
+                TextStyleWeight::Bold
+            } else {
+                TextStyleWeight::Normal
+            };
             let (sep_layout, metrics) = text_layout(
                 canvas,
                 ui_style,
                 SEPARATOR_FONT_SIZE,
                 colour,
-                TextStyleWeight::Normal,
+                weight,
                 &segment.label,
             );
             let label = Rect::new(
@@ -1784,11 +2371,12 @@ fn draw_path_entry(
     layout: &BrowserLayout,
     ui_style: &UiStyle,
 ) {
-    let content = Rect::new(
-        layout.path_area.x + ENTRY_PAD_X,
-        layout.path_area.y + ENTRY_PAD_Y,
-        (layout.path_area.width - 2.0 * ENTRY_PAD_X).max(0.0),
-        PATH_CONTENT_HEIGHT,
+    let content = path_edit_text_rect(layout);
+    canvas.stroke_rounded_rect(
+        content,
+        CornerRadii::uniform(6.0),
+        window.style.accent.with_alpha(0.55),
+        1.0,
     );
     let text = window.path_bar.input().text();
     let (entry_layout, metrics) = text_layout(
@@ -1819,10 +2407,8 @@ fn draw_path_entry(
     let text_x = content.x - scroll;
     let cr = canvas.context();
     let _ = cr.save();
-    if scroll > 0.0 {
-        cr.rectangle(content.x, content.y, content.width, content.height);
-        cr.clip();
-    }
+    cr.rectangle(content.x, content.y, content.width, content.height);
+    cr.clip();
     let y = content.y + ((content.height - metrics.logical_height.ceil()) * 0.5).floor();
     draw_layout_at(canvas, text_x, y, &entry_layout);
     if let Some((start, end)) = window.path_bar.input().selection()
@@ -1845,6 +2431,19 @@ fn draw_path_entry(
         canvas.fill_rect(
             Rect::new(text_x + x0, selection_y, (x1 - x0).max(0.0), height),
             Paint::new(53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.3),
+        );
+    } else {
+        let byte_index = text
+            .char_indices()
+            .nth(window.path_bar.input().cursor())
+            .map(|(index, _)| index)
+            .unwrap_or(text.len());
+        let pos = entry_layout.index_to_pos(byte_index as i32);
+        let scale = f64::from(tinshell_ui::pango::SCALE);
+        let caret_x = (text_x + f64::from(pos.x()) / scale).round();
+        canvas.fill_rect(
+            Rect::new(caret_x, content.y, 1.5, content.height),
+            FILES_CARET_INK,
         );
     }
     let _ = cr.restore();
@@ -1898,17 +2497,6 @@ fn draw_listing(canvas: &Canvas, window: &BrowserWindow, list: Rect, ui_style: &
         if window.selection == Some(index) {
             let radii = CornerRadii::uniform(8.0);
             canvas.fill_rounded_rect_masked(row, radii, window.style.selection);
-            canvas.fill_gsk_inset_shadow(
-                row,
-                radii,
-                &GskShadow {
-                    offset_x: 3.0,
-                    offset_y: 0.0,
-                    spread: 0.0,
-                    blur_radius: 0.0,
-                    colour: window.style.accent,
-                },
-            );
         } else if window.hover_row == Some(index) {
             canvas.fill_rounded_rect_masked(row, CornerRadii::uniform(8.0), window.style.hover);
         }
@@ -1985,6 +2573,8 @@ fn draw_column_titles(
         );
         let y = label.y + ((label.height - natural_height(&metrics)) * 0.5).floor()
             - HEADER_BASELINE_NUDGE;
+        let title_width = natural_width(&metrics);
+        let title_x = column_title_x(cell, first, title_width);
         if hovered {
             let (glow_layout, glow_metrics) = text_layout(
                 canvas,
@@ -1997,22 +2587,20 @@ fn draw_column_titles(
             draw_text_shadow(
                 canvas,
                 &glow_layout,
-                label.x,
+                title_x,
                 y,
                 &glow_metrics,
                 HOVER_GLOW_COLOUR,
                 HOVER_GLOW_BLUR,
             );
         }
-        draw_layout_hclip(canvas, label.x, y, &layout);
-        if sorted {
-            let icon_x = label.x + natural_width(&metrics) + COLUMN_TITLE_SPACING;
-            draw_sort_indicator(
-                canvas,
-                Rect::new(icon_x, label.y, COLUMN_INDICATOR_WIDTH, label.height),
-                window.order.ascending,
-            );
-        }
+        draw_layout_hclip(canvas, title_x, y, &layout);
+        draw_sort_indicator(
+            canvas,
+            column_indicator_rect(cell, first, title_width),
+            sorted,
+            window.order.ascending,
+        );
         let _ = cr.restore();
     };
     draw_title(
@@ -2043,11 +2631,10 @@ fn draw_column_titles(
     let _ = header_cr.restore();
 }
 
-fn draw_sort_indicator(canvas: &Canvas, rect: Rect, ascending: bool) {
+fn draw_sort_indicator(canvas: &Canvas, rect: Rect, sorted: bool, ascending: bool) {
     let cx = rect.x + rect.width / 2.0;
     let cy = rect.y + rect.height / 2.0 - 0.5;
-    let half_width = 5.0;
-    let half_height = 2.5;
+    let (half_width, half_height) = if sorted { (4.5, 2.8) } else { (3.4, 2.1) };
     let cr = canvas.context();
     let _ = cr.save();
     cr.new_path();
@@ -2061,7 +2648,7 @@ fn draw_sort_indicator(canvas: &Canvas, rect: Rect, ascending: bool) {
         cr.line_to(cx - half_width, cy - half_height);
     }
     cr.close_path();
-    Paint::new(1.0, 1.0, 1.0, 0.16).apply_for_render(cr);
+    FILES_CARET_INK.apply_for_render(cr);
     let _ = cr.fill();
     let _ = cr.restore();
 }
@@ -2074,6 +2661,17 @@ impl PaintApply for Paint {
     fn apply_for_render(self, cr: &cairo::Context) {
         cr.set_source_rgba(self.r, self.g, self.b, self.a);
     }
+}
+
+fn right_aligned_meta_label(
+    cell_x: f64,
+    cell_width: f64,
+    content_y: f64,
+    content_height: f64,
+    text_width: f64,
+) -> Rect {
+    let right = cell_x + cell_width - CELL_PAD_X;
+    Rect::new(right - text_width, content_y, text_width, content_height)
 }
 
 fn draw_row_content(
@@ -2161,8 +2759,8 @@ fn draw_row_content(
             );
             let w = natural_width(&metrics);
             let cell_x = row.x + (size_col.x - columns.name_column.x);
-            let cell_content_right = cell_x + size_col.width - CELL_PAD_X;
-            let label = Rect::new(cell_content_right - w, content_y, w, content_height);
+            let label =
+                right_aligned_meta_label(cell_x, size_col.width, content_y, content_height, w);
             let cr = canvas.context();
             let _ = cr.save();
             cr.rectangle(cell_x, row.y, size_col.width.max(0.0), row.height.max(0.0));
@@ -2184,8 +2782,8 @@ fn draw_row_content(
             );
             let w = natural_width(&metrics);
             let cell_x = row.x + (modified_col.x - columns.name_column.x);
-            let cell_content_x = cell_x + CELL_BORDER_LEFT + CELL_PAD_X;
-            let label = Rect::new(cell_content_x, content_y, w, content_height);
+            let label =
+                right_aligned_meta_label(cell_x, modified_col.width, content_y, content_height, w);
             let cr = canvas.context();
             let _ = cr.save();
             cr.rectangle(
@@ -2195,7 +2793,7 @@ fn draw_row_content(
                 row.height.max(0.0),
             );
             cr.clip();
-            draw_aligned(canvas, label, &layout, &metrics, 0.0, 0.5);
+            draw_aligned(canvas, label, &layout, &metrics, 1.0, 0.5);
             let _ = cr.restore();
         }
     }
@@ -2319,6 +2917,16 @@ fn draw_preview(
         }
         let _ = cr.restore();
     }
+    if preview_layout.details_scrollbar.is_some()
+        && let Some(details) = preview_layout.details
+    {
+        let state = ScrollState {
+            offset: preview_layout.details_scroll_offset,
+            content: preview_layout.details_content_height,
+            viewport: details.height,
+        };
+        let _ = Scrollbar::new(PREVIEW_DETAILS_SCROLLBAR_SPEC).paint(canvas, details, &state);
+    }
     if let Some(button) = preview_layout.open_button {
         canvas.fill_rounded_rect_masked(button, CornerRadii::uniform(8.0), window.style.accent);
         let (button_layout, metrics) = text_layout(
@@ -2370,6 +2978,23 @@ fn placeholder_text(
     draw_layout_at(canvas, note_x, note_y, &note_layout);
 }
 
+fn still_preview_dest(source_width: f64, source_height: f64, view: Rect) -> Rect {
+    let fitted = fit_rect(source_width, source_height, view);
+    if fitted.width <= 0.0 || fitted.height <= 0.0 {
+        return fitted;
+    }
+    let width = fitted.width.round().max(1.0).min(view.width);
+    let height = fitted.height.round().max(1.0).min(view.height);
+    let x = (view.x + (view.width - width) / 2.0).round();
+    let y = (view.y + (view.height - height) / 2.0).round();
+    Rect::new(
+        x.clamp(view.x, (view.right() - width).max(view.x)),
+        y.clamp(view.y, (view.bottom() - height).max(view.y)),
+        width,
+        height,
+    )
+}
+
 fn draw_preview_view(
     canvas: &Canvas,
     window: &BrowserWindow,
@@ -2395,7 +3020,26 @@ fn draw_preview_view(
                 );
             }
         }
-        PreviewContent::Loading { .. } | PreviewContent::Placeholder { .. } => {
+        PreviewContent::Loading { .. } => {
+            let (_, note) = preview_placeholder_content(&window.preview);
+            if let Some(label_ink) = preview_layout.placeholder_label_ink {
+                let (note_layout, note_metrics) = text_layout(
+                    canvas,
+                    ui_style,
+                    note_size,
+                    window.style.ink.with_alpha(0.5),
+                    TextStyleWeight::Normal,
+                    note,
+                );
+                draw_layout_at(
+                    canvas,
+                    (label_ink.x - note_metrics.ink_x).round(),
+                    (label_ink.y - note_metrics.ink_y).round(),
+                    &note_layout,
+                );
+            }
+        }
+        PreviewContent::Placeholder { .. } => {
             let (glyph, note) = preview_placeholder_content(&window.preview);
             if let (Some(glyph_ink), Some(label_ink)) = (
                 preview_layout.placeholder_glyph_ink,
@@ -2418,14 +3062,8 @@ fn draw_preview_view(
             height,
         } => {
             if *width > 0 && *height > 0 {
-                let fitted = fit_rect(f64::from(*width), f64::from(*height), view);
-                let top = Rect::new(
-                    fitted.x.floor(),
-                    view.y,
-                    fitted.width.round().max(1.0),
-                    fitted.height.round().min(view.height),
-                );
-                paint_image(canvas, surface.as_ref(), top, 1.0);
+                let dest = still_preview_dest(f64::from(*width), f64::from(*height), view);
+                paint_image(canvas, surface.as_ref(), dest, 1.0);
             }
         }
     }
@@ -2582,29 +3220,40 @@ pub fn status_rename_index_at(
     x: f64,
 ) -> Option<usize> {
     let rename = window.status_rename.as_ref()?;
-    let text = rename.input.text();
     let ui_style = UiStyle::builtin();
+    let area = status_rename_area(layout);
+    let text_style = entry_text_style(&ui_style, STATUS_FONT_SIZE, window.style.ink);
+    measure_canvas(|canvas| Some(rename.input.index_at_x(canvas, area, &text_style, x)))
+}
+
+/// Place the rename caret at a pointer x and anchor the drag there.
+pub fn status_rename_press_at(
+    window: &mut BrowserWindow,
+    layout: &BrowserLayout,
+    x: f64,
+) -> Option<usize> {
+    let rename = window.status_rename.as_mut()?;
+    let ui_style = UiStyle::builtin();
+    let area = status_rename_area(layout);
+    let text_style = entry_text_style(&ui_style, STATUS_FONT_SIZE, window.style.ink);
+    measure_canvas(|canvas| Some(rename.input.pointer_press_x(canvas, area, &text_style, x)))
+}
+
+/// Extend the active rename drag selection to a pointer x.
+pub fn status_rename_drag_to(
+    window: &mut BrowserWindow,
+    layout: &BrowserLayout,
+    x: f64,
+    anchor: usize,
+) -> Option<usize> {
+    let rename = window.status_rename.as_mut()?;
+    let ui_style = UiStyle::builtin();
+    let area = status_rename_area(layout);
+    let text_style = entry_text_style(&ui_style, STATUS_FONT_SIZE, window.style.ink);
     measure_canvas(|canvas| {
-        let (_, entry_layout, _, text_x) =
-            status_rename_text_geometry(canvas, window, layout, &ui_style)?;
-        let target = x - text_x;
-        let scale = f64::from(tinshell_ui::pango::SCALE);
-        let mut best_index = 0usize;
-        let mut best_distance = f64::INFINITY;
-        for (index, (byte_index, _)) in text
-            .char_indices()
-            .chain(std::iter::once((text.len(), '\0')))
-            .enumerate()
-        {
-            let pos = entry_layout.index_to_pos(byte_index as i32);
-            let caret_x = f64::from(pos.x()) / scale;
-            let distance = (caret_x - target).abs();
-            if distance < best_distance {
-                best_distance = distance;
-                best_index = index;
-            }
-        }
-        Some(best_index)
+        let index = rename.input.index_at_x(canvas, area, &text_style, x);
+        rename.input.set_selection(anchor, index);
+        Some(index)
     })
 }
 
@@ -2615,19 +3264,102 @@ pub fn status_rename_caret_x(
     index: usize,
 ) -> Option<f64> {
     let rename = window.status_rename.as_ref()?;
-    let text = rename.input.text();
     let ui_style = UiStyle::builtin();
+    let area = status_rename_area(layout);
+    let text_style = entry_text_style(&ui_style, STATUS_FONT_SIZE, window.style.ink);
+    measure_canvas(|canvas| Some(rename.input.char_x(canvas, area, &text_style, index)))
+}
+
+/// Painted text box of the header path editor.
+pub fn path_edit_text_rect(layout: &BrowserLayout) -> Rect {
+    Rect::new(
+        layout.path_area.x + ENTRY_PAD_X,
+        layout.path_area.y + ENTRY_PAD_Y,
+        (layout.path_area.width - 2.0 * ENTRY_PAD_X).max(0.0),
+        PATH_CONTENT_HEIGHT,
+    )
+}
+
+/// Character boundary index under a pointer x in the header path editor.
+pub fn path_edit_index_at(window: &BrowserWindow, layout: &BrowserLayout, x: f64) -> Option<usize> {
+    if !window.path_bar.is_editing() {
+        return None;
+    }
+    let ui_style = UiStyle::builtin();
+    let text_style = entry_text_style(&ui_style, PATH_FONT_SIZE, window.style.ink);
+    let inner = path_edit_text_rect(layout);
     measure_canvas(|canvas| {
-        let (_, entry_layout, _, text_x) =
-            status_rename_text_geometry(canvas, window, layout, &ui_style)?;
-        let byte_index = text
-            .char_indices()
-            .nth(index)
-            .map(|(byte_index, _)| byte_index)
-            .unwrap_or(text.len());
-        let pos = entry_layout.index_to_pos(byte_index as i32);
-        let scale = f64::from(tinshell_ui::pango::SCALE);
-        Some(text_x + f64::from(pos.x()) / scale)
+        Some(
+            window
+                .path_bar
+                .input()
+                .index_at_x(canvas, inner, &text_style, x),
+        )
+    })
+}
+
+/// Place the path editor caret at a pointer x and anchor the drag there.
+pub fn path_edit_press_at(
+    window: &mut BrowserWindow,
+    layout: &BrowserLayout,
+    x: f64,
+) -> Option<usize> {
+    if !window.path_bar.is_editing() {
+        return None;
+    }
+    let ui_style = UiStyle::builtin();
+    let text_style = entry_text_style(&ui_style, PATH_FONT_SIZE, window.style.ink);
+    let inner = path_edit_text_rect(layout);
+    measure_canvas(|canvas| {
+        Some(
+            window
+                .path_bar
+                .input_mut()
+                .pointer_press_x(canvas, inner, &text_style, x),
+        )
+    })
+}
+
+/// Extend the active path editor drag selection to a pointer x.
+pub fn path_edit_drag_to(
+    window: &mut BrowserWindow,
+    layout: &BrowserLayout,
+    x: f64,
+    anchor: usize,
+) -> Option<usize> {
+    if !window.path_bar.is_editing() {
+        return None;
+    }
+    let ui_style = UiStyle::builtin();
+    let text_style = entry_text_style(&ui_style, PATH_FONT_SIZE, window.style.ink);
+    let inner = path_edit_text_rect(layout);
+    measure_canvas(|canvas| {
+        let input = window.path_bar.input_mut();
+        let index = input.index_at_x(canvas, inner, &text_style, x);
+        input.set_selection(anchor, index);
+        Some(index)
+    })
+}
+
+/// Logical x coordinate of one character boundary in the header path editor.
+pub fn path_edit_caret_x(
+    window: &BrowserWindow,
+    layout: &BrowserLayout,
+    index: usize,
+) -> Option<f64> {
+    if !window.path_bar.is_editing() {
+        return None;
+    }
+    let ui_style = UiStyle::builtin();
+    let text_style = entry_text_style(&ui_style, PATH_FONT_SIZE, window.style.ink);
+    let inner = path_edit_text_rect(layout);
+    measure_canvas(|canvas| {
+        Some(
+            window
+                .path_bar
+                .input()
+                .char_x(canvas, inner, &text_style, index),
+        )
     })
 }
 
@@ -2682,10 +3414,7 @@ fn draw_status_rename(
         let pos = entry_layout.index_to_pos(byte_index as i32);
         let scale = f64::from(tinshell_ui::pango::SCALE);
         let caret = (text_x + f64::from(pos.x()) / scale).round();
-        canvas.fill_rect(
-            Rect::new(caret, area.y, 1.5, area.height),
-            window.style.accent,
-        );
+        canvas.fill_rect(Rect::new(caret, area.y, 1.5, area.height), FILES_CARET_INK);
     }
     let _ = cr.restore();
 }
@@ -2833,6 +3562,27 @@ mod tests {
         }
     }
 
+    fn still_preview_details() -> Vec<crate::preview::DetailRow> {
+        vec![
+            crate::preview::DetailRow {
+                label: "dimensions".into(),
+                value: "40 × 20".into(),
+            },
+            crate::preview::DetailRow {
+                label: "size".into(),
+                value: "4.0 KiB".into(),
+            },
+            crate::preview::DetailRow {
+                label: "modified".into(),
+                value: "2 Sep 2026 19:31".into(),
+            },
+            crate::preview::DetailRow {
+                label: "type".into(),
+                value: "image/png".into(),
+            },
+        ]
+    }
+
     fn sample_options() -> BrowserOptions {
         BrowserOptions {
             width: 620.0,
@@ -2940,6 +3690,40 @@ mod tests {
         assert_ne!(selected, pixel(&image, 300, 200));
         let status = pixel(&image, 12, 370);
         assert!(status.3 > 0);
+    }
+
+    #[test]
+    fn selected_row_has_no_leading_accent_stripe() {
+        let mut normal = sample_window(false, 620.0, 390.0);
+        normal.select(Some(0));
+        let layout = compute_layout(&normal);
+        let list = layout.list.unwrap();
+        let row = row_rect(list, 0, normal.scroll.offset);
+        let normal_img = render_rgba(&normal, 1.0);
+        let mut recoloured = sample_window(false, 620.0, 390.0);
+        recoloured.select(Some(0));
+        recoloured.style.accent = Paint::from_rgb8(0, 255, 0, 1.0);
+        let recoloured_img = render_rgba(&recoloured, 1.0);
+        for y in row.y as i32..row.bottom() as i32 {
+            for x in row.x as i32..row.right() as i32 {
+                assert_eq!(
+                    pixel(&normal_img, x, y),
+                    pixel(&recoloured_img, x, y),
+                    "selected row must not paint an accent-coloured leading stripe at {x},{y}"
+                );
+            }
+        }
+        let mut hover = sample_window(false, 620.0, 390.0);
+        hover.selection = None;
+        hover.hover_row = Some(0);
+        let hover_img = render_rgba(&hover, 1.0);
+        let probe_x = (row.x + 20.0) as i32;
+        let probe_y = (row.y + 4.0) as i32;
+        assert_ne!(
+            pixel(&normal_img, probe_x, probe_y),
+            pixel(&hover_img, probe_x, probe_y),
+            "selected and hover backgrounds remain distinguishable"
+        );
     }
 
     #[test]
@@ -3663,7 +4447,186 @@ mod tests {
     }
 
     #[test]
-    fn preview_details_pad_align_rows_and_clamp_scroll_without_scrollbar() {
+    fn loading_placeholder_is_dots_only_centered_on_image_view() {
+        for (window_width, window_height, mode, image_width, image_height, rows) in [
+            (620.0, 390.0, PreviewMode::Pane, 40, 20, 4usize),
+            (520.0, 600.0, PreviewMode::Pane, 20, 40, 4usize),
+            (900.0, 360.0, PreviewMode::Full, 120, 30, 4usize),
+            (620.0, 700.0, PreviewMode::Full, 30, 120, 12usize),
+        ] {
+            let mut window = sample_window(false, window_width, window_height);
+            window.preview.enabled = true;
+            window.preview.mode = mode;
+            window.preview.width = 260.0;
+            window.preview.current = window.selected().cloned();
+            let mut details = still_preview_details();
+            while details.len() < rows {
+                let index = details.len();
+                details.push(crate::preview::DetailRow {
+                    label: format!("label-{index}"),
+                    value: format!("value-{index}"),
+                });
+            }
+            details.truncate(rows);
+            window.preview.details = details;
+            window.preview.details_scroll.offset = 40.0;
+            window.preview.openable = false;
+            window.preview.content = PreviewContent::Loading { frame: 2 };
+            let loading_layout = compute_layout(&window);
+            let preview_layout = loading_layout.preview.as_ref().unwrap();
+            assert!(preview_layout.placeholder_glyph_ink.is_none());
+            let label = preview_layout.placeholder_label_ink.unwrap();
+            let view = preview_layout.view;
+            assert!(label.width > 0.0 && label.height > 0.0);
+            assert!(
+                (label.x + label.width / 2.0 - (view.x + view.width / 2.0)).abs() <= 0.51,
+                "loading dots horizontally centered on image view"
+            );
+            assert!(
+                (label.y + label.height / 2.0 - (view.y + view.height / 2.0)).abs() <= 0.51,
+                "loading dots vertically centered on image view"
+            );
+            let surface =
+                cairo::ImageSurface::create(cairo::Format::ARgb32, image_width, image_height)
+                    .unwrap();
+            window.preview.content = PreviewContent::Still {
+                surface: std::rc::Rc::new(surface),
+                width: image_width as u32,
+                height: image_height as u32,
+            };
+            let still_layout = compute_layout(&window);
+            let still_preview = still_layout.preview.unwrap();
+            assert_eq!(still_preview.view, view);
+            assert_eq!(
+                still_preview.details_content_height,
+                window.preview.details.len() as f64 * still_preview.details_row_height
+                    + (window.preview.details.len() as f64 - 1.0) * PANE_DETAILS_ROW_SPACING
+            );
+            let fitted = still_preview_dest(
+                f64::from(image_width),
+                f64::from(image_height),
+                still_preview.view,
+            );
+            assert!(
+                (label.x + label.width / 2.0 - (fitted.x + fitted.width / 2.0)).abs() <= 1.01,
+                "placeholder center equals final image destination center horizontally"
+            );
+            assert!(
+                (label.y + label.height / 2.0 - (fitted.y + fitted.height / 2.0)).abs() <= 1.01,
+                "placeholder center equals final image destination center vertically"
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_still_load_reserves_details_for_identical_view_center() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-files-deferred-center-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = HeadlessSurface::render_png(RenderTarget::new(40.0, 20.0, 1.0), |canvas| {
+            canvas.fill_rect(
+                Rect::new(0.0, 0.0, 40.0, 20.0),
+                Paint::new(0.8, 0.2, 0.2, 1.0),
+            );
+        })
+        .unwrap();
+        let image_path = dir.join("shot.png");
+        std::fs::write(&image_path, &png).unwrap();
+        let mut options = sample_options();
+        options.preview_settings = PreviewSettings {
+            enabled: true,
+            mode: PreviewMode::Pane,
+            width: 260,
+        };
+        let mut window = BrowserWindow::new(14, dir.to_string_lossy(), options);
+        window.preview_session = PreviewSession { enabled: true };
+        window.items = vec![DirEntry {
+            name: "shot.png".into(),
+            display_name: "shot.png".into(),
+            path: image_path.to_string_lossy().into_owned(),
+            kind: crate::fs::EntryKind::File,
+            is_dir: false,
+            is_symlink: false,
+            is_executable: false,
+            hidden: false,
+            size: png.len() as u64,
+            modified_ms: 1_767_268_800_000,
+        }];
+        window.rerender();
+        assert!(matches!(
+            window.preview.content,
+            PreviewContent::Loading { .. }
+        ));
+        assert!(
+            window
+                .preview
+                .details
+                .iter()
+                .any(|row| row.label == "dimensions" && row.value == "40 × 20")
+        );
+        let loading_layout = compute_layout(&window);
+        let loading_preview = loading_layout.preview.as_ref().unwrap();
+        let label = loading_preview.placeholder_label_ink.unwrap();
+        let loading_view = loading_preview.view;
+        wait_preview(&mut window);
+        assert!(matches!(
+            window.preview.content,
+            PreviewContent::Still { .. }
+        ));
+        let still_layout = compute_layout(&window);
+        let still_preview = still_layout.preview.as_ref().unwrap();
+        assert_eq!(still_preview.view, loading_view);
+        let dest = still_preview_dest(40.0, 20.0, still_preview.view);
+        assert!((label.x + label.width / 2.0 - (dest.x + dest.width / 2.0)).abs() <= 1.01);
+        assert!((label.y + label.height / 2.0 - (dest.y + dest.height / 2.0)).abs() <= 1.01);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn still_preview_image_destination_is_centered_in_view() {
+        for (window_width, window_height, mode, image_width, image_height) in [
+            (620.0, 390.0, PreviewMode::Pane, 40, 20),
+            (520.0, 600.0, PreviewMode::Pane, 20, 40),
+            (900.0, 360.0, PreviewMode::Full, 120, 30),
+            (620.0, 700.0, PreviewMode::Full, 30, 120),
+        ] {
+            let mut window = sample_window(false, window_width, window_height);
+            window.preview.enabled = true;
+            window.preview.mode = mode;
+            window.preview.width = 260.0;
+            window.preview.current = window.selected().cloned();
+            window.preview.details = still_preview_details();
+            window.preview.openable = false;
+            let surface =
+                cairo::ImageSurface::create(cairo::Format::ARgb32, image_width, image_height)
+                    .unwrap();
+            window.preview.content = PreviewContent::Still {
+                surface: std::rc::Rc::new(surface),
+                width: image_width as u32,
+                height: image_height as u32,
+            };
+            let layout = compute_layout(&window);
+            let preview_layout = layout.preview.unwrap();
+            let view = preview_layout.view;
+            let dest = still_preview_dest(f64::from(image_width), f64::from(image_height), view);
+            assert!(dest.x >= view.x && dest.right() <= view.right() + 0.001);
+            assert!(dest.y >= view.y && dest.bottom() <= view.bottom() + 0.001);
+            assert!(
+                (dest.x + dest.width / 2.0 - (view.x + view.width / 2.0)).abs() <= 0.51,
+                "image horizontally centered for {window_width}x{window_height} {mode:?}"
+            );
+            assert!(
+                (dest.y + dest.height / 2.0 - (view.y + view.height / 2.0)).abs() <= 0.51,
+                "image vertically centered for {window_width}x{window_height} {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_details_pad_align_rows_and_scrollbar_tracks_scroll() {
         let mut window = sample_window(false, 620.0, 390.0);
         window.preview_session = PreviewSession { enabled: true };
         window.rerender();
@@ -3695,6 +4658,17 @@ mod tests {
             rows.len() as f64 * row_height + (rows.len() as f64 - 1.0) * PANE_DETAILS_ROW_SPACING;
         assert_eq!(preview_layout.details_content_height, natural_height);
         assert!(natural_height > details.height);
+        let thumb = preview_layout.details_scrollbar.unwrap();
+        assert_eq!(thumb.width, tinshell_ui::scroll::SCROLLBAR_THIN_WIDTH);
+        assert_eq!(
+            thumb.right(),
+            details.right() - tinshell_ui::scroll::SCROLLBAR_RIGHT_INSET
+        );
+        assert_eq!(thumb.x, content.right());
+        let expected_thumb_height =
+            (details.height * (details.height / natural_height)).clamp(12.0, details.height);
+        assert!((thumb.height - expected_thumb_height).abs() <= 0.01);
+        assert_eq!(thumb.y, details.y);
         let expected_label =
             preview_detail_label_width(&ui_style, note_size, &rows, content.width).ceil();
         assert_eq!(preview_layout.details_label_width, expected_label);
@@ -3741,6 +4715,25 @@ mod tests {
             scrolled.details_max_scroll()
         );
         assert!(scrolled.details_max_scroll() > 0.0);
+        let scrolled_thumb = scrolled.details_scrollbar.unwrap();
+        assert_eq!(scrolled_thumb.width, thumb.width);
+        assert_eq!(scrolled_thumb.height, thumb.height);
+        assert_eq!(scrolled_thumb.right(), thumb.right());
+        assert_eq!(
+            scrolled_thumb.bottom(),
+            details.bottom(),
+            "scrolled thumb reaches the bottom of the details viewport"
+        );
+        assert!(scrolled_thumb.y > thumb.y);
+        assert_eq!(
+            scrolled.details_label_width,
+            preview_layout.details_label_width
+        );
+        assert_eq!(scrolled.details_value_x, preview_layout.details_value_x);
+        assert_eq!(
+            scrolled.details_content, preview_layout.details_content,
+            "scrollbar overlays the gutter without changing content padding"
+        );
         let (first_scrolled, _) = scrolled.details_row_geometry(0).unwrap();
         let (second_scrolled, _) = scrolled.details_row_geometry(1).unwrap();
         assert_eq!(
@@ -3755,6 +4748,74 @@ mod tests {
         let compact_details = compact.details.unwrap();
         assert_eq!(compact_details.height, compact.details_content_height);
         assert!(compact.details_content_height <= compact_details.height);
+        assert_eq!(
+            compact.details_scrollbar, None,
+            "scrollbar hidden when details fit"
+        );
+    }
+
+    #[test]
+    fn preview_details_scrollbar_paints_neutral_thumb_and_moves_with_scroll() {
+        let mut window = sample_window(false, 620.0, 390.0);
+        window.preview_session = PreviewSession { enabled: true };
+        window.rerender();
+        window.preview.details = (0..24)
+            .map(|index| crate::preview::DetailRow {
+                label: format!("label-{index}"),
+                value: format!("value-{index}"),
+            })
+            .collect();
+        let layout = compute_layout(&window);
+        let preview_layout = layout.preview.clone().unwrap();
+        let thumb = preview_layout.details_scrollbar.unwrap();
+        let details = preview_layout.details.unwrap();
+        let top_image = render_rgba(&window, 1.0);
+        let thumb_x = (thumb.x + thumb.width / 2.0).floor() as i32;
+        let thumb_y = (thumb.y + thumb.height / 2.0).floor() as i32;
+        let top_pixel = pixel(&top_image, thumb_x, thumb_y);
+        let background = pixel(&top_image, (thumb.x - 2.0).floor() as i32, thumb_y);
+        assert!(
+            top_pixel.3 > background.3.saturating_add(15),
+            "thumb overlays neutral thumb ink on the details gutter: {top_pixel:?} vs {background:?}"
+        );
+        let max_channel = top_pixel.0.max(top_pixel.1).max(top_pixel.2);
+        let min_channel = top_pixel.0.min(top_pixel.1).min(top_pixel.2);
+        assert!(
+            max_channel - min_channel <= 8,
+            "scrollbar thumb uses neutral white ink: {top_pixel:?}"
+        );
+        let list = layout.list.unwrap();
+        let listing_y = (list.y + COLUMN_HEADER_HEIGHT + 3.5 * ROW_HEIGHT)
+            .max(list.y + 1.0)
+            .min(list.bottom() - 1.0);
+        let listing_pixel = pixel(
+            &top_image,
+            (list.right() - 2.0).floor() as i32,
+            listing_y.floor() as i32,
+        );
+        assert!(
+            listing_pixel.3 < 240,
+            "listing does not paint a scrollbar thumb: {listing_pixel:?}"
+        );
+
+        window.preview.details_scroll.offset = preview_layout.details_max_scroll();
+        let scrolled = compute_layout(&window).preview.unwrap();
+        let scrolled_thumb = scrolled.details_scrollbar.unwrap();
+        let image = render_rgba(&window, 1.0);
+        assert!(
+            pixel(
+                &image,
+                thumb_x,
+                (scrolled_thumb.y + scrolled_thumb.height / 2.0).floor() as i32
+            )
+            .3 > background.3.saturating_add(15),
+            "thumb moves to the bottom after scrolling"
+        );
+        assert!(
+            scrolled_thumb.y > thumb.y,
+            "scrolled thumb sits lower within the details viewport"
+        );
+        assert!(details.bottom() <= layout.surface.bottom());
     }
 
     #[test]
@@ -4003,6 +5064,322 @@ mod tests {
     }
 
     #[test]
+    fn breadcrumb_menu_padding_is_equal_and_frosted() {
+        let mut window = sample_window(false, 620.0, 390.0);
+        let layout = compute_layout(&window);
+        let arrow_index = layout
+            .segments
+            .iter()
+            .position(|segment| segment.target.is_empty())
+            .unwrap();
+        window.breadcrumb_menu = Some(BreadcrumbMenu {
+            arrow_index,
+            parent: "/".into(),
+            entries: vec![crate::browser::BreadcrumbEntry {
+                label: "tinoy".into(),
+                path: "/tinoy".into(),
+                current: true,
+            }],
+            scroll_offset: 0.0,
+            horizontal_scroll_offset: 0.0,
+        });
+        let layout = compute_layout(&window);
+        let menu = layout.breadcrumb_menu.as_ref().unwrap();
+        let row = menu.rows[0];
+        let top = menu.inner.y - menu.rect.y;
+        let bottom = menu.rect.bottom() - menu.inner.bottom();
+        let left = row.rect.x - menu.rect.x;
+        let right = menu.rect.right() - row.rect.right();
+        assert_eq!(top, left);
+        assert_eq!(bottom, right);
+        assert_eq!(top, bottom);
+        assert_eq!(top, BREADCRUMB_MENU_OUTER_PAD);
+        assert_eq!(menu.rect.height, BREADCRUMB_MENU_ROW_HEIGHT + top + bottom);
+        let shared_style = UiStyle::builtin();
+        let palette = tinshell_ui::CardPalette::from_style(&shared_style);
+        let (frost, radii, border) = breadcrumb_menu_surface(&shared_style);
+        assert_eq!(frost.colour, shared_style.panel);
+        assert_eq!(frost.colour, palette.card);
+        assert_eq!(radii, CornerRadii::uniform(shared_style.panel_radius));
+        assert_eq!(border, shared_style.hairline);
+        assert_eq!(frost.radius, BREADCRUMB_MENU_BLUR_RADIUS);
+        assert_eq!(frost.ignore_alpha, 0.2);
+        assert!(frost.colour.a < 0.9);
+        assert_eq!(menu.max_horizontal_scroll, 0.0);
+        assert_eq!(menu.horizontal_scroll_offset, 0.0);
+        let image = render_rgba(&window, 1.0);
+        let blank_x = (menu.rect.right() - 6.0) as i32;
+        let blank_y = (row.rect.y + row.rect.height / 2.0) as i32;
+        let blank = pixel(&image, blank_x, blank_y);
+        assert_eq!(
+            blank.3,
+            (frost.colour.a * 255.0).round() as u8,
+            "popup keeps the shared panel fill alpha"
+        );
+        assert!(blank.3 < 240, "popup fill is translucent frost");
+    }
+
+    #[test]
+    fn breadcrumb_frost_surface_uses_shared_fill_and_blurs_underlay() {
+        let style = UiStyle::builtin();
+        let palette = tinshell_ui::CardPalette::from_style(&style);
+        let frost = breadcrumb_menu_frost(&style);
+        assert_eq!(frost.colour, style.panel);
+        assert_eq!(frost.colour, palette.card);
+        let card = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.5);
+        let render = |content: bool| {
+            let (surface, cr) = Canvas::new_surface(160, 100).unwrap();
+            let canvas = Canvas::new(&cr);
+            canvas.fill_rect(Rect::new(0.0, 0.0, 160.0, 100.0), card);
+            if content {
+                canvas.fill_rect(
+                    Rect::new(110.0, 20.0, 30.0, 60.0),
+                    Paint::new(1.0, 1.0, 1.0, 1.0),
+                );
+            }
+            surface.flush();
+            let (blurred, left, top) = build_backdrop_blur(
+                &canvas,
+                Rect::new(0.0, 0.0, 160.0, 100.0),
+                BREADCRUMB_MENU_BLUR_RADIUS,
+                frost.colour,
+                card,
+            )
+            .unwrap();
+            assert_eq!((left, top), (0, 0));
+            let mut bytes = Vec::new();
+            blurred
+                .with_data(|data| bytes.extend_from_slice(data))
+                .unwrap();
+            bytes
+        };
+        let empty = render(false);
+        let fill_alpha = (frost.colour.a * 255.0).round() as u8;
+        let expected = [
+            (frost.colour.b * frost.colour.a * 255.0).round() as u8,
+            (frost.colour.g * frost.colour.a * 255.0).round() as u8,
+            (frost.colour.r * frost.colour.a * 255.0).round() as u8,
+            fill_alpha,
+        ];
+        for pixel in empty.chunks_exact(4) {
+            assert_eq!(pixel, expected, "empty underlay keeps shared panel fill");
+        }
+        let with_content = render(true);
+        assert_ne!(with_content, empty, "underlay content reaches the frost");
+        assert!(
+            with_content
+                .chunks_exact(4)
+                .all(|pixel| pixel[3] == fill_alpha),
+            "blurred underlay stays inside the shared fill alpha"
+        );
+        assert!(
+            with_content
+                .chunks_exact(4)
+                .any(|pixel| pixel[..3] != expected[..3]),
+            "blurred content changes frost colour"
+        );
+    }
+
+    #[test]
+    fn breadcrumb_menu_rows_glow_without_rectangular_fill() {
+        let menu_window = |current: bool, hover: Option<usize>| {
+            let mut window = sample_window(false, 620.0, 390.0);
+            let layout = compute_layout(&window);
+            let arrow_index = layout
+                .segments
+                .iter()
+                .position(|segment| segment.target.is_empty())
+                .unwrap();
+            window.breadcrumb_menu = Some(BreadcrumbMenu {
+                arrow_index,
+                parent: "/".into(),
+                entries: vec![
+                    crate::browser::BreadcrumbEntry {
+                        label: "alpha".into(),
+                        path: "/alpha".into(),
+                        current,
+                    },
+                    crate::browser::BreadcrumbEntry {
+                        label: "beta".into(),
+                        path: "/beta".into(),
+                        current: false,
+                    },
+                ],
+                scroll_offset: 0.0,
+                horizontal_scroll_offset: 0.0,
+            });
+            window.hover_breadcrumb_menu_row = hover;
+            window
+        };
+        let active = menu_window(true, None);
+        let plain = menu_window(false, None);
+        let layout = compute_layout(&active);
+        let menu = layout.breadcrumb_menu.as_ref().unwrap();
+        let row = menu.rows[0];
+        let active_img = render_rgba(&active, 1.0);
+        let plain_img = render_rgba(&plain, 1.0);
+        let mut max_delta = 0i64;
+        for y in row.rect.y as i32..row.rect.bottom() as i32 {
+            for x in row.rect.x as i32..row.rect.right() as i32 {
+                let before = pixel(&plain_img, x, y);
+                let after = pixel(&active_img, x, y);
+                max_delta = max_delta.max(
+                    (i64::from(after.0) - i64::from(before.0))
+                        .abs()
+                        .max((i64::from(after.1) - i64::from(before.1)).abs())
+                        .max((i64::from(after.2) - i64::from(before.2)).abs()),
+                );
+            }
+        }
+        assert!(max_delta > 20, "active row text glows: {max_delta}");
+        let corner_x = (row.rect.right() - 2.0) as i32;
+        let corner_y = (row.rect.bottom() - 2.0) as i32;
+        let corner_before = pixel(&plain_img, corner_x, corner_y);
+        let corner_after = pixel(&active_img, corner_x, corner_y);
+        let corner_delta = (i64::from(corner_after.0) - i64::from(corner_before.0))
+            .abs()
+            .max((i64::from(corner_after.1) - i64::from(corner_before.1)).abs())
+            .max((i64::from(corner_after.2) - i64::from(corner_before.2)).abs());
+        assert!(
+            corner_delta < 5,
+            "active row has no rectangular fill: {corner_delta}"
+        );
+        let hovered = menu_window(false, Some(1));
+        let hovered_img = render_rgba(&hovered, 1.0);
+        let hover_row = compute_layout(&hovered).breadcrumb_menu.unwrap().rows[1];
+        let mut hover_max = 0i64;
+        for y in hover_row.rect.y as i32..hover_row.rect.bottom() as i32 {
+            for x in hover_row.rect.x as i32..hover_row.rect.right() as i32 {
+                let before = pixel(&plain_img, x, y);
+                let after = pixel(&hovered_img, x, y);
+                hover_max = hover_max.max(
+                    (i64::from(after.0) - i64::from(before.0))
+                        .abs()
+                        .max((i64::from(after.1) - i64::from(before.1)).abs())
+                        .max((i64::from(after.2) - i64::from(before.2)).abs()),
+                );
+            }
+        }
+        assert!(hover_max > 10, "hovered row text glows: {hover_max}");
+    }
+
+    #[test]
+    fn breadcrumb_menu_horizontal_scroll_activates_on_overflow_and_clamps_in_window() {
+        let make_window = |width: f64, path: &str, label: &str, offset: f64| {
+            let mut window = sample_window(false, width, 390.0);
+            window.path = path.into();
+            window.path_bar.set_path(path);
+            let layout = compute_layout(&window);
+            let arrow_index = layout
+                .segments
+                .iter()
+                .rposition(|segment| segment.target.is_empty())
+                .unwrap();
+            window.breadcrumb_menu = Some(BreadcrumbMenu {
+                arrow_index,
+                parent: "/".into(),
+                entries: vec![crate::browser::BreadcrumbEntry {
+                    label: label.into(),
+                    path: "/x".into(),
+                    current: true,
+                }],
+                scroll_offset: 0.0,
+                horizontal_scroll_offset: offset,
+            });
+            window
+        };
+        let fit = make_window(620.0, "/tmp/demo", "alpha", 0.0);
+        let fit_layout = compute_layout(&fit);
+        let fit_menu = fit_layout.breadcrumb_menu.as_ref().unwrap();
+        assert_eq!(fit_menu.max_horizontal_scroll, 0.0);
+        assert_eq!(fit_menu.horizontal_scroll_offset, 0.0);
+        let mut fit_shifted = make_window(620.0, "/tmp/demo", "alpha", 500.0);
+        fit_shifted
+            .breadcrumb_menu
+            .as_mut()
+            .unwrap()
+            .horizontal_scroll_offset = 500.0;
+        let fit_shifted = compute_layout(&fit_shifted).breadcrumb_menu.unwrap();
+        assert_eq!(fit_shifted.horizontal_scroll_offset, 0.0);
+
+        let long_label = "a-very-long-directory-name-that-overflows-the-breadcrumb-popup-width-0123456789abcdefghijklmnopqrstuvwxyz";
+        let long_path = "/tmp/one-two-three-four-five-six-seven-eight-nine/demo";
+        for width in [520.0, 900.0] {
+            let overflow = make_window(width, long_path, long_label, 0.0);
+            let layout = compute_layout(&overflow);
+            let menu = layout.breadcrumb_menu.as_ref().unwrap();
+            assert!(menu.max_horizontal_scroll > 0.0);
+            assert!(menu.content_width > menu.label_viewport_width);
+            assert!(menu.rect.width <= BREADCRUMB_MENU_MAX_WIDTH);
+            assert!(menu.rect.x >= 0.0 && menu.rect.y >= 0.0);
+            assert!(menu.rect.right() <= layout.surface.right() + 0.001);
+            assert!(menu.rect.bottom() <= layout.surface.bottom() + 0.001);
+        }
+        let mut high = make_window(520.0, long_path, long_label, 0.0);
+        high.breadcrumb_menu
+            .as_mut()
+            .unwrap()
+            .horizontal_scroll_offset = 1_000_000.0;
+        let high_layout = compute_layout(&high);
+        let high_menu = high_layout.breadcrumb_menu.as_ref().unwrap();
+        assert_eq!(
+            high_menu.horizontal_scroll_offset,
+            high_menu.max_horizontal_scroll
+        );
+        let mut low = make_window(520.0, long_path, long_label, 0.0);
+        low.breadcrumb_menu
+            .as_mut()
+            .unwrap()
+            .horizontal_scroll_offset = -50.0;
+        assert_eq!(
+            compute_layout(&low)
+                .breadcrumb_menu
+                .unwrap()
+                .horizontal_scroll_offset,
+            0.0
+        );
+    }
+
+    #[test]
+    fn home_path_segment_uses_slash_and_home_tooltip() {
+        let mut window = sample_window(false, 620.0, 390.0);
+        window.path = "/tmp/demo".into();
+        window.path_bar.set_path("/tmp/demo");
+        let layout = compute_layout(&window);
+        let home_index = layout
+            .segments
+            .iter()
+            .position(|segment| segment.target == "/")
+            .unwrap();
+        let home = &layout.segments[home_index];
+        assert_eq!(home.label, "/");
+        assert!(!home.label.contains('\u{f02de}'));
+        let expected_width = text_width(
+            &UiStyle::builtin(),
+            PATH_FONT_SIZE,
+            "/",
+            TextStyleWeight::Normal,
+        ) + 2.0 * PATH_PAD_X;
+        assert_eq!(home.rect.width, expected_width);
+        let hits = layout.hit_map(&window);
+        assert_eq!(
+            hits.hit(point(home.rect.x + home.rect.width / 2.0, 20.0)),
+            Some(WidgetId(100 + home_index as u64))
+        );
+        let plain = render_rgba(&window, 1.0);
+        window.hover_segment = Some(home_index);
+        let hovered = render_rgba(&window, 1.0);
+        assert_ne!(plain.3, hovered.3, "home slash keeps hover glow");
+        window.path_tooltip = Some(home_index);
+        let tooltip_layout = compute_layout(&window);
+        let bounds = header_tooltip_bounds(&window, &tooltip_layout).unwrap();
+        assert!(bounds.x >= 0.0 && bounds.y >= 0.0);
+        assert!(bounds.right() <= tooltip_layout.surface.right() + 0.001);
+        assert!(bounds.bottom() <= tooltip_layout.surface.bottom() + 0.001);
+        assert!(bounds.y >= home.rect.bottom());
+    }
+
+    #[test]
     fn header_button_hover_glows_without_rectangular_fill() {
         let make_window = || {
             let mut window = sample_window(false, 620.0, 390.0);
@@ -4013,6 +5390,7 @@ mod tests {
         let plain_window = make_window();
         let layout = compute_layout(&plain_window);
         let plain = render_rgba(&plain_window, 1.0);
+        let mut peak_deltas = Vec::new();
         for control in BrowserControl::ALL {
             let button = layout.control_rect(control).unwrap();
             let mut hovered_window = make_window();
@@ -4037,9 +5415,10 @@ mod tests {
             }
             assert!(changed > 0, "{control:?} hover paints glow");
             assert!(
-                max_delta > 10,
+                max_delta > 30,
                 "{control:?} glyph glow is visible: {max_delta}"
             );
+            peak_deltas.push(max_delta);
             let corner = pixel(&plain, (button.x + 4.0) as i32, (button.y + 4.0) as i32);
             let corner_hover = pixel(&hovered, (button.x + 4.0) as i32, (button.y + 4.0) as i32);
             let corner_delta = (i64::from(corner_hover.0) - i64::from(corner.0))
@@ -4051,6 +5430,12 @@ mod tests {
                 "{control:?} no rectangular fill at button corner: {corner_delta}"
             );
         }
+        let peak_max = peak_deltas.iter().copied().max().unwrap();
+        let peak_min = peak_deltas.iter().copied().min().unwrap();
+        assert!(
+            peak_max - peak_min <= peak_max / 3,
+            "all header button glows share one peak strength: {peak_deltas:?}"
+        );
     }
 
     #[test]
@@ -4086,5 +5471,501 @@ mod tests {
             pixel(&plain, (rect.x + 3.0) as i32, (rect.y + 3.0) as i32),
             pixel(&tooltip, (rect.x + 3.0) as i32, (rect.y + 3.0) as i32)
         );
+    }
+
+    fn caret_ink_bounds(
+        image: &(i32, i32, usize, Vec<u8>),
+        rect: Rect,
+    ) -> Option<(i32, i32, i32, i32)> {
+        let bg_alpha = pixel(image, rect.x.floor() as i32, rect.y.floor() as i32).3;
+        let mut bounds: Option<(i32, i32, i32, i32)> = None;
+        for y in rect.y.floor() as i32..=rect.bottom().ceil() as i32 {
+            for x in rect.x.floor() as i32..=rect.right().ceil() as i32 {
+                let px = pixel(image, x, y);
+                if px.3 > bg_alpha.saturating_add(3) {
+                    bounds = Some(match bounds {
+                        Some((min_x, min_y, max_x, max_y)) => {
+                            (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y))
+                        }
+                        None => (x, y, x, y),
+                    });
+                }
+            }
+        }
+        bounds
+    }
+
+    #[test]
+    fn column_headers_center_titles_and_keep_carets_right_of_titles() {
+        let mut window = sample_window(false, 620.0, 390.0);
+        let style = UiStyle::builtin();
+        let cases = [
+            (SortKey::Name, "name", true),
+            (SortKey::Size, "size", false),
+            (SortKey::Modified, "modified", false),
+        ];
+        let base = compute_layout(&window).columns.unwrap();
+        for (key, title, first) in cases {
+            for ascending in [true, false] {
+                window.order.key = key;
+                window.order.ascending = ascending;
+                let layout = compute_layout(&window);
+                let columns = layout.columns.as_ref().unwrap();
+                let cell = match key {
+                    SortKey::Name => columns.name_header,
+                    SortKey::Size => columns.size_header.unwrap(),
+                    SortKey::Modified => columns.modified_header.unwrap(),
+                };
+                let title_width =
+                    text_width(&style, HEADER_TITLE_FONT_SIZE, title, TextStyleWeight::Bold);
+                let x = column_title_x(cell, first, title_width);
+                assert!(
+                    (x + title_width / 2.0 - (cell.x + cell.width / 2.0)).abs() <= 1.0,
+                    "{title} title centered in its column"
+                );
+                let indicator = match key {
+                    SortKey::Name => columns.name_indicator,
+                    SortKey::Size => columns.size_indicator.unwrap(),
+                    SortKey::Modified => columns.modified_indicator.unwrap(),
+                };
+                assert!(
+                    (indicator.x - (x + title_width + COLUMN_INDICATOR_GAP)).abs() <= 0.01,
+                    "{title} caret follows title right edge with fixed gap"
+                );
+                assert!(indicator.x >= cell.x && indicator.right() <= cell.right());
+                assert_eq!(
+                    indicator,
+                    match key {
+                        SortKey::Name => base.name_indicator,
+                        SortKey::Size => base.size_indicator.unwrap(),
+                        SortKey::Modified => base.modified_indicator.unwrap(),
+                    }
+                );
+            }
+        }
+        window.order.key = SortKey::Name;
+        window.order.ascending = true;
+        let name_image = render_rgba(&window, 1.0);
+        window.order.key = SortKey::Size;
+        let size_image = render_rgba(&window, 1.0);
+        let name_active = caret_ink_bounds(&name_image, base.name_indicator).unwrap();
+        let name_inactive = caret_ink_bounds(&size_image, base.name_indicator).unwrap();
+        assert!(
+            name_active.2 - name_active.0 > name_inactive.2 - name_inactive.0,
+            "active Name caret is larger than inactive Name caret"
+        );
+        let size_indicator = base.size_indicator.unwrap();
+        let size_active = caret_ink_bounds(&size_image, size_indicator).unwrap();
+        let size_inactive = caret_ink_bounds(&name_image, size_indicator).unwrap();
+        assert!(
+            size_active.2 - size_active.0 > size_inactive.2 - size_inactive.0,
+            "active Size caret is larger than inactive Size caret"
+        );
+        window.order.ascending = false;
+        let size_desc = render_rgba(&window, 1.0);
+        assert_ne!(size_image.3, size_desc.3);
+    }
+
+    #[test]
+    fn all_three_column_carets_stay_painted_at_fixed_positions() {
+        let mut window = sample_window(false, 620.0, 390.0);
+        let base = compute_layout(&window).columns.unwrap();
+        let slots = [
+            base.name_indicator,
+            base.size_indicator.unwrap(),
+            base.modified_indicator.unwrap(),
+        ];
+        assert!(slots[0].x < slots[1].x && slots[1].x < slots[2].x);
+        let states = [
+            (SortKey::Name, true),
+            (SortKey::Name, false),
+            (SortKey::Size, true),
+            (SortKey::Size, false),
+            (SortKey::Modified, true),
+            (SortKey::Modified, false),
+        ];
+        let mut first_centers: Option<[f64; 3]> = None;
+        for (key, ascending) in states {
+            window.order.key = key;
+            window.order.ascending = ascending;
+            window.hover_column = None;
+            let image = render_rgba(&window, 1.0);
+            let mut centers = [0.0; 3];
+            for (index, slot) in slots.iter().enumerate() {
+                let bounds = caret_ink_bounds(&image, *slot).unwrap_or_else(|| {
+                    panic!("column {index} caret painted for {key:?} ascending={ascending}")
+                });
+                let center_x = (bounds.0 + bounds.2) as f64 / 2.0;
+                let slot_center = slot.x + slot.width / 2.0;
+                assert!(
+                    (center_x - slot_center).abs() <= 1.5,
+                    "column {index} caret center {center_x} near slot {slot_center}"
+                );
+                centers[index] = center_x;
+            }
+            match first_centers {
+                None => first_centers = Some(centers),
+                Some(base_centers) => {
+                    for index in 0..3 {
+                        assert!(
+                            (centers[index] - base_centers[index]).abs() <= 1.0,
+                            "column {index} caret moved across sort states"
+                        );
+                    }
+                }
+            }
+        }
+        let base_centers = first_centers.unwrap();
+        assert!(base_centers[0] < base_centers[1] && base_centers[1] < base_centers[2]);
+        for hover in [
+            Some(SortKey::Name),
+            Some(SortKey::Size),
+            Some(SortKey::Modified),
+        ] {
+            window.order.key = SortKey::Name;
+            window.order.ascending = true;
+            window.hover_column = hover;
+            let columns = compute_layout(&window).columns.unwrap();
+            assert_eq!(columns.name_indicator, slots[0]);
+            assert_eq!(columns.size_indicator.unwrap(), slots[1]);
+            assert_eq!(columns.modified_indicator.unwrap(), slots[2]);
+            let image = render_rgba(&window, 1.0);
+            for (index, slot) in slots.iter().enumerate() {
+                if Some(index)
+                    == hover.map(|key| match key {
+                        SortKey::Name => 0,
+                        SortKey::Size => 1,
+                        SortKey::Modified => 2,
+                    })
+                {
+                    continue;
+                }
+                let bounds = caret_ink_bounds(&image, *slot).unwrap();
+                let center_x = (bounds.0 + bounds.2) as f64 / 2.0;
+                assert!(
+                    (center_x - base_centers[index]).abs() <= 1.0,
+                    "column {index} caret moved when hovering {hover:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn column_carets_use_neutral_ink_without_accent_or_hover_colour() {
+        assert!((FILES_CARET_INK.r - FILES_CARET_INK.g).abs() < f64::EPSILON);
+        assert!((FILES_CARET_INK.g - FILES_CARET_INK.b).abs() < f64::EPSILON);
+        assert!((FILES_CARET_INK.a - 1.0).abs() < f64::EPSILON);
+        let expected = (
+            (FILES_CARET_INK.r * 255.0).round() as u8,
+            (FILES_CARET_INK.g * 255.0).round() as u8,
+            (FILES_CARET_INK.b * 255.0).round() as u8,
+            255,
+        );
+        let mut window = sample_window(false, 620.0, 390.0);
+        let base_style = window.style;
+        let base = compute_layout(&window).columns.unwrap();
+        let slots = [
+            base.name_indicator,
+            base.size_indicator.unwrap(),
+            base.modified_indicator.unwrap(),
+        ];
+        let states = [
+            (SortKey::Name, true, None),
+            (SortKey::Name, false, None),
+            (SortKey::Size, true, None),
+            (SortKey::Size, false, None),
+            (SortKey::Modified, true, None),
+            (SortKey::Modified, false, None),
+            (SortKey::Name, true, Some(SortKey::Name)),
+            (SortKey::Name, false, Some(SortKey::Name)),
+            (SortKey::Size, true, Some(SortKey::Size)),
+            (SortKey::Size, false, Some(SortKey::Size)),
+            (SortKey::Modified, true, Some(SortKey::Modified)),
+            (SortKey::Modified, false, Some(SortKey::Modified)),
+        ];
+        for (key, ascending, hover) in states {
+            window.style = base_style;
+            window.order.key = key;
+            window.order.ascending = ascending;
+            window.hover_column = hover;
+            let neutral = render_rgba(&window, 1.0);
+            let tint = Paint::from_rgb8(255, 0, 0, 1.0);
+            window.style.accent = tint;
+            window.style.hover = tint;
+            window.style.selection = tint;
+            window.style.dim = tint;
+            let tinted = render_rgba(&window, 1.0);
+            for (index, slot) in slots.iter().enumerate() {
+                let mut opaque = 0usize;
+                for y in slot.y.floor() as i32..=slot.bottom().ceil() as i32 {
+                    for x in slot.x.floor() as i32..=slot.right().ceil() as i32 {
+                        let neutral_pixel = pixel(&neutral, x, y);
+                        let tinted_pixel = pixel(&tinted, x, y);
+                        assert_eq!(
+                            neutral_pixel, tinted_pixel,
+                            "column {index} caret keeps neutral colour in {key:?} ascending={ascending} hover={hover:?} at ({x}, {y})"
+                        );
+                        if neutral_pixel.3 == 255 {
+                            opaque += 1;
+                            assert_eq!(
+                                neutral_pixel, expected,
+                                "column {index} caret colour is constant in {key:?} ascending={ascending} hover={hover:?} at ({x}, {y})"
+                            );
+                        }
+                    }
+                }
+                assert!(
+                    opaque > 0,
+                    "column {index} caret paints opaque neutral pixels in {key:?} ascending={ascending} hover={hover:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn modified_column_values_right_align_like_size() {
+        let mut window = sample_window(false, 620.0, 390.0);
+        window.selection = None;
+        window.hover_row = None;
+        window.rows[0].modified_ms = 1_796_126_400_000;
+        let layout = compute_layout(&window);
+        let list = layout.list.unwrap();
+        let columns = layout.columns.unwrap();
+        let row = row_rect(list, 0, window.scroll.offset);
+        let image = render_rgba(&window, 1.0);
+        let text = listing_modified_text(&window.rows[0]);
+        let w = text_width(
+            &UiStyle::builtin(),
+            window.style.meta_size,
+            &text,
+            TextStyleWeight::Normal,
+        );
+        let cell_x = row.x + (columns.modified_column.unwrap().x - columns.name_column.x);
+        let label = right_aligned_meta_label(
+            cell_x,
+            columns.modified_column.unwrap().width,
+            row.y + CELL_PAD_Y,
+            ROW_HEIGHT - 2.0 * CELL_PAD_Y,
+            w,
+        );
+        assert_eq!(
+            label.right(),
+            cell_x + columns.modified_column.unwrap().width - CELL_PAD_X
+        );
+        let mut min_ink = i32::MAX;
+        let mut max_ink = i32::MIN;
+        for y in row.y as i32..row.bottom() as i32 {
+            for x in (cell_x + 1.0) as i32
+                ..(cell_x + columns.modified_column.unwrap().width - 1.0) as i32
+            {
+                let px = pixel(&image, x, y);
+                if px.3 > 170 {
+                    min_ink = min_ink.min(x);
+                    max_ink = max_ink.max(x);
+                }
+            }
+        }
+        assert!(min_ink <= max_ink);
+        assert!(
+            max_ink >= (label.right() - 4.0) as i32,
+            "modified text reaches the right column edge: max={max_ink}, right={}",
+            label.right()
+        );
+        assert!(
+            min_ink > (cell_x + CELL_PAD_X + 2.0) as i32,
+            "modified text is not left-aligned: min={min_ink}"
+        );
+    }
+
+    #[test]
+    fn popup_frost_backdrop_cache_reuses_and_invalidates() {
+        let mut window = sample_window(false, 620.0, 390.0);
+        let layout = compute_layout(&window);
+        let arrow_index = layout
+            .segments
+            .iter()
+            .position(|segment| segment.target.is_empty())
+            .unwrap();
+        window.breadcrumb_menu = Some(BreadcrumbMenu {
+            arrow_index,
+            parent: "/".into(),
+            entries: vec![crate::browser::BreadcrumbEntry {
+                label: "tinoy".into(),
+                path: "/tinoy".into(),
+                current: true,
+            }],
+            scroll_offset: 0.0,
+            horizontal_scroll_offset: 0.0,
+        });
+        let _ = render_rgba(&window, 1.0);
+        let first = {
+            let cache = window.menu_frost_cache.borrow();
+            let entry = cache.as_ref().unwrap();
+            (entry.key, entry.surface.clone())
+        };
+        window.hover_breadcrumb_menu_row = Some(0);
+        let _ = render_rgba(&window, 1.0);
+        let second = {
+            let cache = window.menu_frost_cache.borrow();
+            let entry = cache.as_ref().unwrap();
+            (entry.key, entry.surface.clone())
+        };
+        assert_eq!(first.0, second.0);
+        assert!(std::rc::Rc::ptr_eq(&first.1, &second.1));
+        window.selection = Some(1);
+        let _ = render_rgba(&window, 1.0);
+        let third = {
+            let cache = window.menu_frost_cache.borrow();
+            let entry = cache.as_ref().unwrap();
+            (entry.key, entry.surface.clone())
+        };
+        assert_ne!(first.0, third.0);
+        assert!(!std::rc::Rc::ptr_eq(&first.1, &third.1));
+        window.rows[0].name = "renamed".into();
+        window.rows[0].display_name = "renamed".into();
+        let _ = render_rgba(&window, 1.0);
+        let fourth = {
+            let cache = window.menu_frost_cache.borrow();
+            let entry = cache.as_ref().unwrap();
+            (entry.key, entry.surface.clone())
+        };
+        assert_ne!(third.0, fourth.0);
+        assert!(!std::rc::Rc::ptr_eq(&third.1, &fourth.1));
+    }
+
+    #[test]
+    fn path_edit_draws_visible_focused_caret_and_selection() {
+        let expected = (
+            (FILES_CARET_INK.r * 255.0).round() as u8,
+            (FILES_CARET_INK.g * 255.0).round() as u8,
+            (FILES_CARET_INK.b * 255.0).round() as u8,
+            255,
+        );
+        let mut window = sample_window(false, 620.0, 390.0);
+        window.path = "/tmp/demo".into();
+        window.path_bar.set_path("/tmp/demo");
+        window.path_bar.begin_edit();
+        window.path_bar.input_mut().set_cursor(4);
+        let layout = compute_layout(&window);
+        let content = path_edit_text_rect(&layout);
+        let caret_x = path_edit_caret_x(&window, &layout, 4).unwrap();
+        let image = render_rgba(&window, 1.0);
+        let y = (content.y + content.height / 2.0) as i32;
+        let x = caret_x.round() as i32;
+        let caret = pixel(&image, x, y);
+        assert_eq!(caret, expected, "path caret uses constant neutral ink");
+        let tint = Paint::from_rgb8(255, 0, 0, 1.0);
+        window.style.accent = tint;
+        window.style.hover = tint;
+        window.style.selection = tint;
+        let tinted = render_rgba(&window, 1.0);
+        assert_eq!(
+            pixel(&tinted, x, y),
+            expected,
+            "path caret keeps neutral ink when style accent and hover are tinted"
+        );
+        let end_cursor = window.path_bar.input().text().chars().count();
+        window.path_bar.input_mut().set_cursor(end_cursor);
+        let layout = compute_layout(&window);
+        let end_caret_x =
+            path_edit_caret_x(&window, &layout, window.path_bar.input().cursor()).unwrap();
+        assert_ne!(end_caret_x, caret_x);
+        let image = render_rgba(&window, 1.0);
+        let end_caret = pixel(&image, end_caret_x.round() as i32, y);
+        assert_eq!(
+            end_caret, expected,
+            "caret follows the cursor after editing with constant neutral ink"
+        );
+        assert_eq!(
+            layout
+                .hit_map(&window)
+                .hit(point(layout.path_area.x + 10.0, 20.0)),
+            Some(WidgetId(9))
+        );
+        window.path_bar.input_mut().select_all();
+        let selected = render_rgba(&window, 1.0);
+        assert_ne!(image.3, selected.3, "selection remains painted");
+    }
+
+    #[test]
+    fn status_rename_caret_uses_constant_neutral_ink() {
+        let expected = (
+            (FILES_CARET_INK.r * 255.0).round() as u8,
+            (FILES_CARET_INK.g * 255.0).round() as u8,
+            (FILES_CARET_INK.b * 255.0).round() as u8,
+            255,
+        );
+        let mut window = sample_window(false, 620.0, 390.0);
+        window.selection = Some(0);
+        assert!(window.begin_status_rename());
+        window.status_rename.as_mut().unwrap().input.set_cursor(2);
+        let layout = compute_layout(&window);
+        let area = status_rename_area(&layout);
+        let image = render_rgba(&window, 1.0);
+        let mut found = 0usize;
+        for y in area.y.floor() as i32..=area.bottom().ceil() as i32 {
+            for x in area.x.floor() as i32..=area.right().ceil() as i32 {
+                if pixel(&image, x, y) == expected {
+                    found += 1;
+                }
+            }
+        }
+        assert!(found > 0, "rename caret paints constant neutral ink");
+        let tint = Paint::from_rgb8(255, 0, 0, 1.0);
+        window.style.accent = tint;
+        window.style.hover = tint;
+        window.style.selection = tint;
+        let tinted = render_rgba(&window, 1.0);
+        for y in area.y.floor() as i32..=area.bottom().ceil() as i32 {
+            for x in area.x.floor() as i32..=area.right().ceil() as i32 {
+                assert_eq!(
+                    pixel(&image, x, y),
+                    pixel(&tinted, x, y),
+                    "rename caret keeps neutral ink when style accent and hover are tinted at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn blur_argb32_matches_reference_box_blur() {
+        let mut buffer: Vec<u8> = (0..24).map(|index| (index * 37 % 251) as u8).collect();
+        let mut reference = buffer.clone();
+        let (width, height, radius) = (3usize, 2usize, 1usize);
+        let kernel = 2 * radius + 1;
+        let stride = width * 4;
+        let mut tmp = vec![0u8; stride * height];
+        for y in 0..height {
+            for x in 0..width {
+                let mut sum = [0usize; 4];
+                for i in 0..kernel {
+                    let sx = (x + i).saturating_sub(radius).min(width - 1);
+                    let offset = y * stride + sx * 4;
+                    for c in 0..4 {
+                        sum[c] += usize::from(reference[offset + c]);
+                    }
+                }
+                for c in 0..4 {
+                    tmp[y * stride + x * 4 + c] = (sum[c] / kernel) as u8;
+                }
+            }
+        }
+        for x in 0..width {
+            for y in 0..height {
+                let mut sum = [0usize; 4];
+                for i in 0..kernel {
+                    let sy = (y + i).saturating_sub(radius).min(height - 1);
+                    let offset = sy * stride + x * 4;
+                    for c in 0..4 {
+                        sum[c] += usize::from(tmp[offset + c]);
+                    }
+                }
+                for c in 0..4 {
+                    reference[y * stride + x * 4 + c] = (sum[c] / kernel) as u8;
+                }
+            }
+        }
+        blur_argb32(&mut buffer, width, height, radius, 1);
+        assert_eq!(buffer, reference);
     }
 }

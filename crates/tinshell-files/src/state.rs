@@ -4,9 +4,12 @@
 use std::path::Path;
 
 use serde_json::Value;
+use tinshell_app::session::{WindowRecord, WindowSession, valid_window_session_value};
 use tinshell_config::ConfigStore;
 use tinshell_paths::Paths;
 use tinshell_state::{StateKey, StateStore};
+
+use crate::session::FilesWindowPayload;
 
 pub const STATE_APP: &str = "files";
 
@@ -17,7 +20,18 @@ pub struct FilesState {
 
 impl FilesState {
     pub fn for_paths(paths: &Paths) -> Self {
-        let keys = vec![StateKey::new("showHidden", Value::is_boolean)];
+        let keys = vec![
+            StateKey::new("showHidden", Value::is_boolean),
+            StateKey::new("windows", |value| {
+                valid_window_session_value(value)
+                    && WindowSession::from_value(value).is_some_and(|session| {
+                        session
+                            .windows
+                            .iter()
+                            .all(|record| FilesWindowPayload::parse(&record.state).is_some())
+                    })
+            }),
+        ];
         Self {
             store: StateStore::for_app(paths, STATE_APP, "state.json", 1, keys),
         }
@@ -50,6 +64,51 @@ impl FilesState {
     pub fn set_show_hidden(&mut self, value: bool) -> bool {
         self.store.set("showHidden", Value::Bool(value))
     }
+
+    /// Persisted window session; invalid state loads as an empty session.
+    pub fn session(&self) -> WindowSession {
+        self.store
+            .get("windows")
+            .and_then(WindowSession::from_value)
+            .unwrap_or_default()
+    }
+
+    pub fn set_session(&mut self, session: &WindowSession) -> bool {
+        if session.validate().is_err() {
+            return false;
+        }
+        self.store.set("windows", session.to_value())
+    }
+
+    pub fn set_windows(&mut self, windows: &[WindowRecord], active: Option<&str>) -> bool {
+        let session = WindowSession {
+            windows: windows.to_vec(),
+            active: active.map(str::to_string),
+        };
+        self.set_session(&session)
+    }
+
+    /// True when the state file on disk records an existing restorable folder.
+    pub fn restore_wanted(&self) -> bool {
+        self.restore_signal()
+    }
+
+    /// True when the state file on disk records an existing restorable folder.
+    pub fn restore_signal(&self) -> bool {
+        let Ok(raw) = std::fs::read_to_string(self.store.path()) else {
+            return false;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+            return false;
+        };
+        let Some(session) = parsed.get("windows").and_then(WindowSession::from_value) else {
+            return false;
+        };
+        session.windows.iter().any(|record| {
+            FilesWindowPayload::parse(&record.state)
+                .is_some_and(|payload| Path::new(&payload.path).is_dir())
+        })
+    }
 }
 
 /// Adopt a legacy `view.showHidden` value into the state store when the store
@@ -78,6 +137,8 @@ pub fn migrate_legacy_view_keys(config: &mut ConfigStore, state: &mut FilesState
 
 #[cfg(test)]
 mod tests {
+    use tinshell_app::session::WindowGeometry;
+
     use super::*;
     use crate::config;
     use serde_json::json;
@@ -144,6 +205,81 @@ mod tests {
         assert!(fresh.show_hidden(&legacy));
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(fresh_dir);
+    }
+
+    fn payload_for(path: &str) -> Value {
+        FilesWindowPayload {
+            path: path.to_string(),
+            ..Default::default()
+        }
+        .to_value()
+    }
+
+    fn record(key: &str, path: &str, x: f64) -> WindowRecord {
+        WindowRecord::new(key, key, WindowGeometry::new(x, 0.0, 620.0, 390.0))
+            .with_state(payload_for(path))
+    }
+
+    #[test]
+    fn window_session_round_trips_and_validates_records() {
+        let dir = scratch("windows");
+        let paths = paths_at(&dir);
+        let folder_a = dir.join("a");
+        let folder_b = dir.join("b");
+        std::fs::create_dir_all(&folder_a).unwrap();
+        std::fs::create_dir_all(&folder_b).unwrap();
+        let mut state = FilesState::for_paths(&paths);
+        assert!(!state.restore_signal());
+        assert!(state.set_show_hidden(true));
+        let a = record("files-2", &folder_a.to_string_lossy(), 20.0);
+        let b = record("files-1", &folder_b.to_string_lossy(), 10.0);
+        assert!(state.set_windows(&[a.clone(), b.clone()], Some("files-1")));
+        let mut reloaded = FilesState::for_paths(&paths);
+        reloaded.reload();
+        assert_eq!(reloaded.stored_show_hidden(), Some(true));
+        let session = reloaded.session();
+        assert_eq!(session.windows, vec![a.clone(), b.clone()]);
+        assert_eq!(session.active.as_deref(), Some("files-1"));
+        assert!(reloaded.restore_signal());
+
+        let mut bad_geometry = a.clone();
+        bad_geometry.geometry.w = 0.0;
+        assert!(!reloaded.set_windows(&[bad_geometry], None));
+        let mut duplicate = a.clone();
+        duplicate.geometry = b.geometry.clone();
+        assert!(!reloaded.set_windows(&[a.clone(), duplicate], None));
+        let mut bad_payload = a.clone();
+        bad_payload.state = serde_json::json!({"path": "/tmp", "sortKey": "bogus"});
+        assert!(!reloaded.set_windows(&[bad_payload], None));
+        let mut dangling_active = WindowSession {
+            windows: vec![a.clone()],
+            active: Some("missing".into()),
+        };
+        assert!(!reloaded.set_session(&dangling_active));
+        dangling_active.active = None;
+        assert!(reloaded.set_session(&dangling_active));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_signal_ignores_missing_paths_and_pruned_state_round_trips() {
+        let dir = scratch("restore-signal");
+        let paths = paths_at(&dir);
+        let present = dir.join("present");
+        std::fs::create_dir_all(&present).unwrap();
+        let mut state = FilesState::for_paths(&paths);
+        assert!(state.set_windows(
+            &[record(
+                "files-1",
+                &dir.join("missing").to_string_lossy(),
+                0.0
+            )],
+            None
+        ));
+        assert!(!state.restore_signal());
+        assert!(state.set_windows(&[record("files-1", &present.to_string_lossy(), 0.0)], None));
+        assert!(state.restore_signal());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
