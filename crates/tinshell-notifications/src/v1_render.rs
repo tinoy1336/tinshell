@@ -1288,6 +1288,60 @@ mod tests {
         );
     }
 
+    fn first_glyph_row(png: &[u8], scale: f64, rect: crate::paint::Rect2, bg_x: f64) -> i32 {
+        let (width, _height, pixels) = decode(png);
+        let stride = width as usize * 4;
+        let x0 = (rect.x * scale).floor() as usize;
+        let x1 = ((rect.x + rect.width) * scale).ceil() as usize;
+        let y0 = (rect.y * scale).floor() as usize;
+        let bg_x = (bg_x * scale).floor() as usize;
+        for dy in 0..((rect.height * scale).ceil() as usize) {
+            let y = y0 + dy;
+            if y >= _height as usize {
+                break;
+            }
+            let bg = pixels[y * stride + bg_x * 4 + 3] as i32;
+            for x in x0..x1.min(width as usize) {
+                if pixels[y * stride + x * 4 + 3] as i32 - bg >= 4 {
+                    return dy as i32;
+                }
+            }
+        }
+        -1
+    }
+
+    #[test]
+    fn centre_body_ascenders_paint_fully_at_both_scales() {
+        let style = style();
+        let now_sec = 1_700_000_000i64;
+        for body in [
+            "Relayed light rows.",
+            "Relayed light rows: tall clues lie along the top, and the wrapped body keeps every ascender visible across centre card lines.",
+        ] {
+            let entries = vec![custom_entry(1, "Pi", "Rows", body, &[])];
+            let mut centre = CentreState::new(false);
+            centre.visible = true;
+            centre.sync(&entries, &style, now_sec, 0, false);
+            let layout = crate::v1_render::centre_layout(&centre, &entries, &style);
+            let card = &layout.cards[0];
+            let lines = crate::card::centre_body_lines(body, false).len() as f64;
+            assert_eq!(card.height, 52.0 + 16.0 * lines);
+            let body_rect = crate::paint::Rect2::new(40.0, card.y + 38.0, 420.0, 16.0 * lines);
+            for scale in [1.0, 2.0] {
+                let png = centre.render_png(&entries, &style, now_sec, scale).unwrap();
+                let top = first_glyph_row(&png, scale, body_rect, 28.0);
+                assert!(
+                    top >= 0,
+                    "centre body painted no glyphs for {body:?} at {scale}x"
+                );
+                assert!(
+                    f64::from(top) <= 2.5 * scale,
+                    "centre body first-line ascenders clipped for {body:?} at {scale}x: top row {top}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn centre_group_header_resolves_entry_icon_and_fallback() {
         let style = style();

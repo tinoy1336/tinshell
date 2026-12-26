@@ -1365,6 +1365,73 @@ mod tests {
         alpha
     }
 
+    fn first_glyph_row(png: &[u8], scale: f64, body: Rect2, bg_x: f64) -> i32 {
+        let surface = cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(png)).unwrap();
+        let (width, height) = (surface.width(), surface.height());
+        let stride = surface.stride() as usize;
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        surface
+            .with_data(|data| {
+                for y in 0..height {
+                    let row = y as usize * stride;
+                    pixels.extend_from_slice(&data[row..row + (width * 4) as usize]);
+                }
+            })
+            .unwrap();
+        let x0 = (body.x * scale).floor() as usize;
+        let x1 = ((body.x + body.width) * scale).ceil() as usize;
+        let y0 = (body.y * scale).floor() as usize;
+        let bg_x = (bg_x * scale).floor() as usize;
+        for dy in 0..((body.height * scale).ceil() as usize) {
+            let y = y0 + dy;
+            if y >= height as usize {
+                break;
+            }
+            let bg = pixels[y * stride + bg_x * 4 + 3] as i32;
+            for x in x0..x1.min(width as usize) {
+                if pixels[y * stride + x * 4 + 3] as i32 - bg >= 4 {
+                    return dy as i32;
+                }
+            }
+        }
+        -1
+    }
+
+    #[test]
+    fn popup_body_first_line_ascenders_paint_fully_at_both_scales() {
+        let body = "Relayed light rows: tall clues lie along the top.";
+        for (body_size, max_top) in [(12.0, 2.5), (13.0, 3.0)] {
+            let mut style = style();
+            style.body_font_size = body_size;
+            let entries = vec![with_body(entry(1, "Relayed summary"), body, false)];
+            let mut state = PopupSurfaceState::new();
+            state.reconcile(&entries, &style, 1_000);
+            let frame = state.frame(&entries, &style, 1_500, 800.0);
+            let layout = &frame.cards[0].layout;
+            let body_height = measure_wrapped_height(
+                body,
+                style.body_font_size,
+                TextStyleWeight::Normal,
+                layout.body.width,
+            );
+            assert_eq!(layout.body.height, body_height);
+            assert_eq!(layout.body.y - layout.card.y, POPUP_BODY_TOP);
+            assert_eq!(layout.card.y, POPUP_MARGIN_TOP);
+            assert_eq!(layout.card.height, body_height + 52.0);
+            for scale in [1.0, 2.0] {
+                let png = state
+                    .render_png(&entries, &style, 1_500, scale, 800.0, 300.0)
+                    .unwrap();
+                let top = first_glyph_row(&png, scale, layout.body, layout.card.x + 8.0);
+                assert!(top >= 0, "popup body painted no glyphs at {scale}x");
+                assert!(
+                    f64::from(top) <= max_top * scale,
+                    "popup body first-line ascenders clipped at {scale}x: top row {top}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn three_stacked_popups_size_to_content_and_hit_painted_rects() {
         let style = style();

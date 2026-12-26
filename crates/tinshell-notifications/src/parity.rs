@@ -71,15 +71,15 @@ pub(crate) fn draw_text_group_clipped(
     let metrics = canvas.layout_metrics(&layout);
     let (_, pixel_h) = canvas.layout_pixel_size(&layout);
     let y = rect.y + ((rect.height - f64::from(pixel_h)) / 2.0).floor();
-    // Gsk clips label glyphs to their logical ink box, dropping antialias
-    // fringes that extend past the measured ink extents.
+    // Gsk clips label glyphs horizontally to their logical ink box, while
+    // vertical bounds stay open so ascender tops and antialias rows paint.
     canvas.draw_layout_clipped(
         rect.x,
         y,
         rect.x + metrics.ink_x,
-        y + metrics.ink_y,
+        -10000.0,
         metrics.ink_width,
-        metrics.ink_height,
+        30000.0,
         &layout,
     );
 }
@@ -472,7 +472,7 @@ pub(crate) fn draw_card_layer_with(
         canvas,
         card.summary_rect,
         card.summary,
-        14.0,
+        style.summary_font_size,
         ink,
         TextStyleWeight::Bold,
     );
@@ -480,7 +480,7 @@ pub(crate) fn draw_card_layer_with(
         canvas,
         card.time_rect,
         card.time_label,
-        14.0,
+        style.time_font_size,
         muted,
         TextStyleWeight::Normal,
         1.0,
@@ -528,29 +528,16 @@ pub(crate) fn draw_card_layer_with(
             let _ = cr.restore();
         }
     }
-    {
-        let cr = canvas.context();
-        let _ = cr.save();
-        cr.new_path();
-        cr.rectangle(
-            card.body_rect.x,
-            card.body_rect.y + 3.0,
-            card.body_rect.width,
-            card.body_rect.height,
+    canvas.paint_group(0.92, |group| {
+        draw_wrapped(
+            group,
+            card.body_rect,
+            card.body,
+            style.body_font_size,
+            body_ink,
+            TextStyleWeight::Normal,
         );
-        cr.clip();
-        canvas.paint_group(0.92, |group| {
-            draw_wrapped(
-                group,
-                card.body_rect,
-                card.body,
-                13.0,
-                body_ink,
-                TextStyleWeight::Normal,
-            );
-        });
-        let _ = cr.restore();
-    }
+    });
     for (index, (button, label)) in card.actions.iter().enumerate() {
         let action_fill = if card.hovered_action == Some(index) {
             style.hover_bg
@@ -759,9 +746,9 @@ fn draw_text_group_fitted(
         rect.x,
         y,
         rect.x,
-        rect.y,
+        -10000.0,
         rect.width.max(1.0),
-        rect.height,
+        30000.0,
         &layout,
     );
 }
@@ -905,13 +892,14 @@ pub(crate) fn centre_card_with_actions(
         let mut style = text_style(12.0, body_ink, TextStyleWeight::Normal);
         style.wrap_width = Some(body_rect.width);
         let layout = group.pango_layout_logical(crate::card::plain_body(body).trim(), &style);
+        let metrics = group.layout_metrics(&layout);
         group.draw_layout_clipped(
             body_rect.x,
             body_rect.y,
             body_rect.x,
-            body_rect.y,
+            body_rect.y + metrics.ink_y,
             body_rect.width,
-            body_rect.height,
+            metrics.ink_height,
             &layout,
         );
     });
