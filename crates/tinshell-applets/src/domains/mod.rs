@@ -1,8 +1,6 @@
 //! OS-domain modules served by the applets backend.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use serde_json::Value;
 use tinshell_ipc::applets::{AppletError, AppletErrorKind};
@@ -66,7 +64,7 @@ pub trait Domain {
 
     /// Install a flag the domain's watcher and worker threads set when they
     /// queue an event, so the host loop can wake before its poll deadline.
-    fn attach_wake(&mut self, _wake: Arc<AtomicBool>) {}
+    fn attach_wake(&mut self, _wake: self::events::WakeFlag) {}
 
     /// True when take_events must run even without a wake flag, either because
     /// the domain has time-based checks or because it does not signal wake.

@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
 use tinshell_ipc::applets::{AppletEnvelope, AppletError, AppletErrorKind};
@@ -44,7 +43,7 @@ pub struct Backend {
     latest: BTreeMap<String, BTreeMap<String, Value>>,
     subscriptions: Vec<Subscription>,
     next_subscription: u64,
-    wake: Arc<AtomicBool>,
+    wake: crate::domains::events::WakeFlag,
 }
 
 impl Default for Backend {
@@ -58,9 +57,9 @@ impl Backend {
     pub fn new() -> Self {
         let mut domains: BTreeMap<String, Box<dyn Domain>> = BTreeMap::new();
         domains::register_all(&mut domains);
-        let wake = Arc::new(AtomicBool::new(false));
+        let wake = crate::domains::events::WakeFlag::new();
         for domain in domains.values_mut() {
-            domain.attach_wake(Arc::clone(&wake));
+            domain.attach_wake(wake.clone());
         }
         Self {
             domains,
@@ -87,19 +86,24 @@ impl Backend {
             latest: BTreeMap::new(),
             subscriptions: Vec::new(),
             next_subscription: 0,
-            wake: Arc::new(AtomicBool::new(false)),
+            wake: crate::domains::events::WakeFlag::new(),
         }
+    }
+
+    /// Install the host loop wake notifier for queued watcher events.
+    pub fn attach_wake_notifier(&self, notifier: Arc<dyn Fn() + Send + Sync>) {
+        self.wake.attach_notifier(notifier);
     }
 
     /// Add or replace one domain provider.
     pub fn register_domain(&mut self, mut domain: Box<dyn Domain>) {
-        domain.attach_wake(Arc::clone(&self.wake));
+        domain.attach_wake(self.wake.clone());
         self.domains.insert(domain.name().to_string(), domain);
     }
 
     /// True while a watcher or worker has queued events since the last drain.
     pub fn wake_pending(&self) -> bool {
-        self.wake.load(Ordering::SeqCst)
+        self.wake.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Domain names in sorted order.
@@ -193,7 +197,7 @@ impl Backend {
 
     /// Drain domain events, publish each one and return every update in order.
     pub fn poll_updates(&mut self) -> Vec<BackendUpdate> {
-        let woken = self.wake.swap(false, Ordering::SeqCst);
+        let woken = self.wake.swap(false, std::sync::atomic::Ordering::SeqCst);
         let mut collected = Vec::new();
         for (name, domain) in &mut self.domains {
             if !woken && !domain.needs_poll() {
@@ -279,6 +283,7 @@ mod tests {
 
     use super::*;
     use crate::domains::DomainEvent;
+    use crate::domains::events::WakeFlag;
 
     struct DemoDomain {
         name: &'static str,
@@ -423,7 +428,7 @@ mod tests {
     #[test]
     fn wake_driven_domains_are_skipped_until_woken() {
         struct SleepingDomain {
-            wake: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+            wake: Arc<Mutex<Option<WakeFlag>>>,
             calls: Arc<std::sync::atomic::AtomicUsize>,
             events: Arc<Mutex<Vec<DomainEvent>>>,
         }
@@ -440,7 +445,7 @@ mod tests {
             fn needs_poll(&self) -> bool {
                 false
             }
-            fn attach_wake(&mut self, wake: Arc<AtomicBool>) {
+            fn attach_wake(&mut self, wake: WakeFlag) {
                 *self.wake.lock().unwrap() = Some(wake);
             }
             fn take_events(&mut self) -> Vec<DomainEvent> {
@@ -470,7 +475,7 @@ mod tests {
             .unwrap()
             .as_ref()
             .expect("domain received wake flag")
-            .store(true, Ordering::SeqCst);
+            .signal();
         let updates = backend.poll_updates();
         assert_eq!(updates.len(), 1);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -481,7 +486,7 @@ mod tests {
     #[test]
     fn registered_domains_share_the_backend_wake_flag_and_poll_clears_it() {
         struct WakeDomain {
-            wake: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+            wake: Arc<Mutex<Option<WakeFlag>>>,
         }
         impl Domain for WakeDomain {
             fn name(&self) -> &'static str {
@@ -493,7 +498,7 @@ mod tests {
             fn call(&mut self, _member: &str, _args: &[Value]) -> Result<Value, AppletError> {
                 Ok(Value::Null)
             }
-            fn attach_wake(&mut self, wake: Arc<AtomicBool>) {
+            fn attach_wake(&mut self, wake: WakeFlag) {
                 *self.wake.lock().unwrap() = Some(wake);
             }
         }
@@ -508,10 +513,48 @@ mod tests {
             .unwrap()
             .as_ref()
             .expect("domain received wake flag")
-            .store(true, Ordering::SeqCst);
+            .signal();
         assert!(backend.wake_pending());
         assert!(backend.poll_updates().is_empty());
         assert!(!backend.wake_pending());
+    }
+
+    #[test]
+    fn backend_wake_notifier_runs_for_domain_signals() {
+        struct WakeDomain {
+            wake: Arc<Mutex<Option<WakeFlag>>>,
+        }
+        impl Domain for WakeDomain {
+            fn name(&self) -> &'static str {
+                "wake"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["state"]
+            }
+            fn call(&mut self, _member: &str, _args: &[Value]) -> Result<Value, AppletError> {
+                Ok(Value::Null)
+            }
+            fn attach_wake(&mut self, wake: WakeFlag) {
+                *self.wake.lock().unwrap() = Some(wake);
+            }
+        }
+        let shared = Arc::new(Mutex::new(None));
+        let mut backend = Backend::empty();
+        backend.register_domain(Box::new(WakeDomain {
+            wake: shared.clone(),
+        }));
+        let notified = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&notified);
+        backend.attach_wake_notifier(Arc::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        shared
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("domain received wake flag")
+            .signal();
+        assert_eq!(notified.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -2,9 +2,9 @@
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -12,12 +12,60 @@ use serde_json::{Value, json};
 use super::DomainEvent;
 use super::workspaces::event_workspace_id;
 
-/// Optional flag set when a watcher or worker queues a domain event.
-pub type WakeFlag = Arc<AtomicBool>;
+/// Notifier callback that wakes the host event loop.
+pub type WakeNotifier = Arc<dyn Fn() + Send + Sync>;
+
+/// Shared wake flag with an optional eventfd notifier for queued work.
+#[derive(Clone)]
+pub struct WakeFlag {
+    flag: Arc<AtomicBool>,
+    notifier: Arc<Mutex<Option<WakeNotifier>>>,
+}
+
+impl WakeFlag {
+    pub fn new() -> Self {
+        Self::from(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn signal(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        let notifier = self.notifier.lock().expect("wake notifier lock").clone();
+        if let Some(notifier) = notifier {
+            notifier();
+        }
+    }
+
+    pub fn attach_notifier(&self, notifier: WakeNotifier) {
+        *self.notifier.lock().expect("wake notifier lock") = Some(notifier);
+    }
+
+    pub fn load(&self, order: Ordering) -> bool {
+        self.flag.load(order)
+    }
+
+    pub fn swap(&self, value: bool, order: Ordering) -> bool {
+        self.flag.swap(value, order)
+    }
+}
+
+impl From<Arc<AtomicBool>> for WakeFlag {
+    fn from(flag: Arc<AtomicBool>) -> Self {
+        Self {
+            flag,
+            notifier: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+impl Default for WakeFlag {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 pub(crate) fn notify_wake(wake: &Option<WakeFlag>) {
     if let Some(flag) = wake {
-        flag.store(true, Ordering::SeqCst);
+        flag.signal();
     }
 }
 

@@ -681,7 +681,7 @@ mod tests {
         let (dir, path) = temp_path("events");
         let mut domain = PowerDomain::with_provider(Box::new(FakePower::default()), path);
         let wake = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        domain.attach_wake(Arc::clone(&wake));
+        domain.attach_wake(crate::domains::events::WakeFlag::from(Arc::clone(&wake)));
         assert!(domain.take_events().is_empty());
         assert!(!domain.needs_poll());
         domain

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use cairo::ImageSurface;
 use calloop::channel::{Sender, channel};
+use calloop::ping::{Ping, make_ping};
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, LoopHandle, LoopSignal, RegistrationToken};
 use calloop_wayland_source::WaylandSource;
@@ -51,6 +52,25 @@ pub struct RuntimeHandle {
     pending: Arc<AtomicUsize>,
 }
 
+/// Cloneable eventfd wake handle for a running runtime.
+#[derive(Clone, Debug)]
+pub struct RuntimeWake {
+    ping: Ping,
+}
+
+impl RuntimeWake {
+    /// Wake the event loop from any thread or callback.
+    pub fn wake(&self) {
+        self.ping.ping();
+    }
+
+    /// Wrap this handle as a thread-safe notifier callback.
+    pub fn notifier(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let wake = self.clone();
+        Arc::new(move || wake.wake())
+    }
+}
+
 impl RuntimeHandle {
     /// Post one event to the runtime loop.
     pub fn post(&self, event: RuntimeEvent) -> bool {
@@ -74,6 +94,7 @@ pub struct Runtime {
     loop_handle: LoopHandle<'static, LoopData>,
     signal: LoopSignal,
     sender: Sender<RuntimeEvent>,
+    wake: RuntimeWake,
     events: Rc<RefCell<Vec<RuntimeEvent>>>,
     host: Rc<RefCell<HostShared>>,
     loop_data: LoopData,
@@ -111,6 +132,11 @@ impl Runtime {
                 }
             })
             .map_err(|error| RuntimeError::Source(error.to_string()))?;
+        let (ping, ping_source) = make_ping().map_err(RuntimeError::Io)?;
+        loop_handle
+            .insert_source(ping_source, |(), &mut (), _data: &mut LoopData| {})
+            .map_err(|error| RuntimeError::Source(error.to_string()))?;
+        let wake = RuntimeWake { ping };
         let shm_dir = std::env::temp_dir().join(format!("v2-shm-{}", std::process::id()));
         let loop_data = LoopData {
             events: Rc::clone(&events),
@@ -125,6 +151,7 @@ impl Runtime {
             events,
             host,
             loop_data,
+            wake,
             queue_handle: None,
             connection: None,
             pending_posts,
@@ -143,6 +170,11 @@ impl Runtime {
             sender: self.sender.clone(),
             pending: Arc::clone(&self.pending_posts),
         }
+    }
+
+    /// Eventfd wake handle for the loop wait.
+    pub fn wake_handle(&self) -> RuntimeWake {
+        self.wake.clone()
     }
 
     /// Directory for transient wl_shm backing files. Tests point this at a
@@ -499,6 +531,22 @@ mod tests {
         assert!(events.is_empty());
         assert!(started.elapsed() >= Duration::from_millis(20));
         drop(runtime);
+    }
+
+    #[test]
+    fn runtime_wake_handle_unblocks_indefinite_poll() {
+        let mut runtime = Runtime::new().unwrap();
+        let wake = runtime.wake_handle();
+        let started = Instant::now();
+        let ping_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            wake.wake();
+        });
+        let events = runtime.poll(None).unwrap();
+        assert!(events.is_empty());
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        ping_thread.join().unwrap();
     }
 
     #[test]

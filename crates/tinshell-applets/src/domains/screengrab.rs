@@ -660,7 +660,7 @@ mod tests {
     fn sync_show_dock_pushes_state_change_event_once() {
         let mut domain = ScreengrabDomain::default();
         let wake = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        domain.attach_wake(Arc::clone(&wake));
+        domain.attach_wake(crate::domains::events::WakeFlag::from(Arc::clone(&wake)));
         assert!(!domain.needs_poll());
         assert!(domain.take_events().is_empty());
         domain.call("syncShowDock", &[json!(false)]).unwrap();

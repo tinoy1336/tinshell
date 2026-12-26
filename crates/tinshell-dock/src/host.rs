@@ -812,6 +812,7 @@ impl DockApp {
         self.row
             .set_applet_attention("screengrab", models.screengrab.attention);
         let now = self.host_now_ms as f64;
+        self.sync_applet_visibility();
         if self.row.is_revealing() || self.row.is_animating() {
             self.router
                 .recompute_band(&self.row, &self.typed_config, now);
@@ -1999,6 +2000,7 @@ impl DockApp {
             .is_some_and(|entry| !entry.hidden && (!entry.suppressed || entry.appear > 0.001));
         self.models.media.visible = media_visible;
         self.models.media.panel_open = self.live.panel_open("media");
+        self.models.open_panel = self.live.active_panel_name();
         let actions = self
             .models
             .tick(&mut self.backend, &self.typed_config, now_ms);

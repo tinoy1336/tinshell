@@ -40,6 +40,14 @@ fn event_values(value: &Value) -> Vec<Value> {
         .unwrap_or_else(|| vec![value.clone()])
 }
 
+fn option_f64_changed(before: Option<f64>, after: Option<f64>) -> bool {
+    match (before, after) {
+        (None, None) => false,
+        (Some(a), Some(b)) => (a - b).abs() > f64::EPSILON,
+        _ => true,
+    }
+}
+
 fn call_ok(backend: &mut Backend, domain: &str, member: &str, args: &[Value]) -> Option<Value> {
     value_of(backend.call(domain, member, args), |value| {
         Some(value.clone())
@@ -610,6 +618,7 @@ pub struct BatteryLive {
     pub warned: bool,
     pub warned_loaded: bool,
     pub visible: bool,
+    pub poll_visible: bool,
 }
 
 impl Default for BatteryLive {
@@ -631,6 +640,7 @@ impl Default for BatteryLive {
             warned: false,
             warned_loaded: false,
             visible: true,
+            poll_visible: false,
         }
     }
 }
@@ -667,6 +677,7 @@ pub struct PerformanceLive {
     pub tlp_colour: String,
     pub profile_restored: bool,
     pub visible: bool,
+    pub poll_visible: bool,
 }
 
 impl Default for PerformanceLive {
@@ -685,6 +696,7 @@ impl Default for PerformanceLive {
             tlp_colour: "none".to_string(),
             profile_restored: false,
             visible: true,
+            poll_visible: false,
         }
     }
 }
@@ -801,6 +813,9 @@ pub struct WifiLive {
     pub password_visible: bool,
     pub menu_error: Option<String>,
     pub scanned: bool,
+    pub net_visible: bool,
+    pub last_net_down: Option<f64>,
+    pub last_net_up: Option<f64>,
 }
 
 impl Default for WifiLive {
@@ -832,6 +847,9 @@ impl Default for WifiLive {
             password_visible: false,
             menu_error: None,
             scanned: false,
+            net_visible: false,
+            last_net_down: None,
+            last_net_up: None,
         }
     }
 }
@@ -1154,6 +1172,7 @@ pub struct LiveModels {
     pub overflow: StepLive,
     pub tablet: bool,
     pub tablet_seeded: bool,
+    pub open_panel: Option<String>,
     pub now_ms: f64,
     pub pointer_drag: Option<PanelPointer>,
     pub external: Option<Arc<dyn ExternalRunner>>,
@@ -1206,6 +1225,21 @@ impl LiveModels {
         Self {
             overflow: StepLive::new(2),
             ..Self::default()
+        }
+    }
+
+    pub fn applet_visible(&self, key: &str) -> bool {
+        if self.open_panel.as_deref() == Some(key) {
+            return true;
+        }
+        match key {
+            "wifi" => !self.wifi.hidden,
+            "bluetooth" => !self.bluetooth.hidden,
+            "screengrab" => !self.screengrab.hidden,
+            "media" => !self.media.hidden && (self.media.visible || self.media.panel_open),
+            "performance" => self.performance.visible,
+            "battery" => self.battery.visible,
+            _ => true,
         }
     }
 
@@ -1631,7 +1665,17 @@ impl LiveModels {
         let mut actions = Vec::new();
 
         // Performance ring smoothers and readouts.
-        let performance_visible = self.performance.visible;
+        let performance_visible = self.applet_visible("performance");
+        let battery_visible = self.applet_visible("battery");
+        let workspaces_visible = self.applet_visible("workspaces");
+        let wifi_visible = self.applet_visible("wifi");
+        let bluetooth_visible = self.applet_visible("bluetooth");
+        let media_visible = self.applet_visible("media");
+        let screengrab_visible = self.applet_visible("screengrab");
+        let power_visible = self.applet_visible("power");
+        let keyboard_visible = self.applet_visible("keyboard");
+        let lock_visible = self.applet_visible("lockSession");
+        let overflow_visible = self.applet_visible("overflow");
         let cpu_duration = config.timing.poll.get("cpu").copied().unwrap_or(3000.0);
         let ram_duration = config.timing.poll.get("ram").copied().unwrap_or(5000.0);
         self.performance
@@ -1640,7 +1684,6 @@ impl LiveModels {
         self.performance
             .ram_smoother
             .tick(now, config, ram_duration, performance_visible);
-        let wifi_visible = !self.wifi.hidden;
         self.wifi
             .down_smoother
             .tick(now, config, WIFI_RING_SMOOTH_MS, wifi_visible);
@@ -1649,29 +1692,34 @@ impl LiveModels {
             .tick(now, config, WIFI_RING_SMOOTH_MS, wifi_visible);
         self.wifi.down_ring = self.wifi.down_smoother.value();
         self.wifi.up_ring = self.wifi.up_smoother.value();
-        self.performance
-            .temp_tick
-            .set_visible(self.performance.visible);
+        self.performance.temp_tick.set_visible(performance_visible);
         self.performance.temp_tick.advance(now, config);
-        self.battery.wattage_tick.set_visible(self.battery.visible);
+        self.battery.wattage_tick.set_visible(battery_visible);
         self.battery.wattage_tick.advance(now, config);
-        if let Some(value) = self.performance.profile_step() {
+        if performance_visible && let Some(value) = self.performance.profile_step() {
             self.performance
                 .step
                 .start_external(value, now, config.timing.external_change);
         }
 
-        for (key, live) in [
-            ("performance", &mut self.performance.step),
-            ("media", &mut self.media.step),
-            ("wifi", &mut self.wifi.step),
-            ("bluetooth", &mut self.bluetooth.step),
-            ("screengrab", &mut self.screengrab.step),
-            ("power", &mut self.power.step),
-            ("keyboard", &mut self.keyboard.step),
-            ("lockSession", &mut self.lock_session.step),
-            ("overflow", &mut self.overflow),
+        for (key, live, visible) in [
+            (
+                "performance",
+                &mut self.performance.step,
+                performance_visible,
+            ),
+            ("media", &mut self.media.step, media_visible),
+            ("wifi", &mut self.wifi.step, wifi_visible),
+            ("bluetooth", &mut self.bluetooth.step, bluetooth_visible),
+            ("screengrab", &mut self.screengrab.step, screengrab_visible),
+            ("power", &mut self.power.step, power_visible),
+            ("keyboard", &mut self.keyboard.step, keyboard_visible),
+            ("lockSession", &mut self.lock_session.step, lock_visible),
+            ("overflow", &mut self.overflow, overflow_visible),
         ] {
+            if !visible {
+                continue;
+            }
             if let Some(step) = live.tick(now, config) {
                 actions.push(StepAction::Select {
                     key: key.to_string(),
@@ -1680,10 +1728,14 @@ impl LiveModels {
             }
         }
 
-        // Continuous sliders.
-        self.battery.slider.tick(now, config);
-        self.battery.level_fade.advance(now);
-        self.workspaces.slider.tick(now, config);
+        // Continuous sliders only advance while their applets are painted.
+        if battery_visible {
+            self.battery.slider.tick(now, config);
+            self.battery.level_fade.advance(now);
+        }
+        if workspaces_visible {
+            self.workspaces.slider.tick(now, config);
+        }
 
         // Battery charge counter and recording blink.
         if self.battery.charge_counter.active() {
@@ -1700,7 +1752,8 @@ impl LiveModels {
         let media_progress_active = self.media.playing
             && self.media.length_us > 0
             && !self.media.hidden
-            && (self.media.visible || self.media.panel_open);
+            && (self.media.visible || self.media.panel_open)
+            && self.applet_visible("media");
         let panel_changed = self.media.progress_panel_open != self.media.panel_open;
         self.media.progress_panel_open = self.media.panel_open;
         if media_progress_active {
@@ -1723,7 +1776,8 @@ impl LiveModels {
         }
 
         // Wifi scan window and menu scan re-arm.
-        if let Some(deadline) = self.wifi.scan_deadline_ms
+        if wifi_visible
+            && let Some(deadline) = self.wifi.scan_deadline_ms
             && now >= deadline
         {
             if self.wifi.menu_scan {
@@ -1757,31 +1811,42 @@ impl LiveModels {
                 earliest = Some(earliest.map_or(value, |current| current.min(value)));
             }
         };
-        consider(self.battery.slider.next_deadline_ms(now, config));
-        consider(self.workspaces.slider.next_deadline_ms(now, config));
-        consider(
-            self.battery
-                .level_fade
-                .next_frame_ms(now, config.timing.framerate),
-        );
-        consider(
-            self.wifi
-                .glyph_fade
-                .next_frame_ms(now, config.timing.framerate),
-        );
-        consider(
-            self.bluetooth
-                .glyph_fade
-                .next_frame_ms(now, config.timing.framerate),
-        );
-        consider(self.wifi.scan_deadline_ms);
-        consider(self.media.progress_next_ms);
-        consider(self.performance.cpu_smoother.next_deadline_ms());
-        consider(self.performance.ram_smoother.next_deadline_ms());
-        consider(self.wifi.down_smoother.next_deadline_ms());
-        consider(self.wifi.up_smoother.next_deadline_ms());
-        consider(self.performance.temp_tick.next_deadline_ms());
-        consider(self.battery.wattage_tick.next_deadline_ms());
+        let framerate = config.timing.framerate;
+        if self.applet_visible("battery") {
+            consider(self.battery.slider.next_deadline_ms(now, config));
+            consider(self.battery.level_fade.next_frame_ms(now, framerate));
+            consider(self.battery.wattage_tick.next_deadline_ms());
+            if self.battery.plugged_idle {
+                consider(Some(now + 1000.0));
+            }
+        }
+        if self.applet_visible("workspaces") {
+            consider(self.workspaces.slider.next_deadline_ms(now, config));
+        }
+        if self.applet_visible("performance") {
+            consider(self.performance.cpu_smoother.next_deadline_ms());
+            consider(self.performance.ram_smoother.next_deadline_ms());
+            consider(self.performance.temp_tick.next_deadline_ms());
+        }
+        if self.applet_visible("wifi") {
+            consider(self.wifi.glyph_fade.next_frame_ms(now, framerate));
+            consider(self.wifi.scan_deadline_ms);
+            consider(self.wifi.down_smoother.next_deadline_ms());
+            consider(self.wifi.up_smoother.next_deadline_ms());
+        }
+        if self.applet_visible("bluetooth") {
+            consider(self.bluetooth.glyph_fade.next_frame_ms(now, framerate));
+        }
+        if self.applet_visible("media") {
+            consider(self.media.progress_next_ms);
+            if !self.media.playing
+                && !self.media.no_player
+                && !self.media.idle_overflowed
+                && let Some(last) = self.media.last_active_ms
+            {
+                consider(Some(last + config.timing.media_idle_ms.max(0.0)));
+            }
+        }
         for key in [
             "performance",
             "media",
@@ -1793,59 +1858,63 @@ impl LiveModels {
             "lockSession",
             "overflow",
         ] {
+            if !self.applet_visible(key) {
+                continue;
+            }
             if let Some(step) = self.step_live(key) {
                 consider(step.next_deadline_ms(now, config));
             }
         }
-        if self.battery.plugged_idle {
-            consider(Some(now + 1000.0));
-        }
-        if !self.media.playing
-            && !self.media.no_player
-            && !self.media.idle_overflowed
-            && let Some(last) = self.media.last_active_ms
-        {
-            consider(Some(last + config.timing.media_idle_ms.max(0.0)));
-        }
-        if self.screengrab.recording {
-            consider(Some(now + 1000.0 / config.timing.framerate.max(1.0)));
+        if self.applet_visible("screengrab") && self.screengrab.recording {
+            consider(Some(now + 1000.0 / framerate.max(1.0)));
         }
         earliest
     }
 
     fn refresh_performance(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
+        let visible = self.applet_visible("performance");
+        let visibility_changed = self.performance.poll_visible != visible;
+        self.performance.poll_visible = visible;
         if let AppletEnvelope::Ok(value) = backend.call("cpu", "cpuUtilization", &[])
             && let Some(cpu) = value.as_f64()
         {
+            let changed = (cpu - self.performance.cpu).abs() > f64::EPSILON;
             self.performance.cpu = cpu;
-            let duration = config.timing.poll.get("cpu").copied().unwrap_or(3000.0);
-            self.performance.cpu_smoother.kick(
-                cpu,
-                now,
-                config,
-                duration,
-                RING_DEADBAND,
-                self.performance.visible,
-            );
+            if changed || visibility_changed {
+                let duration = config.timing.poll.get("cpu").copied().unwrap_or(3000.0);
+                self.performance.cpu_smoother.kick(
+                    cpu,
+                    now,
+                    config,
+                    duration,
+                    RING_DEADBAND,
+                    visible,
+                );
+            }
         }
         if let AppletEnvelope::Ok(value) = backend.call("cpu", "ramUtilization", &[])
             && let Some(ram) = value.as_f64()
         {
+            let changed = (ram - self.performance.ram).abs() > f64::EPSILON;
             self.performance.ram = ram;
-            let duration = config.timing.poll.get("ram").copied().unwrap_or(5000.0);
-            self.performance.ram_smoother.kick(
-                ram,
-                now,
-                config,
-                duration,
-                RING_DEADBAND,
-                self.performance.visible,
-            );
+            if changed || visibility_changed {
+                let duration = config.timing.poll.get("ram").copied().unwrap_or(5000.0);
+                self.performance.ram_smoother.kick(
+                    ram,
+                    now,
+                    config,
+                    duration,
+                    RING_DEADBAND,
+                    visible,
+                );
+            }
         }
-        self.performance.temp = match backend.call("cpu", "cpuTemperature", &[]) {
+        let new_temp = match backend.call("cpu", "cpuTemperature", &[]) {
             AppletEnvelope::Ok(Value::Number(number)) => number.as_f64(),
             _ => self.performance.temp,
         };
+        let temp_changed = option_f64_changed(self.performance.temp, new_temp);
+        self.performance.temp = new_temp;
         if let AppletEnvelope::Ok(value) = backend.call("system", "systemTick", &[])
             && let Some(status) = value.get("gpuStatus").and_then(Value::as_str)
         {
@@ -1863,12 +1932,11 @@ impl LiveModels {
                 call_str(backend, "tlp", "tlpProfileColour", &[Value::String(tlp)])
                     .unwrap_or_else(|| "none".to_string());
         }
-        self.performance.temp_tick.update(
-            self.performance.temp,
-            self.performance.visible,
-            now,
-            config,
-        );
+        if temp_changed || visibility_changed {
+            self.performance
+                .temp_tick
+                .update(self.performance.temp, visible, now, config);
+        }
     }
 
     fn refresh_profile_fields(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
@@ -1966,6 +2034,10 @@ impl LiveModels {
         panel_open: Option<&str>,
         panel_closing: Option<&str>,
     ) {
+        let visible = self.applet_visible("battery");
+        let visibility_changed = self.battery.poll_visible != visible;
+        self.battery.poll_visible = visible;
+        let old_wattage = self.battery.wattage;
         if let AppletEnvelope::Ok(value) = backend.call("battery", "batteryState", &[]) {
             if let Some(pct) = value.get("percentage").and_then(Value::as_f64) {
                 self.battery.percentage = pct.clamp(0.0, 100.0);
@@ -1975,12 +2047,14 @@ impl LiveModels {
                 self.battery.status = status.to_string();
             }
         }
-        self.battery.wattage_tick.update(
-            self.battery.wattage.map(f64::abs),
-            self.battery.visible,
-            now,
-            config,
-        );
+        if option_f64_changed(old_wattage, self.battery.wattage) || visibility_changed {
+            self.battery.wattage_tick.update(
+                self.battery.wattage.map(f64::abs),
+                visible,
+                now,
+                config,
+            );
+        }
         let stored = match backend.call(
             "battery",
             "chargeThresholdStore.get",
@@ -2384,51 +2458,76 @@ impl LiveModels {
 
     fn finish_wifi_refresh(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
         self.wifi.hidden = !self.wifi.enabled;
-        self.wifi.step.start_external(
-            if self.wifi.enabled { 1 } else { 0 },
-            now,
-            config.timing.external_change,
-        );
         let glyph = self.wifi.glyph_name().to_string();
-        self.wifi.glyph_fade.set_state(
-            glyph,
-            now,
-            config.timing.fade_anim,
-            config.timing.fade_easing,
-        );
-        self.wifi.glyph_fade.advance(now);
+        if self.applet_visible("wifi") {
+            self.wifi.step.start_external(
+                if self.wifi.enabled { 1 } else { 0 },
+                now,
+                config.timing.external_change,
+            );
+            self.wifi.glyph_fade.set_state(
+                glyph,
+                now,
+                config.timing.fade_anim,
+                config.timing.fade_easing,
+            );
+            self.wifi.glyph_fade.advance(now);
+        } else {
+            self.wifi
+                .step
+                .set_direct(if self.wifi.enabled { 1 } else { 0 });
+            self.wifi.glyph_fade.replace_state(glyph);
+        }
         self.refresh_wifi_net(backend, config, now);
-        self.wifi
-            .step
-            .set_spin(2, self.wifi.scanning || self.wifi.menu_scan, now);
+        self.wifi.step.set_spin(
+            2,
+            self.applet_visible("wifi") && (self.wifi.scanning || self.wifi.menu_scan),
+            now,
+        );
     }
 
     fn refresh_wifi_net(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
-        let visible = !self.wifi.hidden;
+        let visible = self.applet_visible("wifi");
+        if !visible {
+            self.wifi.net_visible = false;
+            self.wifi.down_smoother.stop();
+            self.wifi.up_smoother.stop();
+            return;
+        }
+        let visibility_changed = !self.wifi.net_visible;
+        self.wifi.net_visible = true;
         let args = serde_json::json!({
             "floor": config.appearance.wifi.floor,
             "windowSeconds": config.appearance.wifi.window,
         });
         if let AppletEnvelope::Ok(value) = backend.call("network", "netState", &[args]) {
             if let Some(down) = value.get("downRing").and_then(Value::as_f64) {
-                self.wifi.down_smoother.kick(
-                    down,
-                    now,
-                    config,
-                    WIFI_RING_SMOOTH_MS,
-                    RING_DEADBAND,
-                    visible,
-                );
+                let changed = option_f64_changed(self.wifi.last_net_down, Some(down));
+                self.wifi.last_net_down = Some(down);
+                if changed || visibility_changed {
+                    self.wifi.down_smoother.kick(
+                        down,
+                        now,
+                        config,
+                        WIFI_RING_SMOOTH_MS,
+                        RING_DEADBAND,
+                        true,
+                    );
+                }
             }
             if let Some(up) = value.get("upRing").and_then(Value::as_f64) {
-                self.wifi.up_smoother.kick(
-                    up,
-                    now,
-                    config,
-                    WIFI_RING_SMOOTH_MS,
-                    RING_DEADBAND,
-                    visible,
-                );
+                let changed = option_f64_changed(self.wifi.last_net_up, Some(up));
+                self.wifi.last_net_up = Some(up);
+                if changed || visibility_changed {
+                    self.wifi.up_smoother.kick(
+                        up,
+                        now,
+                        config,
+                        WIFI_RING_SMOOTH_MS,
+                        RING_DEADBAND,
+                        true,
+                    );
+                }
             }
             self.wifi.down_ring = self.wifi.down_smoother.value();
             self.wifi.up_ring = self.wifi.up_smoother.value();
@@ -2500,22 +2599,31 @@ impl LiveModels {
             self.bluetooth.pending_then_connect = false;
         }
         self.bluetooth.hidden = !self.bluetooth.enabled;
-        self.bluetooth.step.start_external(
-            if self.bluetooth.enabled { 1 } else { 0 },
-            now,
-            config.timing.external_change,
-        );
         let glyph = self.bluetooth.glyph_name().to_string();
-        self.bluetooth.glyph_fade.set_state(
-            glyph,
+        if self.applet_visible("bluetooth") {
+            self.bluetooth.step.start_external(
+                if self.bluetooth.enabled { 1 } else { 0 },
+                now,
+                config.timing.external_change,
+            );
+            self.bluetooth.glyph_fade.set_state(
+                glyph,
+                now,
+                config.timing.fade_anim,
+                config.timing.fade_easing,
+            );
+            self.bluetooth.glyph_fade.advance(now);
+        } else {
+            self.bluetooth
+                .step
+                .set_direct(if self.bluetooth.enabled { 1 } else { 0 });
+            self.bluetooth.glyph_fade.replace_state(glyph);
+        }
+        self.bluetooth.step.set_spin(
+            2,
+            self.applet_visible("bluetooth") && self.bluetooth.discovering,
             now,
-            config.timing.fade_anim,
-            config.timing.fade_easing,
         );
-        self.bluetooth.glyph_fade.advance(now);
-        self.bluetooth
-            .step
-            .set_spin(2, self.bluetooth.discovering, now);
     }
 
     /// Apply a pushed Bluetooth status without another backend query.
@@ -2791,9 +2899,13 @@ impl LiveModels {
             "show" => 1,
             _ => 2,
         };
-        self.keyboard
-            .step
-            .start_external(step, now, config.timing.external_change);
+        if self.applet_visible("keyboard") {
+            self.keyboard
+                .step
+                .start_external(step, now, config.timing.external_change);
+        } else {
+            self.keyboard.step.set_direct(step);
+        }
     }
 
     fn refresh_lock_session(&mut self, backend: &mut Backend, _now: f64) {

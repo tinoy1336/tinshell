@@ -498,6 +498,12 @@ impl RingSmoother {
         if self.running { self.next_ms } else { None }
     }
 
+    /// Stop easing until a later visible change starts it again.
+    pub fn stop(&mut self) {
+        self.running = false;
+        self.next_ms = None;
+    }
+
     pub fn kick(
         &mut self,
         target: f64,
@@ -817,6 +823,7 @@ pub struct LiveApplet {
     pub settle: ReleaseSettle,
     pub ring_fade: ElementFade<Paint>,
     pub glyph_fade: ElementFade<String>,
+    pub visible: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -924,6 +931,7 @@ impl LiveApplet {
             settle: ReleaseSettle::new(),
             ring_fade: ElementFade::new(),
             glyph_fade: ElementFade::new(),
+            visible: true,
         };
         applet.advance(now_ms, config, false, false, false);
         applet
@@ -1040,6 +1048,12 @@ impl LiveApplet {
         panel_closing: bool,
         panel_opening: bool,
     ) {
+        if !self.visible {
+            self.external = None;
+            self.settle.cancel();
+            self.eased_next_ms = None;
+            return;
+        }
         if panel_closing {
             self.external = None;
             self.settle.cancel();
@@ -1161,6 +1175,9 @@ impl LiveApplet {
     }
 
     pub fn next_deadline_ms(&self, now_ms: f64, config: &DockConfig) -> Option<f64> {
+        if !self.visible {
+            return None;
+        }
         let framerate = config.timing.framerate;
         let external = self
             .external

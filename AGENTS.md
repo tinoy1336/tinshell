@@ -208,6 +208,14 @@ paths, names or machine state.
   `Runtime::attach_ipc` binds `Paths::instance_socket_path` and forwards each
   client request to the app loop through a reply channel. `TimerQueue` is the
   deterministic timer model with the uint32 millisecond clamp.
+- `Runtime::wake_handle()` returns a cloneable eventfd `RuntimeWake` that wakes
+  `Runtime::poll(None)` from worker threads or callbacks. `HostState::poll_timeout`
+  returns `None` when no service or frame-run deadline exists, and the host
+  service box merges app deadlines, `ServiceHooks` deadlines, poll-interval wakes
+  and `wake_pending` immediate wakes. Notification history fingerprints are
+  gated on a dirty revision, closed apps expose window-bindings revisions so the
+  bridge reuses cached bindings, and redraw deadline callbacks evaluate once per
+  idle/animation poll.
 - `Runtime::connect_wayland` attaches `calloop-wayland-source`, binds
   `wl_compositor`, `wl_shm`, `zwlr_layer_shell_v1`, `xdg_wm_base`,
   `ext_session_lock_manager_v1` and optional `ext_background_effect_manager_v1`,
@@ -805,10 +813,11 @@ Host and boot:
   bounded. Host socket threads apply the same reply-wait selection to deferred
   replies, so interactive promptd replies are not cut off. Idle redraw gating
   and idle CPU stay unchanged after the run.
-- Service poll hooks and the host service box request an immediate wake when a
-  domain watcher or worker queues events. The host loop keeps a 50 ms idle poll
-  cap, so queued events drain on the next loop turn and frame deadlines select
-  their own bounded wait.
+- Service poll hooks and the host service box request an immediate eventfd wake
+  when a domain watcher or worker queues events. The host loop blocks until the
+  earliest real deadline or wake event. Service hook deadlines stay bounded, the
+  dock clock deadline provides a 1 Hz surface floor while no frame animation is
+  active, and complex overflow animations keep their own active deadlines.
 - Router: `error:` reply exits 1, JSON envelope exits 0, `--no-start` miss exits
   2, and an unknown app with no map entry exits 1 without spawning.
 
@@ -1143,6 +1152,11 @@ Dock and applets:
   the 50 ms smooth cadence with exact progress, and applets hidden in overflow
   arm no progress timer. Sample-only dock refreshes bump `bindings_revision`
   only when layer-spec or input-region inputs change.
+- Closed applet ring and readout easing starts only when a polled raw value
+  changes; identical polls do not start or keep easing, and status-hidden applets
+  arm no easing deadlines (their safety polls clamp to 1 Hz after the first
+  poll). Panel-open applets remain visible for animation. Clock transient holds
+  expire on their own deadline instead of driving 60 fps after smoothing settles.
 - Overflow panels route clicks and drags to applet steps; volume and brightness
   panels commit clicks and drags through their applet set commands. Pointer
   motion updates volume and brightness display and targets immediately while

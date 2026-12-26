@@ -8,6 +8,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use cairo::ImageSurface;
@@ -16,8 +17,8 @@ use tinshell_annotate::app::AnnotateApp;
 use tinshell_app::event::{CommandResponder, IpcRequest, RuntimeEvent, WindowId};
 use tinshell_app::frame_log::{self, FrameRecord, FrameRecorder};
 use tinshell_app::{
-    AppEnv, AppIdentity, LazyAppSpec, LazyHost, OutputEvent, Runtime, Service, WindowApplication,
-    WindowBinding, WindowBridge, WindowEvent,
+    AppEnv, AppIdentity, LazyAppSpec, LazyHost, OutputEvent, Runtime, RuntimeWake, Service,
+    ServiceHooks, WindowApplication, WindowBinding, WindowBridge, WindowEvent,
 };
 use tinshell_clipboard::app::ClipboardApp;
 use tinshell_dock::app::DockApp;
@@ -789,7 +790,9 @@ type RenderCallback<A> =
 type OutputCallback<A> = Box<dyn FnMut(&mut A, &OutputEvent)>;
 type DeadlineCallback<A> = Box<dyn Fn(&A) -> Option<u64>>;
 type FingerprintCallback<A> = Box<dyn Fn(&A) -> u64>;
+type FingerprintRevisionCallback<A> = Box<dyn Fn(&A) -> u64>;
 type WakePendingCallback<A> = Box<dyn Fn(&A) -> bool>;
+type WakeAttachCallback<A> = Box<dyn FnMut(&mut A, RuntimeWake)>;
 type ForceRedrawCallback<A> = Box<dyn Fn(&A) -> bool>;
 type WindowFingerprintsCallback<A> = Box<dyn Fn(&A) -> Vec<(&'static str, u64)>>;
 type BindingsRevisionCallback<A> = Box<dyn Fn(&A) -> Option<u64>>;
@@ -806,12 +809,18 @@ struct HostServiceBox<A> {
     output: Option<OutputCallback<A>>,
     deadline: Option<DeadlineCallback<A>>,
     fingerprint: Option<FingerprintCallback<A>>,
+    fingerprint_revision: Option<FingerprintRevisionCallback<A>>,
     window_fingerprints: Option<WindowFingerprintsCallback<A>>,
     bindings_revision: Option<BindingsRevisionCallback<A>>,
     command: Option<CommandCallback<A>>,
     force_redraw: Option<ForceRedrawCallback<A>>,
     wake_pending: Option<WakePendingCallback<A>>,
+    wake_attach: Option<WakeAttachCallback<A>>,
+    poll_interval_ms: Option<u64>,
+    next_poll_wake: Cell<Option<u64>>,
+    hook_deadline: bool,
     last_fingerprint: Option<u64>,
+    last_fingerprint_revision: Option<u64>,
     last_window_fingerprints: BTreeMap<String, u64>,
     dirty_windows: BTreeSet<String>,
     redraw_on_deadline: bool,
@@ -833,12 +842,18 @@ impl<A: 'static> HostServiceBox<A> {
             output: None,
             deadline: None,
             fingerprint: None,
+            fingerprint_revision: None,
             window_fingerprints: None,
             bindings_revision: None,
             command: None,
             force_redraw: None,
             wake_pending: None,
+            wake_attach: None,
+            poll_interval_ms: None,
+            next_poll_wake: Cell::new(None),
+            hook_deadline: true,
             last_fingerprint: None,
+            last_fingerprint_revision: None,
             last_window_fingerprints: BTreeMap::new(),
             dirty_windows: BTreeSet::new(),
             redraw_on_deadline: false,
@@ -906,6 +921,26 @@ impl<A: 'static> HostServiceBox<A> {
         self
     }
 
+    fn on_fingerprint_revision(mut self, callback: impl Fn(&A) -> u64 + 'static) -> Self {
+        self.fingerprint_revision = Some(Box::new(callback));
+        self
+    }
+
+    fn on_wake_attach(mut self, callback: impl FnMut(&mut A, RuntimeWake) + 'static) -> Self {
+        self.wake_attach = Some(Box::new(callback));
+        self
+    }
+
+    fn poll_interval_ms(mut self, millis: u64) -> Self {
+        self.poll_interval_ms = Some(millis.max(1));
+        self
+    }
+
+    fn hook_deadline(mut self, enabled: bool) -> Self {
+        self.hook_deadline = enabled;
+        self
+    }
+
     fn on_window_fingerprints(
         mut self,
         callback: impl Fn(&A) -> Vec<(&'static str, u64)> + 'static,
@@ -968,9 +1003,10 @@ trait HostService {
     fn take_dirty_windows(&mut self) -> Option<Vec<String>> {
         None
     }
-    fn next_wake_ms(&self) -> Option<u64> {
+    fn next_wake_ms(&mut self) -> Option<u64> {
         None
     }
+    fn attach_wake(&mut self, _wake: RuntimeWake) {}
     fn take_unload_request(&mut self) -> bool;
     fn take_quit_request(&mut self) -> bool;
     fn shutdown(&mut self);
@@ -1012,40 +1048,50 @@ impl<A: 'static> HostService for HostServiceBox<A> {
         }
     }
 
+    fn attach_wake(&mut self, wake: RuntimeWake) {
+        if let Some(callback) = &mut self.wake_attach {
+            callback(&mut self.service.state, wake);
+        }
+    }
+
     fn poll(&mut self) {
         let now_ms = self
             .redraw_on_deadline
             .then(|| self.service.runtime.now_ms());
-        let deadline_before = if self.redraw_on_deadline {
+        let first_redraw = self.redraw_on_deadline && !self.deadline_valid.get();
+        let cached_due = self.redraw_on_deadline
+            && self
+                .cached_deadline
+                .get()
+                .is_some_and(|deadline| deadline <= now_ms.unwrap_or_default());
+        let deadline_before = if self.redraw_on_deadline && !first_redraw && !cached_due {
             self.deadline
                 .as_ref()
                 .and_then(|callback| callback(&self.service.state))
         } else {
-            None
+            self.cached_deadline.get()
         };
         let _ = self.service.poll(Some(Duration::ZERO));
-        // Cache the post-tick deadline for the loop wait. Only deadline-redraw
-        // services evaluate it before the tick, so apps without that flag pay
-        // one deadline callback per loop instead of two.
-        let deadline_after = self
-            .deadline
-            .as_ref()
-            .and_then(|callback| callback(&self.service.state));
-        self.cached_deadline.set(deadline_after);
-        self.deadline_valid.set(true);
-        if self.redraw_on_deadline {
-            let now_ms = now_ms.unwrap_or_default();
-            if deadline_before.is_some_and(|deadline| deadline <= now_ms)
-                || deadline_after.is_some_and(|deadline| deadline <= now_ms)
-            {
-                self.redraw_pending = true;
-            }
+        if let Some(interval) = self.poll_interval_ms {
+            let now_ms = self.service.runtime.now_ms();
+            self.next_poll_wake
+                .set(Some(now_ms.saturating_add(interval)));
         }
         if let Some(callback) = &self.fingerprint {
-            let current = callback(&self.service.state);
-            if self.last_fingerprint != Some(current) {
-                self.last_fingerprint = Some(current);
-                self.redraw_pending = true;
+            let revision = self
+                .fingerprint_revision
+                .as_ref()
+                .map(|callback| callback(&self.service.state));
+            let recompute = self.last_fingerprint.is_none()
+                || self.fingerprint_revision.is_none()
+                || revision != self.last_fingerprint_revision;
+            if recompute {
+                let current = callback(&self.service.state);
+                if self.last_fingerprint != Some(current) {
+                    self.last_fingerprint = Some(current);
+                    self.redraw_pending = true;
+                }
+                self.last_fingerprint_revision = revision;
             }
         }
         let window_fingerprints = self
@@ -1068,6 +1114,30 @@ impl<A: 'static> HostService for HostServiceBox<A> {
         {
             self.redraw_pending = true;
         }
+        let now_ms = now_ms.unwrap_or_default();
+        let due = self.redraw_on_deadline
+            && (first_redraw
+                || cached_due
+                || deadline_before.is_some_and(|deadline| deadline <= now_ms));
+        let state_changed = self.redraw_pending;
+        let deadline_after = if !self.redraw_on_deadline || due || state_changed {
+            let deadline = self
+                .deadline
+                .as_ref()
+                .and_then(|callback| callback(&self.service.state));
+            self.cached_deadline.set(deadline);
+            self.deadline_valid.set(true);
+            deadline
+        } else {
+            self.cached_deadline.set(deadline_before);
+            self.deadline_valid.set(true);
+            deadline_before
+        };
+        if self.redraw_on_deadline
+            && (due || deadline_after.is_some_and(|deadline| deadline <= now_ms))
+        {
+            self.redraw_pending = true;
+        }
     }
 
     fn take_redraw(&mut self) -> bool {
@@ -1083,7 +1153,7 @@ impl<A: 'static> HostService for HostServiceBox<A> {
         )
     }
 
-    fn next_wake_ms(&self) -> Option<u64> {
+    fn next_wake_ms(&mut self) -> Option<u64> {
         if self
             .wake_pending
             .as_ref()
@@ -1091,7 +1161,7 @@ impl<A: 'static> HostService for HostServiceBox<A> {
         {
             return Some(0);
         }
-        let deadline = if self.deadline_valid.get() {
+        let app_deadline = if self.deadline_valid.get() {
             self.cached_deadline.get()
         } else {
             let deadline = self
@@ -1101,7 +1171,17 @@ impl<A: 'static> HostService for HostServiceBox<A> {
             self.cached_deadline.set(deadline);
             self.deadline_valid.set(true);
             deadline
-        }?;
+        };
+        let hook_deadline = if self.hook_deadline {
+            self.service.next_deadline_ms()
+        } else {
+            None
+        };
+        let poll_deadline = self.next_poll_wake.get();
+        let deadline = [app_deadline, hook_deadline, poll_deadline]
+            .into_iter()
+            .flatten()
+            .min()?;
         Some(deadline.saturating_sub(self.service.runtime.now_ms()))
     }
 
@@ -1234,30 +1314,36 @@ struct HostState {
     quit: bool,
 }
 
-const IDLE_POLL_CAP_MS: u64 = 50;
-
 impl HostState {
-    fn poll_timeout(&self) -> Duration {
-        let mut wait_ms = IDLE_POLL_CAP_MS;
-        for service in self.services.values() {
+    fn attach_wake(&mut self, wake: RuntimeWake) {
+        for service in self.services.values_mut() {
+            service.attach_wake(wake.clone());
+        }
+    }
+
+    fn poll_timeout(&mut self) -> Option<Duration> {
+        let mut wait: Option<Duration> = None;
+        let mut push_ms = |millis: u64| {
+            let wait_ms = Duration::from_millis(millis.max(1));
+            wait = Some(wait.map_or(wait_ms, |current| current.min(wait_ms)));
+        };
+        for service in self.services.values_mut() {
             if let Some(remaining) = service.next_wake_ms() {
-                wait_ms = wait_ms.min(remaining.max(1));
+                push_ms(remaining);
             }
         }
         if !self.frame_runs.is_empty() {
             let now = Instant::now();
             for run in &self.frame_runs {
                 let deadline = run.started + Duration::from_secs(run.seconds);
-                wait_ms = wait_ms.min(ceil_millis(deadline.saturating_duration_since(now)));
+                push_ms(ceil_millis(deadline.saturating_duration_since(now)));
                 match run.next_due {
-                    Some(due) => {
-                        wait_ms = wait_ms.min(ceil_millis(due.saturating_duration_since(now)));
-                    }
-                    None => wait_ms = 0,
+                    Some(due) => push_ms(ceil_millis(due.saturating_duration_since(now))),
+                    None => push_ms(0),
                 }
             }
         }
-        Duration::from_millis(wait_ms)
+        wait
     }
 
     fn mount_app(&mut self, app: &str, args: &[String], lazy_restore: bool) -> Result<(), String> {
@@ -1544,6 +1630,36 @@ fn forward_media_invoke(paths: &Paths, self_instance: &str, argv: &[String]) -> 
     )
 }
 
+fn bump_notifications_dirty(dirty: &Rc<Cell<u64>>) {
+    dirty.set(dirty.get().wrapping_add(1));
+}
+
+fn notifications_service_hooks(dirty: Rc<Cell<u64>>) -> ServiceHooks<NotificationsApp> {
+    let poll_dirty = Rc::clone(&dirty);
+    let tick_dirty = Rc::clone(&dirty);
+    ServiceHooks::new()
+        .with_poll(move |app: &mut NotificationsApp| {
+            if matches!(app.poll_daemon(0), Ok(true)) {
+                bump_notifications_dirty(&poll_dirty);
+            }
+        })
+        .with_deadline(|app: &NotificationsApp| app.next_deadline_ms())
+        .with_tick(move |app: &mut NotificationsApp, runtime_now_ms: u64| {
+            let expiry_before = app.next_expiry_ms();
+            let popups_before = app.popups.visible;
+            let centre_before = app.centre_visible;
+            app.service_tick_at(runtime_now_ms, tinshell_notifications::app::now_ms());
+            if expiry_before != app.next_expiry_ms()
+                || popups_before != app.popups.visible
+                || centre_before != app.centre_visible
+                || app.popups.visible
+                || app.centre_visible
+            {
+                bump_notifications_dirty(&tick_dirty);
+            }
+        })
+}
+
 fn notifications_fingerprint(app: &NotificationsApp) -> u64 {
     let mut hasher = DefaultHasher::new();
     app.store.next_id().hash(&mut hasher);
@@ -1597,10 +1713,14 @@ fn build_app_service(
             let boxed = HostServiceBox::new_windowed(service)
                 .on_deadline(|app: &DockApp| app.cached_deadline_ms())
                 .on_wake_pending(|app: &DockApp| app.wake_pending())
+                .on_wake_attach(|app: &mut DockApp, wake: RuntimeWake| {
+                    app.attach_wake_notifier(wake.notifier());
+                })
                 .on_window_bindings_revision(|app: &DockApp| app.window_bindings_revision())
                 .on_window_fingerprints(|app: &DockApp| app.scene_window_fingerprints())
                 .on_command(|app: &mut DockApp| app.mark_scene_dirty())
-                .on_quit(|app: &mut DockApp| app.quit_requested);
+                .on_quit(|app: &mut DockApp| app.quit_requested)
+                .hook_deadline(false);
             Ok(boxed.into_host())
         }
         "launcher" => {
@@ -1608,6 +1728,11 @@ fn build_app_service(
             let service = app.service().map_err(|error| error.to_string())?;
             let boxed = HostServiceBox::new_windowed(service)
                 .on_deadline(|app: &LauncherApp| app.next_deadline_ms())
+                .on_window_bindings_revision(
+                    |app: &LauncherApp| {
+                        if app.window.visible { None } else { Some(0) }
+                    },
+                )
                 .redraw_at_deadline();
             Ok(boxed.into_host())
         }
@@ -1615,10 +1740,22 @@ fn build_app_service(
             let mut app = NotificationsApp::mount(env, &[]).map_err(|error| error.to_string())?;
             let registry = app.register_commands();
             let mut service = Service::new(app, registry).map_err(|error| error.to_string())?;
-            NotificationsApp::attach_service_hooks(&mut service);
+            let dirty = Rc::new(Cell::new(1u64));
+            service.set_hooks(notifications_service_hooks(Rc::clone(&dirty)));
+            let fingerprint_revision = Rc::clone(&dirty);
+            let bindings_revision = Rc::clone(&dirty);
+            let command_revision = Rc::clone(&dirty);
             let boxed = HostServiceBox::new_windowed(service)
                 .on_fingerprint(notifications_fingerprint)
+                .on_fingerprint_revision(move |_app: &NotificationsApp| fingerprint_revision.get())
                 .on_deadline(|app: &NotificationsApp| app.next_deadline_ms())
+                .on_window_bindings_revision(move |_app: &NotificationsApp| {
+                    Some(bindings_revision.get())
+                })
+                .on_command(move |_app: &mut NotificationsApp| {
+                    bump_notifications_dirty(&command_revision);
+                })
+                .poll_interval_ms(100)
                 .redraw_at_deadline()
                 .on_force_redraw(|app: &NotificationsApp| app.popups.visible);
             Ok(boxed.into_host())
@@ -1629,6 +1766,11 @@ fn build_app_service(
             let mut service = Service::new(app, registry).map_err(|error| error.to_string())?;
             ClipboardApp::attach_service_hooks(&mut service);
             let boxed = HostServiceBox::new_windowed(service)
+                .on_window_bindings_revision(
+                    |app: &ClipboardApp| {
+                        if app.picker.visible { None } else { Some(0) }
+                    },
+                )
                 .on_force_redraw(|app: &ClipboardApp| app.picker.visible);
             Ok(boxed.into_host())
         }
@@ -1639,6 +1781,13 @@ fn build_app_service(
             KeyboardApp::attach_service_hooks(&mut service);
             let boxed = HostServiceBox::new_windowed(service)
                 .on_deadline(|app: &KeyboardApp| app.next_deadline())
+                .on_window_bindings_revision(|app: &KeyboardApp| {
+                    if app.enabled && app.visible {
+                        None
+                    } else {
+                        Some(0)
+                    }
+                })
                 .redraw_at_deadline();
             Ok(boxed.into_host())
         }
@@ -1647,6 +1796,10 @@ fn build_app_service(
             let service = app.service().map_err(|error| error.to_string())?;
             let boxed = HostServiceBox::new_windowed(service)
                 .on_deadline(|app: &PromptdApp| app.backend.next_deadline_ms())
+                .on_window_bindings_revision(|app: &PromptdApp| match app.backend.window_state() {
+                    Some(state) if state.visible => None,
+                    _ => Some(0),
+                })
                 .redraw_at_deadline();
             Ok(boxed.into_host())
         }
@@ -1654,7 +1807,15 @@ fn build_app_service(
             let app = PortalApp::mount(env, &[]).map_err(|error| error.to_string())?;
             let service = app.service().map_err(|error| error.to_string())?;
             let boxed = HostServiceBox::new_windowed(service)
-                .on_fingerprint(|app: &PortalApp| app.host_fingerprint());
+                .on_fingerprint(|app: &PortalApp| app.host_fingerprint())
+                .on_window_bindings_revision(|app: &PortalApp| {
+                    if app.backend.has_active_handles() {
+                        None
+                    } else {
+                        Some(0)
+                    }
+                })
+                .poll_interval_ms(100);
             Ok(boxed.into_host())
         }
         "polkit" => {
@@ -1662,6 +1823,7 @@ fn build_app_service(
             let service = app.service().map_err(|error| error.to_string())?;
             let boxed = HostServiceBox::new_windowed(service)
                 .on_deadline(|app: &PolkitApp| app.next_deadline_ms())
+                .on_window_bindings_revision(|_app: &PolkitApp| Some(0))
                 .redraw_at_deadline();
             Ok(boxed.into_host())
         }
@@ -1851,6 +2013,7 @@ fn serve_host(set: &[String], instance: &str, extra_argv: &[String]) -> Result<(
     }
     let socket_path = paths.instance_socket_path(instance);
     let mut runtime = Runtime::new().map_err(|error| error.to_string())?;
+    state.attach_wake(runtime.wake_handle());
     runtime
         .attach_ipc(&socket_path)
         .map_err(|error| error.to_string())?;
@@ -2030,9 +2193,7 @@ fn serve_loop(
             return Ok(());
         }
         let timeout = state.poll_timeout();
-        let events = runtime
-            .poll(Some(timeout))
-            .map_err(|error| error.to_string())?;
+        let events = runtime.poll(timeout).map_err(|error| error.to_string())?;
         for event in events {
             match event {
                 RuntimeEvent::Ipc(ipc) => handle_ipc(state, lazy, ipc),
@@ -2555,6 +2716,201 @@ mod tests {
         assert!(boxed.next_wake_ms().is_none());
         boxed.service.state.wake = true;
         assert_eq!(boxed.next_wake_ms(), Some(0));
+    }
+
+    struct PollTestApp {
+        deadline: Option<u64>,
+    }
+
+    impl WindowApplication for PollTestApp {
+        fn window_bindings(&self) -> Vec<WindowBinding> {
+            Vec::new()
+        }
+        fn window_event(&mut self, _key: &str, _event: &WindowEvent) {}
+        fn render_window(
+            &mut self,
+            _key: &str,
+            _width: u32,
+            _height: u32,
+            _scale: f64,
+        ) -> Result<ImageSurface, String> {
+            Err("no windows".to_string())
+        }
+    }
+
+    #[test]
+    fn host_service_redraw_deadline_callback_runs_once_per_idle_poll() {
+        use std::rc::Rc;
+        let calls = Rc::new(Cell::new(0usize));
+        let counter = Rc::clone(&calls);
+        let mut service = Service::new(
+            PollTestApp {
+                deadline: Some(600),
+            },
+            tinshell_app::CommandRegistry::new("timed"),
+        )
+        .unwrap();
+        service.set_hooks(
+            ServiceHooks::new().with_tick(|app: &mut PollTestApp, now_ms| {
+                if app.deadline.is_some_and(|deadline| deadline <= now_ms) {
+                    app.deadline = Some(now_ms.saturating_add(600));
+                }
+            }),
+        );
+        let mut boxed = HostServiceBox::new(service)
+            .on_deadline(move |app: &PollTestApp| {
+                counter.set(counter.get() + 1);
+                app.deadline
+            })
+            .redraw_at_deadline();
+        boxed.poll();
+        assert_eq!(calls.get(), 1);
+        assert!(boxed.take_redraw());
+        boxed.poll();
+        assert_eq!(calls.get(), 2, "idle poll evaluates deadline once");
+        assert!(!boxed.take_redraw());
+        boxed.service.state.deadline = Some(0);
+        boxed.poll();
+        assert!(boxed.take_redraw());
+        assert_eq!(calls.get(), 4, "due poll checks before and after tick");
+    }
+
+    #[test]
+    fn host_service_fingerprint_is_gated_on_revision() {
+        use std::rc::Rc;
+        struct FingerprintApp {
+            fingerprint: u64,
+            revision: u64,
+        }
+        let calls = Rc::new(Cell::new(0usize));
+        let counter = Rc::clone(&calls);
+        let service = Service::new(
+            FingerprintApp {
+                fingerprint: 10,
+                revision: 1,
+            },
+            tinshell_app::CommandRegistry::new("fp"),
+        )
+        .unwrap();
+        let mut boxed = HostServiceBox::new(service)
+            .on_fingerprint(move |app: &FingerprintApp| {
+                counter.set(counter.get() + 1);
+                app.fingerprint
+            })
+            .on_fingerprint_revision(|app: &FingerprintApp| app.revision);
+        boxed.poll();
+        assert_eq!(calls.get(), 1);
+        boxed.poll();
+        assert_eq!(
+            calls.get(),
+            1,
+            "unchanged revision skips history fingerprint"
+        );
+        boxed.service.state.revision = 2;
+        boxed.service.state.fingerprint = 11;
+        boxed.poll();
+        assert_eq!(calls.get(), 2);
+        assert!(boxed.take_redraw());
+    }
+
+    #[test]
+    fn host_service_bindings_revision_skips_closed_window_rebuild() {
+        use std::rc::Rc;
+        struct BindingApp {
+            calls: Rc<Cell<usize>>,
+            revision: Option<u64>,
+        }
+        impl WindowApplication for BindingApp {
+            fn window_bindings(&self) -> Vec<WindowBinding> {
+                self.calls.set(self.calls.get() + 1);
+                Vec::new()
+            }
+            fn window_bindings_revision(&self) -> Option<u64> {
+                self.revision
+            }
+            fn window_event(&mut self, _key: &str, _event: &WindowEvent) {}
+            fn render_window(
+                &mut self,
+                _key: &str,
+                _width: u32,
+                _height: u32,
+                _scale: f64,
+            ) -> Result<ImageSurface, String> {
+                Err("no windows".to_string())
+            }
+        }
+        let calls = Rc::new(Cell::new(0usize));
+        let service = Service::new(
+            BindingApp {
+                calls: Rc::clone(&calls),
+                revision: Some(0),
+            },
+            tinshell_app::CommandRegistry::new("bind"),
+        )
+        .unwrap();
+        let mut boxed = HostServiceBox::new_windowed(service)
+            .on_window_bindings_revision(|app: &BindingApp| app.revision);
+        let mut runtime = Runtime::new().unwrap();
+        let mut bridge = WindowBridge::new(1.0);
+        let window_app = ServiceWindowApp {
+            service: &mut boxed,
+        };
+        bridge.sync(&mut runtime, &window_app).unwrap();
+        assert_eq!(calls.get(), 1);
+        bridge.sync(&mut runtime, &window_app).unwrap();
+        assert_eq!(calls.get(), 1, "unchanged revision reuses cached bindings");
+    }
+
+    #[test]
+    fn host_poll_timeout_blocks_without_deadlines_and_uses_earliest() {
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-host-timeout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = host_paths_at(&dir);
+        let mut state = empty_host_state(&paths);
+        assert!(
+            state.poll_timeout().is_none(),
+            "no deadlines must block until an event"
+        );
+        let service = Service::new(
+            PollTestApp { deadline: Some(50) },
+            tinshell_app::CommandRegistry::new("timed"),
+        )
+        .unwrap();
+        let boxed = HostServiceBox::new(service).on_deadline(|app: &PollTestApp| app.deadline);
+        state.services.insert("timed".to_string(), Box::new(boxed));
+        let wait = state.poll_timeout().expect("service deadline");
+        assert!(wait <= Duration::from_millis(50));
+        assert!(wait >= Duration::from_millis(1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_state_attach_wake_forwards_to_services() {
+        use std::rc::Rc;
+        let dir = std::env::temp_dir().join(format!("tinshell-host-wake-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = host_paths_at(&dir);
+        let called = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&called);
+        let service = Service::new(
+            PollTestApp { deadline: None },
+            tinshell_app::CommandRegistry::new("wake"),
+        )
+        .unwrap();
+        let boxed =
+            HostServiceBox::new(service).on_wake_attach(move |_app: &mut PollTestApp, wake| {
+                wake.wake();
+                flag.set(true);
+            });
+        let mut state = empty_host_state(&paths);
+        state.services.insert("wake".to_string(), Box::new(boxed));
+        let runtime = Runtime::new().unwrap();
+        state.attach_wake(runtime.wake_handle());
+        assert!(called.get());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -141,6 +141,11 @@ impl<S> Service<S> {
         quit
     }
 
+    /// Earliest app hook deadline in runtime monotonic milliseconds.
+    pub fn next_deadline_ms(&mut self) -> Option<u64> {
+        self.hooks.next_deadline(&self.state)
+    }
+
     /// Poll the event loop once, running app hooks, dispatching IPC requests
     /// and returning every other event for the app.
     pub fn poll(&mut self, timeout: Option<Duration>) -> Result<Vec<RuntimeEvent>, ServiceError> {

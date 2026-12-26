@@ -433,6 +433,23 @@ impl DockApp {
     }
 
     /// Poll domain events and sample applets on their timers.
+    fn poll_key_hidden(&self, key: &str) -> bool {
+        let applet = match key {
+            "performance" | "performance.profile" => "performance",
+            "battery" | "battery.cap" => "battery",
+            "wifi" | "wifi.net" => "wifi",
+            "bluetooth" => "bluetooth",
+            "screengrab" => "screengrab",
+            "media" => "media",
+            "workspaces" => "workspaces",
+            "power" => "power",
+            "keyboard" => "keyboard",
+            "lockSession" => "lockSession",
+            _ => return false,
+        };
+        !self.models.applet_visible(applet)
+    }
+
     pub fn poll_backend(&mut self, now_ms: u64) -> bool {
         let updates = self.backend.poll_updates();
         let mut changed = !updates.is_empty();
@@ -462,11 +479,14 @@ impl DockApp {
                     );
                 }
             }
-            let interval = poll_job_interval_ms(&self.typed_config, &key)
-                .ceil()
-                .max(1.0) as u64;
+            let interval = poll_job_interval_ms(&self.typed_config, &key);
+            let interval = if self.poll_key_hidden(&key) {
+                interval.max(1_000.0)
+            } else {
+                interval
+            };
             self.backend_poll_deadlines
-                .insert(key, now_ms.saturating_add(interval));
+                .insert(key, now_ms.saturating_add(interval.ceil().max(1.0) as u64));
         }
         if changed && self.menus.open.is_some() {
             self.sync_open_menu_panel();
@@ -477,6 +497,11 @@ impl DockApp {
     /// True while a watcher or worker has queued domain events.
     pub fn wake_pending(&self) -> bool {
         self.backend.wake_pending()
+    }
+
+    /// Install the host loop eventfd wake notifier for queued backend events.
+    pub fn attach_wake_notifier(&mut self, notify: Arc<dyn Fn() + Send + Sync>) {
+        self.backend.attach_wake_notifier(notify);
     }
 
     pub fn refresh_all_models(&mut self, now_ms: u64) {
@@ -1291,7 +1316,7 @@ impl DockApp {
     }
 
     /// True while the dial's frame loop must keep stepping and repainting.
-    pub fn clock_smooth_active(&self, now_ms: u64) -> bool {
+    pub fn clock_smooth_active(&self, _now_ms: u64) -> bool {
         let config = &self.typed_config;
         if !config.appearance.clock.enabled || self.clock.fade <= 0.001 {
             return false;
@@ -1299,16 +1324,17 @@ impl DockApp {
         if self.row.mode() == OverflowMode::Show {
             return false;
         }
-        let transient_live = self
-            .clock_lanes
-            .transient
-            .as_ref()
-            .is_some_and(|transient| now_ms as f64 <= transient.until_ms);
-        transient_live
-            || self.clock_lanes.battery_smoother.moving()
+        self.clock_lanes.battery_smoother.moving()
             || self.clock_lanes.transient_smoother.moving()
             || self.clock_notch_fade.is_animating()
             || self.clock_text_fade.is_animating()
+    }
+
+    /// Cache which applets are hidden for live easing deadlines.
+    pub fn sync_applet_visibility(&mut self) {
+        for (key, applet) in &mut self.live.applets {
+            applet.visible = self.models.applet_visible(key);
+        }
     }
 
     /// Compare readings against the dial lanes and arm transient readouts.
@@ -4068,6 +4094,175 @@ mod tests {
         models.media.hidden = false;
         models.tick(&mut backend, &config, 1_400);
         assert_eq!(models.media.progress_next_ms, Some(2_400.0));
+    }
+
+    #[test]
+    fn noop_polls_do_not_start_easing_or_arm_deadlines() {
+        use std::sync::{Arc, Mutex};
+        struct CpuDomain {
+            cpu: Arc<Mutex<f64>>,
+        }
+        impl tinshell_applets::domains::Domain for CpuDomain {
+            fn name(&self) -> &'static str {
+                "cpu"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["cpuUtilization", "ramUtilization", "cpuTemperature"]
+            }
+            fn call(
+                &mut self,
+                member: &str,
+                _args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                Ok(match member {
+                    "cpuUtilization" => serde_json::json!(*self.cpu.lock().unwrap()),
+                    "ramUtilization" => serde_json::json!(28.0),
+                    "cpuTemperature" => serde_json::json!(43.75),
+                    _ => serde_json::Value::Null,
+                })
+            }
+        }
+        struct NetDomain {
+            down: Arc<Mutex<f64>>,
+            up: Arc<Mutex<f64>>,
+        }
+        impl tinshell_applets::domains::Domain for NetDomain {
+            fn name(&self) -> &'static str {
+                "network"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["netState"]
+            }
+            fn call(
+                &mut self,
+                _member: &str,
+                _args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                Ok(serde_json::json!({
+                    "downRing": *self.down.lock().unwrap(),
+                    "upRing": *self.up.lock().unwrap()
+                }))
+            }
+        }
+        let config = crate::config::DockConfig::default();
+        let cpu = Arc::new(Mutex::new(7.0));
+        let down = Arc::new(Mutex::new(10.0));
+        let up = Arc::new(Mutex::new(20.0));
+        let mut backend = Backend::empty();
+        backend.register_domain(Box::new(CpuDomain {
+            cpu: Arc::clone(&cpu),
+        }));
+        backend.register_domain(Box::new(NetDomain {
+            down: Arc::clone(&down),
+            up: Arc::clone(&up),
+        }));
+        let mut models = crate::applet_live::LiveModels::new();
+        models.wifi.hidden = false;
+        models.refresh_group(&mut backend, &config, "performance", 0, None, None);
+        assert_eq!(models.performance.cpu, 7.0);
+        assert!(!models.performance.cpu_smoother.is_running());
+        assert!(models.performance.temp_tick.next_deadline_ms().is_none());
+        models.refresh_group(&mut backend, &config, "performance", 3_000, None, None);
+        assert!(!models.performance.cpu_smoother.is_running());
+        assert!(
+            models.performance.temp_tick.next_deadline_ms().is_none(),
+            "identical temperature polls must not arm easing"
+        );
+        models.refresh_group(&mut backend, &config, "wifi.net", 0, None, None);
+        assert!(!models.wifi.down_smoother.is_running());
+        models.refresh_group(&mut backend, &config, "wifi.net", 1_500, None, None);
+        assert!(
+            !models.wifi.down_smoother.is_running() && !models.wifi.up_smoother.is_running(),
+            "identical network polls must not start easing"
+        );
+        assert!(
+            models.wifi.down_smoother.next_deadline_ms().is_none()
+                && models.wifi.up_smoother.next_deadline_ms().is_none()
+        );
+        *cpu.lock().unwrap() = 55.0;
+        models.refresh_group(&mut backend, &config, "performance", 6_000, None, None);
+        assert!(
+            models.performance.cpu_smoother.is_running(),
+            "real value change keeps full smooth easing"
+        );
+        *down.lock().unwrap() = 80.0;
+        models.refresh_group(&mut backend, &config, "wifi.net", 3_000, None, None);
+        assert!(models.wifi.down_smoother.is_running());
+    }
+
+    #[test]
+    fn hidden_applets_arm_no_easing_deadlines() {
+        use std::sync::{Arc, Mutex};
+        struct ConstantNet {
+            down: Arc<Mutex<f64>>,
+        }
+        impl tinshell_applets::domains::Domain for ConstantNet {
+            fn name(&self) -> &'static str {
+                "network"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["netState"]
+            }
+            fn call(
+                &mut self,
+                _member: &str,
+                _args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                Ok(serde_json::json!({
+                    "downRing": *self.down.lock().unwrap(),
+                    "upRing": 0.0
+                }))
+            }
+        }
+        let config = crate::config::DockConfig::default();
+        let down = Arc::new(Mutex::new(10.0));
+        let mut backend = Backend::empty();
+        backend.register_domain(Box::new(ConstantNet {
+            down: Arc::clone(&down),
+        }));
+        let mut models = crate::applet_live::LiveModels::new();
+        models.wifi.hidden = false;
+        models.refresh_group(&mut backend, &config, "wifi.net", 0, None, None);
+        *down.lock().unwrap() = 80.0;
+        models.refresh_group(&mut backend, &config, "wifi.net", 1_500, None, None);
+        assert!(models.wifi.down_smoother.is_running());
+        assert!(models.next_deadline_ms(1_500.0, &config).is_some());
+        models.wifi.hidden = true;
+        assert!(
+            models.next_deadline_ms(1_500.0, &config).is_none(),
+            "hidden wifi must not arm smoother deadlines"
+        );
+        models.tick(&mut backend, &config, 1_500);
+        assert!(!models.wifi.down_smoother.is_running());
+
+        models
+            .battery
+            .wattage_tick
+            .update(Some(10.0), true, 0.0, &config);
+        models
+            .battery
+            .wattage_tick
+            .update(Some(20.0), true, 0.0, &config);
+        assert!(models.battery.wattage_tick.next_deadline_ms().is_some());
+        models.battery.visible = false;
+        assert!(models.next_deadline_ms(0.0, &config).is_none());
+        models.tick(&mut backend, &config, 16);
+        assert!(models.battery.wattage_tick.next_deadline_ms().is_none());
+
+        models.performance.visible = true;
+        models
+            .performance
+            .cpu_smoother
+            .kick(40.0, 0.0, &config, 3000.0, 2.0, true);
+        models
+            .performance
+            .cpu_smoother
+            .kick(60.0, 0.0, &config, 3000.0, 2.0, true);
+        assert!(models.performance.cpu_smoother.is_running());
+        models.performance.visible = false;
+        assert!(models.next_deadline_ms(0.0, &config).is_none());
+        models.tick(&mut backend, &config, 16);
+        assert!(!models.performance.cpu_smoother.is_running());
     }
 
     #[test]

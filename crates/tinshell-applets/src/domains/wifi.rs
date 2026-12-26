@@ -646,7 +646,7 @@ impl BackgroundWifi {
                         break;
                     }
                     if let Some(wake) = &worker_wake {
-                        wake.store(true, std::sync::atomic::Ordering::SeqCst);
+                        wake.signal();
                     }
                 }
             })

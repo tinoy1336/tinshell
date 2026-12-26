@@ -556,7 +556,7 @@ impl DebounceTicker {
                         && watchdog.tick(Instant::now()).is_some()
                         && let Some(flag) = &wake
                     {
-                        flag.store(true, Ordering::SeqCst);
+                        flag.signal();
                     }
                 }
             })
@@ -699,7 +699,7 @@ impl Domain for TabletDomain {
                                 false
                             };
                             if changed && let Some(flag) = &helper_wake {
-                                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                                flag.signal();
                             }
                         }));
                         state.ticker =
@@ -945,7 +945,7 @@ mod tests {
     fn take_events_reports_effective_tablet_changes_once() {
         let mut domain = TabletDomain::default();
         let wake = Arc::new(AtomicBool::new(false));
-        domain.attach_wake(Arc::clone(&wake));
+        domain.attach_wake(crate::domains::events::WakeFlag::from(Arc::clone(&wake)));
         assert!(domain.take_events().is_empty());
         domain
             .call("setTabletOverride", &[Value::String("on".into())])
