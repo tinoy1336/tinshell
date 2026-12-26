@@ -71,7 +71,10 @@ pub struct MenuState {
     pub hovered_row: Option<usize>,
     pub hovered_eye_row: Option<usize>,
     pub scroll: f64,
+    pub flick: tinshell_ui::scroll::FlickScroll,
     pub scrollbar: tinshell_ui::scroll::Scrollbar,
+    pub option_pin: Option<String>,
+    pub pointer: Option<(f64, f64)>,
     pub capture_video: bool,
     pub edit: Option<crate::menu::MenuEdit>,
     pub text_drag: Option<crate::menu::MenuTextDrag>,
@@ -85,9 +88,12 @@ impl Default for MenuState {
             hovered_row: None,
             hovered_eye_row: None,
             scroll: 0.0,
+            flick: tinshell_ui::scroll::FlickScroll::new(),
             scrollbar: tinshell_ui::scroll::Scrollbar::new(
                 tinshell_ui::scroll::ScrollbarSpec::dock_menu(),
             ),
+            option_pin: None,
+            pointer: None,
             capture_video: false,
             edit: None,
             text_drag: None,
@@ -111,12 +117,7 @@ impl MenuState {
         self.panel_rect = Some(menu_panel_rect(config, rows, max_natural_width));
         self.hovered_row = None;
         self.hovered_eye_row = None;
-        self.scroll = 0.0;
-        self.scrollbar =
-            tinshell_ui::scroll::Scrollbar::new(tinshell_ui::scroll::ScrollbarSpec::dock_menu());
-        self.capture_video = false;
-        self.edit = None;
-        self.text_drag = None;
+        self.reset_transient_state();
         true
     }
 
@@ -125,9 +126,16 @@ impl MenuState {
         self.panel_rect = None;
         self.hovered_row = None;
         self.hovered_eye_row = None;
+        self.reset_transient_state();
+    }
+
+    fn reset_transient_state(&mut self) {
         self.scroll = 0.0;
+        self.flick.cancel();
         self.scrollbar =
             tinshell_ui::scroll::Scrollbar::new(tinshell_ui::scroll::ScrollbarSpec::dock_menu());
+        self.option_pin = None;
+        self.pointer = None;
         self.capture_video = false;
         self.edit = None;
         self.text_drag = None;

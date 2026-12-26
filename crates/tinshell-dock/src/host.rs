@@ -23,6 +23,15 @@ use crate::row::RowAction;
 const PRIMARY_POINTER_BUTTON: u32 = 0x110;
 const MOVE_DOUBLE_PRESS_MS: f64 = 400.0;
 
+fn map_axis_source(source: tinshell_app::AxisSource) -> tinshell_ui::scroll::ScrollSource {
+    match source {
+        tinshell_app::AxisSource::Wheel => tinshell_ui::scroll::ScrollSource::Wheel,
+        tinshell_app::AxisSource::Finger => tinshell_ui::scroll::ScrollSource::Finger,
+        tinshell_app::AxisSource::Continuous => tinshell_ui::scroll::ScrollSource::Continuous,
+        tinshell_app::AxisSource::Unknown => tinshell_ui::scroll::ScrollSource::Unknown,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum MoveExitCause {
     Timeout,
@@ -673,6 +682,10 @@ impl DockApp {
     /// A wifi, bluetooth or capture panel pinned open by its own GUI menu
     /// ignores pointer-leave and tablet/touch auto-close until that menu closes.
     fn panel_pinned_by_menu(&self, name: &str) -> bool {
+        self.menus.option_pin.as_deref() == Some(name) || self.menu_open_pins_applet(name)
+    }
+
+    fn menu_open_pins_applet(&self, name: &str) -> bool {
         match name {
             "wifi" => self.menus.open == Some(crate::app::MenuKind::Wifi),
             "bluetooth" => self.menus.open == Some(crate::app::MenuKind::Bluetooth),
@@ -684,6 +697,31 @@ impl DockApp {
                 )
             ),
             _ => false,
+        }
+    }
+
+    fn step_selection_pins_menu(&self, key: &str, selected: usize) -> bool {
+        if self.menu_open_pins_applet(key) {
+            return true;
+        }
+        match (key, selected) {
+            ("wifi" | "bluetooth", 3) => true,
+            ("screengrab", 0 | 3) => true,
+            ("screengrab", 1) => !self.models.screengrab.recording,
+            _ => false,
+        }
+    }
+
+    fn prune_menu_option_pin(&mut self) {
+        let Some(key) = self.menus.option_pin.clone() else {
+            return;
+        };
+        if !self
+            .models
+            .step_live(&key)
+            .is_some_and(|step| step.is_animating())
+        {
+            self.menus.option_pin = None;
         }
     }
 
@@ -1239,6 +1277,35 @@ impl DockApp {
             || (self.menus.scrollbar.opacity() - opacity).abs() > f64::EPSILON
     }
 
+    fn advance_menu_flick(&mut self, now: f64) -> bool {
+        if self.menus.open.is_none() || !self.menus.flick.is_active() {
+            return false;
+        }
+        let Some(model) = self.live_menu_model() else {
+            return false;
+        };
+        let rows = model.rows;
+        let panel = match self.menus.panel_rect {
+            Some(panel) => panel,
+            None => match crate::menu::shell_menu_panel(&self.typed_config, &rows) {
+                Ok(panel) => panel,
+                Err(_) => return false,
+            },
+        };
+        let mut state = crate::menu::menu_scroll_state(&rows, panel, self.menus.scroll);
+        if !self.menus.flick.advance_scroll_state(&mut state, now) {
+            return false;
+        }
+        self.menus.scroll = state.offset;
+        self.menus.scrollbar.note_activity(now);
+        if let Some((x, y)) = self.menus.pointer {
+            self.update_menu_scrollbar_pointer(&rows, panel, x, y, true, now);
+            self.update_menu_hover(&rows, panel, x, y, true, now);
+        }
+        self.scene_dirty = true;
+        true
+    }
+
     /// Resolve the hovered row and eye hover for a menu point.
     fn update_menu_hover(
         &mut self,
@@ -1519,6 +1586,9 @@ impl DockApp {
         let pointer = matches!(source, InputSource::Pointer);
         match kind {
             PointerKind::Motion | PointerKind::Enter => {
+                if pointer {
+                    self.menus.pointer = Some((x, y));
+                }
                 self.update_menu_scrollbar_pointer(&rows, panel, x, y, pointer, now);
                 self.update_menu_hover(&rows, panel, x, y, pointer, now);
                 if let Some(drag) = self.menus.text_drag {
@@ -1527,22 +1597,53 @@ impl DockApp {
                 self.refresh_live_samples();
             }
             PointerKind::Leave => {
+                self.menus.flick.cancel();
+                self.menus.pointer = None;
                 self.menus.hovered_row = None;
                 self.menus.hovered_eye_row = None;
                 self.menus.text_drag = None;
                 self.menus.scrollbar.set_pointer(false, false, now);
                 self.refresh_live_samples();
             }
-            PointerKind::Axis { dy, .. } | PointerKind::ScrollAxis { dy, .. } => {
+            PointerKind::Axis { dy, .. } => {
+                self.menus.flick.cancel();
                 let content = rows.len() as f64 * crate::menu::ROW_HEIGHT;
                 let max_scroll = (content - inner_h).max(0.0);
                 self.menus.scroll = (self.menus.scroll + dy).clamp(0.0, max_scroll);
-                self.menus.scrollbar.note_activity(now);
+                if *dy != 0.0 {
+                    self.menus.scrollbar.note_activity(now);
+                }
+                self.update_menu_scrollbar_pointer(&rows, panel, x, y, pointer, now);
+                self.update_menu_hover(&rows, panel, x, y, pointer, now);
+                self.refresh_live_samples();
+            }
+            PointerKind::ScrollAxis {
+                dx,
+                dy,
+                source,
+                stop,
+                timestamp_ms,
+            } => {
+                let source = map_axis_source(*source);
+                self.menus
+                    .flick
+                    .input(*dx, *dy, source, *stop, *timestamp_ms);
+                if pointer {
+                    self.menus.pointer = Some((x, y));
+                }
+                if *dy != 0.0 {
+                    let content = rows.len() as f64 * crate::menu::ROW_HEIGHT;
+                    let max_scroll = (content - inner_h).max(0.0);
+                    self.menus.scroll = (self.menus.scroll + *dy).clamp(0.0, max_scroll);
+                    self.menus.scrollbar.note_activity(now);
+                }
                 self.update_menu_scrollbar_pointer(&rows, panel, x, y, pointer, now);
                 self.update_menu_hover(&rows, panel, x, y, pointer, now);
                 self.refresh_live_samples();
             }
             PointerKind::Press(button) if *button == PRIMARY_POINTER_BUTTON => {
+                self.menus.flick.cancel();
+                self.menus.pointer = Some((x, y));
                 self.update_menu_scrollbar_pointer(&rows, panel, x, y, pointer, now);
                 let row_at = self.update_menu_hover(&rows, panel, x, y, pointer, now);
                 let mut handled = false;
@@ -2146,8 +2247,20 @@ impl DockApp {
                     } else {
                         self.run_step_action(other, target, now.max(0.0) as u64);
                     }
-                } else if let Some(step) = self.models.step_live_mut(other) {
-                    step.start_snap(target, now, config.timing.step_snap.max(0.0));
+                } else {
+                    let pins_menu = matches!(other, "wifi" | "bluetooth" | "screengrab")
+                        && self.step_selection_pins_menu(other, target);
+                    if let Some(step) = self.models.step_live_mut(other) {
+                        step.start_snap(target, now, config.timing.step_snap.max(0.0));
+                    }
+                    if matches!(other, "wifi" | "bluetooth" | "screengrab") {
+                        if pins_menu {
+                            self.menus.option_pin = Some(other.to_string());
+                            self.live.cancel_leave(other);
+                        } else if self.menus.option_pin.as_deref() == Some(other) {
+                            self.menus.option_pin = None;
+                        }
+                    }
                 }
             }
         }
@@ -2390,6 +2503,14 @@ impl DockApp {
         {
             push(deadline.ceil().max(0.0) as u64);
         }
+        if self.menu_scrollbar_enabled()
+            && let Some(deadline) = self
+                .menus
+                .flick
+                .next_deadline_ms(now, self.typed_config.timing.framerate)
+        {
+            push(deadline.ceil().max(0.0) as u64);
+        }
         earliest
     }
 
@@ -2452,7 +2573,13 @@ impl DockApp {
         let recording_before = self.models.screengrab.recording;
         let backend_changed = self.poll_backend(now_ms);
         let menu_changed = self.poll_open_menu(now_ms);
+        let menu_flick_changed = self.advance_menu_flick(now);
         let menu_scrollbar_changed = self.tick_menu_scrollbar(now);
+        if let Some(name) = self.panel_hub.current().map(str::to_string)
+            && self.panel_pinned_by_menu(&name)
+        {
+            self.live.cancel_leave(&name);
+        }
         let live_tick = {
             let config = &self.typed_config;
             self.live.tick(now, config)
@@ -2505,6 +2632,7 @@ impl DockApp {
         self.update_menu_spinner(now_ms);
         self.sync_screengrab_step(now_ms);
         self.sync_lock_session_step(now_ms);
+        self.prune_menu_option_pin();
         if recording_before && !self.models.screengrab.recording && self.capture_active {
             self.capture_active = false;
             self.sync_capture_visibility(now);
@@ -2542,6 +2670,7 @@ impl DockApp {
             || self.scene_dirty
             || backend_changed
             || menu_changed
+            || menu_flick_changed
             || menu_scrollbar_changed
             || capture_changed
             || live_commits_changed
@@ -8714,6 +8843,197 @@ mod tests {
     }
 
     #[test]
+    fn menu_option_click_keeps_panel_pinned_through_visit_when_pointer_leaves() {
+        for (key, menu_kind, step) in [
+            ("wifi", MenuKind::Wifi, 3usize),
+            ("bluetooth", MenuKind::Bluetooth, 3),
+            ("screengrab", MenuKind::ScreengrabCapture, 0),
+        ] {
+            let mut app = volume_app(&format!("menu-option-pin-{key}"));
+            app.typed_config.timing.leave_grace = 50.0;
+            if key == "screengrab" {
+                app.models.screengrab.hidden = false;
+            }
+            app.sync_model_visibility();
+            app.tick(1_000);
+            pointer_enter(&mut app, key, 1_000);
+            app.tick(1_300);
+            assert_eq!(app.panel_hub.current(), Some(key));
+
+            let (x, y) = step_point(&app, key, step as f64);
+            send_pointer(
+                &mut app,
+                PointerKind::Press(PRIMARY_POINTER_BUTTON),
+                x,
+                y,
+                1_400,
+            );
+            send_pointer(
+                &mut app,
+                PointerKind::Release(PRIMARY_POINTER_BUTTON),
+                x,
+                y,
+                1_410,
+            );
+            pointer_leave(&mut app, 1_415);
+            // Leave grace expires before the snap commit opens the menu.
+            app.tick(1_466);
+            assert!(
+                app.panel_hub.is_open() && !app.live.panel.closing,
+                "{key}: pointer leave mid-visit closed the panel"
+            );
+            let (vx, vy) = point_for(&app, "volume");
+            send_pointer(&mut app, PointerKind::Motion, vx, vy, 1_480);
+            assert_eq!(app.panel_hub.current(), Some(key));
+
+            let snap = app.typed_config.timing.step_snap;
+            let ext = app.typed_config.timing.external_change;
+            let commit = 1_410 + snap.ceil() as u64;
+            app.tick(commit);
+            assert_eq!(app.menus.open, Some(menu_kind), "{key}: menu opens");
+            assert!(
+                app.panel_hub.is_open() && !app.live.panel.closing,
+                "{key}: panel stays pinned after commit"
+            );
+            let settled_at = commit + ext.ceil() as u64 + 20;
+            app.tick(settled_at);
+            assert_eq!(app.menus.open, Some(menu_kind));
+            assert!(app.panel_hub.is_open() && !app.live.panel.closing);
+            assert_eq!(app.menus.option_pin, None);
+            let settled = app.models.step_live(key).unwrap();
+            assert_eq!((settled.display, settled.target), (0.0, 0.0));
+            assert!(!settled.is_animating());
+
+            let (vx, vy) = point_for(&app, "volume");
+            send_pointer(&mut app, PointerKind::Motion, vx, vy, settled_at + 10);
+            assert_eq!(app.panel_hub.current(), Some(key));
+            assert_eq!(app.menus.open, Some(menu_kind));
+
+            let close_at = settled_at + 100;
+            app.close_menu(close_at);
+            assert_eq!(app.menus.open, None);
+            assert!(app.live.panel.closing);
+            app.tick(close_at + (app.typed_config.timing.pill_anim / 2.0).ceil() as u64);
+            assert!(app.live.panel.growth > 0.0 && app.live.panel.growth < 1.0);
+            app.tick(close_at + app.typed_config.timing.pill_anim.ceil() as u64 + 20);
+            assert!(!app.panel_hub.is_open());
+        }
+    }
+
+    #[test]
+    fn screengrab_capture_mode_switch_pins_through_visit_when_pointer_leaves() {
+        let mut app = volume_app("capture-mode-pin-leave");
+        app.typed_config.timing.leave_grace = 50.0;
+        app.models.screengrab.hidden = false;
+        app.sync_model_visibility();
+        app.tick(1_000);
+        pointer_enter(&mut app, "screengrab", 1_000);
+        app.tick(1_300);
+        let snap = app.typed_config.timing.step_snap;
+        let ext = app.typed_config.timing.external_change;
+
+        let (x0, y0) = step_point(&app, "screengrab", 0.0);
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x0,
+            y0,
+            1_400,
+        );
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x0,
+            y0,
+            1_410,
+        );
+        let still_commit = 1_410 + snap.ceil() as u64;
+        app.tick(still_commit);
+        assert_eq!(app.menus.open, Some(MenuKind::ScreengrabCapture));
+        assert!(!app.menus.capture_video);
+        app.tick(still_commit + ext.ceil() as u64 + 20);
+
+        let (x1, y1) = step_point(&app, "screengrab", 1.0);
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x1,
+            y1,
+            2_000,
+        );
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x1,
+            y1,
+            2_010,
+        );
+        pointer_leave(&mut app, 2_015);
+        app.tick(2_066);
+        assert!(app.panel_hub.is_open() && !app.live.panel.closing);
+        let video_commit = 2_010 + snap.ceil() as u64;
+        app.tick(video_commit);
+        assert_eq!(app.menus.open, Some(MenuKind::ScreengrabCapture));
+        assert!(app.menus.capture_video);
+        assert!(app.panel_hub.is_open() && !app.live.panel.closing);
+        app.tick(video_commit + ext.ceil() as u64 + 20);
+        assert_eq!(app.menus.open, Some(MenuKind::ScreengrabCapture));
+        assert!(app.panel_hub.is_open() && !app.live.panel.closing);
+        let settled = app.models.step_live("screengrab").unwrap();
+        assert_eq!((settled.display, settled.target), (0.0, 0.0));
+
+        let reselect_at = video_commit + ext.ceil() as u64 + 100;
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x1,
+            y1,
+            reselect_at,
+        );
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x1,
+            y1,
+            reselect_at + 10,
+        );
+        let close_commit = reselect_at + 10 + snap.ceil() as u64;
+        app.tick(close_commit);
+        assert_eq!(app.menus.open, None);
+        assert!(app.live.panel.closing);
+        app.tick(close_commit + (app.typed_config.timing.pill_anim / 2.0).ceil() as u64);
+        assert!(app.live.panel.growth > 0.0 && app.live.panel.growth < 1.0);
+        app.tick(close_commit + app.typed_config.timing.pill_anim.ceil() as u64 + 20);
+        assert!(!app.panel_hub.is_open());
+    }
+
+    #[test]
+    fn normal_leave_grace_still_closes_unpinned_menu_applet_panels() {
+        for key in ["wifi", "bluetooth", "screengrab"] {
+            let mut app = volume_app(&format!("leave-grace-{key}"));
+            if key == "screengrab" {
+                app.models.screengrab.hidden = false;
+            }
+            app.sync_model_visibility();
+            app.tick(1_000);
+            pointer_enter(&mut app, key, 1_000);
+            app.tick(1_300);
+            assert_eq!(app.panel_hub.current(), Some(key));
+            assert_eq!(app.menus.open, None);
+            pointer_leave(&mut app, 1_400);
+            app.tick(1_400 + app.typed_config.timing.leave_grace.ceil() as u64);
+            assert!(app.live.panel.closing, "{key}: leave grace starts close");
+            app.tick(
+                1_400
+                    + app.typed_config.timing.leave_grace.ceil() as u64
+                    + app.typed_config.timing.pill_anim.ceil() as u64
+                    + 20,
+            );
+            assert!(!app.panel_hub.is_open(), "{key}: panel closes");
+        }
+    }
+
+    #[test]
     fn screengrab_disc_stays_default_on_action_clicks_and_tracks_recording_and_menu() {
         use std::sync::{Arc, Mutex};
         struct RecordingDomain(Arc<Mutex<bool>>);
@@ -9964,6 +10284,205 @@ mod tests {
         app.tick(1_416);
         assert_eq!(app.menu_fingerprint, closed_fp);
         assert_eq!(app.menus.scrollbar.factor(), 0.0);
+    }
+
+    #[test]
+    fn dock_menu_touchpad_flick_glides_and_wheel_stays_stepwise() {
+        let mut app = long_wifi_menu_app("menu-flick-scroll");
+        app.backend_poll_deadlines
+            .insert("wifiMenu".to_string(), u64::MAX / 2);
+        app.refresh_live_samples();
+        let model = app.live_menu_model().expect("menu model");
+        let panel = crate::menu::shell_menu_panel(&app.typed_config, &model.rows).unwrap();
+        let clip_top = panel.y + crate::menu::MENU_PAD;
+        let x = panel.x + crate::menu::MENU_PAD + 40.0;
+        let y = clip_top + 20.0;
+        let max_scroll = {
+            let state = crate::menu::menu_scroll_state(&model.rows, panel, 0.0);
+            state.max_offset()
+        };
+        assert!(max_scroll >= 100.0, "long menu max scroll {max_scroll}");
+        let scroll_event = |dy: f64, stop: bool, timestamp_ms: u64| WindowEvent::Pointer {
+            window: WindowId(9),
+            kind: PointerKind::ScrollAxis {
+                dx: 0.0,
+                dy,
+                source: tinshell_app::AxisSource::Finger,
+                stop,
+                timestamp_ms,
+            },
+            source: RuntimeInputSource::Pointer,
+            x,
+            y,
+        };
+        app.handle_window_event(&scroll_event(40.0, false, 1_000), 1_000);
+        app.handle_window_event(&scroll_event(40.0, false, 1_016), 1_016);
+        let immediate = app.menus.scroll;
+        assert!(
+            immediate >= 79.0,
+            "touchpad samples scroll immediately: {immediate}"
+        );
+        let before_coast_fp = app.menu_fingerprint;
+        app.handle_window_event(&scroll_event(0.0, true, 1_032), 1_032);
+        assert!(app.menus.flick.is_coasting());
+        let flick_deadline = app
+            .menus
+            .flick
+            .next_deadline_ms(1_032.0, app.typed_config.timing.framerate)
+            .expect("flick deadline");
+        let host_deadline = app.next_deadline_ms().expect("host flick deadline");
+        assert!(host_deadline <= flick_deadline.ceil() as u64);
+        app.tick(flick_deadline.ceil() as u64);
+        let glided = app.menus.scroll;
+        assert!(glided > immediate, "flick glides {glided} from {immediate}");
+        assert!(glided <= max_scroll);
+        assert_ne!(app.menu_fingerprint, before_coast_fp);
+        for _ in 0..60 {
+            let Some(next) = app
+                .menus
+                .flick
+                .next_deadline_ms(app.host_now_ms as f64, app.typed_config.timing.framerate)
+            else {
+                break;
+            };
+            app.tick(next.ceil() as u64);
+            assert!(app.menus.scroll <= max_scroll);
+        }
+        assert!(!app.menus.flick.is_active());
+
+        app.menus.scroll = 0.0;
+        app.refresh_live_samples();
+        app.handle_window_event(&scroll_event(40.0, false, 1_500), 1_500);
+        app.handle_window_event(&scroll_event(40.0, false, 1_516), 1_516);
+        app.handle_window_event(&scroll_event(0.0, true, 1_532), 1_532);
+        app.tick(1_548);
+        let gliding = app.menus.scroll;
+        app.handle_window_event(
+            &WindowEvent::Pointer {
+                window: WindowId(9),
+                kind: PointerKind::Axis { dx: 0.0, dy: 15.0 },
+                source: RuntimeInputSource::Pointer,
+                x,
+                y,
+            },
+            1_548,
+        );
+        let stepped = app.menus.scroll;
+        assert!(
+            (stepped - (gliding + 15.0).min(max_scroll)).abs() < 1e-6,
+            "wheel stays discrete: {gliding} -> {stepped}"
+        );
+        app.tick(1_564);
+        assert!(app.menus.scroll == stepped, "wheel cancels flick glide");
+
+        app.menus.scroll = 0.0;
+        app.refresh_live_samples();
+        app.handle_window_event(&scroll_event(40.0, false, 1_800), 1_800);
+        app.handle_window_event(&scroll_event(40.0, false, 1_816), 1_816);
+        app.handle_window_event(&scroll_event(0.0, true, 1_832), 1_832);
+        let margin_x = panel.x + 1.0;
+        let margin_y = panel.y + 1.0;
+        menu_press(&mut app, margin_x, margin_y, 1_832);
+        assert!(!app.menus.flick.is_active() && !app.menus.flick.is_coasting());
+        let held = app.menus.scroll;
+        app.tick(1_848);
+        assert!(app.menus.scroll == held, "press cancels flick glide");
+
+        app.handle_window_event(&scroll_event(40.0, false, 1_900), 1_900);
+        app.handle_window_event(&scroll_event(40.0, false, 1_916), 1_916);
+        app.handle_window_event(&scroll_event(0.0, true, 1_932), 1_932);
+        menu_leave(&mut app, 1_932);
+        assert!(!app.menus.flick.is_active() && !app.menus.flick.is_coasting());
+        let left = app.menus.scroll;
+        app.tick(1_948);
+        assert!(app.menus.scroll == left, "leave cancels flick glide");
+
+        app.menus.scroll = 0.0;
+        app.refresh_live_samples();
+        app.handle_window_event(&scroll_event(200.0, false, 2_000), 2_000);
+        app.handle_window_event(&scroll_event(0.0, true, 2_016), 2_016);
+        assert!(app.menus.scroll == max_scroll);
+        app.tick(2_032);
+        assert!(app.menus.scroll == max_scroll);
+        assert!(
+            app.menus
+                .flick
+                .next_deadline_ms(2_032.0, app.typed_config.timing.framerate)
+                .is_none(),
+            "clamping stops the flick deadline"
+        );
+    }
+
+    #[test]
+    fn dock_menu_fractional_drag_tracks_raw_deltas_and_coasts_monotonically() {
+        let mut app = long_wifi_menu_app("menu-flick-timeline");
+        app.backend_poll_deadlines
+            .insert("wifiMenu".to_string(), u64::MAX / 2);
+        app.refresh_live_samples();
+        let model = app.live_menu_model().expect("menu model");
+        let panel = crate::menu::shell_menu_panel(&app.typed_config, &model.rows).unwrap();
+        let clip_top = panel.y + crate::menu::MENU_PAD;
+        let x = panel.x + crate::menu::MENU_PAD + 40.0;
+        let y = clip_top + 20.0;
+        let max_scroll = crate::menu::menu_scroll_state(&model.rows, panel, 0.0).max_offset();
+        assert!(max_scroll > 100.0);
+        let scroll_event = |dy: f64, stop: bool, timestamp_ms: u64| WindowEvent::Pointer {
+            window: WindowId(9),
+            kind: PointerKind::ScrollAxis {
+                dx: 0.0,
+                dy,
+                source: tinshell_app::AxisSource::Finger,
+                stop,
+                timestamp_ms,
+            },
+            source: RuntimeInputSource::Pointer,
+            x,
+            y,
+        };
+        let frame_delta = 3.25;
+        let mut raw = 0.0;
+        let mut timestamp = 1_000u64;
+        for _ in 0..10 {
+            app.handle_window_event(&scroll_event(frame_delta, false, timestamp), timestamp);
+            raw += frame_delta;
+            assert!(
+                (app.menus.scroll - raw).abs() < 1e-9,
+                "menu drag {} != raw {raw}",
+                app.menus.scroll
+            );
+            timestamp += 16;
+        }
+        let release = timestamp + 8;
+        app.handle_window_event(&scroll_event(0.0, true, release), release);
+        let at_lift = app.menus.scroll;
+        assert!((at_lift - raw).abs() < 1e-9, "stop frame moved menu");
+        let mut steps = Vec::new();
+        let mut now = release;
+        let mut previous = at_lift;
+        while let Some(deadline) = app
+            .menus
+            .flick
+            .next_deadline_ms(now as f64, app.typed_config.timing.framerate)
+        {
+            if steps.len() > 300 {
+                break;
+            }
+            now = deadline.ceil().max(now as f64) as u64;
+            app.tick(now);
+            let offset = app.menus.scroll;
+            steps.push(offset - previous);
+            previous = offset;
+        }
+        assert!(steps.len() > 4, "menu coast too fast: {steps:?}");
+        let per_frame = (frame_delta / 16.0) * (1000.0 / 60.0);
+        assert!(steps[0] > 0.0 && steps[0] <= per_frame + 1e-6);
+        for pair in steps.windows(2) {
+            assert!(
+                pair[1] <= pair[0] + 1e-9,
+                "dock menu coast accelerated: {pair:?}"
+            );
+        }
+        assert!(!app.menus.flick.is_active());
     }
 
     #[test]
