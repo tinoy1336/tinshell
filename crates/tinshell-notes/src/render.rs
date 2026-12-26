@@ -900,14 +900,21 @@ fn viewport_rects(width: f64, height: f64, padding: f64) -> (Rect, Rect) {
 }
 
 /// Viewport handed to the shared notes scrollbar. The notes spec carries the
-/// canonical 8 px inset/margin; translating the viewport by the style padding
-/// keeps the rail at the text viewport edge for custom padding values.
+/// canonical 8 px inset/margin; translating the viewport centres the thin rail
+/// in the right padding gutter so it never consumes text width.
 pub(crate) fn notes_scrollbar_viewport(style: &NotesStyle, width: f64, height: f64) -> Rect {
     let pad = style.padding.max(0.0);
+    let gutter_left = (width - pad).max(0.0);
+    let slack = (pad - SCROLLBAR_THIN_WIDTH).max(0.0);
+    let track_x = (gutter_left + slack / 2.0)
+        .min((width - SCROLLBAR_THIN_WIDTH).max(0.0))
+        .max(0.0);
+    let min_x = pad - SCROLLBAR_RIGHT_INSET;
+    let right = track_x + SCROLLBAR_RIGHT_INSET + SCROLLBAR_THIN_WIDTH;
     Rect::new(
+        min_x,
         pad - SCROLLBAR_RIGHT_INSET,
-        pad - SCROLLBAR_RIGHT_INSET,
-        (width - 2.0 * pad + 2.0 * SCROLLBAR_RIGHT_INSET).max(0.0),
+        (right - min_x).max(0.0),
         (height - 2.0 * pad + 2.0 * SCROLLBAR_RIGHT_INSET).max(0.0),
     )
 }
@@ -2150,10 +2157,17 @@ mod tests {
         assert_eq!(geometry.card, Rect::new(0.0, 0.0, 250.0, 250.0));
         assert_eq!(geometry.pad, Rect::new(8.0, 8.0, 234.0, 234.0));
         assert_eq!(geometry.viewport, Rect::new(8.0, 8.0, 234.0, 234.0));
-        assert_eq!(geometry.scrollbar_track.x, 240.0);
+        assert_eq!(geometry.scrollbar_track.x, 245.0);
         assert_eq!(geometry.scrollbar_track.width, 2.0);
         assert_eq!(geometry.scrollbar_track.y, 8.0);
         assert_eq!(geometry.scrollbar_track.height, 234.0);
+        assert_eq!(geometry.viewport.x, style.padding);
+        assert_eq!(
+            geometry.card.right() - geometry.viewport.right(),
+            style.padding
+        );
+        assert!(geometry.scrollbar_track.x >= geometry.viewport.right());
+        assert!(geometry.scrollbar_track.right() <= geometry.card.right());
         let frost = geometry.frost.unwrap();
         assert_eq!(frost.radius, 20.0);
         assert_eq!(frost.colour, style.card);
@@ -2270,6 +2284,59 @@ mod tests {
         assert_eq!(geometry.pad_opacity, 0.0);
         assert!(geometry.caret.is_none());
         assert!(geometry.selection.is_empty());
+        assert_eq!(geometry.viewport.x, style.padding);
+        assert_eq!(
+            geometry.card.right() - geometry.viewport.right(),
+            style.padding
+        );
+        assert!(geometry.scrollbar_track.x >= geometry.viewport.right());
+        assert!(geometry.scrollbar_track.right() <= geometry.card.right());
+    }
+
+    #[test]
+    fn notes_padding_is_symmetric_and_scrollbar_occupies_right_gutter_only() {
+        for padding in [2.0, 8.0, 16.0] {
+            let mut style = style();
+            style.padding = padding;
+            let long = "line\n".repeat(40);
+            let mut frame = input(&long);
+            frame.selection = Some((0, 4));
+            let plain = note_geometry(&style, &frame, 250.0, 250.0);
+            assert_eq!(plain.viewport.x, padding);
+            assert_eq!(plain.card.right() - plain.viewport.right(), padding);
+            assert_eq!(plain.pad.x, padding);
+            assert_eq!(plain.card.right() - plain.pad.right(), padding);
+            assert_eq!(plain.scrollbar_track.width, SCROLLBAR_WIDTH);
+            assert!(plain.scrollbar_track.x >= plain.viewport.right());
+            assert!(plain.scrollbar_track.right() <= plain.card.right());
+            assert_eq!(plain.scrollbar_track.y, padding);
+            assert_eq!(
+                plain.card.bottom() - plain.scrollbar_track.bottom(),
+                padding
+            );
+            assert!(!plain.scrollbar_visible);
+
+            frame.scroll_indicator_visible = true;
+            let shown = note_geometry(&style, &frame, 250.0, 250.0);
+            assert!(shown.scrollbar_visible);
+            assert_eq!(shown.viewport, plain.viewport);
+            assert_eq!(shown.pad, plain.pad);
+            assert_eq!(shown.selection, plain.selection);
+            assert_eq!(shown.caret, plain.caret);
+            assert_eq!(shown.content_height, plain.content_height);
+            assert_eq!(shown.line_count, plain.line_count);
+            assert!(shown.scrollbar_track.x >= shown.viewport.right());
+            assert!(shown.scrollbar_track.right() <= shown.card.right());
+
+            let mut restoring = frame.clone();
+            restoring.restoring = true;
+            let hidden = note_geometry(&style, &restoring, 250.0, 250.0);
+            assert_eq!(hidden.viewport.x, padding);
+            assert_eq!(hidden.card.right() - hidden.viewport.right(), padding);
+            assert!(hidden.scrollbar_track.x >= hidden.viewport.right());
+            assert!(hidden.scrollbar_track.right() <= hidden.card.right());
+            assert!(!hidden.scrollbar_visible);
+        }
     }
 
     #[test]
@@ -2514,9 +2581,16 @@ mod tests {
         assert_eq!(shown.scrollbar_track, layout.track);
         assert_eq!(shown.scrollbar_visible, shared.is_visible(viewport, &state));
         let thumb = layout.thumb;
-        assert_eq!(thumb.x, 240.0);
+        assert_eq!(thumb.x, 245.0);
         assert_eq!(thumb.width, 2.0);
         assert!(thumb.height >= 12.0);
+        assert_eq!(shown.viewport, rest.viewport);
+        assert_eq!(shown.viewport.x, style.padding);
+        assert_eq!(shown.card.right() - shown.viewport.right(), style.padding);
+        assert!(shown.scrollbar_track.x >= shown.viewport.right());
+        assert!(shown.scrollbar_track.right() <= shown.card.right());
+        assert_eq!(shown.caret, rest.caret);
+        assert_eq!(shown.content_height, rest.content_height);
 
         let mut hovered = shared.clone();
         hovered.set_pointer(true, true, 0.0);
@@ -2546,24 +2620,24 @@ mod tests {
             bytes
         };
         let sample_y = (thumb.y + thumb.height / 2.0).floor() as usize;
-        for x in 237..240 {
+        for x in 232..245 {
             assert_eq!(
                 pixel(&scrolled, x, sample_y),
                 pixel(&plain, x, sample_y),
-                "wider cue/wash painted at x={x}"
+                "scrollbar painted outside right gutter at x={x}"
             );
         }
-        for x in 242..246 {
+        for x in 247..250 {
             assert_eq!(
                 pixel(&scrolled, x, sample_y),
                 pixel(&plain, x, sample_y),
-                "wider cue/wash painted at x={x}"
+                "wider cue/track painted at x={x}"
             );
         }
         assert_ne!(
-            pixel(&scrolled, 240, sample_y),
-            pixel(&plain, 240, sample_y),
-            "thin strip thumb missing"
+            pixel(&scrolled, 245, sample_y),
+            pixel(&plain, 245, sample_y),
+            "thin strip thumb missing in right gutter"
         );
 
         let mut padded = style.clone();
@@ -2573,8 +2647,15 @@ mod tests {
         let padded_geometry = note_geometry(&padded, &padded_frame, 250.0, 250.0);
         assert_eq!(
             padded_geometry.scrollbar_track,
-            Rect::new(232.0, 16.0, 2.0, 218.0)
+            Rect::new(241.0, 16.0, 2.0, 218.0)
         );
+        assert_eq!(padded_geometry.viewport.x, 16.0);
+        assert_eq!(
+            padded_geometry.card.right() - padded_geometry.viewport.right(),
+            16.0
+        );
+        assert!(padded_geometry.scrollbar_track.x >= padded_geometry.viewport.right());
+        assert!(padded_geometry.scrollbar_track.right() <= padded_geometry.card.right());
         let plain_again =
             render_note_png(&style, &input(&long), RenderTarget::new(250.0, 250.0, 2.0)).unwrap();
         assert_eq!(
