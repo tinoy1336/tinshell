@@ -9,6 +9,7 @@
 
 pub mod button;
 pub mod card;
+pub mod confirm_popup;
 pub mod geometry;
 mod gpu_image;
 pub mod headless;
