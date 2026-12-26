@@ -30,7 +30,9 @@ jobs:
             ca-certificates \
             cairo \
             curl \
+            cantarell-fonts \
             dbus \
+            fontconfig \
             gdk-pixbuf2 \
             git \
             glib2 \
@@ -41,10 +43,13 @@ jobs:
             gtk4 \
             librsvg \
             libxkbcommon \
+            noto-fonts-emoji \
             pam \
             pango \
             pkgconf \
             python \
+            ttf-dejavu \
+            ttf-jetbrains-mono-nerd \
             zstd
 
       - name: Install Rust toolchain
