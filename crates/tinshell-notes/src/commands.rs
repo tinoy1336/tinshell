@@ -469,6 +469,49 @@ mod tests {
     }
 
     #[test]
+    fn new_command_reopens_closed_note_on_saved_workspace_and_focuses_it() {
+        let dir = scratch("reopen-workspace");
+        let mut app = app_at(&dir, &[]);
+        let mut fake_client = client("0x5", "ideas");
+        fake_client.class = app.app_id();
+        fake_client.workspace = Some(HyprWorkspace {
+            id: Some(4.0),
+            name: Some("4".into()),
+        });
+        let (hypr, log) = FakeHypr::new(vec![fake_client]);
+        app.set_hyprland(Box::new(hypr));
+        assert_eq!(
+            invoke(&mut app, &["notes", "open", "ideas"]),
+            Reply::text("ok")
+        );
+        let path = app.windows[0].path.clone();
+        app.set_now_ms(250);
+        app.tick(250);
+        app.set_now_ms(500);
+        app.close_window(&path, CloseMode::User, 500);
+        let closed = app.state.closed();
+        assert_eq!(
+            closed[0].geometry().and_then(|geometry| geometry.ws),
+            Some(4.0)
+        );
+        {
+            let mut captured = log.borrow_mut();
+            captured.eval.clear();
+            captured.dispatches.clear();
+        }
+        app.set_now_ms(600);
+        assert_eq!(invoke(&mut app, &["notes", "new"]), Reply::text("ok"));
+        assert_eq!(app.windows.len(), 1);
+        assert_eq!(app.windows[0].path, path);
+        assert!(app.windows[0].editor.is_focused());
+        let captured = log.borrow();
+        assert_eq!(captured.eval.len(), 1);
+        assert!(captured.eval[0].contains("workspace = \"4 silent\""));
+        assert_eq!(captured.dispatches, vec!["hl.dsp.focus({ workspace = 4 })"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn path_override_open_keeps_external_path_and_stays_out_of_storage_list() {
         let dir = scratch("path");
         let mut app = app_at(&dir, &[]);
@@ -1047,7 +1090,8 @@ mod tests {
                     x: 1.0,
                     y: 2.0,
                     w: 3.0,
-                    h: 4.0
+                    h: 4.0,
+                    ..NoteGeometry::default()
                 })
             }
             .path(),

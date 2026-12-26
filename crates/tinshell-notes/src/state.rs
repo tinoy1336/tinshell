@@ -12,12 +12,48 @@ use tinshell_state::{StateKey, StateStore};
 pub const STATE_APP: &str = "notes";
 
 /// Saved window geometry in logical screen pixels.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NoteGeometry {
     pub x: f64,
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_description: Option<String>,
+}
+
+impl NoteGeometry {
+    pub fn from_window_geometry(geometry: &WindowGeometry) -> Self {
+        Self {
+            x: geometry.x,
+            y: geometry.y,
+            w: geometry.w,
+            h: geometry.h,
+            ws: geometry.workspace_id,
+            workspace_name: geometry.workspace_name.clone(),
+            output_name: geometry.output_name.clone(),
+            output_description: geometry.output_description.clone(),
+        }
+    }
+
+    pub fn to_window_geometry(&self) -> WindowGeometry {
+        WindowGeometry {
+            x: self.x,
+            y: self.y,
+            w: self.w,
+            h: self.h,
+            workspace_id: self.ws,
+            workspace_name: self.workspace_name.clone(),
+            output_name: self.output_name.clone(),
+            output_description: self.output_description.clone(),
+        }
+    }
 }
 
 /// One open note recorded for session restore.
@@ -134,7 +170,7 @@ impl ClosedNote {
     pub fn geometry(&self) -> Option<NoteGeometry> {
         match self {
             ClosedNote::Path(_) => None,
-            ClosedNote::Entry { geometry, .. } => *geometry,
+            ClosedNote::Entry { geometry, .. } => geometry.clone(),
         }
     }
 }
@@ -155,11 +191,19 @@ fn is_closed_entry(value: &Value) -> bool {
             let Some(map) = geometry.as_object() else {
                 return false;
             };
-            ["x", "y", "w", "h"].iter().all(|key| {
+            let rect_valid = ["x", "y", "w", "h"].iter().all(|key| {
                 map.get(*key)
                     .and_then(Value::as_f64)
                     .is_some_and(f64::is_finite)
-            })
+            });
+            let ws_valid = match map.get("ws") {
+                None => true,
+                Some(value) => value.as_f64().is_some_and(f64::is_finite),
+            };
+            let names_valid = ["workspace_name", "output_name", "output_description"]
+                .iter()
+                .all(|key| map.get(*key).is_none_or(Value::is_string));
+            rect_valid && ws_valid && names_valid
         }
     }
 }
@@ -382,12 +426,9 @@ mod tests {
             ClosedNote::Path("/tmp/old.md".into()),
             ClosedNote::Entry {
                 path: "/tmp/new.md".into(),
-                geometry: Some(NoteGeometry {
-                    x: 1.0,
-                    y: 2.0,
-                    w: 3.0,
-                    h: 4.0,
-                }),
+                geometry: Some(NoteGeometry::from_window_geometry(&WindowGeometry::new(
+                    1.0, 2.0, 3.0, 4.0,
+                ))),
             },
         ]));
         let note_path = note_file.to_string_lossy().into_owned();
@@ -433,7 +474,8 @@ mod tests {
                 x: 1.0,
                 y: 2.0,
                 w: 3.0,
-                h: 4.0
+                h: 4.0,
+                ..NoteGeometry::default()
             })
         );
         std::fs::write(
@@ -443,6 +485,47 @@ mod tests {
         .unwrap();
         state.reload();
         assert!(state.closed().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn closed_geometry_round_trips_workspace_and_output_and_rejects_bad_shapes() {
+        let dir = scratch("closed-workspace");
+        let mut state = state_at(&dir);
+        let geometry = NoteGeometry {
+            x: 40.0,
+            y: 60.0,
+            w: 300.0,
+            h: 200.0,
+            ws: Some(4.0),
+            workspace_name: Some("4".into()),
+            output_name: Some("eDP-1".into()),
+            output_description: Some("panel".into()),
+        };
+        assert!(state.set_closed(&[ClosedNote::Entry {
+            path: "/tmp/saved.md".into(),
+            geometry: Some(geometry.clone()),
+        }]));
+        let mut reloaded = state_at(&dir);
+        reloaded.reload();
+        assert_eq!(reloaded.closed().len(), 1);
+        assert_eq!(reloaded.closed()[0].geometry(), Some(geometry));
+        let path = reloaded.path().to_path_buf();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"version":1,"closed":[{"path":"/tmp/bad.md","geometry":{"x":1,"y":2,"w":3,"h":4,"ws":"four"}}]}"#,
+        )
+        .unwrap();
+        reloaded.reload();
+        assert!(reloaded.closed().is_empty());
+        std::fs::write(
+            &path,
+            r#"{"version":1,"closed":[{"path":"/tmp/bad.md","geometry":{"x":1,"y":2,"w":3,"h":4,"output_name":7}}]}"#,
+        )
+        .unwrap();
+        reloaded.reload();
+        assert!(reloaded.closed().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 
