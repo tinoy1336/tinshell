@@ -1416,6 +1416,7 @@ impl DockApp {
                             &self.typed_config,
                         );
                         self.clock_lanes.volume_baseline = Some(reading);
+                        self.arm_clock_transient(ReadoutSource::Volume, reading, colour, now_ms);
                         changed = true;
                     } else if self.clock_lanes.volume_baseline != Some(reading) {
                         let first = self.clock_lanes.volume_baseline.is_none();
@@ -4809,6 +4810,97 @@ mod tests {
             transient.colour,
             colours.volume_by_type.get("speaker").copied().unwrap()
         );
+    }
+
+    #[test]
+    fn overflow_volume_device_swap_arms_ring_colour_and_transitions() {
+        let mut app = app("clock-device-swap-colour");
+        app.apply_overflow_mode(OverflowMode::Hide);
+        app.apply_volume_state(
+            &VolumeState {
+                available: true,
+                volume: 40.0,
+                muted: false,
+                kind: SpeakerKind::Speaker,
+            },
+            0.0,
+        );
+        app.seed_clock_lanes();
+        app.update_clock_readouts(0);
+        assert!(app.clock_lanes.transient.is_none());
+        let battery_band = app.clock.notch.as_ref().expect("initial notch").1[0].colour;
+
+        let colours = &app.typed_config.appearance.ring_colours;
+        let speaker = colours.volume_by_type.get("speaker").copied().unwrap();
+        let bluetooth = colours.volume_by_type.get("bluetooth").copied().unwrap();
+        let usb = colours.volume_by_type.get("usb").copied().unwrap();
+        assert_ne!(speaker, bluetooth);
+
+        let push_kind = |app: &mut DockApp, kind: &str, now_ms: u64| {
+            app.apply_backend_update(
+                &BackendUpdate {
+                    domain: "volume".to_string(),
+                    member: "volumeState".to_string(),
+                    value: serde_json::json!({
+                        "available": true,
+                        "volume": 40.0,
+                        "muted": false,
+                        "kind": kind
+                    }),
+                },
+                now_ms,
+            );
+            app.update_clock_readouts(now_ms);
+        };
+
+        push_kind(&mut app, "bluetooth", 500);
+        let transient = app.clock_lanes.transient.as_ref().expect("swap transient");
+        assert_eq!(transient.colour, bluetooth);
+        assert_eq!(app.clock.readout.as_deref(), Some("40"));
+        let notch = app.clock.notch.as_ref().expect("swap notch");
+        assert_eq!(notch.1.len(), 1);
+        assert_eq!(notch.1[0].colour, bluetooth);
+        let layers = app.clock.notch_layers.as_ref().expect("notch layers");
+        assert!(
+            layers
+                .iter()
+                .any(|layer| layer.bands.len() == 1 && layer.bands[0].colour == bluetooth)
+        );
+        let fade_ms = app.typed_config.timing.fade_anim;
+        app.update_clock_readouts(500 + (fade_ms * 0.5).round() as u64);
+        let mid_layers = app.clock.notch_layers.as_ref().expect("mid fade layers");
+        assert!(mid_layers.iter().any(|layer| {
+            layer.bands.len() == 1 && layer.bands[0].colour == bluetooth && layer.alpha > 0.0
+        }));
+        assert!(mid_layers.iter().any(|layer| {
+            layer.bands.iter().any(|band| band.colour == battery_band) && layer.alpha > 0.0
+        }));
+
+        let hold = app.typed_config.appearance.clock.transient_hold_ms as u64;
+        app.update_clock_readouts(500 + hold + 1);
+        assert!(app.clock_lanes.transient.is_none());
+        let battery_bands: Vec<_> = app
+            .clock
+            .notch
+            .as_ref()
+            .expect("battery notch")
+            .1
+            .iter()
+            .map(|band| band.colour)
+            .collect();
+        assert!(!battery_bands.contains(&bluetooth));
+
+        push_kind(&mut app, "usb", 500 + hold + 2);
+        let usb_transient = app
+            .clock_lanes
+            .transient
+            .as_ref()
+            .expect("usb swap transient");
+        assert_eq!(usb_transient.colour, usb);
+        assert_ne!(usb_transient.colour, bluetooth);
+        let usb_bands = &app.clock.notch.as_ref().expect("usb notch").1;
+        assert_eq!(usb_bands.len(), 1);
+        assert_eq!(usb_bands[0].colour, usb);
     }
 
     #[test]
