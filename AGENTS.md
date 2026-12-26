@@ -839,7 +839,11 @@ Host and boot:
   an in-flight restart, clears the target unit's failed state with
   `systemctl --user reset-failed` before restarting so repeated presses do not
   exhaust the shell start limit, and targets the production shell when no live
-  instance answers.
+  instance answers. An explicit shell restart writes a ten-second
+  `restart-skip-warm` runtime marker and waits for boot to consume it;
+  `tinshell-boot` consumes that marker once so the single explicit restart
+  skips the artifact check and warm, while normal boot, login and crash
+  recovery still check stale stamps.
 - Crash log tee applies to foreground and transient unit spawns; a bare
   development run and the greeter are exempt.
 - External applications launched by the launcher (`Open`, `Spawn`, bang

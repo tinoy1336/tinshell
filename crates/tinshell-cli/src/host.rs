@@ -10,7 +10,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cairo::ImageSurface;
 use serde_json::json;
@@ -731,6 +731,9 @@ const SYSTEMCTL_USER_RESTART: [&str; 2] = ["--user", "restart"];
 const RESTART_TIMEOUT: Duration = Duration::from_secs(20);
 const RESTART_RESET_TIMEOUT: Duration = Duration::from_secs(5);
 const RESTART_LOCK_FILE: &str = "restart-shell.lock";
+const RESTART_SKIP_WARM_FILE: &str = "restart-skip-warm";
+const RESTART_SKIP_WARM_TTL_SECS: u64 = 10;
+const RESTART_SKIP_WARM_CONSUME_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn restart_targets(live: &[LiveInstance], requested: Option<&str>) -> Vec<String> {
     match requested {
@@ -757,12 +760,60 @@ fn default_restart_targets(
     targets
 }
 
-fn restart_lock_path(runtime_dir: &Path, deployment: Deployment) -> PathBuf {
+fn internal_runtime_path(runtime_dir: &Path, deployment: Deployment, name: &str) -> PathBuf {
     let prefix = match deployment {
         Deployment::Production => "",
         Deployment::Development => "v2-",
     };
-    runtime_dir.join(format!("{prefix}{RESTART_LOCK_FILE}"))
+    runtime_dir.join(format!("{prefix}{name}"))
+}
+
+fn restart_lock_path(runtime_dir: &Path, deployment: Deployment) -> PathBuf {
+    internal_runtime_path(runtime_dir, deployment, RESTART_LOCK_FILE)
+}
+
+pub(crate) fn restart_skip_warm_path(runtime_dir: &Path, deployment: Deployment) -> PathBuf {
+    internal_runtime_path(runtime_dir, deployment, RESTART_SKIP_WARM_FILE)
+}
+
+pub(crate) fn mark_restart_skip_warm(path: &Path) -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    if let Some(parent) = path.parent()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return false;
+    }
+    fs::write(path, format!("{now}\n")).is_ok()
+}
+
+fn fresh_restart_skip_warm(created: u64, now: u64) -> bool {
+    now >= created && now.saturating_sub(created) <= RESTART_SKIP_WARM_TTL_SECS
+}
+
+pub(crate) fn consume_restart_skip_warm(path: &Path) -> bool {
+    let text = fs::read_to_string(path).ok();
+    let _ = fs::remove_file(path);
+    let Some(text) = text else {
+        return false;
+    };
+    let Ok(created) = text.trim().parse::<u64>() else {
+        return false;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    fresh_restart_skip_warm(created, now)
+}
+
+fn wait_restart_skip_warm_consumed(path: &Path, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while path.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn try_lock_restart(path: &Path) -> Result<Option<fs::File>, String> {
@@ -845,7 +896,18 @@ fn run_restart(instance: Option<&str>) -> i32 {
         eprintln!("tinshell-host: no live instance to restart");
         return 1;
     }
-    restart_units(&targets, restart_unit)
+    let shell_restart = targets.iter().any(|target| target == "shell");
+    let skip_warm_path = restart_skip_warm_path(&paths.runtime_dir, paths.deployment);
+    let marked = shell_restart && mark_restart_skip_warm(&skip_warm_path);
+    let rc = restart_units(&targets, restart_unit);
+    if marked {
+        if rc == 0 {
+            wait_restart_skip_warm_consumed(&skip_warm_path, RESTART_SKIP_WARM_CONSUME_TIMEOUT);
+        } else {
+            let _ = fs::remove_file(&skip_warm_path);
+        }
+    }
+    rc
 }
 
 type BoolCallback<A> = Box<dyn FnMut(&mut A) -> bool>;
@@ -3824,6 +3886,63 @@ mod tests {
         assert!(try_lock_restart(&path).unwrap().is_some());
         let dev = restart_lock_path(&dir, Deployment::Development);
         assert_eq!(dev.file_name().unwrap(), "v2-restart-shell.lock");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_skip_warm_marker_is_single_use_and_expires() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-restart-skip-warm-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = restart_skip_warm_path(&dir, Deployment::Production);
+        let dev = restart_skip_warm_path(&dir, Deployment::Development);
+        assert_eq!(path.file_name().unwrap(), "restart-skip-warm");
+        assert_eq!(dev.file_name().unwrap(), "v2-restart-skip-warm");
+        assert!(!consume_restart_skip_warm(&path));
+        assert!(mark_restart_skip_warm(&path));
+        assert!(consume_restart_skip_warm(&path));
+        assert!(!path.exists());
+        assert!(!consume_restart_skip_warm(&path));
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let expired = now.saturating_sub(RESTART_SKIP_WARM_TTL_SECS + 1);
+        fs::write(&path, format!("{expired}\n")).unwrap();
+        assert!(!consume_restart_skip_warm(&path));
+        assert!(!path.exists());
+        assert!(fresh_restart_skip_warm(100, 100));
+        assert!(fresh_restart_skip_warm(
+            100,
+            100 + RESTART_SKIP_WARM_TTL_SECS
+        ));
+        assert!(!fresh_restart_skip_warm(
+            100,
+            101 + RESTART_SKIP_WARM_TTL_SECS
+        ));
+        assert!(!fresh_restart_skip_warm(100, 99));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_waits_for_boot_to_consume_skip_warm_marker() {
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-restart-wait-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = restart_skip_warm_path(&dir, Deployment::Production);
+        assert!(mark_restart_skip_warm(&path));
+        let remover = path.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = fs::remove_file(remover);
+        });
+        let started = Instant::now();
+        wait_restart_skip_warm_consumed(&path, Duration::from_millis(500));
+        handle.join().unwrap();
+        assert!(!path.exists());
+        assert!(started.elapsed() < Duration::from_millis(500));
         let _ = fs::remove_dir_all(&dir);
     }
 

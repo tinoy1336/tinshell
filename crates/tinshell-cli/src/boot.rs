@@ -10,6 +10,7 @@ use crate::common::{
     LONG_RUNNING_APPS, apply_session_env, bin_path, live_instances, manifest_unit, output_timeout,
     probe_namespaces, status_timeout,
 };
+use crate::host::{consume_restart_skip_warm, restart_skip_warm_path};
 
 /// Default probe window in seconds for a booting shell.
 pub const PROBE_WINDOW_S: u64 = 45;
@@ -236,8 +237,13 @@ fn run_boot_prelude(
 fn prepare_boot(
     root: &Path,
     host_program: &str,
+    skip_warm: bool,
     spawn: impl FnOnce() -> Result<Child, String>,
 ) -> (Result<Child, String>, bool) {
+    if skip_warm {
+        log("explicit restart - skipping artifact check and warm");
+        return (spawn(), true);
+    }
     let current = artifacts_current(root);
     run_boot_prelude(current, || warm_artifacts(host_program), spawn)
 }
@@ -254,9 +260,14 @@ fn cmd_boot() -> i32 {
         eprintln!("tinshell-boot: tinshell-host binary missing");
         return 1;
     };
+    let skip_warm = consume_restart_skip_warm(&restart_skip_warm_path(
+        &paths.runtime_dir,
+        paths.deployment,
+    ));
     let tree = crate::common::tree_root();
     let program = host.to_string_lossy().into_owned();
-    let (spawned, build_ok) = prepare_boot(&tree, &program, || spawn_shell_foreground(&host));
+    let (spawned, build_ok) =
+        prepare_boot(&tree, &program, skip_warm, || spawn_shell_foreground(&host));
 
     let mut child = match spawned {
         Ok(child) => child,
@@ -388,6 +399,34 @@ mod tests {
         assert_eq!(*events.borrow(), vec!["warm", "spawn"]);
         assert_eq!(fallback_mode(build_ok), "perapp");
         assert_eq!(fallback_mode(true), "dispatch");
+    }
+
+    #[test]
+    fn explicit_restart_skips_artifact_check_and_warm() {
+        let stale = artifacts_fixture("explicit-skip", false);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (spawned, build_ok) = prepare_boot(&stale, "/no/warm-command", true, || {
+            events.borrow_mut().push("spawn");
+            Err("spawn stopped by test".to_string())
+        });
+        assert!(spawned.is_err());
+        assert!(build_ok);
+        assert_eq!(*events.borrow(), vec!["spawn"]);
+        let _ = fs::remove_dir_all(&stale);
+    }
+
+    #[test]
+    fn normal_boot_still_checks_stale_artifacts() {
+        let stale = artifacts_fixture("normal-stale", false);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (spawned, build_ok) = prepare_boot(&stale, "/bin/false", false, || {
+            events.borrow_mut().push("spawn");
+            Err("spawn stopped by test".to_string())
+        });
+        assert!(spawned.is_err());
+        assert!(!build_ok);
+        assert_eq!(*events.borrow(), vec!["spawn"]);
+        let _ = fs::remove_dir_all(&stale);
     }
 
     #[test]
