@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -11,9 +12,10 @@ use std::time::{Duration, Instant};
 
 use cairo::ImageSurface;
 use calloop::channel::{Sender, channel};
+use calloop::generic::Generic;
 use calloop::ping::{Ping, make_ping};
 use calloop::timer::{TimeoutAction, Timer};
-use calloop::{EventLoop, LoopHandle, LoopSignal, RegistrationToken};
+use calloop::{EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken};
 use calloop_wayland_source::WaylandSource;
 use tinshell_window::{InputRegion, KeyboardInteractivity, WindowSpec};
 use wayland_client::{Connection, QueueHandle};
@@ -68,6 +70,52 @@ impl RuntimeWake {
     pub fn notifier(&self) -> Arc<dyn Fn() + Send + Sync> {
         let wake = self.clone();
         Arc::new(move || wake.wake())
+    }
+}
+
+/// Event-loop setup handle used on the loop thread to add readiness sources.
+#[derive(Clone)]
+pub struct RuntimeControl {
+    wake: RuntimeWake,
+    loop_handle: LoopHandle<'static, LoopData>,
+}
+
+impl RuntimeControl {
+    pub fn wake(&self) {
+        self.wake.wake();
+    }
+
+    pub fn wake_handle(&self) -> RuntimeWake {
+        self.wake.clone()
+    }
+
+    pub fn notifier(&self) -> Arc<dyn Fn() + Send + Sync> {
+        self.wake.notifier()
+    }
+
+    /// Register a readable socket with the loop so incoming bytes wake its wait.
+    pub fn watch_readable(&self, stream: UnixStream) -> Result<RuntimeFdWatch, RuntimeError> {
+        let source = Generic::new(stream, Interest::READ, Mode::Level);
+        let token = self
+            .loop_handle
+            .insert_source(source, |_, _, _| Ok(PostAction::Continue))
+            .map_err(|error| RuntimeError::Source(error.to_string()))?;
+        Ok(RuntimeFdWatch {
+            handle: self.loop_handle.clone(),
+            token,
+        })
+    }
+}
+
+/// Registration of a readable socket source. Dropping it removes the source.
+pub struct RuntimeFdWatch {
+    handle: LoopHandle<'static, LoopData>,
+    token: RegistrationToken,
+}
+
+impl Drop for RuntimeFdWatch {
+    fn drop(&mut self) {
+        self.handle.remove(self.token);
     }
 }
 
@@ -175,6 +223,14 @@ impl Runtime {
     /// Eventfd wake handle for the loop wait.
     pub fn wake_handle(&self) -> RuntimeWake {
         self.wake.clone()
+    }
+
+    /// Setup handle for registering readiness sources on the loop thread.
+    pub fn control(&self) -> RuntimeControl {
+        RuntimeControl {
+            wake: self.wake.clone(),
+            loop_handle: self.loop_handle.clone(),
+        }
     }
 
     /// Directory for transient wl_shm backing files. Tests point this at a
@@ -547,6 +603,26 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(20));
         assert!(started.elapsed() < Duration::from_secs(2));
         ping_thread.join().unwrap();
+    }
+
+    #[test]
+    fn runtime_fd_watch_unblocks_indefinite_poll_on_readable_socket() {
+        let mut runtime = Runtime::new().unwrap();
+        let control = runtime.control();
+        let (left, right) = UnixStream::pair().unwrap();
+        let watch = control.watch_readable(left.try_clone().unwrap()).unwrap();
+        let started = Instant::now();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            (&right).write_all(b"x").unwrap();
+            right
+        });
+        let events = runtime.poll(None).unwrap();
+        assert!(events.is_empty());
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(watch);
+        let _right = writer.join().unwrap();
     }
 
     #[test]

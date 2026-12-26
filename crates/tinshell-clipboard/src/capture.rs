@@ -4,6 +4,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use serde_json::{Value, json};
@@ -17,6 +18,12 @@ use crate::time::{format_iso, now_ms};
 pub const OWN_ECHO_WINDOW_US: i64 = 500_000;
 /// Watcher respawn delay after EOF.
 pub const WATCHER_RESPAWN_MS: i64 = 1000;
+
+/// Notifier callback that wakes the host event loop.
+pub type WakeNotifier = Arc<dyn Fn() + Send + Sync>;
+
+/// Shared slot for a host wake notifier attached after mount.
+pub type WakeSlot = Arc<Mutex<Option<WakeNotifier>>>;
 
 /// One clipboard flavour read attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,6 +302,15 @@ impl CaptureMachine {
             self.watcher_dead_since_ms = Some(epoch_ms);
         }
         Some(WATCHER_RESPAWN_MS)
+    }
+
+    /// Wall-clock deadline for the pending watcher respawn, if any.
+    pub fn watcher_respawn_due_ms(&self) -> Option<i64> {
+        if !self.running {
+            return None;
+        }
+        self.watcher_dead_since_ms
+            .map(|since| since.saturating_add(WATCHER_RESPAWN_MS))
     }
 
     /// True once the respawn delay elapsed; clears the pending respawn.
@@ -614,6 +630,10 @@ impl WatchProcess {
     }
 
     pub fn spawn() -> Result<Self, std::io::Error> {
+        Self::spawn_with_wake(Arc::new(Mutex::new(None)))
+    }
+
+    pub fn spawn_with_wake(wake: WakeSlot) -> Result<Self, std::io::Error> {
         let mut child = Command::new("wl-paste")
             .args(["--watch", "sh", "-c", "echo changed"])
             .stdin(Stdio::null())
@@ -627,17 +647,7 @@ impl WatchProcess {
         };
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                match line {
-                    Ok(line) => {
-                        if sender.send(line).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
+            forward_lines(BufReader::new(stdout), sender, wake);
         });
         Ok(Self {
             child,
@@ -657,11 +667,35 @@ impl Drop for WatchProcess {
     }
 }
 
+fn notify_wake(wake: &WakeSlot) {
+    let notifier = wake.lock().expect("wake notifier lock").clone();
+    if let Some(notifier) = notifier {
+        notifier();
+    }
+}
+
+fn forward_lines(reader: impl BufRead, sender: mpsc::Sender<String>, wake: WakeSlot) {
+    for line in reader.lines() {
+        match line {
+            Ok(line) => {
+                let sent = sender.send(line).is_ok();
+                notify_wake(&wake);
+                if !sent {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    notify_wake(&wake);
+}
+
 /// Capture machine plus the live watcher process for an app instance.
 pub struct LiveCapture {
     pub machine: CaptureMachine,
     pub backend: Box<dyn CaptureBackend>,
     pub watcher: Option<WatchProcess>,
+    wake: WakeSlot,
     live_allowed: bool,
 }
 
@@ -672,8 +706,19 @@ impl LiveCapture {
             machine: CaptureMachine::new(),
             backend: Box::new(LiveBackend::new(deployment)),
             watcher: None,
+            wake: Arc::new(Mutex::new(None)),
             live_allowed: deployment == Deployment::Production,
         }
+    }
+
+    /// Install the host wake notifier used by watcher lines and EOF.
+    pub fn attach_wake_notifier(&self, notifier: WakeNotifier) {
+        *self.wake.lock().expect("wake notifier lock") = Some(notifier);
+    }
+
+    /// Share the app's wake slot so later attachments reach the reader thread.
+    pub fn share_wake_slot(&mut self, wake: WakeSlot) {
+        self.wake = wake;
     }
 
     /// Start capture and spawn the first watcher. Returns the orphan count.
@@ -692,7 +737,7 @@ impl LiveCapture {
         if !self.live_allowed {
             return;
         }
-        self.watcher = WatchProcess::spawn().ok();
+        self.watcher = WatchProcess::spawn_with_wake(Arc::clone(&self.wake)).ok();
         if self.watcher.is_none() {
             // A failed spawn schedules another attempt through the same path as
             // an EOF.
@@ -1137,6 +1182,27 @@ mod tests {
         assert!(!live.machine.is_running());
         assert!(live.watcher.is_none());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn watcher_lines_signal_the_wake_notifier_and_queue_the_line() {
+        use std::io::Cursor;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let wake: WakeSlot = Arc::new(Mutex::new(None));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        *wake.lock().unwrap() = Some(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        let (sender, receiver) = mpsc::channel();
+        forward_lines(
+            BufReader::new(Cursor::new(b"changed\n".to_vec())),
+            sender,
+            wake,
+        );
+        assert_eq!(receiver.try_recv().unwrap(), "changed");
+        assert!(hits.load(Ordering::SeqCst) >= 1);
     }
 
     #[test]

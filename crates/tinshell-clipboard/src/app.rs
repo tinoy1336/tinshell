@@ -22,7 +22,7 @@ use tinshell_window::{
 
 use crate::capture::{
     CaptureBackend, CaptureClock, CaptureMachine, CaptureOutcome, CaptureSettings, LiveBackend,
-    LiveCapture, RestoreOutcome,
+    LiveCapture, RestoreOutcome, WakeNotifier, WakeSlot,
 };
 use crate::commands;
 use crate::config;
@@ -37,7 +37,7 @@ use crate::style::ClipboardStyle;
 use crate::thumbs::ThumbnailStore;
 use tinshell_app::localtime::local_offset_seconds;
 
-/// Poll interval for capture watcher lines and thumbnail backfill.
+/// Interval between thumbnail backfill steps while work is pending.
 const SERVICE_POLL_MS: u64 = 100;
 /// Coarse interval for checking history and pin file metadata.
 const STORE_REVALIDATE_MS: i64 = 2_000;
@@ -62,6 +62,7 @@ pub struct ClipboardApp {
     next_store_check_ms: i64,
     next_backfill_ms: i64,
     backfill_active: bool,
+    wake: WakeSlot,
 }
 
 impl ClipboardApp {
@@ -111,7 +112,16 @@ impl ClipboardApp {
             next_store_check_ms: 0,
             next_backfill_ms: 0,
             backfill_active: false,
+            wake: std::sync::Arc::new(std::sync::Mutex::new(None)),
         })
+    }
+
+    /// Install the host wake notifier for watcher lines and EOF.
+    pub fn attach_wake_notifier(&mut self, notifier: WakeNotifier) {
+        *self.wake.lock().expect("wake notifier lock") = Some(notifier.clone());
+        if let Some(capture) = &self.live_capture {
+            capture.attach_wake_notifier(notifier);
+        }
     }
 
     /// Why automatic capture is disabled, if it is.
@@ -233,9 +243,12 @@ impl ClipboardApp {
             return 0;
         }
         let deployment = self.env.paths.deployment;
-        let capture = self
-            .live_capture
-            .get_or_insert_with(|| LiveCapture::new(deployment));
+        let wake = std::sync::Arc::clone(&self.wake);
+        let capture = self.live_capture.get_or_insert_with(move || {
+            let mut capture = LiveCapture::new(deployment);
+            capture.share_wake_slot(wake);
+            capture
+        });
         capture.start(&self.store, clock)
     }
 
@@ -288,6 +301,8 @@ impl ClipboardApp {
     }
 
     /// Next wake deadline in monotonic milliseconds for pending hook work.
+    /// Watcher lines arrive through the host wake notifier; the coarse store
+    /// check and a dead watcher respawn are the only capture-loop deadlines.
     pub fn next_deadline_ms(&self, monotonic_now_ms: u64, wall_now_ms: i64) -> Option<u64> {
         let mut due = None;
         let capture_active = self.capture_enabled
@@ -296,7 +311,17 @@ impl ClipboardApp {
                 .as_ref()
                 .is_some_and(|capture| capture.machine.is_running());
         if capture_active {
-            due = Some(monotonic_now_ms.saturating_add(SERVICE_POLL_MS));
+            let remaining = self.next_store_check_ms.saturating_sub(wall_now_ms).max(0) as u64;
+            due = Some(monotonic_now_ms.saturating_add(remaining));
+            if let Some(respawn) = self
+                .live_capture
+                .as_ref()
+                .and_then(|capture| capture.machine.watcher_respawn_due_ms())
+            {
+                let remaining = respawn.saturating_sub(wall_now_ms).max(0) as u64;
+                let deadline = monotonic_now_ms.saturating_add(remaining);
+                due = Some(due.map_or(deadline, |current| current.min(deadline)));
+            }
         }
         if self.backfill_active {
             let remaining = self.next_backfill_ms.saturating_sub(wall_now_ms).max(0) as u64;
@@ -359,8 +384,8 @@ impl ClipboardApp {
         service.set_hooks(Self::service_hooks());
     }
 
-    /// Build service hooks that start capture once, poll the watcher and fill
-    /// one missing thumbnail per backfill deadline.
+    /// Build service hooks that start capture once, drain the watcher on wake
+    /// and fill one missing thumbnail per backfill deadline.
     pub fn service_hooks() -> ServiceHooks<Self> {
         let last_tick_ms = Rc::new(Cell::new(0u64));
         let deadline_state = Rc::clone(&last_tick_ms);
@@ -1145,6 +1170,35 @@ cat >/dev/null
     }
 
     #[test]
+    fn capture_store_revalidation_and_respawn_drive_idle_deadlines() {
+        let dir = scratch("capture-idle-deadline");
+        let mut app = app_at(&dir);
+        app.capture_enabled = true;
+        app.selection_restore_done = true;
+        let clock = CaptureClock {
+            monotonic_us: 1_000_000,
+            epoch_ms: 1_000,
+        };
+        let mut live = LiveCapture::new(Deployment::Development);
+        live.machine.start(&app.store, clock);
+        app.live_capture = Some(live);
+        app.poll_hook(clock);
+        assert_eq!(app.next_deadline_ms(1_000, 1_000), Some(3_000));
+        app.live_capture
+            .as_mut()
+            .unwrap()
+            .machine
+            .on_watcher_eof(1_000);
+        assert_eq!(app.next_deadline_ms(1_000, 1_000), Some(2_000));
+        app.poll_hook(CaptureClock {
+            monotonic_us: 2_000_000,
+            epoch_ms: 2_000,
+        });
+        assert_eq!(app.next_deadline_ms(2_000, 2_000), Some(3_000));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn gif_hook_advances_on_due_deadline_only_while_picker_visible() {
         let dir = scratch("gif-deadline");
         let mut app = app_at(&dir);
@@ -1776,6 +1830,71 @@ cat >/dev/null
         assert!(calls.contains("wl-paste"));
         assert!(calls.contains("wl-copy"));
         drop(app);
+    }
+
+    fn production_capture_wake_child_probe() {
+        let dir = std::path::PathBuf::from(std::env::var("TINSHELL_CLIPBOARD_TEST_DIR").unwrap());
+        let _marker =
+            std::path::PathBuf::from(std::env::var("TINSHELL_CLIPBOARD_FAKE_MARKER").unwrap());
+        let delayed = r#"#!/bin/sh
+printf 'wl-paste %s\n' "$*" >> "$TINSHELL_CLIPBOARD_FAKE_MARKER"
+case "$1" in
+  --watch)
+    sleep 0.2
+    printf 'changed\n'
+    exec sleep 5
+    ;;
+  --list-types)
+    printf 'text/plain\n'
+    ;;
+  --type)
+    ;;
+  *)
+    printf 'fake live selection\n'
+    ;;
+esac
+"#;
+        std::fs::write(dir.join("fake-bin/wl-paste"), delayed).unwrap();
+        set_capture_config(&dir, true);
+        let mut app = production_app_at(&dir);
+        let registry = app.register_commands();
+        let mut service = Service::new(app, registry).unwrap();
+        ClipboardApp::attach_service_hooks(&mut service);
+        let control = service.runtime.control();
+        service.state.attach_wake_notifier(control.notifier());
+        let _ = service.poll(Some(std::time::Duration::ZERO)).unwrap();
+        let started = std::time::Instant::now();
+        let _ = service
+            .poll(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "watcher line took {:?}",
+            started.elapsed()
+        );
+        let _ = service.poll(Some(std::time::Duration::ZERO)).unwrap();
+        let rows = service.state.store.all();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text.as_deref(), Some("fake live selection"));
+    }
+
+    #[test]
+    fn production_capture_wakes_host_for_watcher_line() {
+        if std::env::var("TINSHELL_CLIPBOARD_WAKE_CHILD").as_deref() == Ok("1") {
+            production_capture_wake_child_probe();
+            return;
+        }
+        let dir = scratch("prod-wake");
+        write_fake_clipboard_tools(&dir);
+        let marker = dir.join("calls.log");
+        let (ok, stdout, stderr) = spawn_child_test(
+            "app::tests::production_capture_wakes_host_for_watcher_line",
+            "TINSHELL_CLIPBOARD_WAKE_CHILD",
+            &dir,
+            &marker,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ok, "child failed:\n{stdout}\n{stderr}");
     }
 
     #[test]

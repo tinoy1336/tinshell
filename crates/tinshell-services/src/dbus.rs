@@ -871,6 +871,13 @@ impl SessionBus {
         &self.unique_name
     }
 
+    /// Clone the underlying socket for a readiness source.
+    pub fn try_clone_stream(&self) -> Result<UnixStream, DbusError> {
+        self.stream
+            .try_clone()
+            .map_err(|error| DbusError::Io(error.to_string()))
+    }
+
     pub fn set_read_timeout(&mut self, timeout: Duration) {
         // A zero socket timeout means blocking on Linux, so zero polls use
         // non-blocking reads instead. Poll hooks ask for zero every loop, so

@@ -1,6 +1,6 @@
 //! Keyboard application state, visibility rules, key actions and timers.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -28,12 +28,11 @@ use crate::repeat::{RepeatPhase, RepeatState};
 use crate::state::{KeyboardState, Layout, adopt_layout};
 use crate::style;
 use crate::tablet::{TabletFallback, TabletOverride, TabletWatchdog};
+use tinshell_applets::domains::events::WakeFlag;
 use tinshell_applets::domains::tablet::{TabletSubscription, subscribe_tablet_helper};
 
 /// Failure of a probe command.
 const HYPRCTL_TIMEOUT_MS: u64 = 3_000;
-/// Poll interval for tablet helper lines while the app is enabled.
-const SERVICE_POLL_MS: u64 = 100;
 
 /// Monitor information read from the compositor.
 #[derive(Debug, Clone, PartialEq)]
@@ -169,6 +168,7 @@ pub struct KeyboardApp {
     tablet_lines_rx: Receiver<String>,
     tablet_subscription: Option<TabletSubscription>,
     tablet_stream_started: bool,
+    tablet_wake: WakeFlag,
     monitor_poll_deadline: Option<u64>,
     fullscreen_deadline: Option<u64>,
     auto_show_deadline: Option<u64>,
@@ -235,6 +235,7 @@ impl KeyboardApp {
             tablet_lines_rx,
             tablet_subscription: None,
             tablet_stream_started: false,
+            tablet_wake: WakeFlag::new(),
             monitor_poll_deadline: None,
             fullscreen_deadline: None,
             auto_show_deadline: None,
@@ -275,6 +276,14 @@ impl KeyboardApp {
         }
     }
 
+    /// Install the host wake notifier for tablet helper lines.
+    pub fn attach_wake_notifier(
+        &mut self,
+        notifier: tinshell_applets::domains::events::WakeNotifier,
+    ) {
+        self.tablet_wake.attach_notifier(notifier);
+    }
+
     /// Start the long-lived poll helper that feeds tablet readings.
     pub fn start_tablet_watchdog(&mut self) -> bool {
         if !self.enabled || self.tablet_subscription.is_some() {
@@ -282,8 +291,11 @@ impl KeyboardApp {
         }
         self.tablet_stream_started = true;
         let sender = self.tablet_lines_tx.clone();
+        let wake = self.tablet_wake.clone();
         self.tablet_subscription = Some(subscribe_tablet_helper(move |reading| {
-            let _ = sender.send(tablet_line_from_reading(&reading));
+            if sender.send(tablet_line_from_reading(&reading)).is_ok() {
+                wake.signal();
+            }
         }));
         true
     }
@@ -689,28 +701,17 @@ impl KeyboardApp {
     }
 
     /// Build service hooks for tick(now_ms), tablet lines and timer deadlines.
+    /// Tablet lines wake the host through the attached notifier; idle waits
+    /// are bounded only by active timers.
     pub fn service_hooks() -> ServiceHooks<Self> {
-        let next_poll_ms = Rc::new(Cell::new(0u64));
-        let deadline_state = Rc::clone(&next_poll_ms);
         ServiceHooks::new()
             .with_poll(|app: &mut KeyboardApp| {
                 app.ensure_started();
                 app.ensure_tablet_stream();
                 app.poll_tablet_stream();
             })
-            .with_deadline(move |app| {
-                let timer = app.next_deadline();
-                if app.enabled {
-                    let poll = deadline_state.get();
-                    Some(timer.map_or(poll, |deadline| deadline.min(poll)))
-                } else {
-                    timer
-                }
-            })
-            .with_tick(move |app, now_ms| {
-                app.tick(now_ms);
-                next_poll_ms.set(now_ms.saturating_add(SERVICE_POLL_MS));
-            })
+            .with_deadline(|app| app.next_deadline())
+            .with_tick(|app, now_ms| app.tick(now_ms))
     }
 
     /// Start the tablet helper at most once when the app is enabled.
@@ -1233,6 +1234,7 @@ mod tests {
     use crate::layout::KeyAlign;
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use tinshell_paths::{MapEnv, Paths};
     use tinshell_ui::{InputEvent, PointerButton};
 
@@ -1975,12 +1977,28 @@ mod tests {
         let registry = app.register_commands();
         let mut service = Service::new(app, registry).unwrap();
         KeyboardApp::attach_service_hooks(&mut service);
+        let woke = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wake_flag = Arc::clone(&woke);
+        service.state.attach_wake_notifier(Arc::new(move || {
+            wake_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
 
+        let _ = service.poll(Some(std::time::Duration::ZERO)).unwrap();
+        assert!(
+            service.next_deadline_ms().is_none(),
+            "idle enabled keyboard kept a poll deadline"
+        );
         sender.send("SW:1 TRUST:1 TILT:1 LU:0".to_string()).unwrap();
         let _ = service
             .poll(Some(std::time::Duration::from_millis(10)))
             .unwrap();
         assert!(service.state.tablet.state().switch);
+        assert!(
+            service.next_deadline_ms().unwrap() >= 400,
+            "tablet edge armed a 100 ms poll deadline"
+        );
+        service.state.tablet_wake.signal();
+        assert!(woke.load(std::sync::atomic::Ordering::SeqCst));
 
         drain_log(&log);
         let space = key_def(None, Some(KeyAction::Space), None, true);

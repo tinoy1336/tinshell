@@ -1,6 +1,7 @@
 //! FileChooser request lifecycle and deferred replies.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use tinshell_paths::Paths;
 use tinshell_services::ServiceNames;
@@ -16,6 +17,9 @@ pub enum BackendError {
     #[error("request failed: {0}")]
     Failed(String),
 }
+
+/// Notifier callback that wakes the host event loop.
+pub type WakeNotifier = Arc<dyn Fn() + Send + Sync>;
 
 /// One queued method reply to send on the bus.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +47,7 @@ pub struct PortalBackend {
     paths: Paths,
     active: BTreeMap<String, ActiveRequest>,
     replies: Vec<QueuedReply>,
+    preview_wake: Arc<Mutex<Option<WakeNotifier>>>,
 }
 
 impl PortalBackend {
@@ -53,6 +58,23 @@ impl PortalBackend {
             paths,
             active: BTreeMap::new(),
             replies: Vec::new(),
+            preview_wake: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Wake the host when the shared preview store changes.
+    pub fn attach_preview_wake(&mut self, notifier: WakeNotifier) {
+        *self.preview_wake.lock().expect("preview wake lock") = Some(Arc::clone(&notifier));
+        for request in self.active.values() {
+            let notifier = Arc::clone(&notifier);
+            request.window.preview_store.subscribe(move |_| notifier());
+        }
+    }
+
+    fn subscribe_preview_wake(&self, window: &ChooserWindow) {
+        let notifier = self.preview_wake.lock().expect("preview wake lock").clone();
+        if let Some(notifier) = notifier {
+            window.preview_store.subscribe(move |_| notifier());
         }
     }
 
@@ -120,6 +142,7 @@ impl PortalBackend {
             parsed.title = title;
         }
         let window = ChooserWindow::new(mode, parsed, self.settings(), &self.paths);
+        self.subscribe_preview_wake(&window);
         self.active.insert(
             handle.clone(),
             ActiveRequest {

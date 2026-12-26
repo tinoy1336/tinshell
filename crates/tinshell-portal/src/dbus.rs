@@ -242,6 +242,11 @@ impl DbusConnection {
         Err(DbusError::Protocol("auth line too long".to_string()))
     }
 
+    /// Clone the underlying socket for a readiness source.
+    pub fn try_clone_stream(&self) -> io::Result<UnixStream> {
+        self.stream.try_clone()
+    }
+
     pub fn allocate_serial(&mut self) -> u32 {
         let serial = self.next_serial;
         self.next_serial = self.next_serial.wrapping_add(1).max(1);
@@ -569,6 +574,11 @@ impl PortalDbus {
     /// Access the connection for clients in tests.
     pub fn connection_mut(&mut self) -> &mut DbusConnection {
         &mut self.conn
+    }
+
+    /// Clone the underlying socket for a readiness source.
+    pub fn try_clone_stream(&self) -> io::Result<UnixStream> {
+        self.conn.try_clone_stream()
     }
 
     /// Send every queued request reply on the bus.
@@ -1078,24 +1088,39 @@ mod tests {
         let mut service = app.service().unwrap();
         assert!(service.state.dbus_connected());
         assert!(service.state.next_deadline_ms().is_none());
+        let control = service.runtime.control();
+        service.state.attach_wake(control);
 
-        let mut client = DbusConnection::connect(&bus.address).unwrap();
-        let introspect = client
-            .send_method_call(
-                &bus_name,
-                &object_path,
-                "org.freedesktop.DBus.Introspectable",
-                "Introspect",
-                "",
-                &[],
-            )
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut replies = Vec::new();
-        while replies.is_empty() && Instant::now() < deadline {
-            let _ = service.poll(Some(Duration::from_millis(10))).unwrap();
-            replies = collect_replies(&mut client, &[introspect], Duration::from_millis(20));
-        }
+        let address = bus.address.clone();
+        let client = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let mut client = DbusConnection::connect(&address).unwrap();
+            let introspect = client
+                .send_method_call(
+                    &bus_name,
+                    &object_path,
+                    "org.freedesktop.DBus.Introspectable",
+                    "Introspect",
+                    "",
+                    &[],
+                )
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut replies = Vec::new();
+            while replies.is_empty() && Instant::now() < deadline {
+                replies = collect_replies(&mut client, &[introspect], Duration::from_millis(20));
+            }
+            replies
+        });
+        let started = Instant::now();
+        let _ = service.poll(Some(Duration::from_secs(2))).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "portal bus call did not wake the idle service: {:?}",
+            started.elapsed()
+        );
+        let _ = service.poll(Some(Duration::ZERO)).unwrap();
+        let replies = client.join().unwrap();
         assert_eq!(replies.len(), 1);
         let xml = replies[0].body_values().unwrap();
         let xml = xml.first().and_then(DbusValueExt::as_str).unwrap_or("");

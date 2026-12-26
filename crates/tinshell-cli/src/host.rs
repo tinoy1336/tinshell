@@ -17,7 +17,7 @@ use tinshell_annotate::app::AnnotateApp;
 use tinshell_app::event::{CommandResponder, IpcRequest, RuntimeEvent, WindowId};
 use tinshell_app::frame_log::{self, FrameRecord, FrameRecorder};
 use tinshell_app::{
-    AppEnv, AppIdentity, LazyAppSpec, LazyHost, OutputEvent, Runtime, RuntimeWake, Service,
+    AppEnv, AppIdentity, LazyAppSpec, LazyHost, OutputEvent, Runtime, RuntimeControl, Service,
     ServiceHooks, WindowApplication, WindowBinding, WindowBridge, WindowEvent,
 };
 use tinshell_clipboard::app::ClipboardApp;
@@ -792,7 +792,7 @@ type DeadlineCallback<A> = Box<dyn Fn(&A) -> Option<u64>>;
 type FingerprintCallback<A> = Box<dyn Fn(&A) -> u64>;
 type FingerprintRevisionCallback<A> = Box<dyn Fn(&A) -> u64>;
 type WakePendingCallback<A> = Box<dyn Fn(&A) -> bool>;
-type WakeAttachCallback<A> = Box<dyn FnMut(&mut A, RuntimeWake)>;
+type WakeAttachCallback<A> = Box<dyn FnMut(&mut A, RuntimeControl)>;
 type ForceRedrawCallback<A> = Box<dyn Fn(&A) -> bool>;
 type WindowFingerprintsCallback<A> = Box<dyn Fn(&A) -> Vec<(&'static str, u64)>>;
 type BindingsRevisionCallback<A> = Box<dyn Fn(&A) -> Option<u64>>;
@@ -816,8 +816,6 @@ struct HostServiceBox<A> {
     force_redraw: Option<ForceRedrawCallback<A>>,
     wake_pending: Option<WakePendingCallback<A>>,
     wake_attach: Option<WakeAttachCallback<A>>,
-    poll_interval_ms: Option<u64>,
-    next_poll_wake: Cell<Option<u64>>,
     hook_deadline: bool,
     last_fingerprint: Option<u64>,
     last_fingerprint_revision: Option<u64>,
@@ -849,8 +847,6 @@ impl<A: 'static> HostServiceBox<A> {
             force_redraw: None,
             wake_pending: None,
             wake_attach: None,
-            poll_interval_ms: None,
-            next_poll_wake: Cell::new(None),
             hook_deadline: true,
             last_fingerprint: None,
             last_fingerprint_revision: None,
@@ -926,13 +922,8 @@ impl<A: 'static> HostServiceBox<A> {
         self
     }
 
-    fn on_wake_attach(mut self, callback: impl FnMut(&mut A, RuntimeWake) + 'static) -> Self {
+    fn on_wake_attach(mut self, callback: impl FnMut(&mut A, RuntimeControl) + 'static) -> Self {
         self.wake_attach = Some(Box::new(callback));
-        self
-    }
-
-    fn poll_interval_ms(mut self, millis: u64) -> Self {
-        self.poll_interval_ms = Some(millis.max(1));
         self
     }
 
@@ -1006,7 +997,7 @@ trait HostService {
     fn next_wake_ms(&mut self) -> Option<u64> {
         None
     }
-    fn attach_wake(&mut self, _wake: RuntimeWake) {}
+    fn attach_wake(&mut self, _control: RuntimeControl) {}
     fn take_unload_request(&mut self) -> bool;
     fn take_quit_request(&mut self) -> bool;
     fn shutdown(&mut self);
@@ -1048,9 +1039,9 @@ impl<A: 'static> HostService for HostServiceBox<A> {
         }
     }
 
-    fn attach_wake(&mut self, wake: RuntimeWake) {
+    fn attach_wake(&mut self, control: RuntimeControl) {
         if let Some(callback) = &mut self.wake_attach {
-            callback(&mut self.service.state, wake);
+            callback(&mut self.service.state, control);
         }
     }
 
@@ -1072,11 +1063,6 @@ impl<A: 'static> HostService for HostServiceBox<A> {
             self.cached_deadline.get()
         };
         let _ = self.service.poll(Some(Duration::ZERO));
-        if let Some(interval) = self.poll_interval_ms {
-            let now_ms = self.service.runtime.now_ms();
-            self.next_poll_wake
-                .set(Some(now_ms.saturating_add(interval)));
-        }
         if let Some(callback) = &self.fingerprint {
             let revision = self
                 .fingerprint_revision
@@ -1177,11 +1163,7 @@ impl<A: 'static> HostService for HostServiceBox<A> {
         } else {
             None
         };
-        let poll_deadline = self.next_poll_wake.get();
-        let deadline = [app_deadline, hook_deadline, poll_deadline]
-            .into_iter()
-            .flatten()
-            .min()?;
+        let deadline = [app_deadline, hook_deadline].into_iter().flatten().min()?;
         Some(deadline.saturating_sub(self.service.runtime.now_ms()))
     }
 
@@ -1315,7 +1297,7 @@ struct HostState {
 }
 
 impl HostState {
-    fn attach_wake(&mut self, wake: RuntimeWake) {
+    fn attach_wake(&mut self, wake: RuntimeControl) {
         for service in self.services.values_mut() {
             service.attach_wake(wake.clone());
         }
@@ -1713,7 +1695,7 @@ fn build_app_service(
             let boxed = HostServiceBox::new_windowed(service)
                 .on_deadline(|app: &DockApp| app.cached_deadline_ms())
                 .on_wake_pending(|app: &DockApp| app.wake_pending())
-                .on_wake_attach(|app: &mut DockApp, wake: RuntimeWake| {
+                .on_wake_attach(|app: &mut DockApp, wake: RuntimeControl| {
                     app.attach_wake_notifier(wake.notifier());
                 })
                 .on_window_bindings_revision(|app: &DockApp| app.window_bindings_revision())
@@ -1749,13 +1731,15 @@ fn build_app_service(
                 .on_fingerprint(notifications_fingerprint)
                 .on_fingerprint_revision(move |_app: &NotificationsApp| fingerprint_revision.get())
                 .on_deadline(|app: &NotificationsApp| app.next_deadline_ms())
+                .on_wake_attach(|app: &mut NotificationsApp, wake: RuntimeControl| {
+                    app.attach_wake(wake);
+                })
                 .on_window_bindings_revision(move |_app: &NotificationsApp| {
                     Some(bindings_revision.get())
                 })
                 .on_command(move |_app: &mut NotificationsApp| {
                     bump_notifications_dirty(&command_revision);
                 })
-                .poll_interval_ms(100)
                 .redraw_at_deadline()
                 .on_force_redraw(|app: &NotificationsApp| app.popups.visible);
             Ok(boxed.into_host())
@@ -1766,6 +1750,9 @@ fn build_app_service(
             let mut service = Service::new(app, registry).map_err(|error| error.to_string())?;
             ClipboardApp::attach_service_hooks(&mut service);
             let boxed = HostServiceBox::new_windowed(service)
+                .on_wake_attach(|app: &mut ClipboardApp, wake: RuntimeControl| {
+                    app.attach_wake_notifier(wake.notifier());
+                })
                 .on_window_bindings_revision(
                     |app: &ClipboardApp| {
                         if app.picker.visible { None } else { Some(0) }
@@ -1781,6 +1768,9 @@ fn build_app_service(
             KeyboardApp::attach_service_hooks(&mut service);
             let boxed = HostServiceBox::new_windowed(service)
                 .on_deadline(|app: &KeyboardApp| app.next_deadline())
+                .on_wake_attach(|app: &mut KeyboardApp, wake: RuntimeControl| {
+                    app.attach_wake_notifier(wake.notifier());
+                })
                 .on_window_bindings_revision(|app: &KeyboardApp| {
                     if app.enabled && app.visible {
                         None
@@ -1808,14 +1798,16 @@ fn build_app_service(
             let service = app.service().map_err(|error| error.to_string())?;
             let boxed = HostServiceBox::new_windowed(service)
                 .on_fingerprint(|app: &PortalApp| app.host_fingerprint())
+                .on_wake_attach(|app: &mut PortalApp, wake: RuntimeControl| {
+                    app.attach_wake(wake);
+                })
                 .on_window_bindings_revision(|app: &PortalApp| {
                     if app.backend.has_active_handles() {
                         None
                     } else {
                         Some(0)
                     }
-                })
-                .poll_interval_ms(100);
+                });
             Ok(boxed.into_host())
         }
         "polkit" => {
@@ -2013,7 +2005,7 @@ fn serve_host(set: &[String], instance: &str, extra_argv: &[String]) -> Result<(
     }
     let socket_path = paths.instance_socket_path(instance);
     let mut runtime = Runtime::new().map_err(|error| error.to_string())?;
-    state.attach_wake(runtime.wake_handle());
+    state.attach_wake(runtime.control());
     runtime
         .attach_ipc(&socket_path)
         .map_err(|error| error.to_string())?;
@@ -2908,7 +2900,7 @@ mod tests {
         let mut state = empty_host_state(&paths);
         state.services.insert("wake".to_string(), Box::new(boxed));
         let runtime = Runtime::new().unwrap();
-        state.attach_wake(runtime.wake_handle());
+        state.attach_wake(runtime.control());
         assert!(called.get());
         let _ = fs::remove_dir_all(&dir);
     }

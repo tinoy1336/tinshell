@@ -44,6 +44,8 @@ pub use lazy::{
     LoadedMemoryRead, RestoreClaim, RestoreReport, read_restore_claim, release_restore_claim,
     take_restore_claim,
 };
-pub use runtime::{Runtime, RuntimeError, RuntimeHandle, RuntimeWake};
+pub use runtime::{
+    Runtime, RuntimeControl, RuntimeError, RuntimeFdWatch, RuntimeHandle, RuntimeWake,
+};
 pub use service::{Service, ServiceError};
 pub use timers::{MAX_TIMER_MS, TimerId, TimerQueue};

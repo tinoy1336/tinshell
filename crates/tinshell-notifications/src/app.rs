@@ -6,8 +6,9 @@ use std::hash::{Hash, Hasher};
 use cairo::ImageSurface;
 use serde_json::{Value, json};
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, KeyModifiers, PointerKind, Service, ServiceHooks,
-    WindowApplication, WindowBinding, WindowEvent, register_config_commands,
+    AppEnv, AppError, CommandRegistry, ConfigApp, KeyModifiers, PointerKind, RuntimeControl,
+    RuntimeFdWatch, Service, ServiceHooks, WindowApplication, WindowBinding, WindowEvent,
+    register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_paths::Deployment;
@@ -84,6 +85,8 @@ pub struct NotificationsApp {
     popup_press: Option<PopupsPress>,
     centre_touch: Option<CentreTouch>,
     daemon_bus: Option<SessionBus>,
+    control: Option<RuntimeControl>,
+    bus_watch: Option<RuntimeFdWatch>,
     wall_offset_ms: Option<i64>,
     centre_render_cache: Option<CentreRenderCache>,
 }
@@ -129,6 +132,25 @@ impl NotificationsApp {
             Ok(NameOwner::PrimaryOwner | NameOwner::AlreadyOwner)
         ) {
             self.daemon_bus = Some(bus);
+            self.ensure_bus_watch();
+        }
+    }
+
+    /// Install the host setup handle and watch the claimed bus socket.
+    pub fn attach_wake(&mut self, control: RuntimeControl) {
+        self.control = Some(control);
+        self.ensure_bus_watch();
+    }
+
+    fn ensure_bus_watch(&mut self) {
+        if self.bus_watch.is_some() {
+            return;
+        }
+        let (Some(control), Some(bus)) = (&self.control, &self.daemon_bus) else {
+            return;
+        };
+        if let Ok(stream) = bus.try_clone_stream() {
+            self.bus_watch = control.watch_readable(stream).ok();
         }
     }
 
@@ -143,6 +165,9 @@ impl NotificationsApp {
             return Ok(false);
         };
         let result = self.poll_daemon_with(&mut bus, timeout_ms);
+        if result.is_err() {
+            self.bus_watch = None;
+        }
         self.daemon_bus = Some(bus);
         result
     }
@@ -220,6 +245,8 @@ impl NotificationsApp {
             popup_press: None,
             centre_touch: None,
             daemon_bus: None,
+            control: None,
+            bus_watch: None,
             wall_offset_ms: None,
             centre_render_cache: None,
         })
@@ -247,6 +274,8 @@ impl NotificationsApp {
             popup_press: None,
             centre_touch: None,
             daemon_bus: None,
+            control: None,
+            bus_watch: None,
             wall_offset_ms: None,
             centre_render_cache: None,
         }
@@ -2738,6 +2767,88 @@ mod tests {
         assert!(app.store.live_entry(1).is_none());
         assert!(app.store.popup_ids().is_empty());
         assert_eq!(app.store.history().len(), 1);
+        drop(bus);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn idle_service_has_no_poll_deadline_and_bus_call_wakes_it() {
+        use crate::daemon::CAPABILITIES;
+        use std::time::{Duration, Instant};
+        use tinshell_services::dbus::{
+            DbusValue, HEADER_REPLY_SERIAL, Message, NameOwner, SessionBus,
+        };
+
+        let bus = PrivateBus::start("wake");
+        let (env, dir) = test_env("idle-wake");
+        let mut app =
+            NotificationsApp::mount_with(env, &[], Box::new(MemoryPersistence::default()), 1_000)
+                .unwrap();
+        let bus_name = app.daemon_bus_name().to_string();
+        let mut server = SessionBus::connect_address(&bus.address).unwrap();
+        assert!(matches!(
+            server.request_name(&bus_name).unwrap(),
+            NameOwner::PrimaryOwner | NameOwner::AlreadyOwner
+        ));
+        app.daemon_bus = Some(server);
+        let registry = app.register_commands();
+        let mut service = Service::new(app, registry).unwrap();
+        NotificationsApp::attach_service_hooks(&mut service);
+        let control = service.runtime.control();
+        service.state.attach_wake(control);
+        let _ = service.poll(Some(Duration::ZERO)).unwrap();
+        assert!(
+            service.next_deadline_ms().is_none(),
+            "idle notifications service kept a poll deadline"
+        );
+
+        let address = bus.address.clone();
+        let destination = bus_name.clone();
+        let client = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let mut client = SessionBus::connect_address(&address).unwrap();
+            client.set_read_timeout(Duration::from_secs(2));
+            let serial = client.allocate_serial();
+            let message = Message::method_call(
+                serial,
+                &destination,
+                "/org/freedesktop/Notifications",
+                "org.freedesktop.Notifications",
+                "GetCapabilities",
+                "",
+                &[],
+            )
+            .unwrap();
+            client.write_message(&message).unwrap();
+            loop {
+                let Some(reply) = client.read_message().unwrap() else {
+                    panic!("capabilities reply timed out");
+                };
+                if reply.header_u32(HEADER_REPLY_SERIAL) == Some(serial) {
+                    return reply.body_values().unwrap();
+                }
+            }
+        });
+
+        let started = Instant::now();
+        let _ = service.poll(Some(Duration::from_secs(2))).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "bus call did not wake the idle service: {:?}",
+            started.elapsed()
+        );
+        let _ = service.poll(Some(Duration::ZERO)).unwrap();
+        let body = client.join().unwrap();
+        assert_eq!(
+            body,
+            vec![DbusValue::Array(
+                CAPABILITIES
+                    .iter()
+                    .map(|capability| DbusValue::String((*capability).into()))
+                    .collect()
+            )]
+        );
+        assert!(service.next_deadline_ms().is_none());
         drop(bus);
         let _ = std::fs::remove_dir_all(dir);
     }

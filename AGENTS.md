@@ -209,13 +209,14 @@ paths, names or machine state.
   client request to the app loop through a reply channel. `TimerQueue` is the
   deterministic timer model with the uint32 millisecond clamp.
 - `Runtime::wake_handle()` returns a cloneable eventfd `RuntimeWake` that wakes
-  `Runtime::poll(None)` from worker threads or callbacks. `HostState::poll_timeout`
-  returns `None` when no service or frame-run deadline exists, and the host
-  service box merges app deadlines, `ServiceHooks` deadlines, poll-interval wakes
-  and `wake_pending` immediate wakes. Notification history fingerprints are
-  gated on a dirty revision, closed apps expose window-bindings revisions so the
-  bridge reuses cached bindings, and redraw deadline callbacks evaluate once per
-  idle/animation poll.
+  `Runtime::poll(None)` from worker threads or callbacks. `Runtime::control()`
+  adds `RuntimeFdWatch` readable-socket sources on the loop thread, and dropping
+  the watch removes the source. `HostState::poll_timeout` returns `None` when no
+  service or frame-run deadline exists, and the host service box merges app
+  deadlines, `ServiceHooks` deadlines and `wake_pending` immediate wakes.
+  Notification history fingerprints are gated on a dirty revision, closed apps
+  expose window-bindings revisions so the bridge reuses cached bindings, and
+  redraw deadline callbacks evaluate once per idle/animation poll.
 - `Runtime::connect_wayland` attaches `calloop-wayland-source`, binds
   `wl_compositor`, `wl_shm`, `zwlr_layer_shell_v1`, `xdg_wm_base`,
   `ext_session_lock_manager_v1` and optional `ext_background_effect_manager_v1`,
@@ -814,10 +815,14 @@ Host and boot:
   replies, so interactive promptd replies are not cut off. Idle redraw gating
   and idle CPU stay unchanged after the run.
 - Service poll hooks and the host service box request an immediate eventfd wake
-  when a domain watcher or worker queues events. The host loop blocks until the
-  earliest real deadline or wake event. Service hook deadlines stay bounded, the
-  dock clock deadline provides a 1 Hz surface floor while no frame animation is
-  active, and complex overflow animations keep their own active deadlines.
+  when a domain watcher or worker queues events, and a readable D-Bus socket
+  wakes the loop through its `RuntimeFdWatch` source. The host loop blocks until
+  the earliest real deadline or wake event. Idle clipboard, keyboard,
+  notifications and portal services carry no periodic poll deadline; clipboard
+  watcher lines, keyboard tablet lines and notification or portal D-Bus calls
+  wake them on arrival. The dock clock deadline provides a 1 Hz surface floor
+  while no frame animation is active, and complex overflow animations keep their
+  own active deadlines.
 - Router: `error:` reply exits 1, JSON envelope exits 0, `--no-start` miss exits
   2, and an unknown app with no map entry exits 1 without spawning.
 
@@ -830,9 +835,11 @@ Clipboard:
   selection is dropped. Capture probes `wl-paste` with timeout, chooses flavour
   order GIF before PNG, and stores images and 96 px thumbnails. Development
   deployments disable live capture and selection writes before any tool
-  spawn. The poll hook serves parsed history from cache and refreshes the
-  history file only on capture or store change; backfill and GIF thumbnail
-  work runs on bounded intervals, not every host wake.
+  spawn. Watcher lines wake the host through the wake notifier; idle capture
+  keeps a 2 s store revalidation deadline and a 1 s watcher respawn deadline.
+  The poll hook serves parsed history from cache and refreshes the history file
+  only on capture or store change; backfill and GIF thumbnail work runs on
+  bounded intervals, not every host wake.
 - At startup the clipboard app re-claims the newest history entry as the active
   selection, text through `wl-copy` or image bytes from its stored blob, and
   records the claim fingerprint so the watcher ignores the echo; history and
@@ -862,8 +869,9 @@ Notifications:
   representative entry's `app_icon` then `desktop_entry` through the same
   header-icon helper as cards, with `image-missing` for unresolved names and
   the generic executable fallback when both are empty.
-  Non-blocking session-bus reads buffer partial messages across polls, and
-  method replies set the destination header. Popup enter and exit transitions
+  Non-blocking session-bus reads buffer partial messages across polls, the
+  claimed bus socket wakes the host when readable, and method replies set the
+  destination header. Popup enter and exit transitions
   and exit collapse advance on frame deadlines, and the app exposes its next
   deadline to the host loop. The centre window size comes from the last sync,
   rendered centre frames are cached by visual state so repeated hover motion
@@ -926,9 +934,11 @@ Portal:
   preview divider drag, filter dropdown open and option select, and the
   preview-pane open button through `WindowApplication` and the host bridge.
   External shared preview store writes mark open chooser windows dirty through
-  a per-window preview revision folded into the host fingerprint, and the
-  chooser syncs preview settings before render. The preview stores the decoded
-  `Rc<ImageSurface>` with its path, length and modification time identity, so
+  a per-window preview revision folded into the host fingerprint, wake the host
+  through a preview-store listener, and the chooser syncs preview settings
+  before render. The portal D-Bus socket wakes the host when readable. The
+  preview stores the decoded `Rc<ImageSurface>` with its path, length and
+  modification time identity, so
   rendering reuses it without a per-selection PNG encode or per-frame decode.
   Chooser windows adopt compositor Configure width and height in place for
   layout, rendering, pointer hit testing and cursor roles while the pinned map
@@ -1295,11 +1305,12 @@ Keyboard and installer:
 
 - `keyboard.enabled` defaults to false in config defaults and the keyboard gate
   starts disabled.
-- The keyboard app consumes the shared tablet helper stream and releases its
-  subscription when disabled. Keyboard resize bindings keep the input region on
-  the currently configured surface until Configure settles a new frame height,
-  then anchor the region to the configured panel; taller configured surfaces
-  offset pointer and touch coordinates by the panel top.
+- The keyboard app consumes the shared tablet helper stream, wakes the host on
+  each helper line, and releases its subscription when disabled. Keyboard resize
+  bindings keep the input region on the currently configured surface until
+  Configure settles a new frame height, then anchor the region to the
+  configured panel; taller configured surfaces offset pointer and touch
+  coordinates by the panel top.
 - The installer runs `loginctl enable-linger` for the session user so the boot
   warm service runs at login.
 

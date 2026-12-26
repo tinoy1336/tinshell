@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use cairo::ImageSurface;
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, KeyModifiers, Service, ServiceError,
-    ServiceHooks, WindowApplication, WindowBinding, WindowEvent, register_config_commands,
+    AppEnv, AppError, CommandRegistry, ConfigApp, KeyModifiers, RuntimeControl, RuntimeFdWatch,
+    Service, ServiceError, ServiceHooks, WindowApplication, WindowBinding, WindowEvent,
+    register_config_commands,
 };
 
 use tinshell_config::ConfigStore;
@@ -37,6 +38,8 @@ pub struct PortalApp {
     pub backend: PortalBackend,
     pub chooser_open: bool,
     dbus: Option<PortalDbus>,
+    control: Option<RuntimeControl>,
+    bus_watch: Option<RuntimeFdWatch>,
     bus_address: Option<String>,
     startup_error: Option<String>,
     clock_ms: u64,
@@ -69,6 +72,8 @@ impl PortalApp {
             backend,
             chooser_open: false,
             dbus: None,
+            control: None,
+            bus_watch: None,
             bus_address,
             startup_error: None,
             clock_ms: 0,
@@ -127,12 +132,32 @@ impl PortalApp {
             Ok(dbus) => {
                 self.dbus = Some(dbus);
                 self.startup_error = None;
+                self.ensure_bus_watch();
                 Ok(())
             }
             Err(error) => {
                 self.startup_error = Some(error.to_string());
                 Err(error)
             }
+        }
+    }
+
+    /// Install the host setup handle, preview-store wake and bus socket watch.
+    pub fn attach_wake(&mut self, control: RuntimeControl) {
+        self.backend.attach_preview_wake(control.notifier());
+        self.control = Some(control);
+        self.ensure_bus_watch();
+    }
+
+    fn ensure_bus_watch(&mut self) {
+        if self.bus_watch.is_some() {
+            return;
+        }
+        let (Some(control), Some(dbus)) = (&self.control, &self.dbus) else {
+            return;
+        };
+        if let Ok(stream) = dbus.try_clone_stream() {
+            self.bus_watch = control.watch_readable(stream).ok();
         }
     }
 
@@ -159,6 +184,7 @@ impl PortalApp {
             Ok(handled) => Ok(handled),
             Err(error) => {
                 self.dbus = None;
+                self.bus_watch = None;
                 self.startup_error = Some(error.to_string());
                 Err(error)
             }
@@ -1420,10 +1446,21 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let (mut app, handle) = mount_request(&dir, "preview_sync", &BTreeMap::new());
+        let mut runtime = tinshell_app::Runtime::new().unwrap();
+        app.attach_wake(runtime.control());
         let before = app.host_fingerprint();
         let store_path = app.env.paths.state_file("media-preview", "state.json");
         let mut external = tinshell_services::media_preview::PreviewStore::new(store_path);
+        let started = std::time::Instant::now();
         external.set_width(360);
+        let _ = runtime
+            .poll(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "preview store write did not wake the idle portal: {:?}",
+            started.elapsed()
+        );
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while app
             .preview_revisions()
