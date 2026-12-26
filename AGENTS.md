@@ -253,6 +253,22 @@ paths, names or machine state.
   keyboard, launcher, notifications, clipboard, promptd, polkit, portal and
   greeter implement `WindowApplication`. Notes, files, annotate and media
   expose last-window unload signals.
+- `tinshell-app::session` owns the shared window-session and placement
+  contract: validated `WindowGeometry`, `WindowRecord` and `WindowSession`
+  records written atomically through each app's `StateStore` under its
+  `windows` key, `CloseMode` (`User` removes a record; `Unmount` and `Restart`
+  preserve it), `resolve_placement` clamping missing outputs to primary and
+  genuinely missing named workspaces to the current workspace while preserving
+  saved numeric workspace ids even when empty, and `PlacementTracker` Hyprland
+  rule registration with unique per-restore rule names, app-id plus title
+  matching, polling, failsafe and graceful non-Hyprland fallback.
+  `PlacementContext` fills workspace, monitor, output-name and current-workspace
+  data through the shared `HyprlandBridge` queries and Wayland output names, and
+  the tracker exposes the resolved clamped placement and untrack-without-
+  sampling. Persistent card apps are notes, files, annotate and media; they
+  restore per-window state after Wayland output discovery. Launcher, clipboard
+  picker, notification centre and popups, keyboard visibility, dock menus and
+  panels, and promptd, polkit and portal dialogs restore no windows.
 - `WindowApplication::window_content_extent` reports a content-derived logical
   extent for layer windows from layout computed without the current allocation.
   The bridge reconciles Some axes into the layer spec in place, keeps the old
@@ -275,7 +291,12 @@ paths, names or machine state.
   `config all` over `ConfigApp` using `coerce_array_aware_value`.
 - `lazy` owns the lazy app lifecycle: `LazyAppSpec` and `LazyHost` mount,
   unmount, idle-unload and restore; `LoadedMemory` and `RestoreClaim` own the
-  per-owner loaded-set files and exclusive restore claims.
+  per-owner loaded-set files and exclusive restore claims. Claim-busy restore
+  candidates retry without counting a load failure; mount failures release the
+  claim and drop after two failures. Loaded memory unions restored apps with
+  loaded apps. Unmount, restart and host shutdown preserve window records and
+  claims; explicit lazy quit releases its claim and loaded set while preserving
+  records; explicit user close removes the record.
   `ServiceHooks::with_loaded_apps` feeds `Call::LazyStatus`.
 - `tinshell_app::detach::spawn_detached` runs external app spawns through
   `systemd-run --user --scope --collect --quiet --slice=app.slice --expand-environment=no --`
@@ -443,14 +464,29 @@ State rules:
   pruned.
 - `~/.local/state/tinshell/apps/keyboard/state.json`: `layout` (`standard` or
   `thumbs`). Legacy `layout` config key migrates here and is pruned.
-- `~/.local/state/tinshell/apps/files/state.json`: `showHidden`. Legacy
-  `view.showHidden` migrates here; `view.showHidden` and `view.iconStyle` are
-  pruned.
+- `~/.local/state/tinshell/apps/files/state.json`: `showHidden` and a
+  validated `windows` `WindowSession` whose records hold `key`, `title`,
+  shared geometry/workspace/output and per-window `state` (path, back/forward
+  stacks, selected path/row, scroll offset, sort key/direction, column widths,
+  preview open/mode/width/full/item and live width/height), plus an active key.
+  Legacy `view.showHidden` migrates here; `view.showHidden` and
+  `view.iconStyle` are pruned.
 - `~/.local/state/tinshell/apps/annotate/state.json`: `colours`, up to six hex
-  colours most recent first, seeded from `tools.colours`.
+  colours most recent first seeded from `tools.colours`, and a validated
+  `windows` `WindowSession` with per-editor `state` (`sourcePath`, `imagePath`,
+  `workingPath`, `strokes`, `redoStack`, `mode`, `colour`, `lineWidth`,
+  `dirty`, `toolsScroll`, width, height, `titleBase`). Records whose source,
+  image and working paths are all gone are pruned.
 - `~/.local/state/tinshell/apps/notes/state.json`: `notes` array of
-  `{path, ws, x, y, w, h}`; `closed` array of paths or
-  `{path, geometry?: {x, y, w, h}}`; `named` path to save-target map.
+  `{path, ws, x, y, w, h}` with optional workspace/output identity, `cursor`,
+  `selection` endpoints and `scrollOffset`; `closed` array of paths or
+  `{path, geometry?: {x, y, w, h}}`; `named` path to save-target map; `active`
+  active note path.
+- `~/.local/state/tinshell/apps/media/state.json`: validated `windows`
+  `WindowSession` records holding shared geometry/workspace/output and a media
+  payload (mode, path/URL, ring path/index, playlist paths and position,
+  volume, muted, speed, zoom, animation frame, saved time position, paused
+  state and live width/height).
 - `~/.local/state/tinshell/apps/notes/history-<pathKey>.json`: per-note edit
   chain `{v: 1, path, base, steps: [{o, d, i, cb, ca, t}], at, folded, cursor,
   owner: {instance, pid}, updated}`. `pathKey` is a 12-hex FNV-1a digest of the
@@ -571,6 +607,14 @@ Instance rules:
   with `error:` exits 1; JSON envelopes pass through with exit 0.
 - `tinshell-mode shell` reports `shell up` only after the instance answers.
   Status lists every live host and loaded lazy app.
+- Host restore connects Wayland and snapshots outputs before mounting or
+  restoring windows, sends initial outputs to each new service before
+  `restore_session`, and restores persistent apps in fixed order `notes`,
+  `files`, `annotate`, `media` for lazy shell and explicit/island sets alike.
+  `notes_restore_wanted`, `files_restore_wanted`, `annotate_restore_wanted` and
+  `media_restore_wanted` read each app's durable restore signal; lazy restore
+  claim-busy retries run on a short timer while load failures count toward the
+  drop rule.
 - `tinshell-boot boot` checks the workspace artifacts and source stamp through
   `scripts/check-builds.sh`. Current artifacts skip the warm build and spawn
   the shell in the foreground immediately; stale or missing artifacts run
@@ -993,7 +1037,10 @@ Notes, files, annotate and media:
   compositor move binding. Up/Down move one wrapped visual line and
   preserve horizontal offset across wraps and paragraph boundaries. Selection
   fill is clipped per line to the card rounded-rect path and a 4 px inset from
-  the card edge, keeping highlighted lines off the corners.
+  the card edge, keeping highlighted lines off the corners. Note windows
+  restore persisted cursor, selection endpoints, scroll offset and active
+  note order; `NoteEditor::create` applies them instead of resetting to zero,
+  and the restored active note is presented without stealing focus.
 - Notes images: a line whose trimmed content is exactly `![alt](relative-path)`
   renders as a block image; text-only notes keep the existing Pango layout.
   Pasted image bytes are saved in a sibling `<note-stem>.assets/` directory
@@ -1028,7 +1075,12 @@ Notes, files, annotate and media:
   never swallow the wheel, and the preview divider requests ew-resize during
   hover and drag. The preview stores the decoded `Rc<ImageSurface>` keyed on
   the entry's path, size and modification time, so frames reuse it without a
-  PNG encode or decode and a changed entry replaces it.
+  PNG encode or decode and a changed entry replaces it. Files windows snapshot
+  view state on change with a 200 ms debounced atomic write and sample geometry
+  through the shared placement tracker; restore uses stable `files-<n>` keys
+  and unique XDG titles, clamps missing outputs and workspaces, prunes missing
+  paths and restores active registry focus without compositor focus theft.
+  Explicit user close removes the record; lazy unmount and restart preserve it.
 - Shared media preview state syncs across processes and windows through the
   store watcher: external file writes update open Files, Media and Portal
   windows, and divider drags in one window update sibling windows.
@@ -1040,13 +1092,28 @@ Notes, files, annotate and media:
   premultiplied ARGB32 surface per slot (video, art, current animation frame)
   keyed by frame identity and cleared when frames are replaced.
 - Media stills use `paint_image_with_matrix` with the Gtk f32 scale/origin
-  matrix, and the CPU fallback uses the same Cairo matrix and filter.
+  matrix, and the CPU fallback uses the same Cairo matrix and filter. Media
+  windows snapshot on change and restore paused at the saved position, never
+  auto-playing; restored transport uses a paused backend load with saved
+  playlist position, volume, mute and speed. Missing local paths and playlist
+  entries are pruned, ring indexes clamp, saved animation frame indexes restore
+  when valid, and restored windows keep stable unique titles and keys.
+  Explicit close removes the record; lazy unmount, restart and teardown
+  preserve it.
 - Annotate: every open maps one window and registers one editor; every close
   path restores the registry and window list; invalid paths mount nothing.
   Editor windows adopt `WindowEvent::Configure` width and height in place for
   rendering, layout, hit testing and popovers while keeping the pinned card
   window spec stable. Save-as and custom colour dialogs are custom Cairo
-  windows.
+  windows. Annotate windows persist source/working image paths, strokes, redo
+  stack, active tool, colour, line width, dirty flag, tool scroll and live size
+  with geometry/output/workspace through the shared session and placement
+  tracker. Restored unsaved editors keep strokes and redo intact and dirty;
+  transient save-as and custom-colour dialogs never restore. Restore falls back
+  to an existing working target as a clean image, clamps missing outputs to
+  primary and missing workspaces to current, and gives unique titles and stable
+  `annotate-<n>` keys. Explicit user close removes the record; lazy unmount,
+  restart and teardown preserve it.
 
 Greeter:
 
@@ -1168,7 +1235,13 @@ Dock and applets:
   placement. A band resize keeps the old buffer and margin for the resize commit
   and applies the new margin with the configured-size buffer, so overflow reveal
   keeps its content anchor without a stale-buffer frame. Reveal fan-out follows
-  the cubic-out slot glide and cubic-in appear timeline.
+  the cubic-out slot glide and cubic-in appear timeline. Output rotation and
+  flipped transforms recompute logical row, menu and overlay geometry from the
+  swapped output extents; live rotation finishes in-flight reveal/appear
+  animations and reapplies offsets for the new screen, clears stale hover and
+  touch-press state, and persists the dock position unchanged. Move-mode cancel
+  and completion immediately rearm the clock timeline, readout and next
+  deadline so the clock reappears without waiting for the next tick.
 - Media applet progress ticks only while playing and visible: closed applets
   quantize the progress ring to 0.5% steps on a 1 s cadence, open panels keep
   the 50 ms smooth cadence with exact progress, and applets hidden in overflow
