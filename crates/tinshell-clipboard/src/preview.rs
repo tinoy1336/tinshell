@@ -16,6 +16,13 @@ pub trait PreviewHost {
     /// Dispatch one in-process request and return its text reply.
     fn dispatch(&mut self, tokens: &[String]) -> String;
 
+    /// Open one image in annotate. Default test hosts record the request as a
+    /// normal dispatch; production hosts spawn the routed command.
+    fn open_annotate(&mut self, path: &str) -> Result<(), String> {
+        let reply = self.dispatch(&annotate_tokens(path));
+        if reply == "ok" { Ok(()) } else { Err(reply) }
+    }
+
     /// Write one `[clipboard]` log line.
     fn log(&mut self, message: &str);
 
@@ -30,6 +37,19 @@ pub fn preview_tokens(path: &str) -> Vec<String> {
     vec!["media".to_string(), "new".to_string(), path.to_string()]
 }
 
+/// Request tokens for opening one image in annotate.
+pub fn annotate_tokens(path: &str) -> Vec<String> {
+    vec!["annotate".to_string(), "open".to_string(), path.to_string()]
+}
+
+/// Router argv for opening one image in annotate.
+pub fn annotate_router_argv(router: &str, path: &str) -> Vec<String> {
+    let mut argv = Vec::with_capacity(4);
+    argv.push(router.to_string());
+    argv.extend(annotate_tokens(path));
+    argv
+}
+
 /// Show the still at `path` in its own media window and dismiss the picker.
 /// Returns the tokens sent.
 pub fn preview_entry(path: &str, host: &mut dyn PreviewHost) -> Vec<String> {
@@ -42,6 +62,16 @@ pub fn preview_entry(path: &str, host: &mut dyn PreviewHost) -> Vec<String> {
     let reply = host.dispatch(&tokens);
     if reply != "ok" {
         host.log(&format!("picker preview failed for {path}: {reply}"));
+    }
+    host.hide();
+    tokens
+}
+
+/// Open `path` in annotate and dismiss the picker. Returns the tokens sent.
+pub fn annotate_entry(path: &str, host: &mut dyn PreviewHost) -> Vec<String> {
+    let tokens = annotate_tokens(path);
+    if let Err(reply) = host.open_annotate(path) {
+        host.log(&format!("picker annotate failed for {path}: {reply}"));
     }
     host.hide();
     tokens
@@ -136,6 +166,46 @@ mod tests {
         preview_entry("/tmp/gone.png", &mut host);
         assert_eq!(host.logs.len(), 1);
         assert!(host.logs[0].starts_with("picker preview failed"));
+        assert!(host.logs[0].contains("/tmp/gone.png"));
+        assert_eq!(host.hides, 1);
+    }
+
+    #[test]
+    fn annotate_tokens_and_router_argv_keep_the_exact_image_path() {
+        let path = "/tmp/clipboard-preview-fixture/img/entry-a.png";
+        assert_eq!(
+            annotate_tokens(path),
+            vec!["annotate".to_string(), "open".to_string(), path.to_string()]
+        );
+        assert_eq!(
+            annotate_router_argv("tinshell-route", path),
+            vec![
+                "tinshell-route".to_string(),
+                "annotate".to_string(),
+                "open".to_string(),
+                path.to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn annotate_entry_dispatches_open_and_hides_picker() {
+        let mut host = StubHost::new();
+        let path = "/tmp/clipboard-preview-fixture/img/entry-a.png";
+        let tokens = annotate_entry(path, &mut host);
+        assert_eq!(tokens, annotate_tokens(path));
+        assert_eq!(host.sent, vec![annotate_tokens(path)]);
+        assert_eq!(host.hides, 1);
+        assert!(host.logs.is_empty());
+    }
+
+    #[test]
+    fn refused_annotate_logs_the_file_and_reply() {
+        let mut host = StubHost::new();
+        host.replies.push("error: annotate unavailable".to_string());
+        annotate_entry("/tmp/gone.png", &mut host);
+        assert_eq!(host.logs.len(), 1);
+        assert!(host.logs[0].starts_with("picker annotate failed"));
         assert!(host.logs[0].contains("/tmp/gone.png"));
         assert_eq!(host.hides, 1);
     }

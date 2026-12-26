@@ -673,6 +673,10 @@ impl ClipboardApp {
                         self.prune_picker_textures();
                         changed
                     }
+                    Some(RowControl::Annotate) => {
+                        let store = self.store.clone();
+                        self.picker.annotate_row(&store, row, preview).is_some()
+                    }
                     Some(RowControl::Preview) => {
                         let store = self.store.clone();
                         self.picker.preview_row(&store, row, preview).is_some()
@@ -724,13 +728,21 @@ static PREVIEW_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 /// Preview requests sent to this instance's command socket.
 struct HostPreview {
     socket: PathBuf,
+    router: String,
     hide_requested: bool,
 }
 
 impl HostPreview {
-    fn new(socket: PathBuf) -> Self {
+    fn new(socket: PathBuf, home: &std::path::Path) -> Self {
+        let installed = home.join(".local/bin/tinshell-route");
+        let router = if installed.exists() {
+            installed.to_string_lossy().into_owned()
+        } else {
+            "tinshell-route".to_string()
+        };
         Self {
             socket,
+            router,
             hide_requested: false,
         }
     }
@@ -748,6 +760,16 @@ impl PreviewHost for HostPreview {
             }
         });
         "ok".to_string()
+    }
+
+    fn open_annotate(&mut self, path: &str) -> Result<(), String> {
+        let argv = crate::preview::annotate_router_argv(&self.router, path);
+        std::thread::spawn(move || {
+            if let Err(error) = tinshell_app::spawn_detached(&argv) {
+                eprintln!("tinshell-clipboard: annotate request failed: {error}");
+            }
+        });
+        Ok(())
     }
 
     fn log(&mut self, message: &str) {
@@ -786,7 +808,7 @@ impl WindowApplication for ClipboardApp {
             return;
         }
         let mut writer = self.live_writer();
-        let mut preview = HostPreview::new(self.env.socket_path());
+        let mut preview = HostPreview::new(self.env.socket_path(), &self.env.paths.home);
         let now = crate::time::now_ms();
         let _ = self.handle_window_event(event, &mut writer, &mut preview, now);
         if preview.hide_requested {
@@ -1659,6 +1681,87 @@ cat >/dev/null
         assert_eq!(preview.sent.len(), 1);
         assert_eq!(preview.sent[0][0], "media");
         assert_eq!(preview.hides, 1);
+        assert!(!app.picker.visible);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn picker_paintbrush_control_opens_image_in_annotate_only_for_images() {
+        let dir = scratch("picker-annotate");
+        let mut app = app_at(&dir);
+        let bytes = fixture_png(120, 60);
+        assert!(app.store.save_image("img1", &bytes, ImageExt::Png));
+        assert!(
+            app.store
+                .append(ClipboardEntry::image("img1", 1, ImageExt::Png, None), 10)
+                .ok
+        );
+        assert!(
+            app.store
+                .append(ClipboardEntry::text("t1", 2, "plain text"), 10)
+                .ok
+        );
+        app.set_monitor_size(1280.0, 800.0);
+        app.picker.show(&app.store);
+        let now = 1_000_000;
+        let mut writer = StubWriter::default();
+        let mut preview = StubPreviewHost::default();
+        let window = tinshell_app::WindowId(1);
+        let layout = app.picker_layout(now);
+        let image_row = layout
+            .rows
+            .iter()
+            .find(|row| row.preview_rect.is_some())
+            .unwrap()
+            .clone();
+        let annotate = image_row.annotate_rect.expect("image paintbrush rect");
+        assert!(image_row.delete_rect.right() < annotate.x);
+        assert!(annotate.right() < image_row.preview_rect.unwrap().x);
+        let annotate_x = annotate.x + annotate.width / 2.0;
+        let annotate_y = annotate.y + annotate.height / 2.0;
+        assert!(app.handle_window_event(
+            &WindowEvent::Pointer {
+                window,
+                kind: PointerKind::Press(BTN_LEFT),
+                source: tinshell_app::InputSource::Pointer,
+                x: annotate_x,
+                y: annotate_y,
+            },
+            &mut writer,
+            &mut preview,
+            now
+        ));
+        let expected = app.store.image_path("img1").to_string_lossy().into_owned();
+        assert_eq!(
+            preview.sent,
+            vec![vec!["annotate".to_string(), "open".to_string(), expected]]
+        );
+        assert_eq!(preview.hides, 1);
+        assert!(!app.picker.visible);
+        assert!(writer.texts.is_empty());
+
+        app.picker.show(&app.store);
+        let layout = app.picker_layout(now);
+        let text_row = layout
+            .rows
+            .iter()
+            .find(|row| row.annotate_rect.is_none() && row.preview_rect.is_none())
+            .unwrap()
+            .clone();
+        assert!(app.handle_window_event(
+            &WindowEvent::Pointer {
+                window,
+                kind: PointerKind::Press(BTN_LEFT),
+                source: tinshell_app::InputSource::Pointer,
+                x: annotate_x,
+                y: text_row.rect.y + text_row.rect.height / 2.0,
+            },
+            &mut writer,
+            &mut preview,
+            now
+        ));
+        assert_eq!(preview.sent.len(), 1);
+        assert_eq!(writer.texts, vec!["plain text".to_string()]);
         assert!(!app.picker.visible);
         let _ = std::fs::remove_dir_all(dir);
     }

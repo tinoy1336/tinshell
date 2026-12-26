@@ -21,7 +21,10 @@ pub use capture::{
 };
 pub use config::{defaults, open, schema};
 pub use picker::{PickerRenderState, PickerState, RowControl, compute_rows, render_picker_png};
-pub use preview::{PreviewHost, preview_entry, preview_tokens};
+pub use preview::{
+    PreviewHost, annotate_entry, annotate_router_argv, annotate_tokens, preview_entry,
+    preview_tokens,
+};
 pub use store::{ClipboardEntry, ClipboardEntryMeta, ClipboardStore, EntryMime, ImageExt};
 pub use style::ClipboardStyle;
 pub use thumbs::ThumbnailStore;

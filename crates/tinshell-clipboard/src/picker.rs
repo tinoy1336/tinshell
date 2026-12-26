@@ -17,7 +17,7 @@ use tinshell_ui::{HeadlessSurface, RenderTarget, SystemTextClipboard, TextInput,
 
 use crate::capture::{CaptureBackend, LiveBackend};
 use crate::gif::GifPlayers;
-use crate::preview::{PreviewHost, preview_entry};
+use crate::preview::{PreviewHost, annotate_entry, preview_entry};
 use crate::store::{ClipboardEntry, ClipboardStore, ImageExt, RESTORE_TEXT_MAX_BYTES};
 use crate::style::ClipboardStyle;
 use crate::thumbs::ThumbnailStore;
@@ -25,6 +25,7 @@ use crate::time::format_picker_ts_with_offset;
 
 pub const PIN_GLYPH: &str = "\u{f4d8}";
 pub const DELETE_GLYPH: &str = "\u{f0a7a}";
+pub const PAINTBRUSH_GLYPH: &str = "\u{f00e3}";
 pub const PREVIEW_GLYPH: &str = "\u{f06d0}";
 
 pub const CARD_PADDING: f64 = 6.0;
@@ -63,6 +64,7 @@ pub fn picker_scrollbar_spec() -> ScrollbarSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowControl {
     Delete,
+    Annotate,
     Preview,
 }
 
@@ -645,6 +647,21 @@ impl PickerState {
         Some(tokens)
     }
 
+    /// Open an image row's stored image path in annotate and dismiss the picker.
+    pub fn annotate_row(
+        &mut self,
+        store: &ClipboardStore,
+        index: usize,
+        host: &mut dyn PreviewHost,
+    ) -> Option<Vec<String>> {
+        let entry = self.rows.get(index)?.clone();
+        let image_path = entry.image_path.as_ref()?;
+        let path = store.dir().join(image_path);
+        let tokens = annotate_entry(&path.to_string_lossy(), host);
+        self.hide();
+        Some(tokens)
+    }
+
     /// Row press: select the row, then activate on a single click or toggle
     /// its pin on the third click.
     pub fn row_press(
@@ -752,6 +769,7 @@ pub struct PickerRowLayout {
     pub index: usize,
     pub rect: Rect,
     pub delete_rect: Rect,
+    pub annotate_rect: Option<Rect>,
     pub preview_rect: Option<Rect>,
     pub pin_rect: Option<Rect>,
     pub snippet_rect: Rect,
@@ -893,12 +911,14 @@ pub fn compute_layout(state: &PickerRenderState<'_>) -> PickerLayout {
             CONTROL_SIZE,
         );
         let mut left = delete_natural.right() + ROW_SPACING;
-        let preview_natural = if image {
+        let (annotate_natural, preview_natural) = if image {
+            let annotate = Rect::new(left, control_y, CONTROL_SIZE, CONTROL_SIZE);
+            left += CONTROL_SIZE + ROW_SPACING;
             let preview = Rect::new(left, control_y, CONTROL_SIZE, CONTROL_SIZE);
             left += CONTROL_SIZE + ROW_SPACING;
-            Some(preview)
+            (Some(annotate), Some(preview))
         } else {
-            None
+            (None, None)
         };
         let pin_natural = if state.pinned.contains(&row.id) {
             let pin = Rect::new(left, inner_top, PIN_BADGE_MIN_WIDTH, inner_height);
@@ -949,6 +969,7 @@ pub fn compute_layout(state: &PickerRenderState<'_>) -> PickerLayout {
             index,
             rect: mapped,
             delete_rect: map(delete_natural),
+            annotate_rect: annotate_natural.map(&map),
             preview_rect: preview_natural.map(&map),
             pin_rect: pin_natural.map(&map),
             snippet_rect: map(snippet_natural),
@@ -1004,6 +1025,14 @@ pub fn hit_test(layout: &PickerLayout, x: f64, y: f64) -> Option<PickerHit> {
             return Some(PickerHit {
                 row: Some(row.index),
                 control: Some(RowControl::Delete),
+            });
+        }
+        if let Some(annotate) = row.annotate_rect
+            && contains(annotate, x, y)
+        {
+            return Some(PickerHit {
+                row: Some(row.index),
+                control: Some(RowControl::Annotate),
             });
         }
         if let Some(preview) = row.preview_rect
@@ -1429,6 +1458,18 @@ fn draw_picker(canvas: &Canvas, state: &mut PickerRenderState<'_>, layout: &Pick
             control_colour(RowControl::Delete),
             0.0,
         );
+        if let Some(annotate) = row_layout.annotate_rect {
+            let annotate_natural = unscale(annotate, sx, sy);
+            draw_centered_glyph(
+                canvas,
+                annotate_natural,
+                PAINTBRUSH_GLYPH,
+                style,
+                CONTROL_FONT_SIZE,
+                control_colour(RowControl::Annotate),
+                0.0,
+            );
+        }
         if let Some(preview) = row_layout.preview_rect {
             let preview_natural = unscale(preview, sx, sy);
             let dx = measure_layout(
@@ -1932,6 +1973,111 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn annotate_route_uses_exact_stored_image_path_and_hides_picker() {
+        let dir = scratch("annotate");
+        let store = ClipboardStore::new(dir.join("data/clipboard"));
+        assert!(store.save_image("i", b"png-bytes", ImageExt::Png));
+        store.append(
+            ClipboardEntry::image("i", 2, ImageExt::Png, Some("hash".into())),
+            10,
+        );
+        store.append(ClipboardEntry::text("t", 3, "plain text"), 10);
+        let mut picker = PickerState::new();
+        picker.show(&store);
+        let image_index = picker.rows.iter().position(|row| row.id == "i").unwrap();
+        let mut host = StubPreviewHost {
+            sent: Vec::new(),
+            hides: 0,
+            logs: Vec::new(),
+        };
+        let expected = store.image_path("i").to_string_lossy().into_owned();
+        let tokens = picker.annotate_row(&store, image_index, &mut host).unwrap();
+        assert_eq!(
+            tokens,
+            vec!["annotate".to_string(), "open".to_string(), expected.clone()]
+        );
+        assert_eq!(host.sent, vec![tokens]);
+        assert_eq!(host.hides, 1);
+        assert!(!picker.visible);
+
+        picker.show(&store);
+        let text_index = picker.rows.iter().position(|row| row.id == "t").unwrap();
+        assert!(picker.annotate_row(&store, text_index, &mut host).is_none());
+        assert_eq!(host.sent.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn paintbrush_control_is_between_trash_and_eye_for_images_only() {
+        let dir = scratch("paintbrush-layout");
+        let p = paths(&dir);
+        let store = config::open(&p);
+        let style = ClipboardStyle::from_config(&store);
+        let entries = entries();
+        let pinned = pinned_long();
+        let state = render_state(&style, &entries, &pinned);
+        let layout = compute_layout(&state);
+        let short_row = layout.rows.iter().find(|row| row.index == 1).unwrap();
+        let image_row = layout.rows.iter().find(|row| row.index == 2).unwrap();
+        assert!(short_row.annotate_rect.is_none());
+        assert!(short_row.preview_rect.is_none());
+        let delete = image_row.delete_rect;
+        let annotate = image_row.annotate_rect.expect("image row paintbrush");
+        let preview = image_row.preview_rect.expect("image row eye");
+        assert!(delete.right() < annotate.x);
+        assert!(annotate.right() < preview.x);
+        assert_eq!(
+            (annotate.width, annotate.height),
+            (CONTROL_SIZE, CONTROL_SIZE)
+        );
+        assert_eq!(
+            (preview.width, preview.height),
+            (CONTROL_SIZE, CONTROL_SIZE)
+        );
+        let annotate_center_x = annotate.x + annotate.width / 2.0;
+        let annotate_center_y = annotate.y + annotate.height / 2.0;
+        assert_eq!(
+            hit_test(&layout, annotate_center_x, annotate_center_y),
+            Some(PickerHit {
+                row: Some(2),
+                control: Some(RowControl::Annotate),
+            })
+        );
+        assert_eq!(
+            hit_test(
+                &layout,
+                delete.x + delete.width / 2.0,
+                delete.y + delete.height / 2.0
+            ),
+            Some(PickerHit {
+                row: Some(2),
+                control: Some(RowControl::Delete),
+            })
+        );
+        assert_eq!(
+            hit_test(
+                &layout,
+                preview.x + preview.width / 2.0,
+                preview.y + preview.height / 2.0
+            ),
+            Some(PickerHit {
+                row: Some(2),
+                control: Some(RowControl::Preview),
+            })
+        );
+        let short_center_y = short_row.rect.y + short_row.rect.height / 2.0;
+        assert_eq!(
+            hit_test(&layout, annotate_center_x, short_center_y),
+            Some(PickerHit {
+                row: Some(1),
+                control: None,
+            })
+        );
+        assert_eq!(PAINTBRUSH_GLYPH, "\u{f00e3}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn render_state<'a>(
         style: &'a ClipboardStyle,
         entries: &'a [ClipboardEntry],
@@ -2136,6 +2282,12 @@ mod tests {
         let mut focus = render_state(&style, &entries, &pinned);
         focus.focused_control = Some((2, RowControl::Preview));
         states.push(("focus", focus));
+        let mut hover_annotate = render_state(&style, &entries, &pinned);
+        hover_annotate.hovered_control = Some((2, RowControl::Annotate));
+        states.push(("hover-annotate", hover_annotate));
+        let mut focus_annotate = render_state(&style, &entries, &pinned);
+        focus_annotate.focused_control = Some((2, RowControl::Annotate));
+        states.push(("focus-annotate", focus_annotate));
         let mut scrolled = render_state(&style, &many, &empty_pinned);
         scrolled.monitor_height = 260.0;
         scrolled.scroll_offset = 100.0;
