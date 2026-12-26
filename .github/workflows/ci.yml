@@ -27,11 +27,13 @@ jobs:
       - name: Install system dependencies
         run: |
           pacman -Syu --noconfirm --needed \
+            adwaita-icon-theme \
             ca-certificates \
             cairo \
             curl \
             cantarell-fonts \
             dbus \
+            firefox \
             fontconfig \
             gdk-pixbuf2 \
             git \
@@ -50,7 +52,46 @@ jobs:
             python \
             ttf-dejavu \
             ttf-jetbrains-mono-nerd \
+            xorg-server-xvfb \
             zstd
+
+      - name: Install notification GSettings schema
+        # The notification persistence test round-trips through the real
+        # io.astal.notifd schema shipped by the AUR notifd library.
+        run: |
+          cat > /usr/share/glib-2.0/schemas/io.astal.notifd.gschema.xml <<'SCHEMA'
+          <?xml version="1.0"?>
+          <schemalist>
+            <schema id="io.astal.notifd" path="/io/astal/notifd/">
+              <key name="ignore-timeout" type="b">
+                <default>false</default>
+              </key>
+              <key name="dont-disturb" type="b">
+                <default>false</default>
+              </key>
+              <key name="notifications" type="av">
+                <default>[]</default>
+              </key>
+              <key name="default-timeout" type="i">
+                <default>-1</default>
+              </key>
+              <key name="server-capabilites" type="as">
+                <default>[
+                  'action-icons',
+                  'actions',
+                  'body',
+                  'body-hyperlinks',
+                  'body-images',
+                  'body-markup',
+                  'icon-static',
+                  'persistence',
+                  'sound'
+                ]</default>
+              </key>
+            </schema>
+          </schemalist>
+          SCHEMA
+          glib-compile-schemas /usr/share/glib-2.0/schemas
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.95.0
@@ -79,7 +120,14 @@ jobs:
         run: cargo clippy --offline --all-targets -- -D warnings
 
       - name: Run workspace tests
-        run: cargo test --offline --workspace --no-fail-fast
+        env:
+          GDK_BACKEND: x11
+        # GTK icon initialization needs a display under Xvfb. The notification
+        # tests share GTK state between render tests, so run that crate on one
+        # thread while the rest of the workspace keeps parallel test threads.
+        run: |
+          xvfb-run -a cargo test --offline --workspace --exclude tinshell-notifications --no-fail-fast
+          xvfb-run -a cargo test --offline -p tinshell-notifications --no-fail-fast -- --test-threads=1
 
   scripts:
     name: script gates
