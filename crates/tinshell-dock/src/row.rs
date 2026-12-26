@@ -449,7 +449,12 @@ impl DockRow {
         let spacing = self.config.layout.spacing;
         let hidden = self.hidden_names();
         let visible = self.visible_names();
-        if geometry.row_align == RowAlign::End {
+        // Show mode has no hidden fan to anchor around, so the overflow clock
+        // stays after the applet list on end-aligned docks like other modes on
+        // start and centre docks. Auto and hide keep the inboard overflow slot
+        // so revealed entries fan away from the dock edge.
+        let overflow_first = geometry.row_align == RowAlign::End && self.mode != OverflowMode::Show;
+        if overflow_first {
             let total = visible.len() + 1;
             let offs = row_offsets(
                 geometry,
@@ -1321,6 +1326,7 @@ impl DockRow {
         if self.mode == mode {
             return;
         }
+        let previous_mode = self.mode;
         let previous: BTreeMap<String, bool> = self
             .applets
             .iter()
@@ -1378,6 +1384,11 @@ impl DockRow {
         let slot_dur = self.config.timing.pill_anim.max(0.0);
         let appear_dur = self.config.timing.appear_anim.max(0.0);
         let out_dur = self.config.timing.appear_out_anim.max(0.0);
+        // End-aligned docks put overflow before visible applets outside Show
+        // mode; crossing Show therefore rehomes visible applets behind a
+        // fade/glide/appear sequence so painted boxes never cross the clock.
+        let show_crosses = self.geometry.row_align == RowAlign::End
+            && (previous_mode == OverflowMode::Show || self.mode == OverflowMode::Show);
         self.entry_anims.clear();
         self.pending_appear.clear();
         let snapshot: Vec<(String, f64, f64, bool)> = self
@@ -1398,7 +1409,8 @@ impl DockRow {
                         || (self.deactivated.contains(name) && self.effective_hidden(name))
                         || (was_revealed
                             && (fanned.contains(name)
-                                || previous.get(name).copied().unwrap_or(false))))
+                                || previous.get(name).copied().unwrap_or(false)))
+                        || (show_crosses && name != "overflow"))
             })
             .map(|(name, _, _, _)| name.clone())
             .collect();
@@ -1451,10 +1463,12 @@ impl DockRow {
                 continue;
             }
             if hide_targets.contains(&name) && !hidden {
-                let reappears = was_revealed
-                    && self.dock_visible
+                let reappears = self.dock_visible
                     && !self.effective_hidden(&name)
-                    && (fanned.contains(&name) || previous.get(&name).copied().unwrap_or(false));
+                    && (show_crosses
+                        || (was_revealed
+                            && (fanned.contains(&name)
+                                || previous.get(&name).copied().unwrap_or(false))));
                 if appear <= 0.001 || out_dur <= 0.0 {
                     if let Some(entry) = self.entry_mut(&name) {
                         entry.hidden = !reappears;
@@ -2231,6 +2245,236 @@ mod tests {
     }
 
     #[test]
+    fn show_mode_orders_applets_before_overflow_on_every_position() {
+        let config = DockConfig::default();
+        for (screen_w, screen_h) in [(1440.0, 900.0), (900.0, 1440.0)] {
+            for position in crate::layout::POSITIONS {
+                let mut row = DockRow::new(
+                    config.clone(),
+                    position,
+                    OverflowMode::Show,
+                    screen_w,
+                    screen_h,
+                );
+                row.initial_layout();
+                row.settle_animations();
+                let geometry = row.geometry().clone();
+                let mut expected: Vec<String> = config.applets.clone();
+                expected.push("overflow".to_string());
+                let slots = row_offsets(
+                    &geometry,
+                    expected.len(),
+                    screen_w,
+                    screen_h,
+                    &config.layout,
+                );
+                let offsets = row.compute_offsets_for(&geometry, false);
+                for (name, slot) in expected.iter().zip(slots.iter()) {
+                    assert_eq!(
+                        offsets[name], *slot,
+                        "{position} {screen_w}x{screen_h} {name} slot"
+                    );
+                    let entry = row.entry(name).unwrap();
+                    assert!(!entry.hidden, "{position} {name} visible in show");
+                    assert_eq!(entry.slot, *slot, "{position} {name} entry slot");
+                }
+                let mut painted: Vec<(f64, String)> = expected
+                    .iter()
+                    .map(|name| (offsets[name], name.clone()))
+                    .collect();
+                painted.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let order: Vec<String> = painted.into_iter().map(|(_, name)| name).collect();
+                assert_eq!(
+                    order, expected,
+                    "{position} {screen_w}x{screen_h} show order"
+                );
+                assert_eq!(offsets["overflow"], *slots.last().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn show_mode_keeps_deactivated_applets_parked_with_ordered_visible_applets() {
+        let config = DockConfig::default();
+        for position in crate::layout::POSITIONS {
+            let mut row = DockRow::new(config.clone(), position, OverflowMode::Show, 1440.0, 900.0);
+            row.initial_layout();
+            row.set_applet_deactivated("workspaces", true);
+            row.set_applet_deactivated("keyboard", true);
+            row.settle_animations();
+            let geometry = row.geometry().clone();
+            let visible: Vec<String> = config
+                .applets
+                .iter()
+                .filter(|name| *name != "workspaces" && *name != "keyboard")
+                .cloned()
+                .collect();
+            let mut expected: Vec<String> = visible.clone();
+            expected.push("overflow".to_string());
+            let slots = row_offsets(&geometry, expected.len(), 1440.0, 900.0, &config.layout);
+            let offsets = row.compute_offsets_for(&geometry, false);
+            let overflow_slot = offsets["overflow"];
+            for name in ["workspaces", "keyboard"] {
+                assert_eq!(
+                    offsets[name], overflow_slot,
+                    "{position} {name} parks at overflow"
+                );
+                let entry = row.entry(name).unwrap();
+                assert!(entry.hidden, "{position} {name} stays hidden");
+                assert_eq!(entry.slot, overflow_slot);
+            }
+            for (name, slot) in expected.iter().zip(slots.iter()) {
+                assert_eq!(
+                    offsets[name], *slot,
+                    "{position} {name} visible slot with deactivated hidden"
+                );
+                assert!(!row.entry(name).unwrap().hidden);
+            }
+            let mut painted: Vec<(f64, String)> = expected
+                .iter()
+                .map(|name| (offsets[name], name.clone()))
+                .collect();
+            painted.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let order: Vec<String> = painted.into_iter().map(|(_, name)| name).collect();
+            assert_eq!(order, expected, "{position} hidden show order");
+        }
+    }
+
+    #[test]
+    fn auto_and_hide_modes_keep_overflow_anchor_and_fan_direction_parity() {
+        let config = DockConfig::default();
+        let applets: Vec<String> = ["performance", "battery", "wifi"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let icon = config.layout.icon_size;
+        let spacing = config.layout.spacing;
+        let step = icon + spacing;
+        for position in crate::layout::POSITIONS {
+            let mut auto = DockRow::with_applets(
+                config.clone(),
+                applets.clone(),
+                position,
+                OverflowMode::Auto,
+                1440.0,
+                900.0,
+            );
+            auto.initial_layout();
+            auto.settle_animations();
+            let geometry = auto.geometry().clone();
+            let end = geometry.row_align == RowAlign::End;
+            let collapsed = auto.compute_offsets_for(&geometry, false);
+            if end {
+                assert_eq!(collapsed["performance"], collapsed["overflow"] + step);
+                assert_eq!(collapsed["wifi"], collapsed["overflow"] + 2.0 * step);
+            } else {
+                assert_eq!(collapsed["overflow"], collapsed["wifi"] + step);
+            }
+            assert_eq!(collapsed["battery"], collapsed["overflow"]);
+            assert!(auto.begin_reveal(0.0));
+            auto.complete_session(0.0);
+            let revealed = auto.compute_offsets_for(&geometry, true);
+            if end {
+                assert_eq!(revealed["battery"], revealed["overflow"] - step);
+                assert!(revealed["battery"] < revealed["overflow"]);
+                assert!(revealed["overflow"] < revealed["performance"]);
+                assert!(revealed["performance"] < revealed["wifi"]);
+            } else {
+                assert_eq!(revealed["battery"], revealed["overflow"] + step);
+                assert!(revealed["performance"] < revealed["wifi"]);
+                assert!(revealed["wifi"] < revealed["overflow"]);
+                assert!(revealed["overflow"] < revealed["battery"]);
+            }
+
+            let mut hide = DockRow::with_applets(
+                config.clone(),
+                applets.clone(),
+                position,
+                OverflowMode::Hide,
+                1440.0,
+                900.0,
+            );
+            hide.initial_layout();
+            hide.settle_animations();
+            let collapsed = hide.compute_offsets_for(&geometry, false);
+            for name in ["performance", "battery", "wifi"] {
+                assert_eq!(collapsed[name], collapsed["overflow"]);
+            }
+            assert!(hide.begin_reveal(0.0));
+            hide.complete_session(0.0);
+            let revealed = hide.compute_offsets_for(&geometry, true);
+            for (index, name) in ["performance", "battery", "wifi"].into_iter().enumerate() {
+                let expected = if end {
+                    revealed["overflow"] - step * (index as f64 + 1.0)
+                } else {
+                    revealed["overflow"] + step * (index as f64 + 1.0)
+                };
+                assert_eq!(
+                    revealed[name], expected,
+                    "{position} hide reveal fan for {name}"
+                );
+            }
+            if end {
+                assert!(revealed["wifi"] < revealed["battery"]);
+                assert!(revealed["battery"] < revealed["performance"]);
+                assert!(revealed["performance"] < revealed["overflow"]);
+            } else {
+                assert!(revealed["overflow"] < revealed["performance"]);
+                assert!(revealed["performance"] < revealed["battery"]);
+                assert!(revealed["battery"] < revealed["wifi"]);
+            }
+        }
+    }
+
+    #[test]
+    fn show_mode_transitions_settle_in_expected_order_across_positions() {
+        let config = DockConfig::default();
+        for position in crate::layout::POSITIONS {
+            for from in [OverflowMode::Auto, OverflowMode::Hide] {
+                let mut row = DockRow::new(config.clone(), position, from, 1440.0, 900.0);
+                row.initial_layout();
+                row.settle_animations();
+                if row.begin_reveal(0.0) {
+                    row.complete_session(0.0);
+                }
+                row.set_mode(OverflowMode::Show, 100.0);
+                let mut t = 100.0;
+                for _ in 0..500 {
+                    row.tick(t);
+                    if !row.is_animating() && !row.is_revealing() {
+                        break;
+                    }
+                    let next = row.next_deadline_ms(t).expect("transition frame deadline");
+                    assert!(next > t, "stalled transition {position} {from:?}");
+                    t = next;
+                }
+                assert!(!row.is_animating(), "{position} {from:?}->show settled");
+                let geometry = row.geometry().clone();
+                let offsets = row.compute_offsets_for(&geometry, row.revealed);
+                let expected: Vec<String> = config
+                    .applets
+                    .iter()
+                    .cloned()
+                    .chain(["overflow".to_string()])
+                    .collect();
+                let mut painted: Vec<(f64, String)> = expected
+                    .iter()
+                    .map(|name| (offsets[name], name.clone()))
+                    .collect();
+                painted.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let order: Vec<String> = painted.into_iter().map(|(_, name)| name).collect();
+                assert_eq!(order, expected, "{position} {from:?}->show order");
+                for name in &expected {
+                    let entry = row.entry(name).unwrap();
+                    assert!(!entry.hidden, "{position} {from:?}->show {name} visible");
+                    assert_eq!(entry.slot, offsets[name]);
+                    assert_eq!(entry.appear, 1.0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn mode_switches_override_rules_and_save_handled_by_host() {
         let mut row = fixture_row();
         row.set_mode(OverflowMode::Show, 0.0);
@@ -2359,7 +2603,7 @@ mod tests {
         let config = DockConfig::default();
         let icon = config.layout.icon_size;
         let modes = [OverflowMode::Show, OverflowMode::Hide, OverflowMode::Auto];
-        for position in ["bottom-middle", "top-left", "right-bottom"] {
+        for position in crate::layout::POSITIONS {
             for from in modes {
                 for to in modes {
                     let mut row = DockRow::with_applets(
@@ -2428,7 +2672,7 @@ mod tests {
         let config = DockConfig::default();
         let icon = config.layout.icon_size;
         let modes = [OverflowMode::Show, OverflowMode::Hide, OverflowMode::Auto];
-        for position in ["top-right", "bottom-middle"] {
+        for position in crate::layout::POSITIONS {
             for from in modes {
                 for to in modes {
                     if from == to {

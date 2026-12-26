@@ -3198,10 +3198,10 @@ mod tests {
         app.tick(1_150);
         let mid = app.row.entry("volume").unwrap().clone();
         assert_eq!(mid.appear, 0.0);
-        app.tick(1_450);
+        app.tick(2_050);
         let mid = app.row.entry("volume").unwrap().clone();
         assert!(mid.appear > 0.0 && mid.appear < 1.0);
-        app.tick(1_700);
+        app.tick(2_200);
         assert!(!app.row.is_animating());
         let volume = app.row.entry("volume").unwrap().clone();
         assert_eq!(volume.appear, 1.0);
@@ -3216,7 +3216,7 @@ mod tests {
                 .is_some()
         );
 
-        app.apply_overflow_mode_at(OverflowMode::Hide, 2_000);
+        app.apply_overflow_mode_at(OverflowMode::Hide, 3_000);
         assert!(app.row.is_animating());
         let wifi = app.row.entry("wifi").unwrap().clone();
         assert!(!wifi.hidden && wifi.suppressed);
@@ -3230,14 +3230,70 @@ mod tests {
                 )
                 .is_none()
         );
-        app.tick(2_700);
+        app.tick(3_300);
         assert!(app.row.is_animating());
-        assert!(app.row.entry("wifi").unwrap().hidden);
-        app.tick(3_000);
+        app.tick(3_600);
         assert!(!app.row.is_animating());
         assert!(app.row.entry("wifi").unwrap().hidden);
         assert_eq!(app.router.band_len, icon);
-        assert!(app.row.next_deadline_ms(3_000.0).is_none());
+        assert!(app.row.next_deadline_ms(3_600.0).is_none());
+    }
+
+    #[test]
+    fn show_mode_top_right_orders_applets_then_overflow_clock() {
+        let mut app = app("show-top-right-order");
+        app.backend = tinshell_applets::Backend::empty();
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(OverflowMode::Show);
+        app.commit_position("top-right");
+        app.models.tablet_seeded = true;
+        app.models.tablet = false;
+        app.sync_model_visibility();
+        app.tick(1_000);
+        let expected: Vec<String> = app
+            .typed_config
+            .applets
+            .iter()
+            .filter(|name| *name != "workspaces" && *name != "keyboard")
+            .cloned()
+            .chain(["overflow".to_string()])
+            .collect();
+        let geometry = app.row.geometry().clone();
+        let slots = crate::layout::row_offsets(
+            &geometry,
+            expected.len(),
+            1440.0,
+            900.0,
+            &app.typed_config.layout,
+        );
+        let offsets = app.row.compute_offsets_for(&geometry, false);
+        let overflow_slot = offsets["overflow"];
+        for (name, slot) in expected.iter().zip(slots.iter()) {
+            assert_eq!(offsets[name], *slot, "top-right show {name} slot");
+            let entry = app.row.entry(name).unwrap();
+            assert!(!entry.hidden, "top-right show {name} visible");
+            assert_eq!(entry.slot, *slot, "top-right show {name} entry");
+        }
+        assert!(
+            expected
+                .iter()
+                .filter(|name| *name != "overflow")
+                .all(|name| offsets[name] < overflow_slot),
+            "all applets sit left of the overflow clock on a right dock"
+        );
+        for name in ["workspaces", "keyboard"] {
+            assert_eq!(offsets[name], overflow_slot);
+            assert!(app.row.entry(name).unwrap().hidden);
+        }
+        let mut painted: Vec<(f64, String)> = expected
+            .iter()
+            .map(|name| (offsets[name], name.clone()))
+            .collect();
+        painted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let order: Vec<String> = painted.into_iter().map(|(_, name)| name).collect();
+        assert_eq!(order, expected);
+        assert_eq!(app.router.band_start + app.router.band_len, 1432.0);
+        assert_eq!(*slots.last().unwrap(), overflow_slot);
     }
 
     #[test]
