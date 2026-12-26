@@ -80,3 +80,47 @@ pub fn draw(canvas: &Canvas, style: &UiStyle, button: &Button<'_>, state: Button
         TextAlign::Center,
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{builtin_style, render_scaled};
+
+    fn first_diff_row(a: &[u8], b: &[u8], width: usize) -> Option<usize> {
+        a.chunks_exact(4)
+            .zip(b.chunks_exact(4))
+            .position(|(left, right)| left != right)
+            .map(|index| index / width)
+    }
+
+    #[test]
+    fn button_label_keeps_ascender_pixels_in_a_tight_row() {
+        let style = builtin_style();
+        let button_rect = Rect::new(10.0, 10.0, 160.0, 22.0);
+        let size = Rect::new(0.0, 0.0, 200.0, 60.0);
+        for scale in [1.0, 2.0] {
+            let labelled = render_scaled(scale, size, Some(button_rect), |canvas| {
+                draw(
+                    canvas,
+                    &style,
+                    &Button::new("wallpapers", button_rect),
+                    ButtonState::default(),
+                );
+            });
+            let blank = render_scaled(scale, size, Some(button_rect), |canvas| {
+                draw(
+                    canvas,
+                    &style,
+                    &Button::new("", button_rect),
+                    ButtonState::default(),
+                );
+            });
+            let width = (size.width * scale) as usize;
+            let top = first_diff_row(&labelled, &blank, width).expect("label pixels");
+            assert!(
+                top < ((button_rect.y + button_rect.height * 0.75) * scale) as usize,
+                "button ascenders should sit above the lower quarter, scale {scale}"
+            );
+        }
+    }
+}

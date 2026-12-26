@@ -252,7 +252,7 @@ pub fn draw_glyph_button(
         content.height,
     );
     let x = label.x + ((label.width - metrics.logical_width) / 2.0).floor();
-    let y = label.y + ((label.height - metrics.logical_height) / 2.0).floor();
+    let y = label.y + ((label.height - metrics.ink_height) / 2.0).floor();
     canvas.draw_layout(x, y, &layout);
 }
 
@@ -310,7 +310,7 @@ pub fn draw_title(
     let pango_layout = canvas.pango_layout_logical(title, &text_style);
     let metrics = canvas.layout_metrics(&pango_layout);
     let x = layout.title.x;
-    let y = layout.title.y + ((layout.title.height - metrics.logical_height) / 2.0).floor();
+    let y = layout.title.y + ((layout.title.height - metrics.ink_height) / 2.0).floor();
     canvas.draw_layout(x, y, &pango_layout);
 }
 
@@ -352,5 +352,29 @@ mod tests {
         assert_eq!(layout.trailing.len(), 0);
         assert_eq!(layout.leading[0].rect, Rect::new(10.0, 6.0, 54.0, 34.0));
         assert_eq!(layout.title.width, 24.0);
+    }
+
+    #[test]
+    fn header_title_clip_keeps_ascender_tops() {
+        use crate::test_support::{assert_vertical_ink_clip_keeps_pixels, builtin_style};
+        use tinshell_draw::TextStyle;
+
+        let style = builtin_style();
+        let palette = CardPalette::from_style(&style);
+        let layout = layout_header(420.0, &CardHeaderSpec::new());
+        let mut text_style = TextStyle::new(palette.font_size, palette.ink);
+        text_style.family = style.font_family.clone();
+        text_style.weight = TextStyleWeight::SemiBold;
+        for scale in [1.0, 2.0] {
+            assert_vertical_ink_clip_keeps_pixels(
+                "header title",
+                scale,
+                "wallpapers",
+                &text_style,
+                layout.title,
+                true,
+                |canvas| draw_title(canvas, &layout, "wallpapers", &palette, &style),
+            );
+        }
     }
 }

@@ -170,3 +170,28 @@ pub fn draw_row(canvas: &Canvas, style: &UiStyle, rect: Rect, item: &RowItem, st
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{assert_vertical_ink_clip_keeps_pixels, builtin_style};
+
+    #[test]
+    fn row_label_clip_keeps_ascender_tops() {
+        let style = builtin_style();
+        let rect = Rect::new(10.0, 10.0, 180.0, 24.0);
+        let item = RowItem::new("wallpapers");
+        let text_style = style_text(&style, style.body_size, style.ink, TextStyleWeight::Normal);
+        for scale in [1.0, 2.0] {
+            assert_vertical_ink_clip_keeps_pixels(
+                "row",
+                scale,
+                &item.label,
+                &text_style,
+                rect,
+                false,
+                |canvas| draw_row(canvas, &style, rect, &item, RowState::default()),
+            );
+        }
+    }
+}

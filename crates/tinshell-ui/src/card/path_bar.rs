@@ -161,4 +161,31 @@ mod tests {
         assert!(bar.input().text().is_empty());
         assert_eq!(bar.path(), "/tmp/tester");
     }
+
+    #[test]
+    fn path_bar_label_clip_keeps_ascender_tops() {
+        use crate::test_support::assert_vertical_ink_clip_keeps_pixels;
+        use tinshell_draw::{Paint, Rect, TextStyle, TextStyleWeight};
+
+        let mut style = TextStyle::new(13.0, Paint::new(1.0, 1.0, 1.0, 1.0));
+        style.weight = TextStyleWeight::Bold;
+        let label = Rect::new(16.0, 8.0, 120.0, 28.0);
+        for scale in [1.0, 2.0] {
+            assert_vertical_ink_clip_keeps_pixels(
+                "path bar",
+                scale,
+                "wallpapers",
+                &style,
+                label,
+                true,
+                |canvas| {
+                    let layout = canvas.pango_layout_logical("wallpapers", &style);
+                    let metrics = canvas.layout_metrics(&layout);
+                    let y =
+                        label.y + ((label.height - metrics.logical_height.ceil()) * 0.5).floor();
+                    canvas.draw_layout(label.x, y, &layout);
+                },
+            );
+        }
+    }
 }

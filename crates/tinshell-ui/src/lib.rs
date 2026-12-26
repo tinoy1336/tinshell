@@ -27,6 +27,9 @@ pub mod text_buffer;
 pub mod text_edit_menu;
 pub mod text_input;
 
+#[cfg(test)]
+pub(crate) mod test_support;
+
 pub use button::{Button, ButtonState};
 pub use card::{
     CardAction, CardActionBarLayout, CardActionBarState, CardFrame, CardFrameSpec, CardGeometry,

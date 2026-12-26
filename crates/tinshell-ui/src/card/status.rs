@@ -63,4 +63,37 @@ mod tests {
         status.clear();
         assert!(status.text.is_empty());
     }
+
+    #[test]
+    fn status_label_clip_keeps_ascender_tops() {
+        use crate::card::palette::CardPalette;
+        use crate::test_support::{assert_vertical_ink_clip_keeps_pixels, builtin_style};
+        use tinshell_draw::TextStyleWeight;
+
+        let style = builtin_style();
+        let palette = CardPalette::from_style(&style);
+        let rect = Rect::new(0.0, 0.0, 300.0, 26.0);
+        let inner = Rect::new(
+            rect.x + CARD_STATUS_PAD_SIDE,
+            rect.y + CARD_STATUS_PAD_TOP,
+            rect.width - 2.0 * CARD_STATUS_PAD_SIDE,
+            rect.height - CARD_STATUS_PAD_TOP - CARD_STATUS_PAD_BOTTOM,
+        );
+        let mut status = CardStatusBar::new();
+        status.set_text("wallpapers");
+        let mut text_style = TextStyle::new(CARD_STATUS_FONT_SIZE, palette.ink_muted);
+        text_style.family = style.font_family.clone();
+        text_style.weight = TextStyleWeight::Normal;
+        for scale in [1.0, 2.0] {
+            assert_vertical_ink_clip_keeps_pixels(
+                "status",
+                scale,
+                &status.text,
+                &text_style,
+                inner,
+                false,
+                |canvas| draw_status(canvas, rect, &status, &palette, &style),
+            );
+        }
+    }
 }

@@ -259,6 +259,11 @@ impl TextStyle {
 }
 
 /// Pango layout extents in pixels.
+///
+/// Horizontal fields are Pango ink and logical metrics. Vertical ink fields
+/// cover the layout line box and any ink overflow, rounded outward to whole
+/// logical pixels, so clipping to `y + ink_y .. y + ink_y + ink_height` keeps
+/// rasterized ascenders and descenders instead of cutting their top row.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayoutMetrics {
     pub logical_x: f64,
@@ -1377,15 +1382,21 @@ impl<'a> Canvas<'a> {
     pub fn layout_metrics(&self, layout: &Layout) -> LayoutMetrics {
         let (ink, logical) = layout.extents();
         let scale = f64::from(pango::SCALE);
+        let ink_top = f64::from(ink.y()) / scale;
+        let ink_bottom = f64::from(ink.y() + ink.height()) / scale;
+        let logical_top = f64::from(logical.y()) / scale;
+        let logical_bottom = f64::from(logical.y() + logical.height()) / scale;
+        let paint_top = ink_top.min(logical_top).floor();
+        let paint_bottom = ink_bottom.max(logical_bottom).ceil();
         LayoutMetrics {
             logical_x: f64::from(logical.x()) / scale,
             logical_y: f64::from(logical.y()) / scale,
             logical_width: f64::from(logical.width()) / scale,
             logical_height: f64::from(logical.height()) / scale,
             ink_x: f64::from(ink.x()) / scale,
-            ink_y: f64::from(ink.y()) / scale,
+            ink_y: paint_top,
             ink_width: f64::from(ink.width()) / scale,
-            ink_height: f64::from(ink.height()) / scale,
+            ink_height: (paint_bottom - paint_top).max(0.0),
         }
     }
 
@@ -1930,6 +1941,163 @@ mod tests {
         let origin = canvas.digit_origin_x(10.0, text).unwrap();
         let _ = cr.restore();
         origin
+    }
+
+    fn surface_bytes(surface: &mut ImageSurface) -> Vec<u8> {
+        surface.flush();
+        let data = surface.data().unwrap();
+        data.to_vec()
+    }
+
+    fn render_logical_layout(
+        text: &str,
+        size: f64,
+        weight: TextStyleWeight,
+        scale: f64,
+        origin: (f64, f64),
+        vertical_clip: bool,
+    ) -> (Vec<u8>, LayoutMetrics) {
+        let (mut surface, cr) =
+            Canvas::new_surface((320.0 * scale) as i32, (80.0 * scale) as i32).unwrap();
+        let metrics = {
+            let canvas = Canvas::new(&cr);
+            cr.scale(scale, scale);
+            let mut style = TextStyle::new(size, Paint::new(1.0, 1.0, 1.0, 1.0));
+            style.weight = weight;
+            let layout = canvas.pango_layout_logical(text, &style);
+            let metrics = canvas.layout_metrics(&layout);
+            if vertical_clip {
+                canvas.draw_layout_clipped(
+                    origin.0,
+                    origin.1,
+                    0.0,
+                    origin.1 + metrics.ink_y,
+                    320.0,
+                    metrics.ink_height,
+                    &layout,
+                );
+            } else {
+                canvas.draw_layout(origin.0, origin.1, &layout);
+            }
+            metrics
+        };
+        drop(cr);
+        (surface_bytes(&mut surface), metrics)
+    }
+
+    fn render_canvas_text(
+        text: &str,
+        size: f64,
+        weight: TextStyleWeight,
+        scale: f64,
+        origin: (f64, f64),
+        vertical_clip: bool,
+    ) -> Vec<u8> {
+        let (mut surface, cr) =
+            Canvas::new_surface((320.0 * scale) as i32, (80.0 * scale) as i32).unwrap();
+        {
+            let canvas = Canvas::new(&cr);
+            cr.scale(scale, scale);
+            let mut style = TextStyle::new(size, Paint::new(1.0, 1.0, 1.0, 1.0));
+            style.weight = weight;
+            if vertical_clip {
+                let probe = canvas.pango_layout(text, &style);
+                let metrics = canvas.layout_metrics(&probe);
+                let _ = cr.save();
+                cr.rectangle(0.0, origin.1 + metrics.ink_y, 320.0, metrics.ink_height);
+                cr.clip();
+                canvas.draw_text(origin.0, origin.1, text, &style);
+                let _ = cr.restore();
+            } else {
+                canvas.draw_text(origin.0, origin.1, text, &style);
+            }
+        }
+        drop(cr);
+        surface_bytes(&mut surface)
+    }
+
+    #[test]
+    fn layout_metrics_vertical_ink_bounds_keep_ascender_tops_under_tight_clip() {
+        for scale in [1.0, 2.0] {
+            for (text, size, weight) in [
+                ("wallpapers", 13.0, TextStyleWeight::Bold),
+                ("3.7 MP", 12.0, TextStyleWeight::Normal),
+            ] {
+                let (unclipped, metrics) =
+                    render_logical_layout(text, size, weight, scale, (10.0, 10.0), false);
+                let (clipped, _) =
+                    render_logical_layout(text, size, weight, scale, (10.0, 10.0), true);
+                assert_eq!(
+                    clipped,
+                    unclipped,
+                    "{text:?} at scale {scale} clipped to vertical ink bounds {:?}",
+                    (metrics.ink_y, metrics.ink_height)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn canvas_draw_text_vertical_ink_clip_keeps_antialias_top_row() {
+        for scale in [1.0, 2.0] {
+            for text in ["3.7 MP", "wallpapers"] {
+                let unclipped = render_canvas_text(
+                    text,
+                    12.0,
+                    TextStyleWeight::Normal,
+                    scale,
+                    (10.0, 9.5),
+                    false,
+                );
+                let clipped = render_canvas_text(
+                    text,
+                    12.0,
+                    TextStyleWeight::Normal,
+                    scale,
+                    (10.0, 9.5),
+                    true,
+                );
+                assert_eq!(clipped, unclipped, "{text:?} at scale {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn draw_digits_tight_row_keeps_ascender_pixels() {
+        for scale in [1.0, 2.0] {
+            let render = |clip: bool| {
+                let (mut surface, cr) =
+                    Canvas::new_surface((200.0 * scale) as i32, (60.0 * scale) as i32).unwrap();
+                {
+                    let canvas = Canvas::new(&cr);
+                    cr.scale(scale, scale);
+                    if clip {
+                        let _ = cr.save();
+                        cr.rectangle(0.0, 14.0, 200.0, 18.0);
+                        cr.clip();
+                    }
+                    let _ = canvas.draw_digits(
+                        60.0,
+                        23.0,
+                        "3.7 MP",
+                        "JetBrainsMono Nerd Font",
+                        12.0,
+                        Paint::new(1.0, 1.0, 1.0, 1.0),
+                        TextStyleWeight::Normal,
+                        None,
+                    );
+                    if clip {
+                        let _ = cr.restore();
+                    }
+                }
+                drop(cr);
+                surface_bytes(&mut surface)
+            };
+            let unclipped = render(false);
+            let clipped = render(true);
+            assert_eq!(clipped, unclipped, "scale {scale}");
+            assert!(unclipped.chunks_exact(4).any(|pixel| pixel[3] != 0));
+        }
     }
 
     #[test]
