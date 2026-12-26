@@ -537,6 +537,10 @@ impl DockApp {
     }
 
     fn corner_cancel(&mut self, now: f64) {
+        if self.row.is_move_mode() {
+            self.cancel_move_mode(now.max(0.0) as u64);
+            return;
+        }
         if self.panel_hub.is_open() {
             self.begin_close_open_panel(now);
         }
@@ -544,6 +548,18 @@ impl DockApp {
             self.close_overflow_panel(now);
         }
         self.close_menu(self.host_now_ms);
+    }
+
+    /// Exit move mode from a cancel command, rebuilding if the placement changed.
+    pub(crate) fn cancel_move_mode(&mut self, now_ms: u64) {
+        if !self.row.is_move_mode() {
+            return;
+        }
+        let action = self.row.commit_move();
+        self.apply_row_action(action, now_ms as f64);
+        self.update_clock_readouts(now_ms);
+        self.sync_model_visibility();
+        self.refresh_live_samples();
     }
 
     fn close_keyboard_dismiss(&mut self, now: f64) {
@@ -1644,23 +1660,47 @@ impl DockApp {
         self.refresh_live_samples();
     }
 
-    /// Restart the clock visibility timeline after the row leaves move mode.
+    fn clear_move_mode_state(&mut self, now_ms: u64) {
+        self.move_pointer_down = false;
+        self.move_drag_origin = None;
+        self.move_last_press_ms = None;
+        self.move_cancel_rearm = false;
+        if self.row.is_move_mode() {
+            self.row.exit_move_mode();
+        }
+        let now = now_ms as f64;
+        let config = self.typed_config.clone();
+        if self.live.panel_open("overflow") || self.live.is_closing("overflow") {
+            self.live.clear_panel("overflow", now, &config);
+        }
+        if self.panel_hub.current() == Some("overflow") {
+            self.panel_hub.close_open_panel();
+        }
+        self.row.set_overflow_panel_open(false, now);
+        self.row.set_panel_open("overflow", false);
+        self.row.detach_panel("overflow");
+        self.row.end_reveal(now);
+        self.clock.panel_toggled = false;
+        self.clock.cursor_in_overflow = false;
+        let mode_step = match self.row.mode() {
+            crate::state::OverflowMode::Hide => 0,
+            crate::state::OverflowMode::Show => 1,
+            crate::state::OverflowMode::Auto => 2,
+        };
+        self.models.overflow.set_direct(mode_step);
+        self.router.clear_touch_press();
+    }
+
+    /// Switch the overflow applet to the clock face immediately after move exit.
     fn rearm_clock_after_move(&mut self, now_ms: f64) {
+        let now_u = now_ms.max(0.0) as u64;
         if !self.typed_config.appearance.clock.enabled {
+            self.clock_deadline_ms = None;
             return;
         }
-        let now_u = now_ms.max(0.0) as u64;
-        if self
-            .clock_deadline_ms
-            .is_none_or(|deadline| deadline <= now_u)
-        {
-            self.clock_timeline.stamp(wall_dial_time());
-            let interval = self.typed_config.timing.clock_tick_ms.max(1.0) as u64;
-            self.clock_deadline_ms = Some(now_u.saturating_add(interval));
-        }
-        let mut state = self
-            .clock_timeline
-            .advance(now_ms, false, &self.typed_config);
+        let interval = self.typed_config.timing.clock_tick_ms.max(1.0) as u64;
+        self.clock_deadline_ms = Some(now_u.saturating_add(interval));
+        let mut state = self.clock_timeline.show_now(wall_dial_time());
         state.panel_toggled = self.clock.panel_toggled;
         state.cursor_in_overflow = self.clock.cursor_in_overflow;
         state.notch = self.clock.notch.take();
@@ -1868,7 +1908,7 @@ impl DockApp {
                 self.models.workspaces.slider.drag_to(raw);
             }
             other => {
-                if matches!(other, "screengrab" | "power" | "lockSession") {
+                if matches!(other, "power" | "lockSession") {
                     return;
                 }
                 let count = self.models.step_emojis(other, &config).len().max(2);
@@ -1964,31 +2004,16 @@ impl DockApp {
                 }
                 .round()
                 .clamp(0.0, (count - 1) as f64) as usize;
-                if matches!(other, "screengrab" | "power" | "lockSession") {
-                    if other == "screengrab" && target == 3 {
-                        if let Some(step) = self.models.step_live_mut(other) {
-                            step.start_snap(3, now, config.timing.step_snap.max(0.0));
+                if matches!(other, "power" | "lockSession") {
+                    let target = if drag.dragging { 0 } else { target };
+                    if drag.dragging {
+                        let now_ms = now.max(0.0) as u64;
+                        match other {
+                            "power" => self.sync_power_step(now_ms),
+                            _ => self.sync_lock_session_step(now_ms),
                         }
                     } else {
-                        let target = if drag.dragging {
-                            if other == "screengrab" {
-                                self.screengrab_resting_step()
-                            } else {
-                                0
-                            }
-                        } else {
-                            target
-                        };
-                        if drag.dragging {
-                            let now_ms = now.max(0.0) as u64;
-                            match other {
-                                "screengrab" => self.sync_screengrab_step(now_ms),
-                                "power" => self.sync_power_step(now_ms),
-                                _ => self.sync_lock_session_step(now_ms),
-                            }
-                        } else {
-                            self.run_step_action(other, target, now.max(0.0) as u64);
-                        }
+                        self.run_step_action(other, target, now.max(0.0) as u64);
                     }
                 } else if let Some(step) = self.models.step_live_mut(other) {
                     step.start_snap(target, now, config.timing.step_snap.max(0.0));
@@ -2420,19 +2445,14 @@ impl DockApp {
                 if let Some(position) = self.row.move_snap_pos().map(ToString::to_string) {
                     self.state.set_position(&position);
                 }
-                self.move_pointer_down = false;
-                self.move_drag_origin = None;
-                self.move_last_press_ms = None;
-                self.move_cancel_rearm = false;
                 self.rebuild_row();
+                self.clear_move_mode_state(now_ms.max(0.0) as u64);
                 self.rearm_clock_after_move(now_ms);
             }
             RowAction::ExitMoveMode => {
-                self.move_pointer_down = false;
-                self.move_drag_origin = None;
-                self.move_last_press_ms = None;
                 self.router.set_band_frozen(false);
                 let cancelled = std::mem::take(&mut self.move_cancel_rearm);
+                self.clear_move_mode_state(now_ms.max(0.0) as u64);
                 let mut events = self
                     .router
                     .settle_band(&self.row, &self.typed_config, now_ms);
@@ -4188,6 +4208,67 @@ mod tests {
     }
 
     #[test]
+    fn move_exit_paths_show_overflow_clock_immediately() {
+        let mut app = move_clock_app("move-touch-drag-exit");
+        let (x, y) = point_for(&app, "overflow");
+        let up = touch_drag_overflow(&mut app, x, y, 1_800);
+        let snap_pos = app.row.move_snap_pos().expect("snap target").to_string();
+        assert_ne!(snap_pos, "bottom-middle", "touch drag changed placement");
+        let fly_end = up + app.typed_config.timing.move_snap.ceil() as u64 + 5;
+        app.tick_with_clock(fly_end, Some(DialTime::fixed(8, 9, 12)));
+        assert!(app.row.is_move_mode());
+        let press_at = fly_end + 10;
+        send_touch(&mut app, TouchPhase::Down, x, y, press_at);
+        send_touch(&mut app, TouchPhase::Up, x, y, press_at + 40);
+        send_touch(&mut app, TouchPhase::Down, x, y, press_at + 80);
+        assert!(!app.row.is_move_mode(), "touch drag-drop commit exits");
+        assert_eq!(app.state.position(), app.row.geometry().position);
+        assert_eq!(app.row.geometry().position, snap_pos);
+        assert_overflow_clock_view_now(&app, "touch drag-drop commit");
+
+        let mut app = move_clock_app("move-touch-cancel-clock");
+        let (x, y) = point_for(&app, "overflow");
+        send_touch(&mut app, TouchPhase::Down, x, y, 1_800);
+        send_touch(&mut app, TouchPhase::Up, x, y, 1_840);
+        send_touch(&mut app, TouchPhase::Down, x, y, 1_880);
+        assert!(!app.row.is_move_mode(), "touch double press cancels");
+        assert_eq!(app.state.position(), "bottom-middle");
+        assert_overflow_clock_view_now(&app, "touch double-press cancel");
+
+        let mut app = move_clock_app("move-touch-timeout-clock");
+        let (x, y) = point_for(&app, "overflow");
+        let up = touch_drag_overflow(&mut app, x, y, 1_800);
+        let snap_pos = app.row.move_snap_pos().expect("snap target").to_string();
+        let timeout = app.typed_config.timing.move_mode_timeout.ceil() as u64;
+        let completion = up + timeout + 1;
+        app.tick_with_clock(completion, Some(DialTime::fixed(8, 9, 20)));
+        assert!(!app.row.is_move_mode(), "timeout exits move mode");
+        assert_eq!(app.row.geometry().position, snap_pos);
+        assert_eq!(app.state.position(), snap_pos);
+        assert_overflow_clock_view_now(&app, "timeout after touch drag");
+
+        let mut app = move_clock_app("move-escape-clock");
+        app.handle_window_event(
+            &WindowEvent::Key {
+                window: WindowId(1),
+                keycode: 0,
+                keysym: Some(0xff1b),
+                utf8: None,
+                pressed: true,
+                modifiers: tinshell_app::KeyModifiers::default(),
+            },
+            1_800,
+        );
+        assert!(!app.row.is_move_mode(), "escape cancels move mode");
+        assert_overflow_clock_view_now(&app, "escape cancel");
+
+        let mut app = move_clock_app("move-mode-toggle-clock");
+        app.apply_overflow_mode(crate::state::OverflowMode::Auto);
+        assert!(!app.row.is_move_mode(), "mode toggle exits move mode");
+        assert_overflow_clock_view_now(&app, "mode toggle");
+    }
+
+    #[test]
     fn move_mode_cancel_and_completion_rearm_the_clock_timeline() {
         let mut app = app("move-clock-rearm");
         app.set_screen_size(1440.0, 900.0);
@@ -4227,23 +4308,11 @@ mod tests {
             1_880,
         );
         assert!(!app.row.is_move_mode());
-        let reappear = app.typed_config.appearance.clock.reappear_ms.ceil() as u64;
-        assert!(app.clock_timeline.reappear_pending());
-        assert!(
-            app.clock_timeline
-                .reappear_at_ms()
-                .is_some_and(|at| at <= 1_880.0 + reappear as f64)
-        );
+        assert!(app.clock.fade > 0.999, "cancel shows the clock immediately");
+        assert!(!app.clock_timeline.reappear_pending());
+        assert_eq!(overflow_clock_fade(&app), 1.0);
         let next = app.next_deadline_ms().expect("clock deadline after cancel");
-        assert!(next <= 1_880 + reappear + 1);
-        let reappear_at = 1_880 + reappear;
-        app.tick_with_clock(reappear_at, Some(DialTime::fixed(8, 9, 12)));
-        assert!(app.clock_timeline.next_deadline_ms().is_some());
-        app.tick_with_clock(
-            reappear_at + app.typed_config.timing.pill_anim.ceil() as u64,
-            Some(DialTime::fixed(8, 9, 13)),
-        );
-        assert!(app.clock.fade > 0.999);
+        assert!(next > 1_880);
 
         app.run_step_action("overflow", 3, 5_000);
         app.tick_with_clock(5_000, Some(DialTime::fixed(8, 9, 15)));
@@ -4254,12 +4323,12 @@ mod tests {
         let completion = 5_000 + timeout + 1;
         app.tick_with_clock(completion, Some(DialTime::fixed(8, 9, 20)));
         assert!(!app.row.is_move_mode());
-        assert!(app.clock_timeline.reappear_pending());
         assert!(
-            app.clock_timeline
-                .reappear_at_ms()
-                .is_some_and(|at| at <= completion as f64 + reappear as f64)
+            app.clock.fade > 0.999,
+            "timeout shows the clock immediately"
         );
+        assert!(!app.clock_timeline.reappear_pending());
+        assert_eq!(overflow_clock_fade(&app), 1.0);
         assert!(app.next_deadline_ms().is_some());
     }
 
@@ -6145,6 +6214,90 @@ mod tests {
         );
     }
 
+    fn overflow_clock_fade(app: &DockApp) -> f64 {
+        let sample = app.samples.get("overflow").expect("overflow sample");
+        let Some(crate::render::LiveVisual::Step(step)) = sample.visual.as_ref() else {
+            panic!("overflow sample is a step visual");
+        };
+        match step.icon {
+            crate::live::StepIcon::Overflow { clock_fade, .. } => clock_fade,
+            ref other => panic!("overflow icon expected, got {other:?}"),
+        }
+    }
+
+    fn assert_overflow_clock_view_now(app: &DockApp, context: &str) {
+        assert!(!app.row.is_move_mode(), "{context}: still in move mode");
+        assert!(!app.row.is_revealed(), "{context}: overflow still revealed");
+        assert!(
+            app.clock.fade > 0.999,
+            "{context}: clock fade {}",
+            app.clock.fade
+        );
+        assert!(
+            !app.clock_timeline.reappear_pending(),
+            "{context}: clock reappear still pending"
+        );
+        assert!(
+            app.clock_timeline.next_deadline_ms().is_none(),
+            "{context}: clock fade timer still pending"
+        );
+        assert!(!app.clock.panel_toggled, "{context}: parked panel state");
+        assert!(
+            !app.clock.cursor_in_overflow,
+            "{context}: parked overflow state"
+        );
+        assert!(
+            !app.row.is_overflow_panel_open(),
+            "{context}: overflow panel still open"
+        );
+        assert!(
+            app.models.overflow.display < 3.0,
+            "{context}: overflow disc still parked on the move option"
+        );
+        assert!(
+            app.clock_deadline_ms.is_some(),
+            "{context}: clock tick deadline not rearmed"
+        );
+        assert_eq!(
+            overflow_clock_fade(app),
+            1.0,
+            "{context}: overflow applet is not painting the clock face"
+        );
+    }
+
+    fn move_clock_app(name: &str) -> DockApp {
+        let mut app = app(name);
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(crate::state::OverflowMode::Show);
+        app.commit_position("bottom-middle");
+        app.sync_model_visibility();
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1_000.0);
+        app.tick_with_clock(1_000, Some(DialTime::fixed(8, 9, 10)));
+        app.run_step_action("overflow", 3, 1_000);
+        assert!(app.row.is_move_mode());
+        app.tick_with_clock(1_000, Some(DialTime::fixed(8, 9, 10)));
+        app.tick_with_clock(1_700, Some(DialTime::fixed(8, 9, 11)));
+        assert!(app.clock.fade <= 0.001);
+        app
+    }
+
+    fn touch_drag_overflow(app: &mut DockApp, x: f64, y: f64, start_ms: u64) -> u64 {
+        send_touch(app, TouchPhase::Down, x, y, start_ms);
+        let mut now = start_ms;
+        for step in 1..=12 {
+            now += 10;
+            send_touch(app, TouchPhase::Motion, x, y - 60.0 * step as f64, now);
+        }
+        now += 10;
+        send_touch(app, TouchPhase::Up, x, y - 720.0, now);
+        assert!(
+            app.row.move_snap_pos().is_some(),
+            "touch drag dropped on a snap target"
+        );
+        now
+    }
+
     fn continuous_point(app: &DockApp, name: &str, value: f64) -> (f64, f64) {
         let (x, _) = point_for(app, name);
         let y = crate::panels::value_to_icon_centre_y(
@@ -6328,14 +6481,148 @@ mod tests {
 
     fn step_point(app: &DockApp, key: &str, step: f64) -> (f64, f64) {
         let count = app.models.step_emojis(key, &app.typed_config).len();
-        let (x, _) = point_for(app, key);
-        let y = crate::applet_live::step_coord_for_value(
+        let (x, y) = point_for(app, key);
+        let coord = crate::applet_live::step_coord_for_value(
             &app.typed_config,
             app.row.geometry(),
             step,
             count,
         );
-        (x, y)
+        match app.row.geometry().grow_axis {
+            crate::layout::Axis::Y => (x, coord),
+            crate::layout::Axis::X => (coord, y),
+        }
+    }
+
+    fn assert_step_click_visit(
+        app: &mut DockApp,
+        key: &str,
+        selected_step: f64,
+        resting: f64,
+        start_ms: u64,
+    ) -> u64 {
+        let before = app.models.step_live(key).unwrap().display;
+        assert!(
+            (before - resting).abs() <= 0.001,
+            "{key}: click visit starts on resting {resting}, got {before}"
+        );
+        let (x, y) = step_point(app, key, selected_step);
+        send_pointer(
+            app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            start_ms,
+        );
+        send_pointer(
+            app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            start_ms + 10,
+        );
+        let release = start_ms + 10;
+        let snap = app.typed_config.timing.step_snap;
+        let ext = app.typed_config.timing.external_change;
+        let snap_mid = release + (snap / 2.0).ceil() as u64;
+        app.tick(snap_mid);
+        let mid = app.models.step_live(key).unwrap().display;
+        let (lo, hi) = (resting.min(selected_step), resting.max(selected_step));
+        assert!(
+            mid > lo && mid < hi,
+            "{key}: click visit mid-snap {mid} not between {lo} and {hi}"
+        );
+        let commit = release + snap.ceil() as u64;
+        app.tick(commit);
+        let committed = app.models.step_live(key).unwrap();
+        assert!(
+            (committed.display - selected_step).abs() <= 0.001,
+            "{key}: click visit did not land on {selected_step}: {}",
+            committed.display
+        );
+        assert!(
+            (committed.target - resting).abs() <= 0.001,
+            "{key}: click visit target {} not resting {resting}",
+            committed.target
+        );
+        assert!(
+            committed.is_animating(),
+            "{key}: click return did not animate"
+        );
+        let return_mid = commit + (ext / 2.0).ceil() as u64;
+        app.tick(return_mid);
+        let mid_return = app.models.step_live(key).unwrap().display;
+        assert!(
+            mid_return > lo && mid_return < hi,
+            "{key}: click return mid-glide {mid_return} not between {lo} and {hi}"
+        );
+        let done = commit + ext.ceil() as u64;
+        app.tick(done);
+        let settled = app.models.step_live(key).unwrap();
+        assert!((settled.display - resting).abs() <= 0.001);
+        assert!((settled.target - resting).abs() <= 0.001);
+        assert!(!settled.is_animating());
+        done
+    }
+
+    fn assert_step_drag_visit(
+        app: &mut DockApp,
+        key: &str,
+        from_step: f64,
+        to_step: f64,
+        resting: f64,
+        start_ms: u64,
+    ) -> u64 {
+        let before = app.models.step_live(key).unwrap().display;
+        assert!((before - from_step).abs() <= 0.001);
+        let coord_step = if to_step > from_step {
+            to_step - 0.3
+        } else {
+            to_step + 0.3
+        };
+        let (x0, y0) = step_point(app, key, from_step);
+        let (x1, y1) = step_point(app, key, coord_step);
+        send_pointer(
+            app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x0,
+            y0,
+            start_ms,
+        );
+        send_pointer(app, PointerKind::Motion, x1, y1, start_ms + 10);
+        let dragged = app.models.step_live(key).unwrap().display;
+        assert!(
+            (dragged - before).abs() > 0.5,
+            "{key}: drag did not move disc from {before}, got {dragged}"
+        );
+        send_pointer(
+            app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x1,
+            y1,
+            start_ms + 20,
+        );
+        let release = start_ms + 20;
+        let selected = dragged.round().clamp(0.0, 3.0);
+        assert!(
+            (selected - to_step).abs() <= 0.001,
+            "{key}: drag landed on {selected}, expected {to_step}"
+        );
+        let snap = app.typed_config.timing.step_snap;
+        let ext = app.typed_config.timing.external_change;
+        let commit = release + snap.ceil() as u64;
+        app.tick(commit);
+        let committed = app.models.step_live(key).unwrap();
+        assert!((committed.display - selected).abs() <= 0.001);
+        assert!((committed.target - resting).abs() <= 0.001);
+        assert!(committed.is_animating());
+        let done = commit + ext.ceil() as u64;
+        app.tick(done);
+        let settled = app.models.step_live(key).unwrap();
+        assert!((settled.display - resting).abs() <= 0.001);
+        assert!((settled.target - resting).abs() <= 0.001);
+        assert!(!settled.is_animating());
+        done
     }
 
     #[test]
@@ -7750,11 +8037,29 @@ mod tests {
             y2,
             1_410,
         );
-        app.tick(1_500);
+        let snap = app.typed_config.timing.step_snap;
+        let ext = app.typed_config.timing.external_change;
+        let after_release = app.models.step_live("screengrab").unwrap().display;
+        assert_eq!(after_release, 0.0);
+        app.tick(1_410 + (snap / 2.0).ceil() as u64);
+        let mid_snap = app.models.step_live("screengrab").unwrap().display;
+        assert!(
+            mid_snap > 0.0 && mid_snap < 2.0,
+            "action click visits option 2 mid-snap: {mid_snap}"
+        );
+        let commit_ms = 1_410 + snap.ceil() as u64;
+        app.tick(commit_ms);
+        let committed = app.models.step_live("screengrab").unwrap();
+        assert_eq!((committed.display, committed.target), (2.0, 0.0));
+        assert!(committed.is_animating());
+        app.tick(commit_ms + (ext / 2.0).ceil() as u64);
+        let mid_return = app.models.step_live("screengrab").unwrap().display;
+        assert!(mid_return > 0.0 && mid_return < 2.0);
+        app.tick(commit_ms + ext.ceil() as u64);
         assert_eq!(
             step_state(&app),
             (0.0, 0.0),
-            "action click leaves the disc on the default slot"
+            "action click settles back on the default slot after visiting"
         );
 
         *recording.lock().unwrap() = true;
@@ -7767,68 +8072,330 @@ mod tests {
             (1.0, 1.0),
             "recording active moves the disc to the recording glyph"
         );
-        let (xs, ys) = step_point(&app, "screengrab", 2.0);
-        send_pointer(
-            &mut app,
-            PointerKind::Press(PRIMARY_POINTER_BUTTON),
-            xs,
-            ys,
-            settled + 10,
-        );
-        send_pointer(
-            &mut app,
-            PointerKind::Release(PRIMARY_POINTER_BUTTON),
-            xs,
-            ys,
-            settled + 20,
-        );
-        app.tick(settled + 200);
+        let next = assert_step_click_visit(&mut app, "screengrab", 2.0, 1.0, settled + 100);
         assert_eq!(
             step_state(&app),
             (1.0, 1.0),
-            "action click during recording keeps the recording glyph"
+            "action click during recording visits and returns to the recording glyph"
         );
 
         *recording.lock().unwrap() = false;
         app.models.screengrab.recording = false;
-        app.tick(3_000);
-        app.tick(3_000 + app.typed_config.timing.external_change.ceil() as u64 + 20);
+        app.tick(next + 100);
+        app.tick(next + 100 + ext.ceil() as u64 + 20);
         assert_eq!(
             step_state(&app),
             (0.0, 0.0),
             "stopping recording returns the disc to the default slot"
         );
 
+        let menu_open_at = next + 100 + ext.ceil() as u64 + 100;
         let (x3, y3) = step_point(&app, "screengrab", 3.0);
         send_pointer(
             &mut app,
             PointerKind::Press(PRIMARY_POINTER_BUTTON),
             x3,
             y3,
-            4_000,
+            menu_open_at,
         );
         send_pointer(
             &mut app,
             PointerKind::Release(PRIMARY_POINTER_BUTTON),
             x3,
             y3,
-            4_010,
+            menu_open_at + 10,
         );
-        app.tick(4_010 + app.typed_config.timing.step_snap.ceil() as u64 + 10);
+        let menu_open_commit = menu_open_at + 10 + snap.ceil() as u64 + 10;
+        app.tick(menu_open_commit);
         assert_eq!(app.menus.open, Some(MenuKind::ScreengrabSettings));
         assert_eq!(
             step_state(&app),
             (3.0, 3.0),
             "open settings menu holds the disc on the menu slot"
         );
-        app.close_menu(4_500);
+
+        let visit_done =
+            assert_step_click_visit(&mut app, "screengrab", 2.0, 3.0, menu_open_commit + 100);
+        assert_eq!(app.menus.open, Some(MenuKind::ScreengrabSettings));
+        assert!(
+            app.panel_hub.is_open() && !app.live.panel.closing,
+            "settings menu stays pinned while the disc visits another option"
+        );
+        assert_eq!(step_state(&app), (3.0, 3.0));
+
+        let close_at = visit_done + 100;
+        app.close_menu(close_at);
         assert_eq!(app.menus.open, None);
-        app.tick(4_500 + app.typed_config.timing.external_change.ceil() as u64 + 20);
+        app.tick(close_at + (ext / 2.0).ceil() as u64);
+        let closing_display = app.models.step_live("screengrab").unwrap().display;
+        assert!(
+            closing_display > 0.0 && closing_display < 3.0,
+            "closing the menu glides the disc from the settings slot"
+        );
+        app.tick(close_at + ext.ceil() as u64 + 20);
         assert_eq!(
             step_state(&app),
             (0.0, 0.0),
             "closing the menu never latches the menu or action slot"
         );
+    }
+
+    #[test]
+    fn screengrab_disc_visit_matches_wifi_and_bluetooth_across_orientations_and_menus() {
+        for position in ["bottom-middle", "right-middle"] {
+            for key in ["wifi", "bluetooth", "screengrab"] {
+                let mut app = volume_app(&format!("visit-{position}-{key}"));
+                app.set_screen_size(1440.0, 900.0);
+                app.apply_overflow_mode(OverflowMode::Show);
+                app.commit_position(position);
+                if key == "screengrab" {
+                    app.models.screengrab.hidden = false;
+                }
+                app.sync_model_visibility();
+                app.tick(1_000);
+                pointer_enter(&mut app, key, 1_000);
+                app.tick(1_300);
+                assert_eq!(app.panel_hub.current(), Some(key));
+                let done = assert_step_click_visit(&mut app, key, 2.0, 0.0, 1_400);
+                assert_step_drag_visit(&mut app, key, 0.0, 2.0, 0.0, done + 100);
+            }
+            for (key, menu_kind) in [
+                ("wifi", MenuKind::Wifi),
+                ("bluetooth", MenuKind::Bluetooth),
+                ("screengrab", MenuKind::ScreengrabSettings),
+            ] {
+                let mut app = volume_app(&format!("menu-visit-{position}-{key}"));
+                app.set_screen_size(1440.0, 900.0);
+                app.apply_overflow_mode(OverflowMode::Show);
+                app.commit_position(position);
+                if key == "screengrab" {
+                    app.models.screengrab.hidden = false;
+                }
+                app.sync_model_visibility();
+                app.tick(1_000);
+                pointer_enter(&mut app, key, 1_000);
+                app.tick(1_300);
+                let (x3, y3) = step_point(&app, key, 3.0);
+                send_pointer(
+                    &mut app,
+                    PointerKind::Press(PRIMARY_POINTER_BUTTON),
+                    x3,
+                    y3,
+                    1_400,
+                );
+                send_pointer(
+                    &mut app,
+                    PointerKind::Release(PRIMARY_POINTER_BUTTON),
+                    x3,
+                    y3,
+                    1_410,
+                );
+                let snap = app.typed_config.timing.step_snap;
+                let ext = app.typed_config.timing.external_change;
+                let commit = 1_410 + snap.ceil() as u64;
+                app.tick(commit);
+                assert_eq!(app.menus.open, Some(menu_kind), "{position} {key} menu");
+                assert!(
+                    app.panel_hub.is_open() && !app.live.panel.closing,
+                    "{position} {key} panel stays pinned"
+                );
+                let step = app.models.step_live(key).unwrap();
+                assert_eq!(step.display, 3.0);
+                if key == "screengrab" {
+                    assert_eq!(step.target, 3.0);
+                    assert!(!step.is_animating());
+                } else {
+                    assert_eq!(step.target, 0.0);
+                    assert!(step.is_animating());
+                    app.tick(commit + ext.ceil() as u64);
+                    let settled = app.models.step_live(key).unwrap();
+                    assert_eq!((settled.display, settled.target), (0.0, 0.0));
+                }
+                let close_at = commit + ext.ceil() as u64 + 100;
+                app.close_menu(close_at);
+                assert_eq!(app.menus.open, None);
+                assert!(app.live.panel.closing);
+                app.tick(close_at + ext.ceil() as u64 + 20);
+                app.tick(close_at + app.typed_config.timing.pill_anim.ceil() as u64 + 20);
+                assert!(!app.panel_hub.is_open());
+                let settled = app.models.step_live(key).unwrap();
+                assert_eq!((settled.display, settled.target), (0.0, 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn screengrab_visits_in_recording_settings_and_capture_modes_across_orientations() {
+        use std::sync::{Arc, Mutex};
+        struct RecordingDomain(Arc<Mutex<bool>>);
+        impl tinshell_applets::domains::Domain for RecordingDomain {
+            fn name(&self) -> &'static str {
+                "screengrab"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["isRecording", "startRecording", "stopRecording"]
+            }
+            fn call(
+                &mut self,
+                member: &str,
+                _args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                match member {
+                    "isRecording" => Ok(serde_json::json!(*self.0.lock().unwrap())),
+                    "startRecording" => {
+                        *self.0.lock().unwrap() = true;
+                        Ok(serde_json::Value::Null)
+                    }
+                    "stopRecording" => {
+                        *self.0.lock().unwrap() = false;
+                        Ok(serde_json::Value::Null)
+                    }
+                    _ => Ok(serde_json::Value::Null),
+                }
+            }
+        }
+        for position in ["bottom-middle", "right-middle"] {
+            let mut app = volume_app(&format!("screengrab-modes-{position}"));
+            let recording = Arc::new(Mutex::new(false));
+            let mut backend = tinshell_applets::Backend::empty();
+            backend.register_domain(Box::new(RecordingDomain(recording.clone())));
+            app.backend = backend;
+            app.set_screen_size(1440.0, 900.0);
+            app.apply_overflow_mode(OverflowMode::Show);
+            app.commit_position(position);
+            app.models.screengrab.hidden = false;
+            app.sync_model_visibility();
+            app.tick(1_000);
+            pointer_enter(&mut app, "screengrab", 1_000);
+            app.tick(1_300);
+            let snap = app.typed_config.timing.step_snap;
+            let ext = app.typed_config.timing.external_change;
+
+            *recording.lock().unwrap() = true;
+            app.models.screengrab.recording = true;
+            app.tick(1_400);
+            app.tick(1_400 + ext.ceil() as u64 + 20);
+            let step = app.models.step_live("screengrab").unwrap();
+            assert_eq!((step.display, step.target), (1.0, 1.0));
+            let done = assert_step_click_visit(&mut app, "screengrab", 2.0, 1.0, 1_800);
+            assert_eq!(app.menus.open, None);
+            assert_eq!(
+                (
+                    app.models.step_live("screengrab").unwrap().display,
+                    app.models.step_live("screengrab").unwrap().target
+                ),
+                (1.0, 1.0),
+                "recording focus visits and returns to the recording glyph"
+            );
+
+            let settings_at = done + 100;
+            let (x3, y3) = step_point(&app, "screengrab", 3.0);
+            send_pointer(
+                &mut app,
+                PointerKind::Press(PRIMARY_POINTER_BUTTON),
+                x3,
+                y3,
+                settings_at,
+            );
+            send_pointer(
+                &mut app,
+                PointerKind::Release(PRIMARY_POINTER_BUTTON),
+                x3,
+                y3,
+                settings_at + 10,
+            );
+            let settings_commit = settings_at + 10 + snap.ceil() as u64;
+            app.tick(settings_commit);
+            assert_eq!(app.menus.open, Some(MenuKind::ScreengrabSettings));
+            app.tick(settings_commit + ext.ceil() as u64 + 20);
+            let step = app.models.step_live("screengrab").unwrap();
+            assert_eq!(
+                (step.display, step.target),
+                (1.0, 1.0),
+                "recording glyph wins while settings menu is open"
+            );
+            let settings_done = assert_step_click_visit(
+                &mut app,
+                "screengrab",
+                2.0,
+                1.0,
+                settings_commit + ext.ceil() as u64 + 100,
+            );
+            assert_eq!(app.menus.open, Some(MenuKind::ScreengrabSettings));
+            assert!(app.panel_hub.is_open() && !app.live.panel.closing);
+            app.close_menu(settings_done + 100);
+            app.tick(settings_done + 100 + ext.ceil() as u64 + 20);
+            assert_eq!(
+                (
+                    app.models.step_live("screengrab").unwrap().display,
+                    app.models.step_live("screengrab").unwrap().target
+                ),
+                (1.0, 1.0),
+                "closing settings while recording returns to the recording glyph"
+            );
+            *recording.lock().unwrap() = false;
+            app.models.screengrab.recording = false;
+            let stop_at = settings_done + 100 + ext.ceil() as u64 + 100;
+            app.tick(stop_at);
+            app.tick(stop_at + ext.ceil() as u64 + 20);
+            let step = app.models.step_live("screengrab").unwrap();
+            assert_eq!((step.display, step.target), (0.0, 0.0));
+
+            let mut app = volume_app(&format!("screengrab-capture-modes-{position}"));
+            app.set_screen_size(1440.0, 900.0);
+            app.apply_overflow_mode(OverflowMode::Show);
+            app.commit_position(position);
+            app.models.screengrab.hidden = false;
+            app.sync_model_visibility();
+            app.tick(1_000);
+            pointer_enter(&mut app, "screengrab", 1_000);
+            app.tick(1_300);
+            let snap = app.typed_config.timing.step_snap;
+            let ext = app.typed_config.timing.external_change;
+            let (x0, y0) = step_point(&app, "screengrab", 0.0);
+            send_pointer(
+                &mut app,
+                PointerKind::Press(PRIMARY_POINTER_BUTTON),
+                x0,
+                y0,
+                1_400,
+            );
+            send_pointer(
+                &mut app,
+                PointerKind::Release(PRIMARY_POINTER_BUTTON),
+                x0,
+                y0,
+                1_410,
+            );
+            let still_commit = 1_410 + snap.ceil() as u64;
+            app.tick(still_commit);
+            assert_eq!(app.menus.open, Some(MenuKind::ScreengrabCapture));
+            assert!(!app.menus.capture_video);
+            let video_done = assert_step_click_visit(
+                &mut app,
+                "screengrab",
+                1.0,
+                0.0,
+                still_commit + ext.ceil() as u64 + 100,
+            );
+            assert_eq!(app.menus.open, Some(MenuKind::ScreengrabCapture));
+            assert!(app.menus.capture_video);
+            assert!(app.panel_hub.is_open() && !app.live.panel.closing);
+            let close_at = video_done + 100;
+            app.tick(close_at + snap.ceil() as u64);
+            app.close_menu(close_at + snap.ceil() as u64);
+            assert_eq!(app.menus.open, None);
+            assert!(app.live.panel.closing);
+            app.tick(
+                close_at
+                    + snap.ceil() as u64
+                    + app.typed_config.timing.pill_anim.ceil() as u64
+                    + 20,
+            );
+            assert!(!app.panel_hub.is_open());
+            let step = app.models.step_live("screengrab").unwrap();
+            assert_eq!((step.display, step.target), (0.0, 0.0));
+        }
     }
 
     #[test]
@@ -8468,7 +9035,7 @@ mod tests {
     }
 
     #[test]
-    fn overflowing_menus_scroll_by_wheel_and_paint_animated_scrollbar() {
+    fn overflowing_menus_scroll_by_wheel_and_paint_thin_scrollbar() {
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut wifi = long_wifi_menu_app("menu-wheel-wifi");
         let mut bluetooth = app("menu-wheel-bluetooth");
@@ -8525,8 +9092,15 @@ mod tests {
             assert!(host_deadline <= deadline.ceil() as u64);
             app.tick(deadline.ceil() as u64);
             assert!(app.menus.scrollbar.factor() > 0.0);
-            let widened = render_menu_frame(app, 2.0);
-            assert_ne!(widened, before, "proximity widens the painted scrollbar");
+            assert_ne!(
+                app.menu_fingerprint, fingerprint,
+                "proximity transition advances the menu fingerprint"
+            );
+            let transition_frame = render_menu_frame(app, 2.0);
+            assert_eq!(
+                transition_frame, before,
+                "proximity keeps the shared thin scrollbar strip"
+            );
             app.tick(1_200);
             assert!(app.menus.scrollbar.factor() >= 0.999);
             assert!(
@@ -8542,6 +9116,11 @@ mod tests {
                 .scrollbar
                 .layout(panel, &state)
                 .expect("overflow scrollbar visible");
+            assert_eq!(
+                layout.thumb.width,
+                tinshell_ui::scroll::SCROLLBAR_THIN_WIDTH,
+                "shared dock menu scrollbar paints only the thin strip"
+            );
             let thumb_mid = tinshell_draw::Point::new(
                 layout.thumb.x + layout.thumb.width / 2.0,
                 layout.thumb.y + layout.thumb.height / 2.0,
@@ -8573,7 +9152,7 @@ mod tests {
             );
             assert_ne!(
                 render_menu_frame(app, 2.0),
-                widened,
+                transition_frame,
                 "wheel scroll changes the painted rows and thumb"
             );
             menu_leave(app, 1_500);
@@ -8602,7 +9181,7 @@ mod tests {
         }
         let index = target.expect("clickable row near the top");
         let (_row_x, y) = menu_row_point(&app, index);
-        let click_x = panel.right() - 12.0;
+        let click_x = panel.right() - 11.0;
         menu_motion(&mut app, click_x, y, 1_000);
         app.tick(1_200);
         assert!(app.menus.scrollbar.factor() >= 0.999);
@@ -8612,25 +9191,29 @@ mod tests {
             .scrollbar
             .layout(panel, &state)
             .expect("overflow scrollbar visible");
-        let click_point = tinshell_draw::Point::new(click_x, y);
+        assert_eq!(
+            layout.thumb.width,
+            tinshell_ui::scroll::SCROLLBAR_THIN_WIDTH
+        );
         assert!(
-            click_point.x >= layout.thumb.x
-                && click_point.x <= layout.thumb.right()
-                && click_point.y >= layout.thumb.y
-                && click_point.y <= layout.thumb.bottom(),
-            "click point overlaps the wide thumb: {click_point:?} {layout:?}"
+            click_x < layout.thumb.x,
+            "row click stays beside the thin scrollbar strip"
+        );
+        let thumb_mid = tinshell_draw::Point::new(
+            layout.thumb.x + layout.thumb.width / 2.0,
+            layout.thumb.y + layout.thumb.height / 2.0,
         );
         assert!(
             app.menus
                 .scrollbar
-                .hit_test(panel, &state, click_point)
+                .hit_test(panel, &state, thumb_mid)
                 .is_none()
         );
         menu_press(&mut app, click_x, y, 1_220);
         assert_eq!(app.menus.hovered_row, Some(index));
         assert!(
             app.menus.edit.is_some(),
-            "row click behind the visual scrollbar still reaches the item"
+            "row click beside the visual scrollbar still reaches the item"
         );
         app.menus.close();
         app.refresh_live_samples();

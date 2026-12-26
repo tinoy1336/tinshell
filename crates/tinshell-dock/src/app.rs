@@ -2655,15 +2655,28 @@ impl DockApp {
 
     /// Apply the row's overflow mode and persist it, settling immediately.
     pub fn apply_overflow_mode(&mut self, mode: crate::state::OverflowMode) {
+        let exited_move = self.row.is_move_mode();
+        if exited_move {
+            self.cancel_move_mode(self.host_now_ms);
+        }
         let now = self.host_now_ms as f64;
         self.row.set_mode(mode, now);
         self.row.settle_animations();
         self.state.set_overflow_mode_value(mode);
         let _ = self.router.settle_band(&self.row, &self.typed_config, now);
+        if exited_move {
+            self.scene_dirty = true;
+            self.deadline_cache = Some(0);
+            self.refresh_live_samples();
+        }
     }
 
     /// Apply an overflow mode change with the animated transition.
     pub fn apply_overflow_mode_at(&mut self, mode: crate::state::OverflowMode, now_ms: u64) {
+        let exited_move = self.row.is_move_mode();
+        if exited_move {
+            self.cancel_move_mode(now_ms);
+        }
         let now = now_ms as f64;
         self.row.set_mode(mode, now);
         self.state.set_overflow_mode_value(mode);
@@ -2675,6 +2688,11 @@ impl DockApp {
                 .recompute_band(&self.row, &self.typed_config, now);
         } else {
             let _ = self.router.settle_band(&self.row, &self.typed_config, now);
+        }
+        if exited_move {
+            self.scene_dirty = true;
+            self.deadline_cache = Some(0);
+            self.refresh_live_samples();
         }
     }
 

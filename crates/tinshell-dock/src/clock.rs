@@ -280,6 +280,16 @@ impl ClockTimeline {
         self.time = time;
     }
 
+    /// Show the clock face immediately, clearing fade and reappear timers.
+    pub fn show_now(&mut self, time: DialTime) -> ClockState {
+        self.time = time;
+        self.fade = 1.0;
+        self.tween = None;
+        self.active = false;
+        self.reappear_at_ms = None;
+        self.sample()
+    }
+
     /// Start a fade toward `to` over the configured pill animation span.
     fn start_tween(&mut self, to: f64, now_ms: f64, config: &DockConfig) {
         if (to - self.fade).abs() < 0.001 {

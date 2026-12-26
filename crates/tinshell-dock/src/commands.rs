@@ -16,7 +16,6 @@ use crate::app::{DockApp, MenuKind};
 use crate::config::{ClockMode, DockConfig};
 use crate::input::RouteEvent;
 use crate::layout::{Axis, POSITIONS, RowAlign, dock_geometry};
-use crate::row::RowAction;
 use crate::state::OverflowMode;
 
 /// Command paths under `dock`.
@@ -457,9 +456,7 @@ fn command_debug_overflow(app: &mut DockApp, args: &[String]) -> Reply {
         }
         "move" => {
             if app.row.is_move_mode() {
-                app.row.exit_move_mode();
-                app.router.set_band_frozen(false);
-                app.router.settle_band(&app.row, &app.typed_config, 0.0);
+                app.cancel_move_mode(0);
             } else {
                 app.row.enter_move_mode(0.0);
                 app.router
@@ -485,13 +482,7 @@ fn command_debug_overflow(app: &mut DockApp, args: &[String]) -> Reply {
             if let Some(pos) = app.row.move_snap_pos().map(ToString::to_string) {
                 app.state.set_position(&pos);
             }
-            match app.row.commit_move() {
-                RowAction::RebuildDock => app.rebuild_row(),
-                _ => {
-                    app.router.set_band_frozen(false);
-                    app.router.settle_band(&app.row, &app.typed_config, 0.0);
-                }
-            }
+            app.cancel_move_mode(0);
             Reply::text("ok")
         }
         "move-drag" => {

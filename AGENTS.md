@@ -1256,9 +1256,12 @@ Dock and applets:
   flipped transforms recompute logical row, menu and overlay geometry from the
   swapped output extents; live rotation finishes in-flight reveal/appear
   animations and reapplies offsets for the new screen, clears stale hover and
-  touch-press state, and persists the dock position unchanged. Move-mode cancel
-  and completion immediately rearm the clock timeline, readout and next
-  deadline so the clock reappears without waiting for the next tick.
+  touch-press state, and persists the dock position unchanged. Every move-mode
+  exit path (touch or pointer drag-drop commit, touch double-press or pointer
+  double-click cancel, timeout, corner or Escape cancel, and overflow mode
+  toggle) synchronously clears move and parked overflow state, switches the
+  overflow applet to the clock face immediately, rearms the clock tick deadline
+  and repaints without waiting for a clock tick, reappear delay or fade timer.
 - Media applet progress ticks only while playing and visible: closed applets
   quantize the progress ring to 0.5% steps on a 1 s cadence, open panels keep
   the 50 ms smooth cadence with exact progress, and applets hidden in overflow
@@ -1339,19 +1342,22 @@ Dock and applets:
   menu closes; hover routing still updates the hovered applet and closing the
   menu clears the stale hover target and pointer sample so the next motion
   opens it without a leave and re-enter.
-- Dock menus scroll with the wheel and paint the shared
-  `ScrollbarSpec::dock_menu` overflow-only proximity thumb in the gutter without
-  a track or overlay cue; the spec is non-interactive so clicks and wheel
-  routing stay on row hit geometry and fitting or closed menus stay idle. Their
+- Dock menus scroll with the wheel and paint the shared thin
+  `ScrollbarSpec::dock_menu` overflow-only proximity strip in the gutter without
+  a wider rectangle, track or overlay cue; the spec is non-interactive so clicks
+  and wheel routing stay on row hit geometry and fitting or closed menus stay
+  idle. Their
   right-hand values align on one logical advance edge across status labels and
   inline entries. The menu layer stays a fixed centred
   `MenuShellGeometry` shell; open menus paint their measured panel inside it
   and sync the panel input region, and closed or empty menus clear the input
   region. Panel sync updates the input region and `window_content_generation`
   together.
-- The screengrab disc stays on its default slot after an action option click,
-  sits on the recording glyph while recording is active, and holds the settings
-  slot while `ScreengrabSettings` is open; closing the menu returns it to the
+- The screengrab disc follows option selection like Wi-Fi and Bluetooth: a click
+  or drag snaps the disc to the selected option briefly and then glides back to
+  its resting slot. Its resting slot is the default slot after an action option
+  click, the recording glyph while recording is active, and the settings slot
+  while `ScreengrabSettings` is open; closing the menu returns it to the
   recording or default slot. Dock lockSession and power action clicks leave the
   step disc at its default slot, while the active lockSession inhibit glyph
   stays on slot 0. LockSession Sleep selection toggles the inhibit glyph
