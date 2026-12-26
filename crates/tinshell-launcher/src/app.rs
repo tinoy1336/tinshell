@@ -3,13 +3,17 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use cairo::ImageSurface;
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, Service, ServiceError, ServiceHooks,
-    WindowApplication, WindowBinding, WindowEvent, WindowId, register_config_commands,
+    AppEnv, AppError, CommandRegistry, CommandResponder, CommandResult, ConfigApp, Service,
+    ServiceError, ServiceHooks, WindowApplication, WindowBinding, WindowEvent, WindowId,
+    register_config_commands,
 };
 use tinshell_config::ConfigStore;
+use tinshell_ipc::{ErrorKind, Reply};
 use tinshell_paths::Paths;
 use tinshell_ui::RenderTarget;
 use tinshell_window::{
@@ -17,7 +21,11 @@ use tinshell_window::{
     SurfaceDimension, WindowSpec,
 };
 
-use crate::combiner::SourceContext;
+use crate::async_job::{
+    AsyncJob, AsyncResult, AsyncTask, AsyncTaskRunner, JobPoll, PreviewPlan, SystemTaskRunner,
+    build_task, spawn, task_is_empty,
+};
+use crate::combiner::{AsyncOutcome, AsyncWork, SourceContext};
 use crate::config;
 use crate::insert::{
     InsertDeps, InsertMode, InsertRequest, InsertSettings, TargetInfo, Typer, execute_insertion,
@@ -338,6 +346,10 @@ pub struct LauncherApp {
     pub host_now_ms: u64,
     pub async_due_ms: Option<u64>,
     pub async_sequence: Option<u64>,
+    async_job: Option<AsyncJob>,
+    pending_debug_reply: Option<CommandResponder>,
+    async_runner: Arc<dyn AsyncTaskRunner>,
+    wake_notifier: Option<Arc<dyn Fn() + Send + Sync>>,
     content_generation: u64,
     content_fingerprint: Option<u64>,
 }
@@ -375,6 +387,10 @@ impl LauncherApp {
             host_now_ms: 0,
             async_due_ms: None,
             async_sequence: None,
+            async_job: None,
+            pending_debug_reply: None,
+            async_runner: Arc::new(SystemTaskRunner),
+            wake_notifier: None,
             content_generation: 0,
             content_fingerprint: None,
         })
@@ -411,9 +427,24 @@ impl LauncherApp {
             host_now_ms: 0,
             async_due_ms: None,
             async_sequence: None,
+            async_job: None,
+            pending_debug_reply: None,
+            async_runner: Arc::new(SystemTaskRunner),
+            wake_notifier: None,
             content_generation: 0,
             content_fingerprint: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_async_runner(mut self, runner: Arc<dyn AsyncTaskRunner>) -> Self {
+        self.async_runner = runner;
+        self
+    }
+
+    /// Install the host loop eventfd wake notifier for finished background work.
+    pub fn attach_wake_notifier(&mut self, notify: Arc<dyn Fn() + Send + Sync>) {
+        self.wake_notifier = Some(notify);
     }
 
     pub fn register_commands(&mut self) -> CommandRegistry<Self> {
@@ -434,6 +465,8 @@ impl LauncherApp {
     pub fn service(mut self) -> Result<Service<Self>, ServiceError> {
         let registry = self.register_commands();
         let mut service = Service::new(self, registry)?;
+        let wake = service.runtime.wake_handle();
+        service.state.attach_wake_notifier(wake.notifier());
         service.set_hooks(Self::host_hooks());
         Ok(service)
     }
@@ -454,27 +487,227 @@ impl LauncherApp {
         }
     }
 
-    /// Advance the async query debounce and settle due work.
+    /// Advance the async query debounce, drain finished work and start due work.
     pub fn poll_async(&mut self, now_ms: u64) -> bool {
         self.host_now_ms = now_ms;
         self.window.tick(now_ms);
+        let mut changed = self.drain_async();
         let Some(work) = self.window.combiner.pending_work().cloned() else {
             self.async_due_ms = None;
             self.async_sequence = None;
-            return false;
+            return changed;
         };
         if self.async_sequence != Some(work.sequence) || self.async_due_ms.is_none() {
             self.async_sequence = Some(work.sequence);
             self.async_due_ms = Some(now_ms.saturating_add(work.debounce_ms));
-            return false;
+            return changed;
         }
         if now_ms < self.async_due_ms.unwrap_or(now_ms) {
-            return false;
+            return changed;
         }
         self.async_due_ms = None;
         self.async_sequence = None;
-        self.settle_async();
-        true
+        let work = self.window.combiner.take_pending_work().unwrap_or(work);
+        changed |= self.start_async_work(&work);
+        changed
+    }
+
+    fn drain_async(&mut self) -> bool {
+        let Some(job) = self.async_job.as_ref() else {
+            return false;
+        };
+        if !self.window.combiner.accepts_sequence(job.sequence) {
+            self.async_job = None;
+            self.window.busy = false;
+            self.cancel_debug_reply();
+            return true;
+        }
+        match job.poll() {
+            JobPoll::Pending => false,
+            JobPoll::Done(result) => {
+                let query = self
+                    .async_job
+                    .as_ref()
+                    .map(|job| job.query.clone())
+                    .unwrap_or_default();
+                self.async_job = None;
+                match result {
+                    AsyncResult::Done(task) => {
+                        let _ = self.apply_async_result(&query, AsyncResult::Done(task));
+                        self.window.busy = false;
+                        self.reply_debug_snapshot();
+                    }
+                    AsyncResult::Cancelled => {
+                        self.window.busy = false;
+                        self.cancel_debug_reply();
+                    }
+                    AsyncResult::Failed(message) => {
+                        self.window.busy = false;
+                        self.fail_debug_reply(&message);
+                    }
+                }
+                true
+            }
+            JobPoll::Disconnected => {
+                self.async_job = None;
+                self.window.busy = false;
+                self.fail_debug_reply("background task disconnected");
+                true
+            }
+        }
+    }
+
+    fn start_async_work(&mut self, work: &AsyncWork) -> bool {
+        let Some(task) = self.prepare_task(work) else {
+            self.window.busy = false;
+            return false;
+        };
+        self.window.busy = true;
+        match spawn(
+            work,
+            task,
+            Arc::clone(&self.async_runner),
+            self.wake_notifier.clone(),
+        ) {
+            Ok(job) => {
+                self.async_job = Some(job);
+                true
+            }
+            Err(_) => {
+                self.window.busy = false;
+                false
+            }
+        }
+    }
+
+    fn cancel_async_job(&mut self) {
+        if self.async_job.take().is_some() {
+            self.window.busy = false;
+        }
+        self.cancel_debug_reply();
+    }
+
+    fn cancel_stale_async(&mut self) {
+        let stale = self
+            .async_job
+            .as_ref()
+            .is_some_and(|job| !self.window.combiner.accepts_sequence(job.sequence));
+        if stale {
+            self.async_job = None;
+            self.window.busy = false;
+            self.cancel_debug_reply();
+        }
+    }
+
+    fn reply_debug_snapshot(&mut self) {
+        let Some(responder) = self.pending_debug_reply.take() else {
+            return;
+        };
+        let snapshot =
+            self.window_context(|window, ctx| window.debug_snapshot(ctx, 2880.0, 1800.0));
+        let _ = responder.respond_reply(Reply::text(snapshot));
+    }
+
+    fn cancel_debug_reply(&mut self) {
+        let Some(responder) = self.pending_debug_reply.take() else {
+            return;
+        };
+        let _ = responder.respond_reply(Reply::error(
+            ErrorKind::Cancelled,
+            "launcher debug query cancelled",
+        ));
+    }
+
+    fn fail_debug_reply(&mut self, message: &str) {
+        let Some(responder) = self.pending_debug_reply.take() else {
+            return;
+        };
+        let _ = responder.respond_reply(Reply::error(
+            ErrorKind::Internal,
+            format!("launcher debug query failed: {message}"),
+        ));
+    }
+
+    fn prepare_task(&self, work: &AsyncWork) -> Option<AsyncTask> {
+        let preview = work
+            .bang_preview
+            .as_deref()
+            .and_then(|input| self.preview_plan(input));
+        let task = build_task(work, &self.config, preview);
+        (!task_is_empty(&task)).then_some(task)
+    }
+
+    fn preview_plan(&self, input: &str) -> Option<PreviewPlan> {
+        let trimmed = input.trim_start();
+        if !trimmed.starts_with('!') {
+            return None;
+        }
+        let (bang, arg) = crate::bang_token::split_bang(trimmed);
+        let cmd = crate::bang_token::resolve_bang(bang)?;
+        let entry = crate::bang_token::catalogue_entry(cmd)?;
+        let kind = entry
+            .enrich
+            .and_then(crate::sources::bang_preview::EnrichKind::parse)?;
+        if arg.trim().is_empty() {
+            return None;
+        }
+        let sync_row = self
+            .window
+            .combiner
+            .last_batch()
+            .and_then(|batch| {
+                batch
+                    .results
+                    .iter()
+                    .find(|row| row.category == crate::RowCategory::Bang)
+            })
+            .cloned();
+        Some(PreviewPlan {
+            kind,
+            arg: arg.to_string(),
+            entry_icon: entry.icon.to_string(),
+            fallback_title: entry.title.to_string(),
+            sync_row,
+        })
+    }
+
+    fn apply_async_result(&mut self, query: &str, result: AsyncResult) -> bool {
+        let AsyncResult::Done(task) = result else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(row) = task.python
+            && let Some(batch) = self
+                .window
+                .combiner
+                .apply_async(query, AsyncOutcome::Python(row))
+        {
+            self.window.apply_batch(batch, &self.config);
+            changed = true;
+        }
+        if let Some(row) = task.calc
+            && let Some(batch) = self
+                .window
+                .combiner
+                .apply_async(query, AsyncOutcome::Calculated(row))
+        {
+            self.window.apply_batch(batch, &self.config);
+            changed = true;
+        }
+        if let Some(rows) = task.preview
+            && !rows.is_empty()
+            && let Some(batch) = self.window.combiner.apply_async(
+                query,
+                AsyncOutcome::Preview {
+                    rows,
+                    replace: true,
+                },
+            )
+        {
+            self.window.apply_batch(batch, &self.config);
+            changed = true;
+        }
+        changed
     }
 
     pub fn tick(&mut self, now_ms: u64) {
@@ -600,11 +833,13 @@ impl LauncherApp {
     }
 
     pub fn show(&mut self) {
+        self.cancel_async_job();
         self.window.target_before = self.executor.begin_pick();
         self.window_context(|window, ctx| window.show(ctx));
     }
 
     pub fn hide(&mut self) {
+        self.cancel_async_job();
         self.flush_records();
         self.executor.reset_target();
         self.window.anim_clock_ms = self.host_now_ms;
@@ -628,6 +863,7 @@ impl LauncherApp {
 
     pub fn set_query(&mut self, text: &str) {
         self.window_context(|window, ctx| window.set_query(text, ctx));
+        self.cancel_stale_async();
     }
 
     pub fn debug_query(&mut self, text: &str) -> String {
@@ -639,152 +875,98 @@ impl LauncherApp {
         self.window_context(|window, ctx| window.debug_snapshot(ctx, 2880.0, 1800.0))
     }
 
-    /// Run the pending debounced async work synchronously and merge its rows.
+    /// Start one hidden debug query, returning an immediate snapshot when
+    /// synchronous sources answer without pending background work.
+    pub fn begin_debug_query(&mut self, text: &str) -> Result<Option<String>, &'static str> {
+        if self.pending_debug_reply.is_some() {
+            return Err("launcher debug query already in flight");
+        }
+        let started = self.window_context(|window, ctx| window.start_debug_query(text, ctx));
+        if let Err(error) = started {
+            return Ok(Some(serde_json::json!({ "error": error }).to_string()));
+        }
+        let Some(work) = self.window.combiner.pending_work().cloned() else {
+            return Ok(Some(self.window_context(|window, ctx| {
+                window.debug_snapshot(ctx, 2880.0, 1800.0)
+            })));
+        };
+        self.async_due_ms = None;
+        self.async_sequence = None;
+        self.async_job = None;
+        self.window.busy = false;
+        let Some(task) = self.prepare_task(&work) else {
+            let _ = self.window.combiner.take_pending_work();
+            return Ok(Some(self.window_context(|window, ctx| {
+                window.debug_snapshot(ctx, 2880.0, 1800.0)
+            })));
+        };
+        self.window.anim_clock_ms = self.host_now_ms;
+        self.window
+            .set_card_width(crate::config::card_width(&self.config, self.monitor_width));
+        self.window.busy = true;
+        let _ = self.window.combiner.take_pending_work();
+        match spawn(
+            &work,
+            task,
+            Arc::clone(&self.async_runner),
+            self.wake_notifier.clone(),
+        ) {
+            Ok(job) => {
+                self.async_job = Some(job);
+                Ok(None)
+            }
+            Err(_) => {
+                self.window.busy = false;
+                Ok(Some(self.window_context(|window, ctx| {
+                    window.debug_snapshot(ctx, 2880.0, 1800.0)
+                })))
+            }
+        }
+    }
+
+    /// Store the IPC responder for a deferred debug query started by
+    /// [`Self::begin_debug_query`].
+    pub fn store_debug_reply(&mut self, responder: CommandResponder) {
+        self.pending_debug_reply = Some(responder);
+    }
+
+    /// Run pending debounced async work synchronously for debug snapshots.
     pub fn settle_async(&mut self) {
         self.async_due_ms = None;
         self.async_sequence = None;
+        self.async_job = None;
         let Some(work) = self.window.combiner.take_pending_work() else {
+            return;
+        };
+        let Some(task) = self.prepare_task(&work) else {
+            self.window.busy = false;
             return;
         };
         self.window.anim_clock_ms = self.host_now_ms;
         self.window
             .set_card_width(crate::config::card_width(&self.config, self.monitor_width));
         self.window.busy = true;
-        if let Some(query) = work.py_query.clone() {
-            let timeout = config::calc_timeout_ms(&self.config);
-            let row = crate::combiner::run_python(&query, timeout);
-            if let Some(batch) = self
-                .window
-                .combiner
-                .apply_async(&work.query, crate::combiner::AsyncOutcome::Python(row))
-            {
-                self.window.apply_batch(batch, &self.config);
-            }
-        }
-        if let Some(query) = work.q_query.clone() {
-            let row = crate::sources::calc::calc_row(&query, &self.config);
-            if let Some(batch) = self
-                .window
-                .combiner
-                .apply_async(&work.query, crate::combiner::AsyncOutcome::Calculated(row))
-            {
-                self.window.apply_batch(batch, &self.config);
-            }
-        } else if work.want_implicit_calc {
-            let query = crate::sources::calc::qalc_input(&work.query);
-            let row = crate::sources::calc::calc_row(&query, &self.config);
-            if let Some(batch) = self
-                .window
-                .combiner
-                .apply_async(&work.query, crate::combiner::AsyncOutcome::Calculated(row))
-            {
-                self.window.apply_batch(batch, &self.config);
-            }
-        }
-        if let Some(preview_input) = work.bang_preview.clone() {
-            self.settle_preview(&work.query, &preview_input);
-        }
+        let result = self
+            .async_runner
+            .run(task, Arc::new(AtomicBool::new(false)));
+        let _ = self.apply_async_result(&work.query, result);
         self.window.busy = false;
     }
 
-    fn settle_preview(&mut self, query: &str, input: &str) {
-        let trimmed = input.trim_start();
-        if !trimmed.starts_with('!') {
-            return;
-        }
-        let (bang, arg) = crate::bang_token::split_bang(trimmed);
-        let Some(cmd) = crate::bang_token::resolve_bang(bang) else {
-            return;
-        };
-        let Some(entry) = crate::bang_token::catalogue_entry(cmd) else {
-            return;
-        };
-        let Some(kind) = entry
-            .enrich
-            .and_then(crate::sources::bang_preview::EnrichKind::parse)
-        else {
-            return;
-        };
-        if arg.trim().is_empty() {
-            return;
-        }
-        let sync_row = self
-            .window
-            .combiner
-            .last_batch()
-            .and_then(|batch| {
-                batch
-                    .results
-                    .iter()
-                    .find(|row| row.category == crate::RowCategory::Bang)
-            })
-            .cloned();
-        let words = crate::sources::bang_preview::preview_args(kind, arg);
-        let mut rows = Vec::new();
-        if words.len() > 1 {
-            let items = crate::sources::bang_preview::fetch_greedy(kind, arg);
-            for item in items {
-                rows.push(crate::sources::xdg_row::xdg_open_row(
-                    &item.url,
-                    Some(item.title),
-                    item.description,
-                    entry.icon,
-                    crate::RowCategory::Bang,
-                    true,
-                ));
+    /// Run one debug query through the background worker and reply through
+    /// the IPC responder once the result merges.
+    pub fn start_debug_query_command(
+        &mut self,
+        text: &str,
+        responder: CommandResponder,
+    ) -> CommandResult {
+        match self.begin_debug_query(text) {
+            Ok(Some(snapshot)) => CommandResult::Reply(Reply::text(snapshot)),
+            Ok(None) => {
+                self.store_debug_reply(responder);
+                CommandResult::Deferred
             }
-        } else if !words.is_empty() {
-            let items = crate::sources::bang_preview::fetch_preview(kind, &words[0]);
-            if let Some(primary) = items.first() {
-                let (title, target, icon) = match sync_row.as_ref() {
-                    Some(row) => {
-                        let target = match &row.action {
-                            RowAction::Open(target) => target.clone(),
-                            _ => primary.url.clone(),
-                        };
-                        (
-                            row.title.clone(),
-                            target,
-                            row.icon.clone().unwrap_or_else(|| entry.icon.to_string()),
-                        )
-                    }
-                    None => (
-                        entry.title.to_string(),
-                        primary.url.clone(),
-                        entry.icon.to_string(),
-                    ),
-                };
-                rows.push(crate::sources::xdg_row::xdg_open_row(
-                    &target,
-                    Some(title),
-                    primary.description.clone(),
-                    &icon,
-                    crate::RowCategory::Bang,
-                    true,
-                ));
-                for item in items.iter().skip(1) {
-                    rows.push(crate::sources::xdg_row::xdg_open_row(
-                        &item.url,
-                        Some(item.title.clone()),
-                        item.description.clone(),
-                        &icon,
-                        crate::RowCategory::Bang,
-                        true,
-                    ));
-                }
-            }
-        }
-        if rows.is_empty() {
-            return;
-        }
-        if let Some(batch) = self.window.combiner.apply_async(
-            query,
-            crate::combiner::AsyncOutcome::Preview {
-                rows,
-                replace: true,
-            },
-        ) {
-            self.window.apply_batch(batch, &self.config);
+            Err(message) => CommandResult::Reply(Reply::error(ErrorKind::Busy, message)),
         }
     }
 

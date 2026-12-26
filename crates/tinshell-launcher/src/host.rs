@@ -341,7 +341,9 @@ mod integration_tests {
     use crate::types::{LauncherRow, RowAction, RowCategory};
     use std::cell::RefCell;
     use std::rc::Rc;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
     use tinshell_app::{AppEnv, AppIdentity, WindowId};
     use tinshell_paths::{MapEnv, Paths};
 
@@ -474,6 +476,77 @@ mod integration_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    struct SlowAsyncRunner {
+        started: Arc<AtomicBool>,
+        cancelled: Arc<AtomicBool>,
+        delay_ms: u64,
+        row_title: String,
+        fail: bool,
+    }
+
+    impl SlowAsyncRunner {
+        fn new(
+            started: Arc<AtomicBool>,
+            cancelled: Arc<AtomicBool>,
+            delay_ms: u64,
+            row_title: &str,
+        ) -> Self {
+            Self {
+                started,
+                cancelled,
+                delay_ms,
+                row_title: row_title.to_string(),
+                fail: false,
+            }
+        }
+    }
+
+    impl crate::async_job::AsyncTaskRunner for SlowAsyncRunner {
+        fn run(
+            &self,
+            task: crate::async_job::AsyncTask,
+            cancelled: Arc<AtomicBool>,
+        ) -> crate::async_job::AsyncResult {
+            self.started.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_millis(self.delay_ms);
+            while Instant::now() < deadline {
+                if cancelled.load(Ordering::SeqCst) {
+                    self.cancelled.store(true, Ordering::SeqCst);
+                    return crate::async_job::AsyncResult::Cancelled;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if self.fail {
+                return crate::async_job::AsyncResult::Failed("stub failure".into());
+            }
+            let mut result = crate::async_job::AsyncTaskResult::default();
+            if task.preview.is_some() {
+                result.preview = Some(vec![
+                    LauncherRow::new("preview:stub", self.row_title.clone(), RowCategory::Bang)
+                        .action(RowAction::Open("https://example.test".into())),
+                ]);
+            }
+            crate::async_job::AsyncResult::Done(Box::new(result))
+        }
+    }
+
+    fn poll_until_started(service: &mut tinshell_app::Service<LauncherApp>, started: &AtomicBool) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !started.load(Ordering::SeqCst) {
+            let call = Instant::now();
+            let _ = service.poll(Some(Duration::from_millis(10))).unwrap();
+            assert!(
+                call.elapsed() < Duration::from_millis(200),
+                "event loop blocked for {:?} while starting background work",
+                call.elapsed()
+            );
+        }
+        assert!(
+            started.load(Ordering::SeqCst),
+            "background task did not start"
+        );
     }
 
     fn key_event(keysym: u32, utf8: &str, pressed: bool) -> WindowEvent {
@@ -1359,6 +1432,181 @@ mod integration_tests {
                 .any(|row| row.title == "4")
         );
         assert!(service.state.window.combiner.pending_work().is_none());
+    }
+
+    #[test]
+    fn slow_preview_api_runs_off_loop_and_loop_stays_responsive() {
+        let fixture = Fixture::new("async-off-loop");
+        let started = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let runner = Arc::new(SlowAsyncRunner::new(
+            Arc::clone(&started),
+            Arc::clone(&cancelled),
+            300,
+            "Stub preview",
+        ));
+        let (app, _) = fixture.app("async-off-loop");
+        let mut service = app.with_async_runner(runner).service().unwrap();
+        service.state.set_query("!wiki hyprland");
+        poll_until_started(&mut service, &started);
+        assert!(service.state.window.busy);
+        let call = Instant::now();
+        let _ = service.poll(Some(Duration::from_millis(10))).unwrap();
+        assert!(
+            call.elapsed() < Duration::from_millis(200),
+            "event loop blocked for {:?} while the preview was in flight",
+            call.elapsed()
+        );
+        let png = service
+            .state
+            .render_png(tinshell_ui::RenderTarget::new(456.0, 276.0, 1.0))
+            .unwrap();
+        assert!(!png.is_empty());
+        service.state.key(Key::Left, Modifiers::default());
+        assert!(
+            !service
+                .state
+                .window
+                .results
+                .iter()
+                .any(|row| row.title == "Stub preview")
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let _ = service.poll(Some(Duration::from_millis(10))).unwrap();
+            if service
+                .state
+                .window
+                .results
+                .iter()
+                .any(|row| row.title == "Stub preview")
+            {
+                break;
+            }
+        }
+        assert!(
+            service
+                .state
+                .window
+                .results
+                .iter()
+                .any(|row| row.title == "Stub preview")
+        );
+        assert!(!service.state.window.busy);
+        assert!(!cancelled.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn stale_background_preview_is_cancelled_and_never_merges() {
+        let fixture = Fixture::new("async-stale");
+        let started = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let runner = Arc::new(SlowAsyncRunner::new(
+            Arc::clone(&started),
+            Arc::clone(&cancelled),
+            300,
+            "Stale preview",
+        ));
+        let (app, _) = fixture.app("async-stale");
+        let mut service = app.with_async_runner(runner).service().unwrap();
+        service.state.set_query("!wiki hyprland");
+        poll_until_started(&mut service, &started);
+        service.state.set_query("plain text");
+        assert!(!service.state.window.busy);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline && !cancelled.load(Ordering::SeqCst) {
+            let _ = service.poll(Some(Duration::from_millis(5))).unwrap();
+        }
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "stale worker was not cancelled"
+        );
+        for _ in 0..5 {
+            let _ = service.poll(Some(Duration::from_millis(10))).unwrap();
+        }
+        assert!(
+            !service
+                .state
+                .window
+                .results
+                .iter()
+                .any(|row| row.title == "Stale preview")
+        );
+        assert_eq!(service.state.window.input.text(), "plain text");
+        assert!(!service.state.window.busy);
+    }
+
+    #[test]
+    fn failed_background_task_clears_busy_without_hanging_the_loop() {
+        let fixture = Fixture::new("async-failure");
+        let started = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut runner = SlowAsyncRunner::new(
+            Arc::clone(&started),
+            Arc::clone(&cancelled),
+            20,
+            "Failed preview",
+        );
+        runner.fail = true;
+        let (app, _) = fixture.app("async-failure");
+        let mut service = app.with_async_runner(Arc::new(runner)).service().unwrap();
+        service.state.set_query("!wiki hyprland");
+        poll_until_started(&mut service, &started);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && service.state.window.busy {
+            let _ = service.poll(Some(Duration::from_millis(10))).unwrap();
+        }
+        assert!(!service.state.window.busy);
+        assert!(
+            !service
+                .state
+                .window
+                .results
+                .iter()
+                .any(|row| row.title == "Failed preview")
+        );
+        service.state.set_query("hello");
+        assert_eq!(service.state.window.input.text(), "hello");
+    }
+
+    #[test]
+    fn debug_query_background_worker_merges_before_snapshot() {
+        let fixture = Fixture::new("async-debug");
+        let started = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let runner = Arc::new(SlowAsyncRunner::new(
+            Arc::clone(&started),
+            Arc::clone(&cancelled),
+            20,
+            "Debug preview",
+        ));
+        let (app, _) = fixture.app("async-debug");
+        let mut app = app.with_async_runner(runner);
+        assert!(app.begin_debug_query("!wiki hyprland").unwrap().is_none());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut now = 0u64;
+        while Instant::now() < deadline {
+            now = now.saturating_add(20);
+            let _ = app.poll_async(now);
+            if app
+                .window
+                .results
+                .iter()
+                .any(|row| row.title == "Debug preview")
+            {
+                break;
+            }
+        }
+        assert!(
+            app.window
+                .results
+                .iter()
+                .any(|row| row.title == "Debug preview")
+        );
+        assert!(!app.window.busy);
+        let snapshot = app.begin_debug_query("1 cup to ml").unwrap().unwrap();
+        assert!(snapshot.contains("1 cup = 250 mL"));
     }
 
     #[test]

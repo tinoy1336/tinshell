@@ -2,6 +2,7 @@
 //! and command routes.
 
 pub mod app;
+pub mod async_job;
 pub mod bang_token;
 pub mod combiner;
 pub mod commands;

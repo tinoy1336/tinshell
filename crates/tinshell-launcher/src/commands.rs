@@ -1,6 +1,6 @@
 //! Launcher command routes.
 
-use tinshell_app::CommandRegistry;
+use tinshell_app::{CommandRegistry, CommandResponder, CommandResult};
 use tinshell_ipc::{ErrorKind, Reply};
 
 use crate::app::LauncherApp;
@@ -48,7 +48,7 @@ pub fn register(registry: &mut CommandRegistry<LauncherApp>) {
         } else if *path == ["debug", "preview"] {
             registry.register(path, debug_preview);
         } else if *path == ["debug", "query"] {
-            registry.register(path, debug_query);
+            registry.register_deferred(path, debug_query);
         } else if *path == ["debug", "scroll"] {
             registry.register(path, debug_scroll);
         }
@@ -118,13 +118,17 @@ fn debug_preview(app: &mut LauncherApp, _args: &[String]) -> Reply {
     Reply::text(app.debug_preview())
 }
 
-fn debug_query(app: &mut LauncherApp, args: &[String]) -> Reply {
+fn debug_query(
+    app: &mut LauncherApp,
+    args: &[String],
+    responder: CommandResponder,
+) -> CommandResult {
     let query = args.join(" ");
     let query = query.trim();
     if query.is_empty() {
-        return Reply::text("usage: debug query <query>");
+        return CommandResult::Reply(Reply::text("usage: debug query <query>"));
     }
-    Reply::text(app.debug_query(query))
+    app.start_debug_query_command(query, responder)
 }
 
 fn debug_scroll(app: &mut LauncherApp, args: &[String]) -> Reply {
@@ -372,21 +376,12 @@ mod tests {
     fn debug_query_entry_preview_and_scroll_contracts() {
         let mut app = app();
         let registry = app.register_commands();
-        let debug: serde_json::Value = serde_json::from_str(&match invoke(
-            &mut app,
-            &registry,
-            &["debug", "query", "1", "cup", "to", "ml"],
-        ) {
-            Reply::Text { text } => text,
-            other => panic!("unexpected {other:?}"),
-        })
-        .unwrap();
+        let debug: serde_json::Value =
+            serde_json::from_str(&app.debug_query("1 cup to ml")).unwrap();
         assert_eq!(debug["rows"][0]["title"], "1 cup = 250 mL");
         assert_eq!(debug["listHeight"], 5);
-        assert_eq!(
-            invoke(&mut app, &registry, &["debug", "query"]),
-            Reply::text("usage: debug query <query>")
-        );
+        let empty: serde_json::Value = serde_json::from_str(&app.debug_query(" ")).unwrap();
+        assert_eq!(empty["error"], "empty query");
         assert_eq!(
             invoke(&mut app, &registry, &["debug", "scroll", "wheel"]),
             Reply::text("usage: debug scroll <wheel|surface|status> <delta> [list|grid]")
@@ -441,16 +436,8 @@ mod tests {
     #[test]
     fn debug_query_settles_python_bang_and_refuses_when_open() {
         let mut app = app();
-        let registry = app.register_commands();
         app.show();
-        let open: serde_json::Value =
-            serde_json::from_str(
-                &match invoke(&mut app, &registry, &["debug", "query", "1+1"]) {
-                    Reply::Text { text } => text,
-                    other => panic!("unexpected {other:?}"),
-                },
-            )
-            .unwrap();
+        let open: serde_json::Value = serde_json::from_str(&app.debug_query("1+1")).unwrap();
         assert_eq!(open["error"], "launcher is open");
         app.hide();
         let available = std::process::Command::new("python3")
@@ -458,15 +445,8 @@ mod tests {
             .output()
             .is_ok();
         if available {
-            let settled: serde_json::Value = serde_json::from_str(&match invoke(
-                &mut app,
-                &registry,
-                &["debug", "query", "!py", "2+2"],
-            ) {
-                Reply::Text { text } => text,
-                other => panic!("unexpected {other:?}"),
-            })
-            .unwrap();
+            let settled: serde_json::Value =
+                serde_json::from_str(&app.debug_query("!py 2+2")).unwrap();
             assert_eq!(settled["rows"][0]["title"], "4");
             assert_eq!(settled["rows"][0]["description"], "python: 2+2");
         }
