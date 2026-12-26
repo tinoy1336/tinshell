@@ -1121,7 +1121,13 @@ Notes, files, annotate and media:
   Wheel scrolling routes through the listing's scrollable hit region so rows
   never swallow the wheel, and the preview divider requests ew-resize during
   hover and drag. The Up control is disabled and dimmed at the filesystem root
-  and the `/` breadcrumb segment tooltip reads Root. The preview stores the decoded `Rc<ImageSurface>` keyed on
+  and the `/` breadcrumb segment tooltip reads Root. Two-finger touchpad
+  horizontal swipes on the body navigate history on the axis stop frame:
+  rightward negative dx goes back, leftward positive dx goes forward, with a
+  96 px threshold, horizontal dominance lock, and cancellation by press, key,
+  wheel, leave, reversal or vertical scroll; header controls and popups keep
+  their own horizontal scrolling. The preview
+  stores the decoded `Rc<ImageSurface>` keyed on
   the entry's path, size and modification time, so frames reuse it without a
   PNG encode or decode and a changed entry replaces it. Files windows snapshot
   view state on change with a 200 ms debounced atomic write and sample geometry
