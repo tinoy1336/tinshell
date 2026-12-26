@@ -5,7 +5,7 @@
 //! restores the stored choice once the adapter appears.
 
 use serde_json::Value;
-use tinshell_draw::{Canvas, Paint, TextStyleWeight};
+use tinshell_draw::{Canvas, OverlapRing, Paint, TextStyleWeight};
 
 use crate::applet::{Applet, AppletIcon};
 use crate::backend::BackendUpdate;
@@ -68,14 +68,18 @@ impl Default for BluetoothIcons {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BluetoothConfig {
+    pub layout_icon_size: f64,
     pub font_family: String,
     pub font_icon_size: f64,
+    pub ring_thickness: f64,
     pub disc: Paint,
     pub backdrop_alpha: f64,
     pub disc_over_backdrop: bool,
     pub glyph_colour: Paint,
     pub text_shadow: Paint,
     pub text_shadow_offset: f64,
+    pub ring_down: Paint,
+    pub ring_up: Paint,
     pub icons: BluetoothIcons,
     pub step_colours: [Paint; 4],
     pub poll_ms: u64,
@@ -85,14 +89,18 @@ pub struct BluetoothConfig {
 impl Default for BluetoothConfig {
     fn default() -> Self {
         Self {
+            layout_icon_size: 34.0,
             font_family: "JetBrainsMono Nerd Font".into(),
             font_icon_size: 15.0,
+            ring_thickness: 2.5,
             disc: Paint::new(0.04, 0.05, 0.07, 0.45),
             backdrop_alpha: 0.35,
             disc_over_backdrop: true,
             glyph_colour: Paint::new(0.94, 0.94, 0.94, 0.92),
             text_shadow: Paint::new(0.0, 0.0, 0.0, 0.44),
             text_shadow_offset: 1.0,
+            ring_down: Paint::new(0.2, 0.8, 0.2, 1.0),
+            ring_up: Paint::new(1.0, 0.6, 0.15, 1.0),
             icons: BluetoothIcons::default(),
             step_colours: [
                 Paint::new(0.85, 0.25, 0.25, 0.8),
@@ -140,10 +148,14 @@ fn parse_paint(value: Option<&Value>, fallback: Paint) -> Paint {
 impl BluetoothConfig {
     pub fn from_dock_config(root: &Value) -> Self {
         let defaults = Self::default();
+        let layout = root.get("layout");
         let fonts = root.get("fonts");
         let timing = root.get("timing");
         let appearance = root.get("appearance");
         let icons = appearance.and_then(|value| value.get("icons"));
+        let wifi_rate = appearance
+            .and_then(|value| value.get("ringColours"))
+            .and_then(|value| value.get("wifiRate"));
         let step_items = appearance
             .and_then(|value| value.get("stepColours"))
             .and_then(|value| value.get("bluetooth"))
@@ -157,10 +169,18 @@ impl BluetoothConfig {
         let fallback = BluetoothIcons::default();
         let icon = |key: &str, default: &str| string_at(icons.and_then(|v| v.get(key)), default);
         Self {
+            layout_icon_size: number_at(
+                layout.and_then(|v| v.get("iconSize")),
+                defaults.layout_icon_size,
+            ),
             font_family: string_at(fonts.and_then(|v| v.get("family")), &defaults.font_family),
             font_icon_size: number_at(
                 fonts.and_then(|v| v.get("iconSize")),
                 defaults.font_icon_size,
+            ),
+            ring_thickness: number_at(
+                appearance.and_then(|v| v.get("ringThickness")),
+                defaults.ring_thickness,
             ),
             disc: parse_paint(appearance.and_then(|v| v.get("disc")), defaults.disc),
             backdrop_alpha: number_at(
@@ -184,6 +204,8 @@ impl BluetoothConfig {
                     .and_then(|v| v.get("offset")),
                 defaults.text_shadow_offset,
             ),
+            ring_down: parse_paint(wifi_rate.and_then(|v| v.get("down")), defaults.ring_down),
+            ring_up: parse_paint(wifi_rate.and_then(|v| v.get("up")), defaults.ring_up),
             icons: BluetoothIcons {
                 disabled: icon("bluetoothDisabled", &fallback.disabled),
                 idle: icon("bluetoothIdle", &fallback.idle),
@@ -313,6 +335,21 @@ pub struct BluetoothStepEffect {
     pub spin: Option<bool>,
 }
 
+/// Bluetooth ring fill targets derived from connection and discovery state.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BluetoothRates {
+    pub down_ring: f64,
+    pub up_ring: f64,
+}
+
+/// Full down arc while a device is connected, full up arc while discovery runs.
+pub fn ring_targets(enabled: bool, connected: bool, discovering: bool) -> BluetoothRates {
+    BluetoothRates {
+        down_ring: if enabled && connected { 100.0 } else { 0.0 },
+        up_ring: if enabled && discovering { 100.0 } else { 0.0 },
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BluetoothRefresh {
     pub external_change: Option<u8>,
@@ -332,6 +369,7 @@ pub fn restore_target(saved: Option<bool>, actual: bool) -> Option<bool> {
 pub struct BluetoothApplet {
     config: BluetoothConfig,
     status: BluetoothStatus,
+    rates: BluetoothRates,
     last_persisted: Option<bool>,
     pub restore_settled: bool,
     discovering: bool,
@@ -349,6 +387,7 @@ impl BluetoothApplet {
                 enabled: false,
                 connected: false,
             },
+            rates: BluetoothRates::default(),
             last_persisted: None,
             restore_settled: false,
             discovering: false,
@@ -361,6 +400,14 @@ impl BluetoothApplet {
 
     pub fn status(&self) -> &BluetoothStatus {
         &self.status
+    }
+
+    pub fn rates(&self) -> &BluetoothRates {
+        &self.rates
+    }
+
+    pub fn set_rates(&mut self, rates: BluetoothRates) {
+        self.rates = rates;
     }
 
     pub fn set_last_persisted(&mut self, value: Option<bool>) {
@@ -391,6 +438,7 @@ impl BluetoothApplet {
             None
         };
         self.status = status;
+        self.rates = ring_targets(self.status.enabled, self.status.connected, discovering);
         BluetoothRefresh {
             external_change,
             persist,
@@ -476,6 +524,33 @@ impl BluetoothApplet {
     pub fn draw_at(&self, canvas: &Canvas, cx: f64, cy: f64, size: f64, ring_fill: f64) {
         let ring_fill = ring_fill.clamp(0.0, 1.0);
         canvas.fill_circle(cx, cy, size / 2.0, self.config.disc_paint());
+        if ring_fill > 0.001 {
+            let thickness = self.config.ring_thickness;
+            let ring_radius = (self.config.layout_icon_size - thickness) / 2.0;
+            let rings = [
+                OverlapRing {
+                    value: self.rates.down_ring,
+                    colour: self.config.ring_down,
+                    radius_offset: 0.0,
+                    thickness: None,
+                },
+                OverlapRing {
+                    value: self.rates.up_ring,
+                    colour: self.config.ring_up,
+                    radius_offset: 0.0,
+                    thickness: None,
+                },
+            ];
+            canvas.draw_overlap_rings(
+                cx,
+                cy,
+                ring_radius,
+                thickness,
+                &rings,
+                ring_fill,
+                -std::f64::consts::FRAC_PI_2,
+            );
+        }
         let glyph = pick_icon(Some(&self.status), &self.config);
         let glyph_colour = self
             .config
@@ -524,6 +599,7 @@ impl Applet for BluetoothApplet {
             && let Some(discovering) = update.value.as_bool()
         {
             self.discovering = discovering;
+            self.rates = ring_targets(self.status.enabled, self.status.connected, discovering);
         }
     }
 }
@@ -851,18 +927,36 @@ mod tests {
     #[test]
     fn default_config_and_parsing_match_dock_defaults() {
         let config = BluetoothConfig::default();
+        assert_eq!(config.layout_icon_size, 34.0);
         assert_eq!(config.font_icon_size, 15.0);
+        assert_eq!(config.ring_thickness, 2.5);
+        assert_eq!(config.ring_down, Paint::new(0.2, 0.8, 0.2, 1.0));
+        assert_eq!(config.ring_up, Paint::new(1.0, 0.6, 0.15, 1.0));
         assert_eq!(config.icons.disabled, "\u{f00b2}");
         assert_eq!(config.icons.idle, "\u{f00af}");
         assert_eq!(config.icons.connected, "\u{f00b1}");
         assert_eq!(config.step_colours[0], Paint::new(0.85, 0.25, 0.25, 0.8));
         assert!((config.effective_disc_alpha() - 0.1).abs() < 1e-12);
         let root = serde_json::json!({
+            "layout": {"iconSize": 36},
             "fonts": {"family": "Mono"},
-            "appearance": {"icons": {"bluetoothIdle": "I"}, "disc": {"rgb": [0.1, 0.1, 0.1], "alpha": 0.7}, "backdrop": {"alpha": 0.2}},
+            "appearance": {
+                "ringThickness": 3.0,
+                "icons": {"bluetoothIdle": "I"},
+                "disc": {"rgb": [0.1, 0.1, 0.1], "alpha": 0.7},
+                "backdrop": {"alpha": 0.2},
+                "ringColours": {"wifiRate": {
+                    "down": {"rgb": [0.1, 0.9, 0.2], "alpha": 0.8},
+                    "up": {"rgb": [0.9, 0.4, 0.1], "alpha": 0.7}
+                }}
+            },
             "timing": {"poll": {"bluetooth": 500, "bluetoothMenu": 250}}
         });
         let parsed = BluetoothConfig::from_dock_config(&root);
+        assert_eq!(parsed.layout_icon_size, 36.0);
+        assert_eq!(parsed.ring_thickness, 3.0);
+        assert_eq!(parsed.ring_down, Paint::new(0.1, 0.9, 0.2, 0.8));
+        assert_eq!(parsed.ring_up, Paint::new(0.9, 0.4, 0.1, 0.7));
         assert_eq!(parsed.font_family, "Mono");
         assert_eq!(parsed.icons.idle, "I");
         assert_eq!(parsed.icons.connected, "\u{f00b1}");
@@ -1143,6 +1237,132 @@ mod tests {
         assert_eq!(
             menu.complete_remove(BluetoothActionResult::ok()),
             REMOVE_REFRESH_DELAY_MS
+        );
+    }
+
+    #[test]
+    fn ring_targets_follow_connection_and_discovery_states() {
+        assert_eq!(ring_targets(false, true, true), BluetoothRates::default());
+        assert_eq!(
+            ring_targets(true, true, false),
+            BluetoothRates {
+                down_ring: 100.0,
+                up_ring: 0.0
+            }
+        );
+        assert_eq!(
+            ring_targets(true, false, true),
+            BluetoothRates {
+                down_ring: 0.0,
+                up_ring: 100.0
+            }
+        );
+        let mut applet = BluetoothApplet::new();
+        applet.refresh(
+            BluetoothStatus {
+                enabled: true,
+                connected: true,
+            },
+            false,
+            false,
+        );
+        assert_eq!(
+            *applet.rates(),
+            BluetoothRates {
+                down_ring: 100.0,
+                up_ring: 0.0
+            }
+        );
+        applet.refresh(
+            BluetoothStatus {
+                enabled: true,
+                connected: false,
+            },
+            true,
+            false,
+        );
+        assert_eq!(
+            *applet.rates(),
+            BluetoothRates {
+                down_ring: 0.0,
+                up_ring: 100.0
+            }
+        );
+        applet.on_backend_update(&BackendUpdate::new(
+            "bluetooth",
+            "adapterDiscovering",
+            serde_json::json!(false),
+        ));
+        assert_eq!(*applet.rates(), BluetoothRates::default());
+    }
+
+    #[test]
+    fn draw_paints_bluetooth_rings_with_wifi_rate_colours() {
+        let target = RenderTarget::new(34.0, 34.0, 2.0);
+        let surface = |applet: &BluetoothApplet| {
+            HeadlessSurface::render(target, |canvas| {
+                applet.draw_at(canvas, 17.0, 17.0, 34.0, 1.0);
+            })
+            .unwrap()
+        };
+        let pixel_at = |surface: &cairo::ImageSurface, x: i32, y: i32| -> (u8, u8, u8, u8) {
+            let stride = surface.stride();
+            let mut pixel = (0, 0, 0, 0);
+            surface
+                .with_data(|data| {
+                    let offset = (y * stride + x * 4) as usize;
+                    pixel = (
+                        data[offset + 2],
+                        data[offset + 1],
+                        data[offset],
+                        data[offset + 3],
+                    );
+                })
+                .unwrap();
+            pixel
+        };
+        let mut connected = BluetoothApplet::new();
+        connected.refresh(
+            BluetoothStatus {
+                enabled: true,
+                connected: true,
+            },
+            false,
+            false,
+        );
+        let connected_surface = surface(&connected);
+        for (x, y) in [(34, 3), (3, 34), (65, 34)] {
+            let (r, g, b, a) = pixel_at(&connected_surface, x, y);
+            assert!(
+                a > 100 && g > r + 40 && g > b + 40,
+                "connected down ring at ({x},{y}) green: {r},{g},{b},{a}"
+            );
+        }
+        let (r, g, b, _) = pixel_at(&connected_surface, 34, 3);
+        assert!(!(r > g && r > b), "connected state paints no up ring");
+
+        let mut discovering = BluetoothApplet::new();
+        discovering.refresh(
+            BluetoothStatus {
+                enabled: true,
+                connected: false,
+            },
+            true,
+            false,
+        );
+        let discovering_surface = surface(&discovering);
+        for (x, y) in [(34, 3), (3, 34), (65, 34)] {
+            let (r, g, b, a) = pixel_at(&discovering_surface, x, y);
+            assert!(
+                a > 100 && r > g && g > b && r > 180,
+                "discovering up ring at ({x},{y}) orange: {r},{g},{b},{a}"
+            );
+        }
+        let disabled = surface(&BluetoothApplet::new());
+        let (r, g, b, _) = pixel_at(&disabled, 34, 3);
+        assert!(
+            !(r > g && r > b) && !(g > r + 40),
+            "disabled paints no ring"
         );
     }
 

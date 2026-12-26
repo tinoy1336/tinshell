@@ -384,7 +384,56 @@ pub fn draw_step_icon(
                 false,
             );
         }
-        crate::live::StepIcon::Bluetooth { glyph } => {
+        crate::live::StepIcon::Bluetooth {
+            glyph,
+            down_ring,
+            up_ring,
+        } => {
+            if rf > 0.001 {
+                let down = config
+                    .appearance
+                    .ring_colours
+                    .wifi_rate
+                    .get("down")
+                    .copied()
+                    .unwrap_or(ConfigColour {
+                        rgb: [0.5, 0.5, 0.5],
+                        alpha: 1.0,
+                    });
+                let up = config
+                    .appearance
+                    .ring_colours
+                    .wifi_rate
+                    .get("up")
+                    .copied()
+                    .unwrap_or(ConfigColour {
+                        rgb: [0.5, 0.5, 0.5],
+                        alpha: 1.0,
+                    });
+                let rings = [
+                    OverlapRing {
+                        value: *down_ring,
+                        colour: paint_of(down),
+                        radius_offset: 0.0,
+                        thickness: None,
+                    },
+                    OverlapRing {
+                        value: *up_ring,
+                        colour: paint_of(up),
+                        radius_offset: 0.0,
+                        thickness: None,
+                    },
+                ];
+                canvas.draw_overlap_rings(
+                    cx,
+                    cy,
+                    radius,
+                    thickness,
+                    &rings,
+                    rf,
+                    -std::f64::consts::FRAC_PI_2,
+                );
+            }
             let gc = config.appearance.glyph_colour;
             draw_glyph_centered(
                 config,
@@ -1912,6 +1961,61 @@ mod tests {
             assert!(red_dominant(&frame) > 0);
             assert_eq!(outer_red(&frame), 0, "no lockSession ring decoration");
         }
+    }
+
+    #[test]
+    fn bluetooth_rings_use_wifi_rate_geometry_and_colours() {
+        let config = DockConfig::default();
+        let render = |down: f64, up: f64| -> Vec<u8> {
+            let (surface, cr) = Canvas::new_surface(34, 34).unwrap();
+            let canvas = Canvas::new(&cr);
+            canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+            let icon = crate::live::StepIcon::Bluetooth {
+                glyph: "bluetoothConnected".into(),
+                down_ring: down,
+                up_ring: up,
+            };
+            draw_step_icon(
+                &canvas,
+                &config,
+                "bluetooth",
+                &icon,
+                17.0,
+                17.0,
+                34.0,
+                1.0,
+                1.0,
+                false,
+            );
+            surface.flush();
+            let mut bytes = Vec::new();
+            surface
+                .with_data(|data| bytes.extend_from_slice(data))
+                .unwrap();
+            bytes
+        };
+        let counts = |bytes: &[u8]| -> (usize, usize) {
+            let mut green = 0usize;
+            let mut orange = 0usize;
+            for (index, pixel) in bytes.chunks_exact(4).enumerate() {
+                let _ = index;
+                let (b, g, r, a) = (pixel[0], pixel[1], pixel[2], pixel[3]);
+                let (r, g, b) = (u16::from(r), u16::from(g), u16::from(b));
+                if a > 100 && g > r + 30 && g > b + 30 {
+                    green += 1;
+                }
+                if a > 100 && r > g + 30 && g > b + 20 {
+                    orange += 1;
+                }
+            }
+            (green, orange)
+        };
+        let down_only = counts(&render(100.0, 0.0));
+        assert!(down_only.0 > 0 && down_only.1 == 0, "{down_only:?}");
+        let up_only = counts(&render(0.0, 100.0));
+        assert!(up_only.0 == 0 && up_only.1 > 0, "{up_only:?}");
+        let empty = counts(&render(0.0, 0.0));
+        assert_eq!(empty, (0, 0));
     }
 
     #[test]

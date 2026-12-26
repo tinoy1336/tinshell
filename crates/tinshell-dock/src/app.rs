@@ -2972,9 +2972,15 @@ fn hash_step_icon<H: Hasher>(hasher: &mut H, icon: &crate::live::StepIcon) {
             hash_f64(hasher, *down_ring);
             hash_f64(hasher, *up_ring);
         }
-        StepIcon::Bluetooth { glyph } => {
+        StepIcon::Bluetooth {
+            glyph,
+            down_ring,
+            up_ring,
+        } => {
             3u8.hash(hasher);
             glyph.hash(hasher);
+            hash_f64(hasher, *down_ring);
+            hash_f64(hasher, *up_ring);
         }
         StepIcon::Screengrab {
             recording,
@@ -4461,6 +4467,91 @@ mod tests {
         }
         assert!(intermediate >= 3);
         assert_eq!(app.models.wifi.down_smoother.value(), 80.0);
+    }
+
+    #[test]
+    fn bluetooth_ring_state_glides_with_connection_and_discovery() {
+        let mut script = ScriptBackend::new();
+        script.set(
+            "bluetoothStatus",
+            serde_json::json!({"enabled": true, "connected": false}),
+        );
+        script.set("adapterExists", serde_json::json!(true));
+        script.set("adapterDiscovering", serde_json::json!(false));
+        script.set("isBluetoothEnabled", serde_json::json!(true));
+        script.set("bluetoothEnabledStore.get", serde_json::json!(true));
+        let mut app = app("bt-ring-glide");
+        app.backend = script.backend(&[(
+            "bluetooth",
+            &[
+                "bluetoothStatus",
+                "adapterExists",
+                "adapterDiscovering",
+                "isBluetoothEnabled",
+                "bluetoothEnabledStore.get",
+                "setBluetoothEnabled",
+            ],
+        )]);
+        hold_all_poll_deadlines(&mut app, 30_000);
+        app.models.bluetooth.enabled = true;
+        app.models.bluetooth.restore_settled = true;
+        let config = app.typed_config.clone();
+        app.models
+            .refresh_group(&mut app.backend, &config, "bluetooth", 0, None, None);
+        assert_eq!(app.models.bluetooth.down_ring, 0.0);
+        assert_eq!(app.models.bluetooth.up_ring, 0.0);
+        assert!(!app.models.bluetooth.down_smoother.is_running());
+        assert!(!app.models.bluetooth.up_smoother.is_running());
+
+        script.set(
+            "bluetoothStatus",
+            serde_json::json!({"enabled": true, "connected": true}),
+        );
+        script.set("adapterDiscovering", serde_json::json!(true));
+        app.models
+            .refresh_group(&mut app.backend, &config, "bluetooth", 1000, None, None);
+        assert!(app.models.bluetooth.down_smoother.is_running());
+        assert!(app.models.bluetooth.up_smoother.is_running());
+        assert_eq!(app.models.bluetooth.down_ring, 0.0);
+        assert_eq!(app.models.bluetooth.up_ring, 0.0);
+        let step = |app: &mut DockApp, lo: f64, hi: f64| -> usize {
+            let mut seen = 0usize;
+            while let Some(next) = app.models.bluetooth.down_smoother.next_deadline_ms() {
+                app.models
+                    .bluetooth
+                    .down_smoother
+                    .tick(next, &config, 500.0, true);
+                app.models
+                    .bluetooth
+                    .up_smoother
+                    .tick(next, &config, 500.0, true);
+                let value = app.models.bluetooth.down_smoother.value();
+                if value > lo && value < hi {
+                    seen += 1;
+                }
+            }
+            seen
+        };
+        assert!(step(&mut app, 0.0, 100.0) >= 3);
+        app.models.bluetooth.down_ring = app.models.bluetooth.down_smoother.value();
+        app.models.bluetooth.up_ring = app.models.bluetooth.up_smoother.value();
+        assert_eq!(app.models.bluetooth.down_ring, 100.0);
+        assert_eq!(app.models.bluetooth.up_ring, 100.0);
+
+        script.set(
+            "bluetoothStatus",
+            serde_json::json!({"enabled": true, "connected": false}),
+        );
+        script.set("adapterDiscovering", serde_json::json!(false));
+        app.models
+            .refresh_group(&mut app.backend, &config, "bluetooth", 2000, None, None);
+        assert!(app.models.bluetooth.down_smoother.is_running());
+        assert_eq!(app.models.bluetooth.down_smoother.value(), 100.0);
+        assert!(step(&mut app, 0.0, 100.0) >= 3);
+        app.models.bluetooth.down_ring = app.models.bluetooth.down_smoother.value();
+        app.models.bluetooth.up_ring = app.models.bluetooth.up_smoother.value();
+        assert_eq!(app.models.bluetooth.down_ring, 0.0);
+        assert_eq!(app.models.bluetooth.up_ring, 0.0);
     }
 
     #[test]
