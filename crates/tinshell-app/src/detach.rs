@@ -133,10 +133,13 @@ mod tests {
     fn fake_systemd_run_receives_detachment_arguments_cwd_and_env() {
         let scratch = Scratch::new("fake-runner");
         let record = scratch.dir.join("record.txt");
+        let record_tmp = scratch.dir.join("record.tmp");
         let runner = scratch.script(
             "fake-systemd-run",
             &format!(
-                "#!/bin/sh\n{{\n  printf 'cwd=%s\\n' \"$PWD\"\n  printf 'home=%s\\n' \"$HOME\"\n  printf 'argc=%s\\n' \"$#\"\n  printf 'args=%s\\n' \"$*\"\n}} > '{}'\nexit 0\n",
+                "#!/bin/sh\n{{\n  printf 'cwd=%s\\n' \"$PWD\"\n  printf 'home=%s\\n' \"$HOME\"\n  printf 'argc=%s\\n' \"$#\"\n  printf 'args=%s\\n' \"$*\"\n}} > '{}'\nmv '{}' '{}'\nexit 0\n",
+                record_tmp.to_string_lossy(),
+                record_tmp.to_string_lossy(),
                 record.to_string_lossy()
             ),
         );
@@ -172,9 +175,15 @@ mod tests {
     fn missing_systemd_run_falls_back_to_direct_spawn() {
         let scratch = Scratch::new("fallback");
         let marker = scratch.dir.join("fallback-ran.txt");
+        let marker_tmp = scratch.dir.join("fallback-ran.tmp");
         let app = scratch.script(
             "fake-app",
-            &format!("#!/bin/sh\necho ran > '{}'\n", marker.to_string_lossy()),
+            &format!(
+                "#!/bin/sh\necho ran > '{}'\nmv '{}' '{}'\n",
+                marker_tmp.to_string_lossy(),
+                marker_tmp.to_string_lossy(),
+                marker.to_string_lossy()
+            ),
         );
         let argv = vec![app.to_string_lossy().into_owned(), "--fallback".to_string()];
         let missing = scratch.dir.join("missing-systemd-run");
