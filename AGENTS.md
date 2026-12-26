@@ -1105,11 +1105,20 @@ Notes, files, annotate and media:
   path edit or inline rename blurs it first (path edit closes, rename cancels),
   returns keyboard focus to the listing, and lets the other element handle the
   interaction.
-  The listing overlays the shared thin-strip scrollbar in the right gutter
-  flush against the preview divider or window edge on overflow using the notes
-  auto-retractible proximity and scroll activity behaviour, hidden when rows
-  fit and without overlapping modified column content, changing layout or
-  adding hit regions; preview details use the same shared component.
+  The listing overlays the interactive shared thin-strip scrollbar in the
+  right gutter flush against the preview divider or window edge on overflow
+  using the notes auto-retractible proximity and scroll activity behaviour,
+  hidden when rows fit and without overlapping modified column content or
+  changing layout. Scrollbar hit bands sit above the divider strip, support
+  thumb drag and track clicks with clamping, and preview details use the same
+  interactive component. The breadcrumb sibling popup overlays the shared
+  horizontal scrollbar only when entries overflow, tracking dx wheel, track
+  clicks and thumb drags with clamped offsets and a capped popup width.
+  Address edit and inline rename complete via tinshell-ui::path_autofill Tab
+  cycling with Right acceptance and Enter navigation/commit. Confirmations
+  (trash and rename collisions) use the shared content-sized confirmation
+  popup with glowing glyph cancel/confirm actions and never overwrite existing
+  files until confirmed.
 - Shared media preview state syncs across processes and windows through the
   store watcher: external file writes update open Files, Media and Portal
   windows, and divider drags in one window update sibling windows.

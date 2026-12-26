@@ -950,8 +950,38 @@ pub fn mkdir_path(path: &str) -> Result<(), String> {
     fs::create_dir(path).map_err(|error| friendly_error_for(&error))
 }
 
-/// Rename one entry inside its parent directory.
+/// Resolve the collision target for renaming `from` to `new_name`.
+pub fn rename_target_conflict(from: &str, new_name: &str) -> Result<Option<String>, String> {
+    if !valid_rename_target(new_name) {
+        return Err("invalid name".to_string());
+    }
+    let clean = new_name.trim();
+    let target = join(&dirname(from), clean);
+    if target == from {
+        return Ok(None);
+    }
+    if fs::symlink_metadata(&target).is_ok() {
+        Ok(Some(target))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Rename one entry inside its parent directory; existing targets are refused.
 pub fn rename_path(from: &str, new_name: &str) -> Result<(), String> {
+    if rename_target_conflict(from, new_name)?.is_some() {
+        return Err("File exists".to_string());
+    }
+    let clean = new_name.trim();
+    let target = join(&dirname(from), clean);
+    if target == from {
+        return Ok(());
+    }
+    fs::rename(from, &target).map_err(|error| friendly_error_for(&error))
+}
+
+/// Rename one entry, explicitly replacing an existing non-directory target.
+pub fn rename_path_overwrite(from: &str, new_name: &str) -> Result<(), String> {
     if !valid_rename_target(new_name) {
         return Err("invalid name".to_string());
     }
@@ -1371,7 +1401,12 @@ mod tests {
             rename_path(&join(&root, "renamed.txt"), "..").unwrap_err(),
             "invalid name"
         );
-        rename_path(&join(&root, "renamed.txt"), "b.txt").unwrap();
+        assert_eq!(
+            rename_path(&join(&root, "renamed.txt"), "b.txt").unwrap_err(),
+            "File exists"
+        );
+        assert_eq!(fs::read(join(&root, "b.txt")).unwrap(), b"two");
+        rename_path_overwrite(&join(&root, "renamed.txt"), "b.txt").unwrap();
         assert_eq!(fs::read(join(&root, "b.txt")).unwrap(), b"one");
         delete_path(&join(&root, "b.txt")).unwrap();
         assert!(!Path::new(&join(&root, "b.txt")).exists());

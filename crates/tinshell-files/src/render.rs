@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 use tinshell_draw::{
     Canvas, CornerRadii, Frost, GskShadow, LayoutMetrics, Paint, Rect, TextStyle, TextStyleWeight,
 };
+use tinshell_ui::confirm_popup::ConfirmPopupLayout;
 use tinshell_ui::headless::{HeadlessSurface, RenderTarget, UiError};
 use tinshell_ui::image::{fit_rect, paint_image};
 use tinshell_ui::pango::Layout;
@@ -88,21 +89,40 @@ const BREADCRUMB_MENU_PAD_X: f64 = 8.0;
 const BREADCRUMB_MENU_OUTER_PAD: f64 = 2.0;
 const BREADCRUMB_MENU_GAP: f64 = 4.0;
 const BREADCRUMB_MENU_MIN_WIDTH: f64 = 96.0;
-const BREADCRUMB_MENU_MAX_WIDTH: f64 = 260.0;
+pub(crate) const BREADCRUMB_MENU_MAX_WIDTH: f64 = 260.0;
 const BREADCRUMB_MENU_MAX_HEIGHT: f64 = 240.0;
 pub const HEADER_ABSORB_HIT_ID: u64 = 15;
 pub const BREADCRUMB_MENU_HIT_ID: u64 = 14;
 pub const BREADCRUMB_ROW_HIT_BASE: u64 = 10_000;
 const BREADCRUMB_MENU_BLUR_RADIUS: f64 = 20.0;
+const BREADCRUMB_H_SCROLLBAR_BAND: f64 = 8.0;
+pub(crate) const BREADCRUMB_H_SCROLLBAR_SPEC: ScrollbarSpec = ScrollbarSpec {
+    orientation: ScrollbarOrientation::Horizontal,
+    visibility: ScrollbarVisibility::OverflowOnly,
+    retractible: false,
+    interactive: true,
+    thin_width: SCROLLBAR_THIN_WIDTH,
+    hit_width: 8.0,
+    rest_radius: 1.0,
+    inset: 4.0,
+    margin: 8.0,
+    min_thumb_length: SCROLLBAR_MIN_THUMB,
+    colour: Paint::new(1.0, 1.0, 1.0, 1.0),
+    thin_alpha: SCROLLBAR_THIN_ALPHA,
+    transition_ms: 0.0,
+    proximity_px: 0.0,
+    retract_delay_ms: 0.0,
+};
 const EMPTY_FONT_SIZE: f64 = 14.0;
 const PANE_SPACING: f64 = 6.0;
 const PANE_DETAILS_PAD_X: f64 = 10.0;
-const PREVIEW_DETAILS_SCROLLBAR_SPEC: ScrollbarSpec = ScrollbarSpec {
+pub(crate) const PREVIEW_DETAILS_SCROLLBAR_SPEC: ScrollbarSpec = ScrollbarSpec {
     orientation: ScrollbarOrientation::Vertical,
     visibility: ScrollbarVisibility::OverflowOnly,
     retractible: false,
-    interactive: false,
+    interactive: true,
     thin_width: SCROLLBAR_THIN_WIDTH,
+    hit_width: 10.0,
     rest_radius: 1.0,
     inset: SCROLLBAR_RIGHT_INSET,
     margin: 0.0,
@@ -120,6 +140,8 @@ const PREVIEW_DETAILS_SCROLLBAR_SPEC: ScrollbarSpec = ScrollbarSpec {
 pub(crate) fn listing_scrollbar_spec() -> ScrollbarSpec {
     let mut spec = ScrollbarSpec::notes();
     spec.inset = 0.0;
+    spec.interactive = true;
+    spec.hit_width = GRAB_RESERVE + 6.0;
     spec
 }
 const PANE_DETAILS_COLUMN_SPACING: f64 = 10.0;
@@ -406,6 +428,7 @@ pub struct BreadcrumbMenuLayout {
     pub label_viewport_width: f64,
     pub max_horizontal_scroll: f64,
     pub horizontal_scroll_offset: f64,
+    pub horizontal_scrollbar: Option<Rect>,
 }
 
 /// Listing column rectangles.
@@ -548,6 +571,7 @@ pub struct BrowserLayout {
     pub status_counts: Option<Rect>,
     pub breadcrumb_menu: Option<BreadcrumbMenuLayout>,
     pub listing_scrollbar: Option<Rect>,
+    pub confirm_popup: Option<ConfirmPopupLayout>,
 }
 
 impl BrowserLayout {
@@ -711,6 +735,43 @@ impl BrowserLayout {
                     );
                 }
             }
+            if menu.max_horizontal_scroll > 0.0 {
+                let state = ScrollState {
+                    offset: menu.horizontal_scroll_offset,
+                    content: menu.content_width,
+                    viewport: menu.label_viewport_width,
+                };
+                if let Some(hit) =
+                    Scrollbar::new(BREADCRUMB_H_SCROLLBAR_SPEC).hit_rect(menu.rect, &state)
+                {
+                    map.push(HitRegion::new(WidgetId(660), hit).cursor(CursorRole::Grab));
+                }
+            }
+        }
+        if let Some(list) = self.list {
+            let viewport = listing_scrollbar_viewport(list);
+            if let Some(rect) = window.listing_scrollbar.hit_rect(viewport, &window.scroll) {
+                map.push(HitRegion::new(WidgetId(650), rect).cursor(CursorRole::Grab));
+            }
+        }
+        if let Some(preview) = &self.preview
+            && let Some(details) = preview.details
+        {
+            let state = ScrollState {
+                offset: preview.details_scroll_offset,
+                content: preview.details_content_height,
+                viewport: details.height,
+            };
+            if let Some(rect) =
+                Scrollbar::new(PREVIEW_DETAILS_SCROLLBAR_SPEC).hit_rect(details, &state)
+            {
+                map.push(HitRegion::new(WidgetId(651), rect).cursor(CursorRole::Grab));
+            }
+        }
+        if let Some(popup) = self.confirm_popup {
+            map.push(HitRegion::new(WidgetId(602), popup.panel));
+            map.push(HitRegion::new(WidgetId(600), popup.cancel).focusable());
+            map.push(HitRegion::new(WidgetId(601), popup.confirm).focusable());
         }
         map
     }
@@ -1430,6 +1491,10 @@ pub fn compute_layout(window: &BrowserWindow) -> BrowserLayout {
             .layout(viewport, &window.scroll)
             .map(|layout| layout.thumb)
     });
+    let confirm_popup = window
+        .pending_confirmation
+        .as_ref()
+        .map(|pending| pending.popup.layout(surface));
     BrowserLayout {
         surface,
         header,
@@ -1449,6 +1514,7 @@ pub fn compute_layout(window: &BrowserWindow) -> BrowserLayout {
         status_counts,
         breadcrumb_menu,
         listing_scrollbar,
+        confirm_popup,
     }
 }
 
@@ -1485,7 +1551,17 @@ fn compute_breadcrumb_menu_layout(
         } else {
             BREADCRUMB_MENU_ROW_HEIGHT
         });
-    let panel_height = viewport_height + 2.0 * BREADCRUMB_MENU_OUTER_PAD;
+    let inner_width = (width - 2.0 * BREADCRUMB_MENU_OUTER_PAD).max(0.0);
+    let label_viewport_width = (inner_width - 12.0).max(0.0);
+    let content_width = max_label_width.max(0.0);
+    let max_horizontal_scroll = (content_width - label_viewport_width).max(0.0);
+    let horizontal_scrollbar_band = if max_horizontal_scroll > 0.0 {
+        BREADCRUMB_H_SCROLLBAR_BAND
+    } else {
+        0.0
+    };
+    let panel_height =
+        viewport_height + 2.0 * BREADCRUMB_MENU_OUTER_PAD + horizontal_scrollbar_band;
     let mut x = arrow.x.floor();
     let mut y = (arrow.bottom() + BREADCRUMB_MENU_GAP).round();
     if y + panel_height > surface.bottom() - 4.0 {
@@ -1499,17 +1575,28 @@ fn compute_breadcrumb_menu_layout(
     let inner = Rect::new(
         rect.x + BREADCRUMB_MENU_OUTER_PAD,
         rect.y + BREADCRUMB_MENU_OUTER_PAD,
-        (rect.width - 2.0 * BREADCRUMB_MENU_OUTER_PAD).max(0.0),
+        inner_width,
         viewport_height,
     );
     let max_scroll = (content_height - viewport_height).max(0.0);
     let scroll_offset = menu.scroll_offset.clamp(0.0, max_scroll);
-    let label_viewport_width = (inner.width - 12.0).max(0.0);
-    let content_width = max_label_width.max(0.0);
-    let max_horizontal_scroll = (content_width - label_viewport_width).max(0.0);
     let horizontal_scroll_offset = menu
         .horizontal_scroll_offset
         .clamp(0.0, max_horizontal_scroll);
+    let horizontal_scrollbar = if max_horizontal_scroll > 0.0 {
+        Scrollbar::new(BREADCRUMB_H_SCROLLBAR_SPEC)
+            .layout(
+                rect,
+                &ScrollState {
+                    offset: horizontal_scroll_offset,
+                    content: content_width,
+                    viewport: label_viewport_width,
+                },
+            )
+            .map(|layout| layout.thumb)
+    } else {
+        None
+    };
     let start = (scroll_offset / BREADCRUMB_MENU_ROW_HEIGHT)
         .floor()
         .max(0.0) as usize;
@@ -1537,6 +1624,7 @@ fn compute_breadcrumb_menu_layout(
         label_viewport_width,
         max_horizontal_scroll,
         horizontal_scroll_offset,
+        horizontal_scrollbar,
     }
 }
 
@@ -1985,6 +2073,11 @@ pub fn draw_browser(canvas: &Canvas, window: &BrowserWindow) {
     draw_status(canvas, window, &layout, &ui_style);
     draw_tooltip(canvas, window, &layout, &ui_style);
     draw_breadcrumb_menu(canvas, window, &layout, &ui_style);
+    if let (Some(pending), Some(popup_layout)) =
+        (&window.pending_confirmation, layout.confirm_popup)
+    {
+        pending.popup.paint(canvas, &popup_layout);
+    }
     draw_window_outline(canvas, layout.surface);
 }
 
@@ -2413,6 +2506,14 @@ fn draw_breadcrumb_menu(
         let _ = cr.restore();
     }
     let _ = cr.restore();
+    if menu_layout.max_horizontal_scroll > 0.0 {
+        let state = ScrollState {
+            offset: menu_layout.horizontal_scroll_offset,
+            content: menu_layout.content_width,
+            viewport: menu_layout.label_viewport_width,
+        };
+        let _ = Scrollbar::new(BREADCRUMB_H_SCROLLBAR_SPEC).paint(canvas, menu_layout.rect, &state);
+    }
 }
 
 fn place_tooltip(anchor: Rect, surface: Rect, width: f64, height: f64) -> Rect {
@@ -5978,6 +6079,7 @@ mod tests {
         let fit_menu = fit_layout.breadcrumb_menu.as_ref().unwrap();
         assert_eq!(fit_menu.max_horizontal_scroll, 0.0);
         assert_eq!(fit_menu.horizontal_scroll_offset, 0.0);
+        assert_eq!(fit_menu.horizontal_scrollbar, None);
         let mut fit_shifted = make_window(620.0, "/tmp/demo", "alpha", 500.0);
         fit_shifted
             .breadcrumb_menu
@@ -5999,6 +6101,18 @@ mod tests {
             assert!(menu.rect.x >= 0.0 && menu.rect.y >= 0.0);
             assert!(menu.rect.right() <= layout.surface.right() + 0.001);
             assert!(menu.rect.bottom() <= layout.surface.bottom() + 0.001);
+            let thumb = menu
+                .horizontal_scrollbar
+                .expect("overflow paints horizontal thumb");
+            assert_eq!(thumb.height, SCROLLBAR_THIN_WIDTH);
+            assert!((thumb.x - (menu.rect.x + 8.0)).abs() <= 0.01);
+            let expected = (((menu.rect.width - 16.0)
+                * (menu.label_viewport_width / menu.content_width))
+                .max(12.0))
+            .min(menu.rect.width - 16.0);
+            assert!((thumb.width - expected).abs() <= 0.05);
+            assert!(thumb.y > menu.inner.bottom());
+            assert!(thumb.bottom() <= menu.rect.bottom());
         }
         let mut high = make_window(520.0, long_path, long_label, 0.0);
         high.breadcrumb_menu
@@ -6011,6 +6125,11 @@ mod tests {
             high_menu.horizontal_scroll_offset,
             high_menu.max_horizontal_scroll
         );
+        let high_thumb = high_menu
+            .horizontal_scrollbar
+            .expect("high scroll keeps horizontal thumb");
+        assert!((high_thumb.right() - (high_menu.rect.right() - 8.0)).abs() <= 0.01);
+        assert_eq!(high_thumb.height, SCROLLBAR_THIN_WIDTH);
         let mut low = make_window(520.0, long_path, long_label, 0.0);
         low.breadcrumb_menu
             .as_mut()

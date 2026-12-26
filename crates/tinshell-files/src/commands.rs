@@ -540,17 +540,20 @@ mod tests {
         window.select(Some(index));
         assert_eq!(invoke(&mut app, &["files", "trash"]), Reply::text("ok"));
         assert!(work.join("draft.txt").exists());
-        assert_eq!(app.pending_prompts.len(), 1);
-        let prompt_id = app.pending_prompts[0].id;
-        let mut runner = FakeRunner::default();
-        runner.results.push_back(Ok(RunResult {
-            exit: 0,
-            stdout: "ok\n".to_string(),
-        }));
-        app.run_prompt(prompt_id, &mut runner).unwrap();
-        assert_eq!(runner.calls.len(), 1);
-        assert_eq!(runner.calls[0][1], "promptd");
-        assert_eq!(runner.calls[0][2], "confirm");
+        assert!(app.pending_prompts.is_empty());
+        assert!(
+            app.registry
+                .active()
+                .unwrap()
+                .pending_confirmation
+                .is_some()
+        );
+        let hub = &app.hub;
+        app.registry
+            .active_mut()
+            .unwrap()
+            .confirm_pending_confirmation(hub)
+            .unwrap();
         assert!(!work.join("draft.txt").exists());
         assert!(app.wait_for_listings(std::time::Duration::from_secs(2)));
         let _ = std::fs::remove_dir_all(dir);

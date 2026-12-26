@@ -23,6 +23,7 @@ use tinshell_app::{
 use tinshell_config::ConfigStore;
 use tinshell_draw::{Point, Rect};
 use tinshell_ui::input::{Key, Modifiers};
+use tinshell_ui::scroll::{ScrollState, Scrollbar, ScrollbarHit};
 use tinshell_ui::{CursorRole, WidgetId};
 use tinshell_window::{WindowAppId, WindowSpec};
 
@@ -75,6 +76,20 @@ struct ColumnDrag {
     min_modified: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollbarTarget {
+    Listing,
+    PreviewDetails,
+    BreadcrumbHorizontal,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScrollbarDrag {
+    window_id: u64,
+    target: ScrollbarTarget,
+    grab_offset: f64,
+}
+
 /// One promptd request waiting for its completion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingPrompt {
@@ -105,6 +120,7 @@ pub struct FilesApp {
     divider_dragging: bool,
     divider_snapped: bool,
     column_drag: Option<ColumnDrag>,
+    scrollbar_drag: Option<ScrollbarDrag>,
     preview_touch: Option<(u64, f64, f64)>,
     status_rename_drag: Option<(u64, usize)>,
     path_edit_drag: Option<(u64, usize)>,
@@ -194,6 +210,7 @@ impl FilesApp {
             divider_dragging: false,
             divider_snapped: false,
             column_drag: None,
+            scrollbar_drag: None,
             preview_touch: None,
             status_rename_drag: None,
             path_edit_drag: None,
@@ -715,14 +732,12 @@ impl FilesApp {
         let Some(selected) = window.selected().cloned() else {
             return Ok(());
         };
-        let window_id = window.id;
         let use_trash = window.trash.use_trash;
         if window.trash.confirm {
-            if let Some(request) = window.trash_prompt() {
-                self.queue_prompt(request);
-            }
+            window.request_trash_selected(use_trash)?;
             return Ok(());
         }
+        let window_id = window.id;
         let hub = &self.hub;
         if let Some(window) = self.registry.get_mut(window_id) {
             let _ = window.remove_entry(&selected.path, use_trash, hub);
@@ -739,9 +754,7 @@ impl FilesApp {
         };
         let use_trash = window.trash.use_trash;
         if window.trash.confirm {
-            if let Some(request) = window.trash_prompt() {
-                self.queue_prompt(request);
-            }
+            let _ = window.request_trash_selected(use_trash);
             return;
         }
         let hub = &self.hub;
@@ -869,6 +882,33 @@ impl FilesApp {
                 })
                 .hash(&mut hasher);
             window
+                .pending_confirmation
+                .as_ref()
+                .map(|pending| {
+                    (
+                        pending.popup.title.as_str(),
+                        pending.popup.body.as_deref(),
+                        matches!(
+                            pending.popup.focus,
+                            tinshell_ui::confirm_popup::ConfirmAction::Confirm
+                        ),
+                        pending.popup.hovered.map(|action| {
+                            matches!(action, tinshell_ui::confirm_popup::ConfirmAction::Confirm)
+                        }),
+                        match &pending.kind {
+                            crate::browser::PendingConfirmationKind::Trash { path, use_trash } => {
+                                (0u8, path.as_str(), *use_trash)
+                            }
+                            crate::browser::PendingConfirmationKind::RenameOverwrite {
+                                source_path,
+                                target_path,
+                                ..
+                            } => (1u8, source_path.as_str(), !target_path.is_empty()),
+                        },
+                    )
+                })
+                .hash(&mut hasher);
+            window
                 .hover_control
                 .map(BrowserControl::id)
                 .hash(&mut hasher);
@@ -955,6 +995,249 @@ impl FilesApp {
             Some(SortKey::Modified)
         } else {
             None
+        }
+    }
+
+    fn scrollbar_target_at(&self, window_id: u64, x: f64, y: f64) -> Option<ScrollbarTarget> {
+        let window = self.registry.get(window_id)?;
+        let layout = crate::render::compute_layout(window);
+        let point = Point::new(x, y);
+        if let Some(menu) = &layout.breadcrumb_menu
+            && menu.max_horizontal_scroll > 0.0
+        {
+            let state = ScrollState {
+                offset: menu.horizontal_scroll_offset,
+                content: menu.content_width,
+                viewport: menu.label_viewport_width,
+            };
+            if Scrollbar::new(crate::render::BREADCRUMB_H_SCROLLBAR_SPEC)
+                .hit_test(menu.rect, &state, point)
+                .is_some()
+            {
+                return Some(ScrollbarTarget::BreadcrumbHorizontal);
+            }
+        }
+        if let Some(list) = layout.list {
+            let viewport = crate::render::listing_scrollbar_viewport(list);
+            if window
+                .listing_scrollbar
+                .hit_test(viewport, &window.scroll, point)
+                .is_some()
+            {
+                return Some(ScrollbarTarget::Listing);
+            }
+            if window.scroll.max_offset() > 0.0
+                && crate::render::listing_scrollbar_gutter_contains(list, x, y)
+            {
+                return Some(ScrollbarTarget::Listing);
+            }
+        }
+        if let Some(preview) = &layout.preview
+            && let Some(details) = preview.details
+        {
+            let state = ScrollState {
+                offset: preview.details_scroll_offset,
+                content: preview.details_content_height,
+                viewport: details.height,
+            };
+            if Scrollbar::new(crate::render::PREVIEW_DETAILS_SCROLLBAR_SPEC)
+                .hit_test(details, &state, point)
+                .is_some()
+            {
+                return Some(ScrollbarTarget::PreviewDetails);
+            }
+        }
+        None
+    }
+
+    fn begin_scrollbar_drag(&mut self, window_id: u64, x: f64, y: f64) -> bool {
+        let now = self.now;
+        let Some(window) = self.registry.get_mut(window_id) else {
+            return false;
+        };
+        let layout = crate::render::compute_layout(window);
+        let point = Point::new(x, y);
+        if let Some(menu_layout) = &layout.breadcrumb_menu
+            && menu_layout.max_horizontal_scroll > 0.0
+        {
+            let sb = Scrollbar::new(crate::render::BREADCRUMB_H_SCROLLBAR_SPEC);
+            let initial = ScrollState {
+                offset: menu_layout.horizontal_scroll_offset,
+                content: menu_layout.content_width,
+                viewport: menu_layout.label_viewport_width,
+            };
+            if let Some(hit) = sb.hit_test(menu_layout.rect, &initial, point) {
+                let mut grab_offset = 0.0;
+                if let Some(menu) = window.breadcrumb_menu.as_mut() {
+                    if hit == ScrollbarHit::Track
+                        && let Some(offset) =
+                            sb.track_click_offset(menu_layout.rect, &initial, point)
+                    {
+                        menu.horizontal_scroll_offset =
+                            offset.clamp(0.0, menu_layout.max_horizontal_scroll);
+                    }
+                    let state = ScrollState {
+                        offset: menu.horizontal_scroll_offset,
+                        content: menu_layout.content_width,
+                        viewport: menu_layout.label_viewport_width,
+                    };
+                    grab_offset = sb
+                        .layout(menu_layout.rect, &state)
+                        .map(|scrollbar| point.x - scrollbar.thumb.x)
+                        .unwrap_or(0.0);
+                }
+                self.scrollbar_drag = Some(ScrollbarDrag {
+                    window_id,
+                    target: ScrollbarTarget::BreadcrumbHorizontal,
+                    grab_offset,
+                });
+                return true;
+            }
+        }
+        if let Some(list) = layout.list {
+            let viewport = crate::render::listing_scrollbar_viewport(list);
+            let in_gutter = crate::render::listing_scrollbar_gutter_contains(list, x, y);
+            if in_gutter
+                && window.scroll.max_offset() > 0.0
+                && window
+                    .listing_scrollbar
+                    .hit_test(viewport, &window.scroll, point)
+                    .is_none()
+            {
+                window.set_listing_scrollbar_pointer(true, true, now);
+            }
+            if let Some(hit) = window
+                .listing_scrollbar
+                .hit_test(viewport, &window.scroll, point)
+            {
+                if hit == ScrollbarHit::Track
+                    && let Some(offset) =
+                        window
+                            .listing_scrollbar
+                            .track_click_offset(viewport, &window.scroll, point)
+                {
+                    window.scroll.scroll_to(offset);
+                    window.hover_row = None;
+                }
+                window.note_listing_scrollbar_activity(now);
+                let grab_offset = window
+                    .listing_scrollbar
+                    .layout(viewport, &window.scroll)
+                    .map(|scrollbar| point.y - scrollbar.thumb.y)
+                    .unwrap_or(0.0);
+                self.scrollbar_drag = Some(ScrollbarDrag {
+                    window_id,
+                    target: ScrollbarTarget::Listing,
+                    grab_offset,
+                });
+                return true;
+            }
+        }
+        if let Some(preview) = &layout.preview
+            && let Some(details) = preview.details
+        {
+            let sb = Scrollbar::new(crate::render::PREVIEW_DETAILS_SCROLLBAR_SPEC);
+            let initial = ScrollState {
+                offset: preview.details_scroll_offset,
+                content: preview.details_content_height,
+                viewport: details.height,
+            };
+            if let Some(hit) = sb.hit_test(details, &initial, point) {
+                window
+                    .preview
+                    .details_scroll
+                    .resize(preview.details_content_height, details.height);
+                if hit == ScrollbarHit::Track
+                    && let Some(offset) = sb.track_click_offset(details, &initial, point)
+                {
+                    window.preview.details_scroll.scroll_to(offset);
+                }
+                let state = ScrollState {
+                    offset: window.preview.details_scroll.offset,
+                    content: window.preview.details_scroll.content,
+                    viewport: window.preview.details_scroll.viewport,
+                };
+                let grab_offset = sb
+                    .layout(details, &state)
+                    .map(|scrollbar| point.y - scrollbar.thumb.y)
+                    .unwrap_or(0.0);
+                self.scrollbar_drag = Some(ScrollbarDrag {
+                    window_id,
+                    target: ScrollbarTarget::PreviewDetails,
+                    grab_offset,
+                });
+                return true;
+            }
+        }
+        false
+    }
+
+    fn update_scrollbar_drag(&mut self, x: f64, y: f64) {
+        let Some(drag) = self.scrollbar_drag else {
+            return;
+        };
+        let now = self.now;
+        let point = Point::new(x, y);
+        let Some(window) = self.registry.get_mut(drag.window_id) else {
+            self.scrollbar_drag = None;
+            return;
+        };
+        let layout = crate::render::compute_layout(window);
+        match drag.target {
+            ScrollbarTarget::Listing => {
+                if let Some(list) = layout.list {
+                    let viewport = crate::render::listing_scrollbar_viewport(list);
+                    if let Some(offset) = window.listing_scrollbar.drag_offset(
+                        viewport,
+                        &window.scroll,
+                        point,
+                        drag.grab_offset,
+                    ) && window.scroll.scroll_to(offset)
+                    {
+                        window.hover_row = None;
+                    }
+                    window.note_listing_scrollbar_activity(now);
+                }
+            }
+            ScrollbarTarget::BreadcrumbHorizontal => {
+                if let Some(menu_layout) = &layout.breadcrumb_menu
+                    && let Some(menu) = window.breadcrumb_menu.as_mut()
+                {
+                    let state = ScrollState {
+                        offset: menu.horizontal_scroll_offset,
+                        content: menu_layout.content_width,
+                        viewport: menu_layout.label_viewport_width,
+                    };
+                    if let Some(offset) = Scrollbar::new(crate::render::BREADCRUMB_H_SCROLLBAR_SPEC)
+                        .drag_offset(menu_layout.rect, &state, point, drag.grab_offset)
+                    {
+                        menu.horizontal_scroll_offset =
+                            offset.clamp(0.0, menu_layout.max_horizontal_scroll);
+                    }
+                }
+            }
+            ScrollbarTarget::PreviewDetails => {
+                if let Some(preview) = &layout.preview
+                    && let Some(details) = preview.details
+                {
+                    window
+                        .preview
+                        .details_scroll
+                        .resize(preview.details_content_height, details.height);
+                    let state = ScrollState {
+                        offset: window.preview.details_scroll.offset,
+                        content: window.preview.details_scroll.content,
+                        viewport: window.preview.details_scroll.viewport,
+                    };
+                    if let Some(offset) = Scrollbar::new(
+                        crate::render::PREVIEW_DETAILS_SCROLLBAR_SPEC,
+                    )
+                    .drag_offset(details, &state, point, drag.grab_offset)
+                    {
+                        window.preview.details_scroll.scroll_to(offset);
+                    }
+                }
+            }
         }
     }
 
@@ -1088,6 +1371,81 @@ impl FilesApp {
     fn handle_pointer(&mut self, window_id: u64, kind: PointerKind, x: f64, y: f64) -> bool {
         if self.registry.get(window_id).is_none() {
             return false;
+        }
+        if self
+            .registry
+            .get(window_id)
+            .is_some_and(|window| window.pending_confirmation.is_some())
+        {
+            let point = Point::new(x, y);
+            match kind {
+                PointerKind::Motion | PointerKind::Enter => {
+                    let action = self.registry.get(window_id).and_then(|window| {
+                        crate::render::compute_layout(window)
+                            .confirm_popup
+                            .and_then(|layout| layout.action_at(point))
+                    });
+                    if let Some(window) = self.registry.get_mut(window_id)
+                        && let Some(pending) = window.pending_confirmation.as_mut()
+                    {
+                        pending.popup.set_hover(action);
+                    }
+                    return true;
+                }
+                PointerKind::Leave => {
+                    if let Some(window) = self.registry.get_mut(window_id)
+                        && let Some(pending) = window.pending_confirmation.as_mut()
+                    {
+                        pending.popup.set_hover(None);
+                    }
+                    return true;
+                }
+                PointerKind::Press(button) if button == POINTER_PRIMARY => {
+                    let layout = self
+                        .registry
+                        .get(window_id)
+                        .and_then(|window| crate::render::compute_layout(window).confirm_popup);
+                    let Some(layout) = layout else {
+                        return true;
+                    };
+                    let action = layout.action_at(point);
+                    let inside = layout.contains(point);
+                    let hub = &self.hub;
+                    if let Some(window) = self.registry.get_mut(window_id) {
+                        match action {
+                            Some(tinshell_ui::confirm_popup::ConfirmAction::Cancel) => {
+                                window.cancel_pending_confirmation();
+                            }
+                            Some(tinshell_ui::confirm_popup::ConfirmAction::Confirm) => {
+                                if let Err(error) = window.confirm_pending_confirmation(hub) {
+                                    window.set_error(Some(error));
+                                }
+                                self.registry.focus(window_id);
+                            }
+                            None if !inside => {
+                                window.cancel_pending_confirmation();
+                            }
+                            None => {}
+                        }
+                    }
+                    return true;
+                }
+                PointerKind::Press(_) | PointerKind::Release(_) | PointerKind::Axis { .. } => {
+                    return true;
+                }
+            }
+        }
+        if self.scrollbar_drag.is_some() {
+            match kind {
+                PointerKind::Motion | PointerKind::Enter => {
+                    self.update_scrollbar_drag(x, y);
+                }
+                PointerKind::Release(_) => {
+                    self.scrollbar_drag = None;
+                }
+                _ => {}
+            }
+            return true;
         }
         match kind {
             PointerKind::Motion | PointerKind::Enter => {
@@ -1233,6 +1591,9 @@ impl FilesApp {
                         }
                     }
                     self.registry.focus(window_id);
+                }
+                if self.begin_scrollbar_drag(window_id, x, y) {
+                    return true;
                 }
                 if self
                     .registry
@@ -1418,6 +1779,10 @@ impl FilesApp {
                 id.0 == HIT_LIST || (HIT_SEGMENT_BASE..=199).contains(&id.0)
             }
             PointerKind::Release(button) if button == POINTER_PRIMARY => {
+                if self.scrollbar_drag.is_some() {
+                    self.scrollbar_drag = None;
+                    return true;
+                }
                 if self
                     .status_rename_drag
                     .is_some_and(|(owner, _)| owner == window_id)
@@ -1525,7 +1890,11 @@ impl FilesApp {
                 ) {
                     return true;
                 }
-                let target = map.scroll_target(point);
+                let target = match self.scrollbar_target_at(window_id, x, y) {
+                    Some(ScrollbarTarget::Listing) => Some(WidgetId(HIT_LIST)),
+                    Some(ScrollbarTarget::PreviewDetails) => Some(WidgetId(HIT_PREVIEW_DETAILS)),
+                    Some(ScrollbarTarget::BreadcrumbHorizontal) | None => map.scroll_target(point),
+                };
                 if target == Some(WidgetId(HIT_BREADCRUMB_MENU)) {
                     let Some(menu_layout) = layout.breadcrumb_menu else {
                         return false;
@@ -2104,6 +2473,9 @@ impl WindowApplication for FilesApp {
     }
 
     fn pointer_cursor(&self, key: &str, x: f64, y: f64) -> CursorRole {
+        if self.scrollbar_drag.is_some() {
+            return CursorRole::Grabbing;
+        }
         if self.divider_dragging || self.column_drag.is_some() {
             return CursorRole::EwResize;
         }
@@ -2725,12 +3097,15 @@ mod tests {
             .unwrap();
         app.registry.get_mut(id).unwrap().select(Some(index));
         app.trash_active().unwrap();
-        let mut service = app.service().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline && target.exists() {
-            let _ = service.poll(Some(Duration::from_millis(10))).unwrap();
-        }
-        assert!(!target.exists(), "prompt answer was never applied");
+        assert!(app.registry.get(id).unwrap().pending_confirmation.is_some());
+        let hub = &app.hub;
+        app.registry
+            .get_mut(id)
+            .unwrap()
+            .confirm_pending_confirmation(hub)
+            .unwrap();
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert!(!target.exists(), "confirmed trash action did not delete");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3351,7 +3726,7 @@ mod tests {
         let thumb_point = (thumb.x + thumb.width / 2.0, thumb.y + thumb.height / 2.0);
         assert_eq!(
             hits.hit(Point::new(thumb_point.0, thumb_point.1)),
-            Some(WidgetId(HIT_PREVIEW_DETAILS))
+            Some(WidgetId(651))
         );
         assert_eq!(
             hits.scroll_target(Point::new(thumb_point.0, thumb_point.1)),
@@ -3359,7 +3734,7 @@ mod tests {
         );
         assert_eq!(
             hits.cursor_at(Point::new(thumb_point.0, thumb_point.1)),
-            CursorRole::Default
+            CursorRole::Grab
         );
 
         let selection = app.registry.get(id).unwrap().selection;
@@ -3611,12 +3986,12 @@ mod tests {
             .input
             .set_text("taken");
         app.handle_key(id, Key::Enter, Modifiers::default());
-        assert_eq!(
-            app.registry.get(id).unwrap().error.as_deref(),
-            Some("File exists")
-        );
+        assert_eq!(app.registry.get(id).unwrap().error, None);
+        assert!(app.registry.get(id).unwrap().pending_confirmation.is_some());
         assert!(work.join("beta.txt").exists());
         assert!(work.join("taken").is_dir());
+        let _ = app.handle_key(id, Key::Escape, Modifiers::default());
+        assert!(app.registry.get(id).unwrap().pending_confirmation.is_none());
 
         app.registry.get_mut(id).unwrap().set_error(None);
         let status_name = crate::render::compute_layout(app.registry.get(id).unwrap())
@@ -5430,8 +5805,9 @@ mod tests {
             assert_eq!(thumb.right(), list.right() + 8.0);
             let hit = layout.hit_map(window).hit(Point::new(zone_x, zone_y));
             assert_eq!(
-                hit, None,
-                "listing scrollbar gutter adds no hit region over rows"
+                hit,
+                Some(WidgetId(650)),
+                "listing scrollbar owns its gutter hit region"
             );
         }
 
@@ -6307,6 +6683,597 @@ mod tests {
             let window = app.registry.get(id).unwrap();
             assert_eq!(window.status_rename.as_ref().unwrap().input.text(), "alx");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn files_confirmation_popup_covers_trash_and_rename_overwrite() {
+        use tinshell_ui::confirm_popup::ConfirmAction;
+        let dir = scratch("confirm-popup");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("alpha.txt"), b"one").unwrap();
+        std::fs::write(work.join("beta.txt"), b"two").unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        app.config
+            .set_live("trash.confirm", serde_json::json!(true));
+        app.config
+            .set_live("trash.useTrash", serde_json::json!(false));
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let select = |app: &mut FilesApp, name: &str| {
+            let window = app.registry.get_mut(id).unwrap();
+            let index = window
+                .rows
+                .iter()
+                .position(|row| row.name == name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing {name} in {:?}",
+                        window.rows.iter().map(|r| &r.name).collect::<Vec<_>>()
+                    )
+                });
+            window.select(Some(index));
+        };
+        select(&mut app, "alpha.txt");
+        app.trash_active().unwrap();
+        let layout = {
+            let window = app.registry.get(id).unwrap();
+            assert!(window.pending_confirmation.is_some());
+            crate::render::compute_layout(window).confirm_popup.unwrap()
+        };
+        assert!(layout.panel.width < 620.0);
+        assert!(layout.panel.x > 0.0 && layout.panel.right() < 620.0);
+        let confirm = center(layout.confirm);
+        let cancel = center(layout.cancel);
+        let before = crate::render::render_browser_png(app.registry.get(id).unwrap(), 1.0).unwrap();
+        assert!(app.handle_pointer(id, PointerKind::Motion, confirm.0, confirm.1));
+        {
+            let window = app.registry.get(id).unwrap();
+            assert_eq!(
+                window.pending_confirmation.as_ref().unwrap().popup.hovered,
+                Some(ConfirmAction::Confirm)
+            );
+        }
+        let hovered =
+            crate::render::render_browser_png(app.registry.get(id).unwrap(), 1.0).unwrap();
+        assert_ne!(before, hovered, "hovering a glyph action glows the popup");
+
+        // Click-away cancels and never deletes.
+        assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), 2.0, 2.0));
+        assert!(app.registry.get(id).unwrap().pending_confirmation.is_none());
+        assert!(work.join("alpha.txt").exists());
+
+        // Cancel button cancels.
+        app.trash_active().unwrap();
+        assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), cancel.0, cancel.1));
+        assert!(app.registry.get(id).unwrap().pending_confirmation.is_none());
+        assert!(work.join("alpha.txt").exists());
+
+        // Confirm button deletes and reloads.
+        app.trash_active().unwrap();
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            confirm.0,
+            confirm.1
+        ));
+        assert!(app.registry.get(id).unwrap().pending_confirmation.is_none());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert!(!work.join("alpha.txt").exists());
+
+        // Keyboard default is Cancel; Tab moves focus to Confirm.
+        select(&mut app, "beta.txt");
+        app.trash_active().unwrap();
+        let _ = app.handle_key(id, Key::Enter, Modifiers::default());
+        assert!(app.registry.get(id).unwrap().pending_confirmation.is_none());
+        assert!(work.join("beta.txt").exists());
+        app.trash_active().unwrap();
+        let _ = app.handle_key(id, Key::Tab, Modifiers::default());
+        let _ = app.handle_key(id, Key::Enter, Modifiers::default());
+        assert!(app.registry.get(id).unwrap().pending_confirmation.is_none());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert!(!work.join("beta.txt").exists());
+
+        // Rename collision popup: cancel keeps both entries, confirm overwrites.
+        std::fs::write(work.join("source.txt"), b"new").unwrap();
+        std::fs::write(work.join("target.txt"), b"old").unwrap();
+        {
+            let hub = &app.hub;
+            app.registry.get_mut(id).unwrap().reload(hub);
+        }
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        select(&mut app, "source.txt");
+        assert!(app.registry.get_mut(id).unwrap().begin_status_rename());
+        app.registry
+            .get_mut(id)
+            .unwrap()
+            .status_rename
+            .as_mut()
+            .unwrap()
+            .input
+            .set_text("target.txt");
+        let _ = app.handle_key(id, Key::Enter, Modifiers::default());
+        {
+            let window = app.registry.get(id).unwrap();
+            assert!(window.status_rename.is_none());
+            assert!(window.pending_confirmation.is_some());
+        }
+        assert_eq!(std::fs::read(work.join("target.txt")).unwrap(), b"old");
+        let _ = app.handle_key(id, Key::Escape, Modifiers::default());
+        assert!(app.registry.get(id).unwrap().pending_confirmation.is_none());
+        assert!(work.join("source.txt").exists());
+        assert_eq!(std::fs::read(work.join("target.txt")).unwrap(), b"old");
+
+        // Existing rename path (command/rename_selected) shows same popup.
+        let index = {
+            let window = app.registry.get(id).unwrap();
+            window
+                .rows
+                .iter()
+                .position(|row| row.name == "source.txt")
+                .unwrap()
+        };
+        app.registry.get_mut(id).unwrap().select(Some(index));
+        app.registry
+            .get_mut(id)
+            .unwrap()
+            .rename_selected("target.txt", &app.hub)
+            .unwrap();
+        assert!(app.registry.get(id).unwrap().pending_confirmation.is_some());
+        let layout = crate::render::compute_layout(app.registry.get(id).unwrap())
+            .confirm_popup
+            .unwrap();
+        let confirm = center(layout.confirm);
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            confirm.0,
+            confirm.1
+        ));
+        assert!(app.registry.get(id).unwrap().pending_confirmation.is_none());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert!(!work.join("source.txt").exists());
+        assert_eq!(std::fs::read(work.join("target.txt")).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn interactive_listing_and_preview_scrollbars_drag_click_clamp_and_keep_divider() {
+        let dir = scratch("interactive-scrollbars");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        for index in 0..40 {
+            std::fs::write(work.join(format!("entry-{index:02}.txt")), b"x").unwrap();
+        }
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        app.tick(100);
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            window.width = 620.0;
+            window.height = 390.0;
+            window.select(Some(0));
+        }
+        let key = format!("files-{id}");
+        let list = crate::render::compute_layout(app.registry.get(id).unwrap())
+            .list
+            .unwrap();
+        let gutter_x = list.right() + 4.0;
+        let gutter_y = list.y + crate::browser::COLUMN_HEADER_HEIGHT + 100.0;
+        assert!(app.handle_pointer(id, PointerKind::Motion, gutter_x, gutter_y));
+        let first_layout = crate::render::compute_layout(app.registry.get(id).unwrap());
+        let thumb = first_layout
+            .listing_scrollbar
+            .expect("listing thumb visible");
+        let hits = first_layout.hit_map(app.registry.get(id).unwrap());
+        assert_eq!(
+            hits.hit(Point::new(gutter_x, gutter_y)),
+            Some(WidgetId(650))
+        );
+        assert_eq!(
+            hits.cursor_at(Point::new(gutter_x, gutter_y)),
+            CursorRole::Grab
+        );
+
+        // Thumb drag changes the listing scroll without selecting rows.
+        let thumb_point = center(thumb);
+        let selection = app.registry.get(id).unwrap().selection;
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            thumb_point.0,
+            thumb_point.1
+        ));
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Motion,
+            thumb_point.0,
+            thumb_point.1 + 120.0
+        ));
+        assert_eq!(
+            app.pointer_cursor(&key, thumb_point.0, thumb_point.1 + 120.0),
+            CursorRole::Grabbing
+        );
+        assert!(app.registry.get(id).unwrap().scroll.offset > 0.0);
+        assert_eq!(app.registry.get(id).unwrap().selection, selection);
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            thumb_point.0,
+            thumb_point.1 + 120.0
+        ));
+        assert_eq!(
+            app.pointer_cursor(&key, gutter_x, gutter_y),
+            CursorRole::Grab
+        );
+        let dragged_offset = app.registry.get(id).unwrap().scroll.offset;
+
+        // Track click jumps and drag clamps at the bottom.
+        let track_y = list.y + crate::browser::COLUMN_HEADER_HEIGHT + 30.0;
+        assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), gutter_x, track_y));
+        assert!((app.registry.get(id).unwrap().scroll.offset - dragged_offset).abs() > 1.0);
+        assert!(app.handle_pointer(id, PointerKind::Motion, gutter_x, 10_000.0));
+        let max_offset = app.registry.get(id).unwrap().scroll.max_offset();
+        assert!((app.registry.get(id).unwrap().scroll.offset - max_offset).abs() < 1e-6);
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            gutter_x,
+            10_000.0
+        ));
+        let _ = app.handle_pointer(
+            id,
+            PointerKind::Axis {
+                dx: 0.0,
+                dy: -100_000.0,
+            },
+            list.x + 2.0,
+            list.y + 40.0,
+        );
+
+        // Preview details scrollbar drag/click also works and does not resize preview.
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            window.preview_session = crate::preview::PreviewSession { enabled: true };
+            window.preview.enabled = true;
+            window.preview.mode = PreviewMode::Pane;
+            window.preview.width = 260.0;
+            window.preview.current = window.selected().cloned();
+            window.preview.details = (0..40)
+                .map(|index| crate::preview::DetailRow {
+                    label: format!("label-{index}"),
+                    value: format!("value-{index}"),
+                })
+                .collect();
+        }
+        let layout = crate::render::compute_layout(app.registry.get(id).unwrap());
+        let preview = layout.preview.clone().unwrap();
+        let details = preview.details.unwrap();
+        let details_thumb = preview.details_scrollbar.unwrap();
+        let divider_x = layout.divider_x.unwrap();
+        let width_before = app.registry.get(id).unwrap().preview.width;
+        let listing_before = app.registry.get(id).unwrap().scroll.offset;
+        let dt = center(details_thumb);
+        assert_eq!(
+            layout
+                .hit_map(app.registry.get(id).unwrap())
+                .hit(Point::new(dt.0, dt.1)),
+            Some(WidgetId(651))
+        );
+        assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), dt.0, dt.1));
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Motion,
+            dt.0,
+            (details.bottom() - 2.0).min(dt.1 + 100.0)
+        ));
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            dt.0,
+            details.bottom() - 2.0
+        ));
+        assert!(app.registry.get(id).unwrap().preview.details_scroll.offset > 0.0);
+        assert_eq!(app.registry.get(id).unwrap().preview.width, width_before);
+        assert_eq!(app.registry.get(id).unwrap().scroll.offset, listing_before);
+        let px = details_thumb.x + details_thumb.width / 2.0;
+        let low_y = details.bottom() - 4.0;
+        assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), px, low_y));
+        assert!(app.handle_pointer(id, PointerKind::Motion, px, 10_000.0));
+        assert!(app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), px, 10_000.0));
+        let max_details = preview.details_max_scroll();
+        assert!(
+            (app.registry.get(id).unwrap().preview.details_scroll.offset - max_details).abs()
+                < 1e-6
+        );
+        assert_eq!(app.registry.get(id).unwrap().preview.width, width_before);
+
+        // Dragging the listing scrollbar gutter never resizes the preview.
+        let preview_list = crate::render::compute_layout(app.registry.get(id).unwrap())
+            .list
+            .unwrap();
+        let gutter_point = (
+            preview_list.right() + 4.0,
+            preview_list.y + crate::browser::COLUMN_HEADER_HEIGHT + 30.0,
+        );
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            gutter_point.0,
+            gutter_point.1
+        ));
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Motion,
+            gutter_point.0,
+            gutter_point.1 + 100.0
+        ));
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            gutter_point.0,
+            gutter_point.1 + 100.0
+        ));
+        assert_eq!(app.registry.get(id).unwrap().preview.width, width_before);
+
+        // Divider remains draggable outside the scrollbar strip.
+        let right_of_divider = divider_x + 2.0;
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            right_of_divider,
+            150.0
+        ));
+        assert!(app.handle_pointer(id, PointerKind::Motion, right_of_divider - 40.0, 150.0));
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            right_of_divider - 40.0,
+            150.0
+        ));
+        assert_ne!(app.registry.get(id).unwrap().preview.width, width_before);
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            window.preview.current = window.selected().cloned();
+            window.preview.details = (0..40)
+                .map(|index| crate::preview::DetailRow {
+                    label: format!("label-{index}"),
+                    value: format!("value-{index}"),
+                })
+                .collect();
+            window.preview.details_scroll.offset = 0.0;
+        }
+
+        // Both scrollbars work in narrow and wide window sizes.
+        for (width, height) in [(520.0, 360.0), (900.0, 720.0)] {
+            {
+                let window = app.registry.get_mut(id).unwrap();
+                window.width = width;
+                window.height = height;
+                window.scroll.offset = 0.0;
+                window.preview.details_scroll.offset = 0.0;
+            }
+            let layout = crate::render::compute_layout(app.registry.get(id).unwrap());
+            let list = layout.list.unwrap();
+            let gutter = (
+                list.right() + 4.0,
+                list.y + crate::browser::COLUMN_HEADER_HEIGHT + 100.0,
+            );
+            assert!(app.handle_pointer(id, PointerKind::Motion, gutter.0, gutter.1));
+            let thumb = crate::render::compute_layout(app.registry.get(id).unwrap())
+                .listing_scrollbar
+                .expect("listing thumb visible after hover");
+            let p = center(thumb);
+            assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), p.0, p.1));
+            assert!(app.handle_pointer(id, PointerKind::Motion, p.0, p.1 + 80.0));
+            assert!(app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), p.0, p.1 + 80.0));
+            assert!(app.registry.get(id).unwrap().scroll.offset > 0.0);
+
+            let layout = crate::render::compute_layout(app.registry.get(id).unwrap());
+            let preview = layout.preview.clone().unwrap();
+            let details = preview.details.unwrap();
+            let dthumb = preview.details_scrollbar.unwrap();
+            let dp = center(dthumb);
+            assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), dp.0, dp.1));
+            assert!(app.handle_pointer(id, PointerKind::Motion, dp.0, dp.1 + 80.0));
+            assert!(app.handle_pointer(
+                id,
+                PointerKind::Release(POINTER_PRIMARY),
+                dp.0,
+                dp.1 + 80.0
+            ));
+            assert!(app.registry.get(id).unwrap().preview.details_scroll.offset > 0.0);
+            let _ = details;
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn breadcrumb_popup_horizontal_wheel_drag_and_scrollbar_visibility() {
+        let dir = scratch("breadcrumb-hscroll");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("alpha.txt"), b"a").unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let long_label =
+            "a-very-long-sibling-directory-name-0123456789abcdefghijklmnopqrstuvwxyz-0123456789";
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            window.width = 520.0;
+            window.height = 390.0;
+            let layout = crate::render::compute_layout(window);
+            let arrow_index = layout
+                .segments
+                .iter()
+                .rposition(|segment| segment.target.is_empty())
+                .unwrap();
+            window.breadcrumb_menu = Some(crate::browser::BreadcrumbMenu {
+                arrow_index,
+                parent: "/".into(),
+                entries: vec![
+                    crate::browser::BreadcrumbEntry {
+                        label: long_label.into(),
+                        path: "/x".into(),
+                        current: true,
+                    },
+                    crate::browser::BreadcrumbEntry {
+                        label: "short".into(),
+                        path: "/short".into(),
+                        current: false,
+                    },
+                ],
+                scroll_offset: 0.0,
+                horizontal_scroll_offset: 0.0,
+            });
+        }
+        let layout = crate::render::compute_layout(app.registry.get(id).unwrap());
+        let menu = layout.breadcrumb_menu.clone().unwrap();
+        assert!(menu.max_horizontal_scroll > 0.0);
+        assert!(
+            menu.rect.width <= crate::render::BREADCRUMB_MENU_MAX_WIDTH || menu.rect.width <= 520.0
+        );
+        let thumb = menu
+            .horizontal_scrollbar
+            .expect("overflow horizontal thumb");
+        let before = crate::render::render_browser_png(app.registry.get(id).unwrap(), 1.0).unwrap();
+        let hits = layout.hit_map(app.registry.get(id).unwrap());
+        let thumb_point = center(thumb);
+        assert_eq!(
+            hits.hit(Point::new(thumb_point.0, thumb_point.1)),
+            Some(WidgetId(660))
+        );
+        assert_eq!(
+            hits.cursor_at(Point::new(thumb_point.0, thumb_point.1)),
+            CursorRole::Grab
+        );
+
+        // Horizontal wheel/touchpad dx scrolls the popup and clips its text.
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Axis { dx: 40.0, dy: 0.0 },
+            menu.rect.x + menu.rect.width / 2.0,
+            menu.inner.y + 8.0
+        ));
+        let offset = app
+            .registry
+            .get(id)
+            .unwrap()
+            .breadcrumb_menu
+            .as_ref()
+            .unwrap()
+            .horizontal_scroll_offset;
+        assert!((offset - 40.0).abs() < 1e-6);
+        assert!(app.registry.get(id).unwrap().breadcrumb_menu.is_some());
+        let after = crate::render::render_browser_png(app.registry.get(id).unwrap(), 1.0).unwrap();
+        assert_ne!(before, after, "horizontal scroll reveals clipped text");
+
+        // Thumb drag changes offset and keeps the popup open.
+        let layout = crate::render::compute_layout(app.registry.get(id).unwrap());
+        let thumb = layout
+            .breadcrumb_menu
+            .as_ref()
+            .unwrap()
+            .horizontal_scrollbar
+            .unwrap();
+        let p = center(thumb);
+        assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), p.0, p.1));
+        assert!(app.handle_pointer(id, PointerKind::Motion, p.0 + 30.0, p.1));
+        assert!(app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), p.0 + 30.0, p.1));
+        let dragged = app
+            .registry
+            .get(id)
+            .unwrap()
+            .breadcrumb_menu
+            .as_ref()
+            .unwrap()
+            .horizontal_scroll_offset;
+        assert!(dragged > 40.0);
+        assert!(app.registry.get(id).unwrap().breadcrumb_menu.is_some());
+
+        // Track click clamps at max; dragging far right clamps too.
+        let layout = crate::render::compute_layout(app.registry.get(id).unwrap());
+        let menu = layout.breadcrumb_menu.as_ref().unwrap().clone();
+        let track_x = menu.rect.right() - 12.0;
+        let track_y = menu.rect.bottom() - 6.0;
+        assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), track_x, track_y));
+        assert!(app.handle_pointer(id, PointerKind::Motion, menu.rect.right() + 500.0, track_y));
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            menu.rect.right() + 500.0,
+            track_y
+        ));
+        let maxed = app
+            .registry
+            .get(id)
+            .unwrap()
+            .breadcrumb_menu
+            .as_ref()
+            .unwrap()
+            .horizontal_scroll_offset;
+        assert!((maxed - menu.max_horizontal_scroll).abs() < 1e-6);
+        // Horizontal wheel left returns toward zero and clamps.
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Axis {
+                dx: -100_000.0,
+                dy: 0.0
+            },
+            menu.rect.x + menu.rect.width / 2.0,
+            menu.inner.y + 8.0
+        ));
+        assert_eq!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .breadcrumb_menu
+                .as_ref()
+                .unwrap()
+                .horizontal_scroll_offset,
+            0.0
+        );
+
+        // Fit hides the scrollbar and disables horizontal offset.
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            let menu = window.breadcrumb_menu.as_mut().unwrap();
+            menu.entries = vec![crate::browser::BreadcrumbEntry {
+                label: "short".into(),
+                path: "/short".into(),
+                current: true,
+            }];
+            menu.horizontal_scroll_offset = 25.0;
+        }
+        let fit = crate::render::compute_layout(app.registry.get(id).unwrap());
+        let fit_menu = fit.breadcrumb_menu.as_ref().unwrap();
+        assert_eq!(fit_menu.max_horizontal_scroll, 0.0);
+        assert_eq!(fit_menu.horizontal_scrollbar, None);
+        assert_eq!(fit_menu.horizontal_scroll_offset, 0.0);
+        // Resize re-evaluates overflow and clamps offset inside the capped popup.
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            window.width = 900.0;
+            let menu = window.breadcrumb_menu.as_mut().unwrap();
+            menu.entries = vec![crate::browser::BreadcrumbEntry {
+                label: long_label.into(),
+                path: "/x".into(),
+                current: true,
+            }];
+            menu.horizontal_scroll_offset = 1_000.0;
+        }
+        let wide = crate::render::compute_layout(app.registry.get(id).unwrap());
+        let wide_menu = wide.breadcrumb_menu.as_ref().unwrap();
+        assert!(wide_menu.max_horizontal_scroll > 0.0);
+        assert!(wide_menu.rect.width <= crate::render::BREADCRUMB_MENU_MAX_WIDTH);
+        assert_eq!(
+            wide_menu.horizontal_scroll_offset,
+            wide_menu.max_horizontal_scroll
+        );
+        assert!(wide_menu.horizontal_scrollbar.is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

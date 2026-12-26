@@ -251,6 +251,8 @@ pub struct ScrollbarSpec {
     pub retractible: bool,
     pub interactive: bool,
     pub thin_width: f64,
+    /// Interactive hit-band width across the rail; zero uses the thin width.
+    pub hit_width: f64,
     pub rest_radius: f64,
     pub inset: f64,
     pub margin: f64,
@@ -279,6 +281,7 @@ impl ScrollbarSpec {
             retractible: true,
             interactive: false,
             thin_width: SCROLLBAR_THIN_WIDTH,
+            hit_width: 0.0,
             rest_radius: 1.0,
             inset: SCROLLBAR_RIGHT_INSET,
             margin: SCROLLBAR_RIGHT_INSET,
@@ -300,6 +303,7 @@ impl ScrollbarSpec {
             retractible: false,
             interactive: false,
             thin_width: SCROLLBAR_THIN_WIDTH,
+            hit_width: 0.0,
             rest_radius: 1.0,
             inset: SCROLLBAR_RIGHT_INSET,
             margin: SCROLLBAR_RIGHT_INSET,
@@ -691,6 +695,42 @@ impl Scrollbar {
         self.layout(viewport, state).is_some()
     }
 
+    /// Cross-axis hit band covering the rail, clamped to the viewport edge.
+    pub fn hit_rect(&self, viewport: Rect, state: &ScrollState) -> Option<Rect> {
+        if !self.spec.interactive {
+            return None;
+        }
+        let layout = self.layout(viewport, state)?;
+        if layout.opacity <= 0.01 {
+            return None;
+        }
+        let band = self.spec.hit_width.max(layout.width);
+        match self.spec.orientation {
+            ScrollbarOrientation::Vertical => {
+                let center = layout.track.x + layout.width / 2.0;
+                let left = (center - band / 2.0).clamp(viewport.x, viewport.right());
+                let right = (center + band / 2.0).clamp(left, viewport.right());
+                Some(Rect::new(
+                    left,
+                    layout.track.y,
+                    right - left,
+                    layout.track.height,
+                ))
+            }
+            ScrollbarOrientation::Horizontal => {
+                let center = layout.track.y + layout.track.height / 2.0;
+                let top = (center - band / 2.0).clamp(viewport.y, viewport.bottom());
+                let bottom = (center + band / 2.0).clamp(top, viewport.bottom());
+                Some(Rect::new(
+                    layout.track.x,
+                    top,
+                    layout.track.width,
+                    bottom - top,
+                ))
+            }
+        }
+    }
+
     /// Hit test for interactive sites. Purely visual scrollbars never hit.
     pub fn hit_test(
         &self,
@@ -705,15 +745,23 @@ impl Scrollbar {
         if layout.opacity <= 0.01 {
             return None;
         }
+        let hit = self.hit_rect(viewport, state)?;
         let inside = |rect: Rect| {
             point.x >= rect.x
                 && point.x < rect.right()
                 && point.y >= rect.y
                 && point.y < rect.bottom()
         };
-        if inside(layout.thumb) {
+        let in_band = inside(hit);
+        if !in_band {
+            return None;
+        }
+        let axis_start = self.spec.orientation.axis_start(layout.thumb);
+        let axis_end = axis_start + self.spec.orientation.axis_len(layout.thumb);
+        let point_axis = self.spec.orientation.point_axis(point);
+        if point_axis >= axis_start && point_axis < axis_end {
             Some(ScrollbarHit::Thumb)
-        } else if inside(layout.track) {
+        } else if inside(layout.track) || in_band {
             Some(ScrollbarHit::Track)
         } else {
             None

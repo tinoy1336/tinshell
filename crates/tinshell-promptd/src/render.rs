@@ -293,7 +293,6 @@ fn single_height(canvas: &Canvas, text: &str, size: f64) -> f64 {
 enum ActionItem {
     Spinner,
     Glyph(GlyphKind, u64),
-    Label(String),
 }
 
 fn compute_actions_items(state: &DialogState) -> Vec<ActionItem> {
@@ -301,25 +300,17 @@ fn compute_actions_items(state: &DialogState) -> Vec<ActionItem> {
     if state.spinner_visible {
         items.push(ActionItem::Spinner);
     }
-    if let Some(label) = state.cancel_label.as_ref() {
-        items.push(ActionItem::Label(label.clone()));
-    }
+    let _ = (&state.cancel_label, &state.ok_label);
     items.push(ActionItem::Glyph(GlyphKind::Cancel, ID_CANCEL));
-    if let Some(label) = state.ok_label.as_ref() {
-        items.push(ActionItem::Label(label.clone()));
-    }
     items.push(ActionItem::Glyph(GlyphKind::Confirm, ID_CONFIRM));
     items
 }
 
-fn actions_natural_width(canvas: &Canvas, state: &DialogState) -> f64 {
+fn actions_natural_width(_canvas: &Canvas, state: &DialogState) -> f64 {
     let mut width = 0.0;
     for item in compute_actions_items(state) {
         match item {
             ActionItem::Spinner | ActionItem::Glyph(_, _) => width += ACTION_MARGIN + GLYPH_BOX,
-            ActionItem::Label(text) => {
-                width += 12.0 + label_natural_width(canvas, &text, ACTION_LABEL_SIZE) - 4.0;
-            }
         }
     }
     width
@@ -498,7 +489,7 @@ fn compute_content_layout(canvas: &Canvas, state: &DialogState) -> ContentLayout
     let mut glyphs = Vec::new();
     let mut spinner = None;
     let mut actions = None;
-    let mut action_labels = Vec::new();
+    let action_labels = Vec::new();
 
     if state.entry_visible {
         y += 8.0;
@@ -586,13 +577,6 @@ fn compute_content_layout(canvas: &Canvas, state: &DialogState) -> ContentLayout
                     let rect = Rect::new(cursor, row_y, GLYPH_BOX, ACTION_HEIGHT);
                     glyphs.push(GlyphLayout { id, kind, rect });
                     cursor += GLYPH_BOX;
-                }
-                ActionItem::Label(text) => {
-                    let label_w = label_natural_width(canvas, &text, ACTION_LABEL_SIZE);
-                    cursor += 12.0;
-                    let rect = Rect::new(cursor, row_y, label_w, ACTION_HEIGHT);
-                    action_labels.push((rect, text));
-                    cursor += label_w - 4.0;
                 }
             }
         }
@@ -1850,9 +1834,7 @@ mod tests {
         assert_eq!(eye.kind, GlyphKind::EyeOpen);
 
         let confirm = dialog_layout(&confirm_state());
-        assert_eq!(confirm.action_labels.len(), 2);
-        assert_eq!(confirm.action_labels[0].1, "No");
-        assert_eq!(confirm.action_labels[1].1, "Yes");
+        assert!(confirm.action_labels.is_empty());
         assert!(confirm.entry.is_none());
         assert!(confirm.actions.is_some());
 

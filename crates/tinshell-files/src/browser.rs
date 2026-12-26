@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tinshell_config::ConfigStore;
 use tinshell_ui::card::{CardFrame, CardFrameSpec, CardHeaderState, CardStatusBar, PathBarState};
+use tinshell_ui::confirm_popup::{ConfirmAction, ConfirmPopup};
 use tinshell_ui::input::{Key, Modifiers};
 use tinshell_ui::path_autofill::{AutofillResult, PathAutofill};
 use tinshell_ui::scroll::Scrollbar;
@@ -14,7 +15,8 @@ use tinshell_ui::text_input::TextInput;
 use crate::actions::{PromptRequest, RowAction, row_action};
 use crate::fs::{
     DirEntry, FreeSpace, SortKey, SortOrder, SortPolicy, absolute_path, check_dir, clean_name,
-    delete_path, dirname, free_space, mkdir_path, rename_path, trash_path,
+    delete_path, dirname, free_space, mkdir_path, rename_path, rename_path_overwrite,
+    rename_target_conflict, trash_path,
 };
 use crate::listing::{DirectoryMonitor, ListingHub, ListingMessage, ReloadDebounce};
 use crate::preview::{PreviewSession, PreviewSettings, PreviewStore, PreviewView};
@@ -187,6 +189,27 @@ pub struct BreadcrumbMenu {
     pub horizontal_scroll_offset: f64,
 }
 
+/// Action behind one in-window confirmation popup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingConfirmationKind {
+    Trash {
+        path: String,
+        use_trash: bool,
+    },
+    RenameOverwrite {
+        source_path: String,
+        new_name: String,
+        target_path: String,
+    },
+}
+
+/// Pending content-sized confirmation popup and its deferred action.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingConfirmation {
+    pub popup: ConfirmPopup,
+    pub kind: PendingConfirmationKind,
+}
+
 /// One browser window.
 pub struct BrowserWindow {
     pub id: u64,
@@ -218,6 +241,7 @@ pub struct BrowserWindow {
     pub hover_status_name: bool,
     pub column_widths: ColumnWidths,
     pub status_rename: Option<StatusRename>,
+    pub pending_confirmation: Option<PendingConfirmation>,
     pub free_space: Option<FreeSpace>,
     pub back_stack: Vec<String>,
     pub forward_stack: Vec<String>,
@@ -304,6 +328,7 @@ impl BrowserWindow {
             hover_status_name: false,
             column_widths: ColumnWidths::default(),
             status_rename: None,
+            pending_confirmation: None,
             free_space: None,
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
@@ -438,6 +463,7 @@ impl BrowserWindow {
         self.generation += 1;
         self.debounce.cancel();
         self.path = path.to_string();
+        self.pending_confirmation = None;
         self.path_autofill.reset();
         self.rename_autofill
             .set_base_dir(Some(std::path::PathBuf::from(path)));
@@ -1092,14 +1118,79 @@ impl BrowserWindow {
         Ok(())
     }
 
-    /// Rename the selected entry.
+    /// Rename the selected entry; collisions open a confirmation popup.
     pub fn rename_selected(&mut self, new_name: &str, hub: &ListingHub) -> Result<(), String> {
         let Some(selected) = self.selected().cloned() else {
             return Err("nothing selected".to_string());
         };
+        if let Some(target_path) = rename_target_conflict(&selected.path, new_name)? {
+            let clean = new_name.trim().to_string();
+            let body = format!(
+                "\"{}\" already exists. Overwrite it with \"{}\"?",
+                clean, selected.display_name
+            );
+            self.pending_confirmation = Some(PendingConfirmation {
+                popup: ConfirmPopup::new("File already exists", Some(body)),
+                kind: PendingConfirmationKind::RenameOverwrite {
+                    source_path: selected.path,
+                    new_name: clean,
+                    target_path,
+                },
+            });
+            return Ok(());
+        }
         rename_path(&selected.path, new_name)?;
         self.reload(hub);
         Ok(())
+    }
+
+    /// Open the in-window trash confirmation for the selected entry.
+    pub fn request_trash_selected(&mut self, use_trash: bool) -> Result<(), String> {
+        let Some(selected) = self.selected().cloned() else {
+            return Err("nothing selected".to_string());
+        };
+        let title = if use_trash {
+            "Move to trash?"
+        } else {
+            "Delete permanently?"
+        };
+        self.pending_confirmation = Some(PendingConfirmation {
+            popup: ConfirmPopup::new(title, Some(selected.display_name)),
+            kind: PendingConfirmationKind::Trash {
+                path: selected.path,
+                use_trash,
+            },
+        });
+        Ok(())
+    }
+
+    pub fn cancel_pending_confirmation(&mut self) {
+        self.pending_confirmation = None;
+    }
+
+    pub fn confirm_pending_confirmation(&mut self, hub: &ListingHub) -> Result<(), String> {
+        let Some(pending) = self.pending_confirmation.take() else {
+            return Ok(());
+        };
+        match pending.kind {
+            PendingConfirmationKind::Trash { path, use_trash } => {
+                self.remove_entry(&path, use_trash, hub)
+            }
+            PendingConfirmationKind::RenameOverwrite {
+                source_path,
+                new_name,
+                target_path,
+            } => {
+                if crate::fs::rename_target_conflict(&source_path, &new_name)?.is_some() {
+                    rename_path_overwrite(&source_path, &new_name)?;
+                } else {
+                    rename_path(&source_path, &new_name)?;
+                }
+                let _ = target_path;
+                self.reload(hub);
+                Ok(())
+            }
+        }
     }
 
     /// Move or delete one path and reload on success.
@@ -1200,6 +1291,34 @@ impl BrowserWindow {
         modifiers: Modifiers,
         hub: &ListingHub,
     ) -> BrowserKeyOutcome {
+        if self.pending_confirmation.is_some() {
+            match key {
+                Key::Escape => {
+                    self.cancel_pending_confirmation();
+                }
+                Key::Tab | Key::Left | Key::Right => {
+                    if let Some(pending) = self.pending_confirmation.as_mut() {
+                        pending.popup.toggle_focus();
+                    }
+                }
+                Key::Enter => {
+                    let confirm = self
+                        .pending_confirmation
+                        .as_ref()
+                        .is_some_and(|pending| pending.popup.focus == ConfirmAction::Confirm);
+                    if confirm {
+                        if let Err(error) = self.confirm_pending_confirmation(hub) {
+                            self.set_error(Some(error));
+                        }
+                    } else {
+                        self.cancel_pending_confirmation();
+                    }
+                }
+                _ => {}
+            }
+            let _ = modifiers;
+            return BrowserKeyOutcome::Handled;
+        }
         if self.status_rename.is_some() {
             return self.handle_status_rename_key(key, modifiers, hub);
         }
@@ -1422,6 +1541,7 @@ impl BrowserWindow {
         self.monitor.cancel();
         self.debounce.cancel();
         self.menu_frost_cache.borrow_mut().take();
+        self.pending_confirmation = None;
         *self.render_cache.borrow_mut() = crate::render::BrowserRenderCache::default();
         self.rows_revision = self.rows_revision.wrapping_add(1);
         self.preview.clear();
