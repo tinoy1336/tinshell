@@ -938,10 +938,38 @@ impl FilesApp {
             .find(|control| control.id() == id)
     }
 
+    fn header_sort_key(window: &BrowserWindow, x: f64, y: f64) -> Option<SortKey> {
+        let columns = crate::render::compute_layout(window).columns?;
+        let point = Point::new(x, y);
+        let inside = |rect: Rect| {
+            point.x >= rect.x
+                && point.x < rect.right()
+                && point.y >= rect.y
+                && point.y < rect.bottom()
+        };
+        if inside(columns.name_header) {
+            Some(SortKey::Name)
+        } else if columns.size_header.is_some_and(inside) {
+            Some(SortKey::Size)
+        } else if columns.modified_header.is_some_and(inside) {
+            Some(SortKey::Modified)
+        } else {
+            None
+        }
+    }
+
     fn pointer_hit(&self, window_id: u64, x: f64, y: f64) -> Option<WidgetId> {
         let window = self.registry.get(window_id)?;
         let layout = crate::render::compute_layout(window);
         layout.hit_map(window).hit(Point::new(x, y))
+    }
+
+    fn in_listing_scrollbar_gutter(&self, window_id: u64, x: f64, y: f64) -> bool {
+        self.registry.get(window_id).is_some_and(|window| {
+            crate::render::compute_layout(window)
+                .list
+                .is_some_and(|list| crate::render::listing_scrollbar_gutter_contains(list, x, y))
+        })
     }
 
     fn update_divider_drag(&mut self, window_id: u64, x: f64) {
@@ -1112,25 +1140,9 @@ impl FilesApp {
                         .then(|| (id.0 - HIT_BREADCRUMB_ROW_BASE) as usize)
                 });
                 let column = if hit == Some(WidgetId(HIT_COLUMN_HEADER)) {
-                    self.registry.get(window_id).and_then(|window| {
-                        let columns = crate::render::compute_layout(window).columns?;
-                        let point = Point::new(x, y);
-                        let inside = |rect: Rect| {
-                            point.x >= rect.x
-                                && point.x < rect.right()
-                                && point.y >= rect.y
-                                && point.y < rect.bottom()
-                        };
-                        if inside(columns.name_header) {
-                            Some(SortKey::Name)
-                        } else if columns.size_header.is_some_and(inside) {
-                            Some(SortKey::Size)
-                        } else if columns.modified_header.is_some_and(inside) {
-                            Some(SortKey::Modified)
-                        } else {
-                            None
-                        }
-                    })
+                    self.registry
+                        .get(window_id)
+                        .and_then(|window| Self::header_sort_key(window, x, y))
                 } else {
                     None
                 };
@@ -1191,6 +1203,37 @@ impl FilesApp {
                     window.path_tooltip_since = None;
                 }
                 let hit = self.pointer_hit(window_id, x, y);
+                let (path_editing, rename_active, inside_path_edit, inside_rename) =
+                    match self.registry.get(window_id) {
+                        Some(window) => {
+                            let path_editing = window.path_bar.is_editing();
+                            let rename_active = window.status_rename.is_some();
+                            let inside_path_edit =
+                                path_editing && hit == Some(WidgetId(HIT_PATH_ENTRY));
+                            let inside_rename = rename_active && {
+                                let layout = crate::render::compute_layout(window);
+                                let area = crate::render::status_rename_area(&layout);
+                                x >= area.x && x < area.right() && y >= area.y && y < area.bottom()
+                            };
+                            (path_editing, rename_active, inside_path_edit, inside_rename)
+                        }
+                        None => (false, false, false, false),
+                    };
+                let blur_path = path_editing && !inside_path_edit;
+                let blur_rename = rename_active && !inside_rename;
+                if blur_path || blur_rename {
+                    self.path_edit_drag = None;
+                    self.status_rename_drag = None;
+                    if let Some(window) = self.registry.get_mut(window_id) {
+                        if blur_path {
+                            window.blur_path_edit();
+                        }
+                        if blur_rename {
+                            window.blur_status_rename();
+                        }
+                    }
+                    self.registry.focus(window_id);
+                }
                 if self
                     .registry
                     .get(window_id)
@@ -1260,7 +1303,7 @@ impl FilesApp {
                     }
                 }
                 let Some(id) = hit else {
-                    return false;
+                    return self.in_listing_scrollbar_gutter(window_id, x, y);
                 };
                 if id.0 == HIT_STATUS_NAME {
                     if let Some(window) = self.registry.get_mut(window_id) {
@@ -1322,26 +1365,15 @@ impl FilesApp {
                     return true;
                 }
                 if id.0 == HIT_COLUMN_HEADER {
-                    let key = self.registry.get(window_id).and_then(|window| {
-                        let columns = crate::render::compute_layout(window).columns?;
-                        let point = Point::new(x, y);
-                        let inside = |rect: Rect| {
-                            point.x >= rect.x
-                                && point.x < rect.right()
-                                && point.y >= rect.y
-                                && point.y < rect.bottom()
-                        };
-                        if inside(columns.name_header) {
-                            Some(SortKey::Name)
-                        } else if columns.size_header.is_some_and(inside) {
-                            Some(SortKey::Size)
-                        } else if columns.modified_header.is_some_and(inside) {
-                            Some(SortKey::Modified)
-                        } else {
-                            None
-                        }
-                    });
+                    self.column_drag = None;
+                    self.pointer_pressed_control = None;
+                    self.last_row_press = None;
+                    let key = self
+                        .registry
+                        .get(window_id)
+                        .and_then(|window| Self::header_sort_key(window, x, y));
                     if let (Some(key), Some(window)) = (key, self.registry.get_mut(window_id)) {
+                        window.hover_column = Some(key);
                         window.sort_by_column(key);
                     }
                     return true;
@@ -1423,7 +1455,7 @@ impl FilesApp {
                     return true;
                 }
                 let Some(id) = hit else {
-                    return false;
+                    return self.in_listing_scrollbar_gutter(window_id, x, y);
                 };
                 if id.0 == HIT_PREVIEW_OPEN {
                     let target = self.registry.get(window_id).and_then(|window| {
@@ -1458,6 +1490,17 @@ impl FilesApp {
                 true
             }
             PointerKind::Axis { dx, dy } => {
+                let active_input = self.registry.get(window_id).is_some_and(|window| {
+                    window.path_bar.is_editing() || window.status_rename.is_some()
+                });
+                if active_input {
+                    self.path_edit_drag = None;
+                    self.status_rename_drag = None;
+                    if let Some(window) = self.registry.get_mut(window_id) {
+                        window.blur_text_inputs();
+                    }
+                    self.registry.focus(window_id);
+                }
                 let Some(window) = self.registry.get(window_id) else {
                     return false;
                 };
@@ -1527,6 +1570,17 @@ impl FilesApp {
     fn handle_touch(&mut self, window_id: u64, phase: TouchPhase, x: f64, y: f64) -> bool {
         match phase {
             TouchPhase::Down => {
+                let active_input = self.registry.get(window_id).is_some_and(|window| {
+                    window.path_bar.is_editing() || window.status_rename.is_some()
+                });
+                if active_input {
+                    self.path_edit_drag = None;
+                    self.status_rename_drag = None;
+                    if let Some(window) = self.registry.get_mut(window_id) {
+                        window.blur_text_inputs();
+                    }
+                    self.registry.focus(window_id);
+                }
                 let Some(window) = self.registry.get_mut(window_id) else {
                     return false;
                 };
@@ -1987,7 +2041,7 @@ impl WindowApplication for FilesApp {
             }
             WindowEvent::Focus { focused: false, .. } => {
                 if let Some(window) = self.registry.get_mut(id) {
-                    window.cancel_status_rename();
+                    window.blur_text_inputs();
                 }
             }
             WindowEvent::Key {
@@ -5231,7 +5285,7 @@ mod tests {
     }
 
     #[test]
-    fn header_sort_clicks_keep_all_carets_fixed_and_titles_centered() {
+    fn header_sort_clicks_keep_caret_slots_and_titles_centered() {
         let dir = scratch("sort-carets");
         let work = dir.join("work");
         std::fs::create_dir_all(work.join("folder")).unwrap();
@@ -5256,16 +5310,16 @@ mod tests {
         ];
         let assert_layout = |window: &BrowserWindow| {
             let columns = crate::render::compute_layout(window).columns.unwrap();
-            assert_eq!(columns.name_indicator, slots[0], "Name caret rect moved");
+            assert_eq!(columns.name_indicator, slots[0], "Name caret slot moved");
             assert_eq!(
                 columns.size_indicator.unwrap(),
                 slots[1],
-                "Size caret rect moved"
+                "Size caret slot moved"
             );
             assert_eq!(
                 columns.modified_indicator.unwrap(),
                 slots[2],
-                "Modified caret rect moved"
+                "Modified caret slot moved"
             );
             let cases = [
                 (columns.name_header, columns.name_indicator, "name", true),
@@ -5350,10 +5404,7 @@ mod tests {
             let list = layout.list.unwrap();
             assert!(window.scroll.max_offset() > 0.0);
             assert_eq!(layout.listing_scrollbar, None);
-            (
-                list,
-                list.right() - tinshell_ui::scroll::SCROLLBAR_RIGHT_INSET - 1.0,
-            )
+            (list, list.right() + 4.0)
         };
         let zone_y = list.y
             + crate::browser::COLUMN_HEADER_HEIGHT
@@ -5369,18 +5420,23 @@ mod tests {
                 .listing_scrollbar
                 .expect("proximity shows listing strip");
             assert_eq!(thumb.width, tinshell_ui::scroll::SCROLLBAR_THIN_WIDTH);
-            let hit = layout
-                .hit_map(window)
-                .hit(Point::new(zone_x, zone_y))
-                .expect("row hit under strip");
-            assert!(
-                hit.0 >= HIT_ROW_BASE,
-                "listing scrollbar adds no hit region over rows: {hit:?}"
+            assert!(thumb.x >= list.right());
+            assert_eq!(thumb.right(), list.right() + 8.0);
+            let hit = layout.hit_map(window).hit(Point::new(zone_x, zone_y));
+            assert_eq!(
+                hit, None,
+                "listing scrollbar gutter adds no hit region over rows"
             );
         }
 
         let notch = tinshell_ui::scroll::WHEEL_NOTCH_PX;
-        assert!(app.handle_pointer(id, PointerKind::Axis { dx: 0.0, dy: notch }, zone_x, zone_y));
+        let row_point = center(crate::render::row_rect(list, 5, 0.0));
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Axis { dx: 0.0, dy: notch },
+            row_point.0,
+            row_point.1
+        ));
         {
             let window = app.registry.get(id).unwrap();
             assert_eq!(window.scroll.offset, notch);
@@ -5393,10 +5449,11 @@ mod tests {
             );
         }
 
+        let click_x = list.right() - 3.0;
         let click_y = crate::render::row_rect(list, 2, notch).y + crate::browser::ROW_HEIGHT / 2.0;
-        assert!(app.handle_pointer(id, PointerKind::Motion, zone_x, click_y));
-        assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), zone_x, click_y));
-        assert!(app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), zone_x, click_y));
+        assert!(app.handle_pointer(id, PointerKind::Motion, click_x, click_y));
+        assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), click_x, click_y));
+        assert!(app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), click_x, click_y));
         {
             let window = app.registry.get(id).unwrap();
             assert_eq!(window.selection, Some(2));
@@ -5420,6 +5477,11 @@ mod tests {
         assert!(
             before.2.is_some(),
             "listing strip remains on overflow with preview"
+        );
+        assert_eq!(
+            before.2.unwrap().right(),
+            before.0,
+            "listing strip sits directly left of the preview divider"
         );
         let divider = before.0;
         assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), divider, 150.0));
@@ -5505,6 +5567,594 @@ mod tests {
             ),
             CursorRole::Default
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn header_sort_cross_transitions_toggle_and_ignore_hover_sweep() {
+        use crate::fs::{DirEntry, EntryKind};
+        let dir = scratch("sort-cross-transitions");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("placeholder.txt"), b"x").unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let items = [
+            ("alpha.txt", 300u64, 3_000u64),
+            ("beta.txt", 100, 1_000),
+            ("gamma.txt", 200, 2_000),
+            ("delta.txt", 400, 1_500),
+        ];
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            window.items = items
+                .iter()
+                .map(|(name, size, modified_ms)| DirEntry {
+                    display_name: (*name).into(),
+                    name: (*name).into(),
+                    path: format!("{}/{name}", work.to_string_lossy()),
+                    kind: EntryKind::File,
+                    is_dir: false,
+                    is_symlink: false,
+                    is_executable: false,
+                    hidden: false,
+                    size: *size,
+                    modified_ms: 1_700_000_000_000 + modified_ms,
+                })
+                .collect();
+            window.rerender();
+        }
+        let base_columns = {
+            let window = app.registry.get(id).unwrap();
+            crate::render::compute_layout(window).columns.unwrap()
+        };
+        let slots = [
+            base_columns.name_indicator,
+            base_columns.size_indicator.unwrap(),
+            base_columns.modified_indicator.unwrap(),
+        ];
+        let point_for = |window: &BrowserWindow, key: SortKey| {
+            let columns = crate::render::compute_layout(window).columns.unwrap();
+            let cell = match key {
+                SortKey::Name => columns.name_header,
+                SortKey::Size => columns.size_header.unwrap(),
+                SortKey::Modified => columns.modified_header.unwrap(),
+            };
+            center(cell)
+        };
+        let assert_state = |window: &BrowserWindow, key: SortKey, ascending: bool| {
+            assert_eq!(window.order.key, key);
+            assert_eq!(window.order.ascending, ascending);
+            let mut expected = window.rows.clone();
+            expected.sort_by(|left, right| window.policy.compare(left, right, window.order));
+            let expected: Vec<&str> = expected.iter().map(|row| row.name.as_str()).collect();
+            let actual: Vec<&str> = window.rows.iter().map(|row| row.name.as_str()).collect();
+            assert_eq!(actual, expected);
+            let columns = crate::render::compute_layout(window).columns.unwrap();
+            assert_eq!(columns.name_indicator, slots[0]);
+            assert_eq!(columns.size_indicator.unwrap(), slots[1]);
+            assert_eq!(columns.modified_indicator.unwrap(), slots[2]);
+        };
+        let click = |app: &mut FilesApp, key: SortKey, sweep: bool| {
+            let mut points = vec![point_for(app.registry.get(id).unwrap(), key)];
+            if sweep {
+                for other in [SortKey::Name, SortKey::Size, SortKey::Modified] {
+                    if other != key {
+                        points.push(point_for(app.registry.get(id).unwrap(), other));
+                    }
+                }
+                points.push(point_for(app.registry.get(id).unwrap(), key));
+            }
+            for (x, y) in &points {
+                assert!(app.handle_pointer(id, PointerKind::Motion, *x, *y));
+            }
+            let (x, y) = points.last().copied().unwrap();
+            assert_eq!(
+                app.registry.get(id).unwrap().hover_column,
+                Some(key),
+                "hover follows final header before click"
+            );
+            let hit = {
+                let window = app.registry.get(id).unwrap();
+                let layout = crate::render::compute_layout(window);
+                layout.hit_map(window).hit(Point::new(x, y))
+            };
+            assert_eq!(hit, Some(WidgetId(HIT_COLUMN_HEADER)));
+            assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), x, y));
+            assert!(app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), x, y));
+            assert!(app.column_drag.is_none());
+            assert!(!app.divider_dragging);
+            assert_eq!(app.registry.get(id).unwrap().hover_column, Some(key));
+        };
+        let cursor_point = |window: &BrowserWindow, key: SortKey| {
+            let columns = crate::render::compute_layout(window).columns.unwrap();
+            let indicator = match key {
+                SortKey::Name => columns.name_indicator,
+                SortKey::Size => columns.size_indicator.unwrap(),
+                SortKey::Modified => columns.modified_indicator.unwrap(),
+            };
+            center(indicator)
+        };
+        let transitions = [
+            SortKey::Size,
+            SortKey::Name,
+            SortKey::Modified,
+            SortKey::Size,
+            SortKey::Modified,
+            SortKey::Name,
+        ];
+        for (index, key) in transitions.into_iter().enumerate() {
+            click(&mut app, key, index % 2 == 1);
+            assert_state(app.registry.get(id).unwrap(), key, true);
+            click(&mut app, key, false);
+            assert_state(app.registry.get(id).unwrap(), key, false);
+        }
+        for key in [SortKey::Name, SortKey::Size, SortKey::Modified] {
+            let (x, y) = cursor_point(app.registry.get(id).unwrap(), key);
+            let hit = {
+                let window = app.registry.get(id).unwrap();
+                let layout = crate::render::compute_layout(window);
+                layout.hit_map(window).hit(Point::new(x, y))
+            };
+            assert_eq!(
+                hit,
+                Some(WidgetId(HIT_COLUMN_HEADER)),
+                "sort caret click at {key:?} remains a header target"
+            );
+            let _ = (x, y);
+        }
+
+        // Pressing another header without a preceding Motion still sorts by it
+        // and moves hover/caret/title state off the previously hovered column.
+        let (name_x, name_y) = point_for(app.registry.get(id).unwrap(), SortKey::Name);
+        assert!(app.handle_pointer(id, PointerKind::Motion, name_x, name_y));
+        assert_eq!(
+            app.registry.get(id).unwrap().hover_column,
+            Some(SortKey::Name)
+        );
+        let (size_x, size_y) = point_for(app.registry.get(id).unwrap(), SortKey::Size);
+        assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), size_x, size_y));
+        assert!(app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), size_x, size_y));
+        {
+            let window = app.registry.get(id).unwrap();
+            assert_state(window, SortKey::Size, true);
+            assert_eq!(
+                window.hover_column,
+                Some(SortKey::Size),
+                "header press updates hover/title to the clicked column"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn header_sort_clicks_reorder_rendered_rows_at_all_scales_and_points() {
+        use crate::fs::{DirEntry, EntryKind, SortOrder};
+        let dir = scratch("sort-real-rows");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("placeholder.txt"), b"x").unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let specs = [
+            ("alpha_dir", true, 300u64, 3_000u64),
+            ("beta_dir", true, 200, 1_000),
+            ("zeta_dir", true, 100, 2_000),
+            ("delta.txt", false, 500, 4_000),
+            ("epsilon.txt", false, 50, 500),
+            ("gamma.txt", false, 300, 2_500),
+            ("beta.txt", false, 150, 1_500),
+        ];
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            window.width = 620.0;
+            window.height = 390.0;
+            window.items = specs
+                .iter()
+                .map(|(name, is_dir, size, modified_ms)| DirEntry {
+                    display_name: (*name).into(),
+                    name: (*name).into(),
+                    path: format!("{}/{name}", work.to_string_lossy()),
+                    kind: if *is_dir {
+                        EntryKind::Directory
+                    } else {
+                        EntryKind::File
+                    },
+                    is_dir: *is_dir,
+                    is_symlink: false,
+                    is_executable: false,
+                    hidden: false,
+                    size: *size,
+                    modified_ms: 1_700_000_000_000 + *modified_ms,
+                })
+                .collect();
+            window.order = SortOrder {
+                key: SortKey::Name,
+                ascending: true,
+            };
+            window.rerender();
+        }
+        let click_transitions = [
+            (SortKey::Size, true),
+            (SortKey::Size, false),
+            (SortKey::Modified, true),
+            (SortKey::Modified, false),
+            (SortKey::Name, true),
+            (SortKey::Name, false),
+            (SortKey::Modified, true),
+            (SortKey::Modified, false),
+            (SortKey::Size, true),
+            (SortKey::Size, false),
+            (SortKey::Name, true),
+            (SortKey::Name, false),
+        ];
+        for (width, height, scale) in [
+            (620.0, 390.0, 1.0),
+            (520.0, 360.0, 2.0),
+            (900.0, 720.0, 1.0),
+        ] {
+            {
+                let window = app.registry.get_mut(id).unwrap();
+                window.width = width;
+                window.height = height;
+                window.order = SortOrder {
+                    key: SortKey::Name,
+                    ascending: true,
+                };
+                window.rerender();
+            }
+            let mut previous_png =
+                crate::render::render_browser_png(app.registry.get(id).unwrap(), scale).unwrap();
+            let mut previous_rows: Vec<String> = app
+                .registry
+                .get(id)
+                .unwrap()
+                .rows
+                .iter()
+                .map(|row| row.name.clone())
+                .collect();
+            for (click_index, (key, expected_ascending)) in
+                click_transitions.iter().copied().enumerate()
+            {
+                let (x, y) = {
+                    let window = app.registry.get(id).unwrap();
+                    let columns = crate::render::compute_layout(window).columns.unwrap();
+                    let (cell, indicator, title, first) = match key {
+                        SortKey::Name => {
+                            (columns.name_header, columns.name_indicator, "name", true)
+                        }
+                        SortKey::Size => (
+                            columns.size_header.unwrap(),
+                            columns.size_indicator.unwrap(),
+                            "size",
+                            false,
+                        ),
+                        SortKey::Modified => (
+                            columns.modified_header.unwrap(),
+                            columns.modified_indicator.unwrap(),
+                            "modified",
+                            false,
+                        ),
+                    };
+                    let title_width = crate::render::column_header_title_width(title);
+                    let title_x = crate::render::column_title_x(cell, first, title_width);
+                    match click_index % 3 {
+                        0 => (title_x + title_width / 2.0, cell.y + cell.height / 2.0),
+                        1 => (
+                            indicator.x + indicator.width / 2.0,
+                            indicator.y + indicator.height / 2.0,
+                        ),
+                        _ => (
+                            cell.x + if first { 12.0 } else { 15.0 },
+                            cell.y + cell.height / 2.0,
+                        ),
+                    }
+                };
+                // Rapid cross-column clicks without intervening motion must
+                // still sort by the pressed column and its first-click default.
+                if click_index % 2 == 1 {
+                    assert!(app.handle_pointer(id, PointerKind::Motion, x, y));
+                }
+                assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), x, y));
+                assert!(app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), x, y));
+                let window = app.registry.get(id).unwrap();
+                assert_eq!(window.order.key, key);
+                assert_eq!(window.order.ascending, expected_ascending);
+                assert_eq!(window.hover_column, Some(key));
+                assert!(app.column_drag.is_none());
+                assert!(!app.divider_dragging);
+                let mut expected = window.rows.clone();
+                expected.sort_by(|left, right| window.policy.compare(left, right, window.order));
+                let expected_names: Vec<&str> =
+                    expected.iter().map(|row| row.name.as_str()).collect();
+                let rendered_names: Vec<&str> =
+                    window.rows.iter().map(|row| row.name.as_str()).collect();
+                assert_eq!(
+                    rendered_names, expected_names,
+                    "rows drive the listing in sorted order at {width}x{height} scale {scale} click {click_index}"
+                );
+                let current_rows: Vec<String> =
+                    window.rows.iter().map(|row| row.name.clone()).collect();
+                assert_ne!(
+                    current_rows, previous_rows,
+                    "sort click {click_index} changes actual row order at {width}x{height} scale {scale}"
+                );
+                let png = crate::render::render_browser_png(window, scale).unwrap();
+                assert_ne!(
+                    png, previous_png,
+                    "sort click {click_index} redraws a different listing frame at {width}x{height} scale {scale}"
+                );
+                previous_png = png;
+                previous_rows = current_rows;
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn active_text_inputs_blur_before_other_files_interactions() {
+        let dir = scratch("blur-inputs");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        for index in 0..40 {
+            std::fs::write(work.join(format!("entry-{index:02}.txt")), b"x").unwrap();
+        }
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        app.tick(100);
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            window.width = 620.0;
+            window.height = 390.0;
+            window.select(Some(0));
+        }
+        let activate = |app: &mut FilesApp, rename: bool| {
+            let window = app.registry.get_mut(id).unwrap();
+            window.blur_text_inputs();
+            if rename {
+                window.select(Some(0));
+                assert!(window.begin_status_rename());
+                window
+                    .status_rename
+                    .as_mut()
+                    .unwrap()
+                    .input
+                    .set_text("stale rename");
+            } else {
+                window.path_bar.begin_edit();
+                window.path_bar.input_mut().set_text("/tmp/stale-path");
+            }
+            assert!(window.path_bar.is_editing() || window.status_rename.is_some());
+        };
+        let assert_blurred = |app: &FilesApp, label: &str| {
+            let window = app.registry.get(id).unwrap();
+            assert!(
+                !window.path_bar.is_editing(),
+                "{label}: path edit left editing state"
+            );
+            assert!(
+                window.path_bar.input().text().is_empty(),
+                "{label}: path edit clears text/caret"
+            );
+            assert!(
+                window.status_rename.is_none(),
+                "{label}: status rename cancelled on blur"
+            );
+        };
+
+        for rename in [false, true] {
+            let label = if rename { "rename" } else { "path" };
+            // Row click blurs the input and selects the row.
+            activate(&mut app, rename);
+            let row_point = {
+                let window = app.registry.get(id).unwrap();
+                let layout = crate::render::compute_layout(window);
+                let list = layout.list.unwrap();
+                center(crate::render::row_rect(list, 2, window.scroll.offset))
+            };
+            assert!(app.handle_pointer(
+                id,
+                PointerKind::Press(POINTER_PRIMARY),
+                row_point.0,
+                row_point.1
+            ));
+            assert!(app.handle_pointer(
+                id,
+                PointerKind::Release(POINTER_PRIMARY),
+                row_point.0,
+                row_point.1
+            ));
+            assert_blurred(&app, &format!("{label} row click"));
+            assert_eq!(app.registry.get(id).unwrap().selection, Some(2));
+            let _ = app.handle_key(id, Key::Down, Modifiers::default());
+            assert_eq!(
+                app.registry.get(id).unwrap().selection,
+                Some(3),
+                "{label}: keyboard focus returns to listing after row-click blur"
+            );
+
+            // Header click blurs first and sorts by the clicked column.
+            {
+                let window = app.registry.get_mut(id).unwrap();
+                window.order = crate::fs::SortOrder {
+                    key: SortKey::Name,
+                    ascending: true,
+                };
+                window.rerender();
+            }
+            activate(&mut app, rename);
+            let size_point = {
+                let window = app.registry.get(id).unwrap();
+                let columns = crate::render::compute_layout(window).columns.unwrap();
+                center(columns.size_header.unwrap())
+            };
+            assert!(app.handle_pointer(
+                id,
+                PointerKind::Press(POINTER_PRIMARY),
+                size_point.0,
+                size_point.1
+            ));
+            assert!(app.handle_pointer(
+                id,
+                PointerKind::Release(POINTER_PRIMARY),
+                size_point.0,
+                size_point.1
+            ));
+            assert_blurred(&app, &format!("{label} header click"));
+            assert_eq!(app.registry.get(id).unwrap().order.key, SortKey::Size);
+
+            // Preview toggle control blurs first and toggles preview.
+            if app.registry.get(id).unwrap().preview.enabled {
+                assert_eq!(
+                    app.handle_control(id, BrowserControl::Preview),
+                    ControlOutcome::Handled
+                );
+            }
+            activate(&mut app, rename);
+            let preview_point = {
+                let window = app.registry.get(id).unwrap();
+                center(
+                    crate::render::compute_layout(window)
+                        .control_rect(BrowserControl::Preview)
+                        .unwrap(),
+                )
+            };
+            assert!(app.handle_pointer(
+                id,
+                PointerKind::Press(POINTER_PRIMARY),
+                preview_point.0,
+                preview_point.1
+            ));
+            assert!(app.handle_pointer(
+                id,
+                PointerKind::Release(POINTER_PRIMARY),
+                preview_point.0,
+                preview_point.1
+            ));
+            assert_blurred(&app, &format!("{label} preview toggle"));
+            assert!(app.registry.get(id).unwrap().preview.enabled);
+
+            // Preview divider drag blurs first and still resizes the preview.
+            activate(&mut app, rename);
+            let (divider, old_width) = {
+                let window = app.registry.get(id).unwrap();
+                let layout = crate::render::compute_layout(window);
+                (layout.divider_x.unwrap(), window.preview.width)
+            };
+            assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), divider, 150.0));
+            assert!(app.handle_pointer(id, PointerKind::Motion, divider - 40.0, 150.0));
+            assert!(app.handle_pointer(
+                id,
+                PointerKind::Release(POINTER_PRIMARY),
+                divider - 40.0,
+                150.0
+            ));
+            assert_blurred(&app, &format!("{label} preview divider"));
+            assert_ne!(app.registry.get(id).unwrap().preview.width, old_width);
+
+            // Status bar press blurs first.
+            let status_point = {
+                let window = app.registry.get_mut(id).unwrap();
+                window.blur_text_inputs();
+                let layout = crate::render::compute_layout(window);
+                (
+                    layout.status.right() - 2.0,
+                    layout.status.y + layout.status.height / 2.0,
+                )
+            };
+            activate(&mut app, rename);
+            assert!(app.handle_pointer(
+                id,
+                PointerKind::Press(POINTER_PRIMARY),
+                status_point.0,
+                status_point.1
+            ));
+            assert!(app.handle_pointer(
+                id,
+                PointerKind::Release(POINTER_PRIMARY),
+                status_point.0,
+                status_point.1
+            ));
+            assert_blurred(&app, &format!("{label} status bar"));
+            let _ = app.handle_key(id, Key::Down, Modifiers::default());
+            let after_down = app.registry.get(id).unwrap().selection.unwrap();
+            let _ = app.handle_key(id, Key::Up, Modifiers::default());
+            assert_eq!(
+                app.registry.get(id).unwrap().selection.unwrap(),
+                after_down - 1,
+                "{label}: listing keeps keyboard navigation after status blur"
+            );
+
+            // Scrollbar gutter click and wheel both blur first.
+            if app.registry.get(id).unwrap().preview.enabled {
+                assert_eq!(
+                    app.handle_control(id, BrowserControl::Preview),
+                    ControlOutcome::Handled
+                );
+            }
+            let (gutter_point, row_point) = {
+                let window = app.registry.get(id).unwrap();
+                let layout = crate::render::compute_layout(window);
+                let list = layout.list.unwrap();
+                let gutter = (
+                    list.right() + 4.0,
+                    list.y + crate::browser::COLUMN_HEADER_HEIGHT + 60.0,
+                );
+                let row = center(crate::render::row_rect(list, 0, window.scroll.offset));
+                (gutter, row)
+            };
+            activate(&mut app, rename);
+            assert!(app.handle_pointer(
+                id,
+                PointerKind::Press(POINTER_PRIMARY),
+                gutter_point.0,
+                gutter_point.1
+            ));
+            assert!(app.handle_pointer(
+                id,
+                PointerKind::Release(POINTER_PRIMARY),
+                gutter_point.0,
+                gutter_point.1
+            ));
+            assert_blurred(&app, &format!("{label} scrollbar gutter click"));
+            let before_scroll = app.registry.get(id).unwrap().scroll.offset;
+            activate(&mut app, rename);
+            let notch = tinshell_ui::scroll::WHEEL_NOTCH_PX;
+            assert!(app.handle_pointer(
+                id,
+                PointerKind::Axis { dx: 0.0, dy: notch },
+                row_point.0,
+                row_point.1
+            ));
+            assert_blurred(&app, &format!("{label} scrollbar wheel"));
+            assert_ne!(
+                app.registry.get(id).unwrap().scroll.offset,
+                before_scroll,
+                "{label}: wheel scrolls listing after blur"
+            );
+        }
+        let key = format!("files-{id}");
+        for rename in [false, true] {
+            activate(&mut app, rename);
+            app.window_event(
+                &key,
+                &WindowEvent::Focus {
+                    window: WindowId(1),
+                    focused: false,
+                },
+            );
+            assert_blurred(
+                &app,
+                if rename {
+                    "rename window focus loss"
+                } else {
+                    "path window focus loss"
+                },
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

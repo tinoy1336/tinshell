@@ -112,6 +112,15 @@ const PREVIEW_DETAILS_SCROLLBAR_SPEC: ScrollbarSpec = ScrollbarSpec {
     proximity_px: 0.0,
     retract_delay_ms: 0.0,
 };
+
+/// Listing strip spec: notes auto-retractible activity/proximity style, with
+/// zero inset so the strip sits flush against the preview divider or window
+/// right edge in the listing right gutter.
+pub(crate) fn listing_scrollbar_spec() -> ScrollbarSpec {
+    let mut spec = ScrollbarSpec::notes();
+    spec.inset = 0.0;
+    spec
+}
 const PANE_DETAILS_COLUMN_SPACING: f64 = 10.0;
 const PANE_DETAILS_ROW_SPACING: f64 = 2.0;
 const PLACEHOLDER_GAP: f64 = 8.0;
@@ -727,9 +736,17 @@ pub fn listing_scrollbar_viewport(list: Rect) -> Rect {
     Rect::new(
         list.x,
         top - SCROLLBAR_RIGHT_INSET,
-        list.width,
+        (list.width + GRAB_RESERVE).max(0.0),
         rows_height + 2.0 * SCROLLBAR_RIGHT_INSET,
     )
+}
+
+/// True when `(x, y)` is in the listing right gutter reserved beside rows.
+pub(crate) fn listing_scrollbar_gutter_contains(list: Rect, x: f64, y: f64) -> bool {
+    x >= list.right()
+        && x <= list.right() + GRAB_RESERVE
+        && y >= list.y + COLUMN_HEADER_HEIGHT
+        && y <= list.bottom()
 }
 
 /// Row rectangle for one visible row index.
@@ -2870,7 +2887,7 @@ fn draw_column_titles(
             cr.rectangle(cell.x, cell.y, cell.width.max(0.0), cell.height.max(0.0));
             cr.clip();
             let hovered = window.hover_column == Some(key);
-            let colour = if hovered {
+            let colour = if hovered || sorted {
                 window.style.ink
             } else {
                 HEADER_INK
@@ -2907,10 +2924,9 @@ fn draw_column_titles(
                 );
             }
             draw_layout_hclip(canvas, title_x, y, &layout);
-            // Inactive columns keep a fixed direction so sorting one column never
-            // flips the caret glyphs of the other columns.
-            let ascending = if sorted { window.order.ascending } else { true };
-            draw_sort_indicator(canvas, indicator, sorted, ascending);
+            if sorted {
+                draw_sort_indicator(canvas, indicator, window.order.ascending);
+            }
             let _ = cr.restore();
         };
     draw_title(
@@ -2944,7 +2960,7 @@ fn draw_column_titles(
     let _ = header_cr.restore();
 }
 
-fn draw_sort_indicator(canvas: &Canvas, rect: Rect, _sorted: bool, ascending: bool) {
+fn draw_sort_indicator(canvas: &Canvas, rect: Rect, ascending: bool) {
     let cx = rect.x + rect.width / 2.0;
     let cy = rect.y + rect.height / 2.0 - 0.5;
     let (half_width, half_height) = (SORT_CARET_HALF_WIDTH, SORT_CARET_HALF_HEIGHT);
@@ -5113,8 +5129,8 @@ mod tests {
         let hover_zone = window.listing_scrollbar.hover_rect(viewport);
         assert_eq!(
             hover_zone.right(),
-            list.right() - SCROLLBAR_RIGHT_INSET,
-            "proximity zone sits at the right inset"
+            list.right() + GRAB_RESERVE,
+            "proximity zone ends at the listing right gutter edge"
         );
         let hidden_image = render_rgba(&window, 1.0);
 
@@ -5125,8 +5141,12 @@ mod tests {
         assert_eq!(thumb.width, SCROLLBAR_THIN_WIDTH);
         assert_eq!(
             thumb.right(),
-            list.right() - SCROLLBAR_RIGHT_INSET,
-            "listing strip settles at the right inset"
+            list.right() + GRAB_RESERVE,
+            "listing strip sits flush against the right gutter/window edge"
+        );
+        assert!(
+            thumb.x >= list.right(),
+            "listing strip stays in the right gutter outside the modified column"
         );
         assert!((thumb.y - rows_top).abs() <= 0.01);
         let content = window.scroll.content;
@@ -5182,10 +5202,28 @@ mod tests {
         );
         assert!(thumb.bottom() <= rows_bottom + 0.01);
 
-        window.listing_scrollbar.set_pointer(false, false, 1_000.0);
-        assert_eq!(window.listing_scrollbar_deadline_ms(1_000), Some(2_000));
-        window.listing_scrollbar.tick(2_000.0);
-        window.listing_scrollbar.tick(2_160.0);
+        window.policy.show_size = true;
+        window.policy.show_modified = true;
+        window.rerender();
+        window.note_listing_scrollbar_activity(1_030);
+        let full_layout = compute_layout(&window);
+        let full_thumb = full_layout.listing_scrollbar.unwrap();
+        let modified_right = full_layout
+            .columns
+            .unwrap()
+            .modified_column
+            .unwrap()
+            .right();
+        assert!(
+            full_thumb.x >= modified_right,
+            "listing strip never overlaps modified column content or header"
+        );
+        assert!(full_thumb.x > modified_right - 6.0);
+
+        window.listing_scrollbar.set_pointer(false, false, 1_030.0);
+        assert_eq!(window.listing_scrollbar_deadline_ms(1_030), Some(2_030));
+        window.listing_scrollbar.tick(2_030.0);
+        window.listing_scrollbar.tick(2_190.0);
         assert_eq!(
             compute_layout(&window).listing_scrollbar,
             None,
@@ -5226,6 +5264,28 @@ mod tests {
         assert_eq!(bottom.right(), top.right());
         assert!((bottom.bottom() - rows_bottom).abs() <= 0.01);
         assert!(bottom.y > middle.y);
+
+        window.preview_session = PreviewSession { enabled: true };
+        window.rerender();
+        window.note_listing_scrollbar_activity(1_030);
+        let preview_layout = compute_layout(&window);
+        let divider = preview_layout.divider_x.expect("preview divider visible");
+        let strip = preview_layout
+            .listing_scrollbar
+            .expect("overflowing listing strip remains visible with preview");
+        assert_eq!(
+            strip.right(),
+            divider,
+            "listing strip sits directly left of the preview divider"
+        );
+        assert_eq!(strip.width, SCROLLBAR_THIN_WIDTH);
+        let modified_right = preview_layout
+            .columns
+            .unwrap()
+            .modified_column
+            .unwrap()
+            .right();
+        assert!(strip.x >= modified_right);
     }
 
     #[test]
@@ -6052,24 +6112,26 @@ mod tests {
                 );
             }
         }
+        let name_indicator = base.name_indicator;
+        let size_indicator = base.size_indicator.unwrap();
+        let modified_indicator = base.modified_indicator.unwrap();
         window.order.key = SortKey::Name;
         window.order.ascending = true;
         let name_image = render_rgba(&window, 1.0);
+        let name_active = caret_ink_bounds(&name_image, name_indicator).unwrap();
+        assert_eq!(caret_ink_bounds(&name_image, size_indicator), None);
+        assert_eq!(caret_ink_bounds(&name_image, modified_indicator), None);
         window.order.key = SortKey::Size;
         let size_image = render_rgba(&window, 1.0);
-        let name_active = caret_ink_bounds(&name_image, base.name_indicator).unwrap();
-        let name_inactive = caret_ink_bounds(&size_image, base.name_indicator).unwrap();
-        assert_eq!(
-            name_active, name_inactive,
-            "active and inactive Name carets have equal painted bounds"
-        );
-        let size_indicator = base.size_indicator.unwrap();
         let size_active = caret_ink_bounds(&size_image, size_indicator).unwrap();
-        let size_inactive = caret_ink_bounds(&name_image, size_indicator).unwrap();
-        assert_eq!(
-            size_active, size_inactive,
-            "active and inactive Size carets have equal painted bounds"
-        );
+        assert_eq!(caret_ink_bounds(&size_image, name_indicator), None);
+        assert_eq!(caret_ink_bounds(&size_image, modified_indicator), None);
+        window.order.key = SortKey::Modified;
+        let modified_image = render_rgba(&window, 1.0);
+        let modified_active = caret_ink_bounds(&modified_image, modified_indicator).unwrap();
+        assert_eq!(caret_ink_bounds(&modified_image, name_indicator), None);
+        assert_eq!(caret_ink_bounds(&modified_image, size_indicator), None);
+        window.order.key = SortKey::Size;
         window.order.ascending = false;
         let size_desc = render_rgba(&window, 1.0);
         assert_ne!(size_image.3, size_desc.3);
@@ -6078,13 +6140,15 @@ mod tests {
             size_desc_bounds, size_active,
             "ascending and descending Size carets have equal painted bounds"
         );
-        for bounds in [name_active, size_active, size_desc_bounds] {
+        assert_eq!(caret_ink_bounds(&size_desc, name_indicator), None);
+        assert_eq!(caret_ink_bounds(&size_desc, modified_indicator), None);
+        for bounds in [name_active, size_active, modified_active, size_desc_bounds] {
             assert_reduced_sort_caret(bounds);
         }
     }
 
     #[test]
-    fn all_three_column_carets_stay_painted_at_fixed_positions() {
+    fn active_column_caret_moves_between_fixed_title_slots() {
         let mut window = sample_window(false, 620.0, 390.0);
         let base = compute_layout(&window).columns.unwrap();
         let slots = [
@@ -6093,14 +6157,6 @@ mod tests {
             base.modified_indicator.unwrap(),
         ];
         assert!(slots[0].x < slots[1].x && slots[1].x < slots[2].x);
-        let states = [
-            (SortKey::Name, true),
-            (SortKey::Name, false),
-            (SortKey::Size, true),
-            (SortKey::Size, false),
-            (SortKey::Modified, true),
-            (SortKey::Modified, false),
-        ];
         let neutral = (
             (FILES_CARET_INK.r * 255.0).round() as u8,
             (FILES_CARET_INK.g * 255.0).round() as u8,
@@ -6124,63 +6180,68 @@ mod tests {
                     }
                 }
             }
-            assert!(count > 0, "caret paints opaque neutral core pixels");
-            ((max_x - min_x, max_y - min_y), count)
+            if count == 0 {
+                return None;
+            }
+            Some(((max_x - min_x, max_y - min_y), count))
         };
-        let mut first_centers: Option<[f64; 3]> = None;
-        let mut first_bounds: [Option<(i32, i32, i32, i32)>; 3] = [None; 3];
-        let mut first_shapes: [Option<((i32, i32), usize)>; 3] = [None; 3];
+        let states = [
+            (SortKey::Name, true),
+            (SortKey::Name, false),
+            (SortKey::Size, true),
+            (SortKey::Size, false),
+            (SortKey::Modified, true),
+            (SortKey::Modified, false),
+        ];
+        let mut slot_centers: [Option<f64>; 3] = [None; 3];
+        let mut slot_shapes: [Option<((i32, i32), usize)>; 3] = [None; 3];
         for (key, ascending) in states {
             window.order.key = key;
             window.order.ascending = ascending;
             window.hover_column = None;
             let image = render_rgba(&window, 1.0);
-            let mut centers = [0.0; 3];
+            let active = match key {
+                SortKey::Name => 0,
+                SortKey::Size => 1,
+                SortKey::Modified => 2,
+            };
             for (index, slot) in slots.iter().enumerate() {
-                let bounds = caret_ink_bounds(&image, *slot).unwrap_or_else(|| {
-                    panic!("column {index} caret painted for {key:?} ascending={ascending}")
-                });
-                if let Some(reference) = first_bounds[index] {
-                    assert_eq!(
-                        bounds, reference,
-                        "column {index} caret painted size stays equal for {key:?} ascending={ascending}"
-                    );
-                }
-                let center_x = (bounds.0 + bounds.2) as f64 / 2.0;
-                let slot_center = slot.x + slot.width / 2.0;
-                assert!(
-                    (center_x - slot_center).abs() <= 1.5,
-                    "column {index} caret center {center_x} near slot {slot_center}"
-                );
-                let shape = caret_core_shape(&image, *slot);
-                if let Some(reference) = first_shapes[index] {
-                    assert_eq!(
-                        shape, reference,
-                        "column {index} caret painted shape stays equal for {key:?} ascending={ascending}"
-                    );
-                } else {
-                    first_shapes[index] = Some(shape);
-                }
-                if first_bounds[index].is_none() {
+                let core = caret_core_shape(&image, *slot);
+                if index == active {
+                    let shape = core
+                        .unwrap_or_else(|| panic!("active {key:?} caret painted in slot {index}"));
+                    let bounds = caret_ink_bounds(&image, *slot).unwrap();
                     assert_reduced_sort_caret(bounds);
-                    first_bounds[index] = Some(bounds);
-                }
-                centers[index] = center_x;
-            }
-            match first_centers {
-                None => first_centers = Some(centers),
-                Some(base_centers) => {
-                    for index in 0..3 {
-                        assert!(
-                            (centers[index] - base_centers[index]).abs() <= 1.0,
-                            "column {index} caret moved across sort states"
-                        );
+                    let center_x = (bounds.0 + bounds.2) as f64 / 2.0;
+                    let slot_center = slot.x + slot.width / 2.0;
+                    assert!(
+                        (center_x - slot_center).abs() <= 1.5,
+                        "active {key:?} caret center {center_x} near slot {slot_center}"
+                    );
+                    match slot_centers[index] {
+                        None => slot_centers[index] = Some(center_x),
+                        Some(reference) => assert!(
+                            (center_x - reference).abs() <= 1.0,
+                            "slot {index} active caret stayed fixed across directions"
+                        ),
                     }
+                    match slot_shapes[index] {
+                        None => slot_shapes[index] = Some(shape),
+                        Some(reference) => assert_eq!(
+                            shape, reference,
+                            "slot {index} caret size stayed fixed for {key:?} ascending={ascending}"
+                        ),
+                    }
+                } else {
+                    assert!(
+                        core.is_none(),
+                        "inactive slot {index} paints no caret for {key:?}"
+                    );
                 }
             }
         }
-        let base_centers = first_centers.unwrap();
-        assert!(base_centers[0] < base_centers[1] && base_centers[1] < base_centers[2]);
+        let centers = slot_centers.map(Option::unwrap);
+        assert!(centers[0] < centers[1] && centers[1] < centers[2]);
         for hover in [
             Some(SortKey::Name),
             Some(SortKey::Size),
@@ -6195,18 +6256,19 @@ mod tests {
             assert_eq!(columns.modified_indicator.unwrap(), slots[2]);
             let image = render_rgba(&window, 1.0);
             for (index, slot) in slots.iter().enumerate() {
-                let bounds = caret_ink_bounds(&image, *slot).unwrap();
-                let shape = caret_core_shape(&image, *slot);
-                assert_eq!(
-                    shape,
-                    first_shapes[index].unwrap(),
-                    "column {index} caret keeps the same painted size when hovering {hover:?}"
-                );
-                let center_x = (bounds.0 + bounds.2) as f64 / 2.0;
-                assert!(
-                    (center_x - base_centers[index]).abs() <= 1.0,
-                    "column {index} caret moved when hovering {hover:?}"
-                );
+                let core = caret_core_shape(&image, *slot);
+                if index == 0 {
+                    assert_eq!(
+                        core.unwrap(),
+                        slot_shapes[0].unwrap(),
+                        "active Name caret keeps its size when hovering {hover:?}"
+                    );
+                } else {
+                    assert!(
+                        core.is_none(),
+                        "inactive slot {index} paints no caret when hovering {hover:?}"
+                    );
+                }
             }
         }
     }
@@ -6250,21 +6312,15 @@ mod tests {
             }
         };
         assert_titles_centered(&base);
-        let clicks = [
-            SortKey::Size,
-            SortKey::Size,
-            SortKey::Modified,
-            SortKey::Modified,
-            SortKey::Name,
-            SortKey::Name,
-        ];
         let neutral = (
             (FILES_CARET_INK.r * 255.0).round() as u8,
             (FILES_CARET_INK.g * 255.0).round() as u8,
             (FILES_CARET_INK.b * 255.0).round() as u8,
             255,
         );
-        let caret_core_bounds = |image: &(i32, i32, usize, Vec<u8>), rect: Rect| {
+        let caret_core_bounds = |image: &(i32, i32, usize, Vec<u8>),
+                                 rect: Rect|
+         -> Option<(i32, i32, i32, i32)> {
             let mut bounds: Option<(i32, i32, i32, i32)> = None;
             for y in rect.y.floor() as i32..=rect.bottom().ceil() as i32 {
                 for x in rect.x.floor() as i32..=rect.right().ceil() as i32 {
@@ -6276,15 +6332,26 @@ mod tests {
                     }
                 }
             }
-            bounds.expect("caret core painted")
+            bounds
         };
         let initial_image = render_rgba(&window, 1.0);
-        let up_bounds = [
-            caret_core_bounds(&initial_image, slots[0]),
-            caret_core_bounds(&initial_image, slots[1]),
-            caret_core_bounds(&initial_image, slots[2]),
+        let initial_bounds = slots.map(|slot| caret_core_bounds(&initial_image, slot));
+        assert!(initial_bounds[0].is_some());
+        assert_eq!(initial_bounds[1], None);
+        assert_eq!(initial_bounds[2], None);
+        let mut ascending_bounds: [Option<(i32, i32, i32, i32)>; 3] = [None; 3];
+        let mut descending_bounds: [Option<(i32, i32, i32, i32)>; 3] = [None; 3];
+        ascending_bounds[0] = initial_bounds[0];
+        let mut previous_bounds = initial_bounds;
+        let mut previous_pixels = initial_image.3.clone();
+        let clicks = [
+            SortKey::Size,
+            SortKey::Size,
+            SortKey::Modified,
+            SortKey::Modified,
+            SortKey::Name,
+            SortKey::Name,
         ];
-        let mut down_bounds: [Option<(i32, i32, i32, i32)>; 3] = [None; 3];
         for (click_index, key) in clicks.into_iter().enumerate() {
             window.hover_column = Some(key);
             window.sort_by_column(key);
@@ -6292,17 +6359,17 @@ mod tests {
             assert_titles_centered(&columns);
             assert_eq!(
                 columns.name_indicator, slots[0],
-                "Name caret rect fixed after click {click_index} {key:?}"
+                "Name caret slot fixed after click {click_index} {key:?}"
             );
             assert_eq!(
                 columns.size_indicator.unwrap(),
                 slots[1],
-                "Size caret rect fixed after click {click_index} {key:?}"
+                "Size caret slot fixed after click {click_index} {key:?}"
             );
             assert_eq!(
                 columns.modified_indicator.unwrap(),
                 slots[2],
-                "Modified caret rect fixed after click {click_index} {key:?}"
+                "Modified caret slot fixed after click {click_index} {key:?}"
             );
             let active = match key {
                 SortKey::Name => 0,
@@ -6310,32 +6377,53 @@ mod tests {
                 SortKey::Modified => 2,
             };
             let image = render_rgba(&window, 1.0);
-            for (index, slot) in slots.iter().enumerate() {
-                let bounds = caret_core_bounds(&image, *slot);
+            assert_ne!(
+                image.3, previous_pixels,
+                "sort click {click_index} visibly changes the rendered frame"
+            );
+            let bounds = slots.map(|slot| caret_core_bounds(&image, slot));
+            for (index, bound) in bounds.iter().enumerate() {
                 if index == active {
+                    let bound = bound.unwrap_or_else(|| {
+                        panic!("active {key:?} caret painted after click {click_index}")
+                    });
                     if window.order.ascending {
-                        assert_eq!(
-                            bounds, up_bounds[index],
-                            "active {key:?} ascending caret after click {click_index}"
-                        );
+                        match ascending_bounds[index] {
+                            Some(reference) => assert_eq!(
+                                bound, reference,
+                                "active {key:?} ascending caret after click {click_index}"
+                            ),
+                            None => ascending_bounds[index] = Some(bound),
+                        }
                     } else {
-                        let expected = *down_bounds[index].get_or_insert(bounds);
-                        assert_eq!(
-                            bounds, expected,
-                            "active {key:?} descending caret after click {click_index}"
-                        );
-                        assert_ne!(
-                            bounds, up_bounds[index],
-                            "active {key:?} direction changes the caret glyph"
-                        );
+                        match descending_bounds[index] {
+                            Some(reference) => assert_eq!(
+                                bound, reference,
+                                "active {key:?} descending caret after click {click_index}"
+                            ),
+                            None => descending_bounds[index] = Some(bound),
+                        }
                     }
                 } else {
                     assert_eq!(
-                        bounds, up_bounds[index],
-                        "inactive slot {index} caret stays fixed after click {click_index} {key:?}"
+                        *bound, None,
+                        "inactive slot {index} paints no caret after click {click_index} {key:?}"
                     );
                 }
             }
+            assert_ne!(
+                bounds[active], previous_bounds[active],
+                "clicked {key:?} column caret moves/toggles visibly after click {click_index}"
+            );
+            previous_bounds = bounds;
+            previous_pixels = image.3.clone();
+        }
+        for index in 0..3 {
+            assert_ne!(
+                ascending_bounds[index].unwrap(),
+                descending_bounds[index].unwrap(),
+                "active ascending and descending caret glyphs differ for slot {index}"
+            );
         }
     }
 
@@ -6365,6 +6453,15 @@ mod tests {
             "descending triangle narrows downward: {descending_rows:?}"
         );
         assert_ne!(ascending.3, descending.3);
+        let columns = compute_layout(&window).columns.unwrap();
+        assert_eq!(
+            caret_ink_bounds(&ascending, columns.size_indicator.unwrap()),
+            None
+        );
+        assert_eq!(
+            caret_ink_bounds(&descending, columns.size_indicator.unwrap()),
+            None
+        );
     }
 
     #[test]
@@ -6405,6 +6502,11 @@ mod tests {
             window.order.key = key;
             window.order.ascending = ascending;
             window.hover_column = hover;
+            let active = match key {
+                SortKey::Name => 0,
+                SortKey::Size => 1,
+                SortKey::Modified => 2,
+            };
             let neutral = render_rgba(&window, 1.0);
             let tint = Paint::from_rgb8(255, 0, 0, 1.0);
             window.style.accent = tint;
@@ -6414,14 +6516,18 @@ mod tests {
             let tinted = render_rgba(&window, 1.0);
             for (index, slot) in slots.iter().enumerate() {
                 let mut opaque = 0usize;
+                let mut expected_pixels = 0usize;
                 for y in slot.y.floor() as i32..=slot.bottom().ceil() as i32 {
                     for x in slot.x.floor() as i32..=slot.right().ceil() as i32 {
                         let neutral_pixel = pixel(&neutral, x, y);
                         let tinted_pixel = pixel(&tinted, x, y);
                         assert_eq!(
                             neutral_pixel, tinted_pixel,
-                            "column {index} caret keeps neutral colour in {key:?} ascending={ascending} hover={hover:?} at ({x}, {y})"
+                            "column {index} caret area stays neutral in {key:?} ascending={ascending} hover={hover:?} at ({x}, {y})"
                         );
+                        if neutral_pixel == expected {
+                            expected_pixels += 1;
+                        }
                         if neutral_pixel.3 == 255 {
                             opaque += 1;
                             assert_eq!(
@@ -6431,10 +6537,21 @@ mod tests {
                         }
                     }
                 }
-                assert!(
-                    opaque > 0,
-                    "column {index} caret paints opaque neutral pixels in {key:?} ascending={ascending} hover={hover:?}"
-                );
+                if index == active {
+                    assert!(
+                        opaque > 0 && expected_pixels > 0,
+                        "active column {index} paints opaque neutral caret pixels in {key:?} ascending={ascending} hover={hover:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        expected_pixels, 0,
+                        "inactive column {index} paints no neutral caret pixels in {key:?} ascending={ascending} hover={hover:?}"
+                    );
+                    assert_eq!(
+                        opaque, 0,
+                        "inactive column {index} paints no opaque caret pixels in {key:?} ascending={ascending} hover={hover:?}"
+                    );
+                }
             }
         }
     }

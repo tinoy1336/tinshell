@@ -1097,14 +1097,19 @@ Notes, files, annotate and media:
   Large directories cache column widths and visible row layouts in bounded
   caches keyed by row identity, and timezone parsing is cached by file
   identity, so scroll frames lay out only newly visible rows while
-  `window_bindings_revision` stays stable across scroll. Column sort carets
-  paint one fixed reduced size in neutral ink beside centred titles and only
-  the sorted column carries sort direction; the path edit box uses symmetric
-  inner padding so text, caret and selection stay clear of the rounded border.
-  The listing overlays the shared thin-strip scrollbar at the right inset on
-  overflow using the notes auto-retractible proximity and scroll activity
-  behaviour, hidden when rows fit and without changing layout or hit regions;
-  preview details use the same shared component.
+  `window_bindings_revision` stays stable across scroll. One column sort caret
+  in fixed reduced neutral ink sits beside the active sorted column's centred
+  title, absent on inactive columns, with only its direction toggling; the
+  path edit box uses symmetric inner padding so text, caret and selection stay
+  clear of the rounded border. Clicking, wheeling or touching outside an active
+  path edit or inline rename blurs it first (path edit closes, rename cancels),
+  returns keyboard focus to the listing, and lets the other element handle the
+  interaction.
+  The listing overlays the shared thin-strip scrollbar in the right gutter
+  flush against the preview divider or window edge on overflow using the notes
+  auto-retractible proximity and scroll activity behaviour, hidden when rows
+  fit and without overlapping modified column content, changing layout or
+  adding hit regions; preview details use the same shared component.
 - Shared media preview state syncs across processes and windows through the
   store watcher: external file writes update open Files, Media and Portal
   windows, and divider drags in one window update sibling windows.

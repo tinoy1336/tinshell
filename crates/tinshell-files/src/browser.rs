@@ -7,7 +7,7 @@ use serde_json::Value;
 use tinshell_config::ConfigStore;
 use tinshell_ui::card::{CardFrame, CardFrameSpec, CardHeaderState, CardStatusBar, PathBarState};
 use tinshell_ui::input::{Key, Modifiers};
-use tinshell_ui::scroll::{Scrollbar, ScrollbarSpec};
+use tinshell_ui::scroll::Scrollbar;
 use tinshell_ui::text_input::TextInput;
 
 use crate::actions::{PromptRequest, RowAction, row_action};
@@ -306,7 +306,7 @@ impl BrowserWindow {
             pending_preview_item: None,
             path_bar,
             scroll: tinshell_ui::ScrollState::default(),
-            listing_scrollbar: Scrollbar::new(ScrollbarSpec::notes()),
+            listing_scrollbar: Scrollbar::new(crate::render::listing_scrollbar_spec()),
             listing_scrollbar_hovered: false,
             preview,
             preview_session,
@@ -428,7 +428,7 @@ impl BrowserWindow {
         self.generation += 1;
         self.debounce.cancel();
         self.path = path.to_string();
-        self.listing_scrollbar = Scrollbar::new(ScrollbarSpec::notes());
+        self.listing_scrollbar = Scrollbar::new(crate::render::listing_scrollbar_spec());
         self.listing_scrollbar_hovered = false;
         self.monitor = DirectoryMonitor::new(path);
         self.free_space = free_space(path);
@@ -916,6 +916,26 @@ impl BrowserWindow {
 
     pub fn cancel_status_rename(&mut self) {
         self.status_rename = None;
+    }
+
+    /// Leave path-edit mode and restore breadcrumbs.
+    pub fn blur_path_edit(&mut self) {
+        if self.path_bar.is_editing() {
+            self.path_bar.end_edit();
+        }
+    }
+
+    /// Cancel inline status rename on blur.
+    pub fn blur_status_rename(&mut self) {
+        if self.status_rename.is_some() {
+            self.cancel_status_rename();
+        }
+    }
+
+    /// Blur every active text input and restore listing keyboard focus.
+    pub fn blur_text_inputs(&mut self) {
+        self.blur_path_edit();
+        self.blur_status_rename();
     }
 
     /// Commit the status-bar rename through the existing rename path. Invalid
