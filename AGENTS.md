@@ -791,6 +791,11 @@ Host and boot:
 - The unhealthy boot path kills the child, engages the fallback fleet and exits
   0. When universal warm fails, the fleet starts per-app artifacts; a healthy
   boot spawns one universal host.
+- `tinshell-host restart` holds a runtime lock so overlapping invocations skip
+  an in-flight restart, clears the target unit's failed state with
+  `systemctl --user reset-failed` before restarting so repeated presses do not
+  exhaust the shell start limit, and targets the production shell when no live
+  instance answers.
 - Crash log tee applies to foreground and transient unit spawns; a bare
   development run and the greeter are exempt.
 - External applications launched by the launcher (`Open`, `Spawn`, bang

@@ -4,6 +4,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::fs::OpenOptions;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -724,6 +725,8 @@ fn run_namespaces(instance: &str) -> i32 {
 
 const SYSTEMCTL_USER_RESTART: [&str; 2] = ["--user", "restart"];
 const RESTART_TIMEOUT: Duration = Duration::from_secs(20);
+const RESTART_RESET_TIMEOUT: Duration = Duration::from_secs(5);
+const RESTART_LOCK_FILE: &str = "restart-shell.lock";
 
 fn restart_targets(live: &[LiveInstance], requested: Option<&str>) -> Vec<String> {
     match requested {
@@ -738,7 +741,51 @@ fn restart_targets(live: &[LiveInstance], requested: Option<&str>) -> Vec<String
     }
 }
 
+fn default_restart_targets(
+    live: &[LiveInstance],
+    requested: Option<&str>,
+    production: bool,
+) -> Vec<String> {
+    let targets = restart_targets(live, requested);
+    if targets.is_empty() && requested.is_none() && production {
+        return vec!["shell".to_string()];
+    }
+    targets
+}
+
+fn restart_lock_path(runtime_dir: &Path, deployment: Deployment) -> PathBuf {
+    let prefix = match deployment {
+        Deployment::Production => "",
+        Deployment::Development => "v2-",
+    };
+    runtime_dir.join(format!("{prefix}{RESTART_LOCK_FILE}"))
+}
+
+fn try_lock_restart(path: &Path) -> Result<Option<fs::File>, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("restart lock directory {}: {error}", parent.display()))?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|error| format!("restart lock {}: {error}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(format!("restart lock {}: {error}", path.display()))
+        }
+    }
+}
+
 fn restart_unit(target: &str) -> Result<(), String> {
+    let reset_args = systemd::reset_failed_args(target);
+    let reset_refs: Vec<&str> = reset_args.iter().map(String::as_str).collect();
+    let _ = status_timeout("systemctl", &reset_refs, RESTART_RESET_TIMEOUT);
     let unit = systemd::unit_name(target);
     match status_timeout(
         "systemctl",
@@ -773,7 +820,23 @@ fn run_restart(instance: Option<&str>) -> i32 {
             return 1;
         }
     };
-    let targets = restart_targets(&live_instances(&paths), instance);
+    let lock_path = restart_lock_path(&paths.runtime_dir, paths.deployment);
+    let _restart_lock = match try_lock_restart(&lock_path) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            println!("tinshell-host: restart already in progress");
+            return 0;
+        }
+        Err(error) => {
+            eprintln!("tinshell-host: {error}");
+            return 1;
+        }
+    };
+    let targets = default_restart_targets(
+        &live_instances(&paths),
+        instance,
+        paths.deployment == Deployment::Production,
+    );
     if targets.is_empty() {
         eprintln!("tinshell-host: no live instance to restart");
         return 1;
@@ -3484,5 +3547,35 @@ mod tests {
     fn restart_uses_user_systemctl_restart_with_twenty_second_timeout() {
         assert_eq!(SYSTEMCTL_USER_RESTART, ["--user", "restart"]);
         assert_eq!(RESTART_TIMEOUT, Duration::from_secs(20));
+        assert_eq!(RESTART_RESET_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(
+            systemd::reset_failed_args("shell"),
+            vec!["--user", "reset-failed", "tinshell-shell.service"]
+        );
+    }
+
+    #[test]
+    fn restart_targets_fall_back_to_production_shell_when_none_are_live() {
+        assert_eq!(
+            default_restart_targets(&[], None, true),
+            vec!["shell".to_string()]
+        );
+        assert!(default_restart_targets(&[], None, false).is_empty());
+    }
+
+    #[test]
+    fn restart_lock_serializes_overlapping_invocations() {
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-restart-lock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = restart_lock_path(&dir, Deployment::Production);
+        assert_eq!(path.file_name().unwrap(), "restart-shell.lock");
+        let first = try_lock_restart(&path).unwrap().unwrap();
+        assert!(try_lock_restart(&path).unwrap().is_none());
+        drop(first);
+        assert!(try_lock_restart(&path).unwrap().is_some());
+        let dev = restart_lock_path(&dir, Deployment::Development);
+        assert_eq!(dev.file_name().unwrap(), "v2-restart-shell.lock");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
