@@ -686,6 +686,8 @@ impl DockApp {
             self.row.set_overflow_panel_open(true, now_ms);
             self.row.set_panel_open("overflow", true);
             self.clock.panel_toggled = true;
+            self.panel_hub.set_origin(origin);
+            self.panel_auto_close.set_panel_state(true, origin, now_ms);
             self.live.open_panel("overflow", origin, now_ms, &config);
             self.apply_panel_growth("overflow");
             if self.row.begin_reveal(now_ms)
@@ -1023,6 +1025,10 @@ impl DockApp {
 
     fn close_overflow_panel(&mut self, now_ms: f64) {
         let config = self.typed_config.clone();
+        if !self.panel_hub.is_open() {
+            self.panel_auto_close
+                .set_panel_state(false, PanelOrigin::Pointer, now_ms);
+        }
         if self.live.panel_open("overflow") {
             if !self.live.is_closing("overflow") {
                 self.live
@@ -1035,6 +1041,10 @@ impl DockApp {
     }
 
     fn finalize_overflow_close(&mut self, now_ms: f64) {
+        if !self.panel_hub.is_open() {
+            self.panel_auto_close
+                .set_panel_state(false, PanelOrigin::Pointer, now_ms);
+        }
         self.row.set_panel_open("overflow", false);
         self.row.detach_panel("overflow");
         self.row.set_overflow_panel_open(false, now_ms);
@@ -2016,15 +2026,23 @@ impl DockApp {
             self.capture_active = false;
             self.sync_capture_visibility(now);
         }
-        if self.panel_auto_close.tick(now) && self.panel_hub.is_open() {
-            let pinned = self
-                .panel_hub
-                .current()
-                .is_some_and(|name| self.panel_pinned_by_menu(name));
-            if !pinned {
-                let grace = self.typed_config.timing.leave_grace.max(0.0);
+        if self.panel_auto_close.tick(now) {
+            let grace = self.typed_config.timing.leave_grace.max(0.0);
+            if self.panel_hub.is_open() {
+                let pinned = self
+                    .panel_hub
+                    .current()
+                    .is_some_and(|name| self.panel_pinned_by_menu(name));
+                if !pinned {
+                    if grace <= 0.0 {
+                        self.begin_close_open_panel(now);
+                    } else {
+                        self.live.schedule_auto_close_leave(now, grace);
+                    }
+                }
+            } else if self.row.is_overflow_panel_open() {
                 if grace <= 0.0 {
-                    self.begin_close_open_panel(now);
+                    self.close_overflow_panel(now);
                 } else {
                     self.live.schedule_auto_close_leave(now, grace);
                 }
@@ -5743,6 +5761,171 @@ mod tests {
         );
         assert!(!app.row.is_revealed(), "auto reveal stayed open");
         assert!(app.panel_hub.current().is_none());
+    }
+
+    fn overflow_dock_app(name: &str, position: &str, mode: OverflowMode) -> DockApp {
+        let mut app = app(name);
+        app.backend = tinshell_applets::Backend::empty();
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(mode);
+        app.commit_position(position);
+        app.sync_model_visibility();
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1000.0);
+        app.tick(1_000);
+        app
+    }
+
+    fn settle_overflow_dock(app: &mut DockApp, mut t: u64, label: &str) {
+        for _ in 0..2000 {
+            let active = app.row.is_overflow_panel_open()
+                || app.live.panel_open("overflow")
+                || app.live.panel.name.is_some()
+                || app.row.is_revealed()
+                || app.row.is_revealing()
+                || app.row.is_animating()
+                || app.row.has_collapse_deadline();
+            if !active {
+                return;
+            }
+            let deadline = app.next_deadline_ms().expect("pending dock deadline");
+            t = deadline.max(t + 1);
+            assert!(t < 20_000, "{label}: still active at t={t}");
+            app.tick(t);
+        }
+        panic!("{label}: overflow dock did not settle");
+    }
+
+    #[test]
+    fn touch_open_overflow_auto_closes_across_positions_and_overflow_modes() {
+        for mode in [OverflowMode::Auto, OverflowMode::Show, OverflowMode::Hide] {
+            for position in crate::layout::POSITIONS {
+                let label = format!("{position} {mode:?}");
+                let mut app = overflow_dock_app("overflow-touch-close", position, mode);
+                let resting = app.layer_specs()[0].clone();
+                let (x, y) = point_for(&app, "overflow");
+                send_touch(&mut app, TouchPhase::Down, x, y, 1_100);
+                send_touch(&mut app, TouchPhase::Up, x, y, 1_110);
+                assert!(
+                    app.row.is_overflow_panel_open(),
+                    "{label}: touch did not open overflow"
+                );
+                assert_eq!(
+                    app.panel_auto_close.timer_delay_ms(),
+                    Some(app.typed_config.timing.touch_close_ms),
+                    "{label}: touch timer not armed"
+                );
+                assert_eq!(app.panel_auto_close.deadline_ms(), Some(6_100.0));
+                settle_overflow_dock(&mut app, 1_110, &label);
+                assert!(
+                    !app.row.is_overflow_panel_open(),
+                    "{label}: overflow panel stayed open"
+                );
+                assert!(
+                    !app.live.panel_open("overflow"),
+                    "{label}: overflow live panel stayed open"
+                );
+                assert!(
+                    !app.row.is_revealed() && !app.row.is_revealing(),
+                    "{label}: overflow band stayed revealed"
+                );
+                assert_eq!(app.panel_auto_close.deadline_ms(), None);
+                assert_eq!(app.panel_auto_close.timer_delay_ms(), None);
+                assert_eq!(
+                    app.layer_specs()[0].wire_size(),
+                    resting.wire_size(),
+                    "{label}: band extent did not settle"
+                );
+                assert_eq!(
+                    app.layer_specs()[0].margins,
+                    resting.margins,
+                    "{label}: band margins did not settle"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn touch_open_hidden_applet_panel_after_overflow_closes_and_collapses_band() {
+        for mode in [OverflowMode::Auto, OverflowMode::Hide] {
+            for position in crate::layout::POSITIONS {
+                let label = format!("{position} {mode:?}");
+                let mut app = overflow_dock_app("hidden-applet-touch-close", position, mode);
+                let resting = app.layer_specs()[0].clone();
+                let (ox, oy) = point_for(&app, "overflow");
+                send_touch(&mut app, TouchPhase::Down, ox, oy, 1_100);
+                send_touch(&mut app, TouchPhase::Up, ox, oy, 1_110);
+                let mut t = 1_110;
+                for _ in 0..300 {
+                    if !app.row.is_revealing() && !app.live.panel.is_animating() {
+                        break;
+                    }
+                    t = app.next_deadline_ms().expect("reveal deadline").max(t + 1);
+                    app.tick(t);
+                }
+                assert!(
+                    !app.row.is_revealing(),
+                    "{label}: overflow reveal did not settle"
+                );
+                let (x, y) = point_for(&app, "volume");
+                t += 10;
+                send_touch(&mut app, TouchPhase::Down, x, y, t);
+                send_touch(&mut app, TouchPhase::Up, x, y, t + 10);
+                assert_eq!(
+                    app.panel_hub.current(),
+                    Some("volume"),
+                    "{label}: hidden applet panel did not open"
+                );
+                assert_eq!(
+                    app.panel_auto_close.timer_delay_ms(),
+                    Some(app.typed_config.timing.touch_close_ms),
+                    "{label}: hidden panel touch timer not armed"
+                );
+                settle_overflow_dock(&mut app, t + 10, &label);
+                assert!(
+                    !app.panel_hub.is_open(),
+                    "{label}: hidden applet panel stayed open"
+                );
+                assert!(
+                    !app.row.is_overflow_panel_open(),
+                    "{label}: overflow panel stayed open"
+                );
+                assert!(
+                    !app.row.is_revealed() && !app.row.is_revealing(),
+                    "{label}: overflow band stayed revealed"
+                );
+                assert_eq!(app.layer_specs()[0].wire_size(), resting.wire_size());
+                assert_eq!(app.layer_specs()[0].margins, resting.margins);
+            }
+        }
+    }
+
+    #[test]
+    fn pointer_open_overflow_auto_closes_after_leave_in_every_mode_and_position() {
+        for mode in [OverflowMode::Auto, OverflowMode::Show, OverflowMode::Hide] {
+            for position in crate::layout::POSITIONS {
+                let label = format!("{position} {mode:?}");
+                let mut app = overflow_dock_app("overflow-pointer-close", position, mode);
+                let resting = app.layer_specs()[0].clone();
+                pointer_enter(&mut app, "overflow", 1_100);
+                app.tick(1_400);
+                assert!(
+                    app.row.is_overflow_panel_open(),
+                    "{label}: pointer did not open overflow"
+                );
+                assert_eq!(app.panel_auto_close.deadline_ms(), None);
+                pointer_leave(&mut app, 1_500);
+                settle_overflow_dock(&mut app, 1_500, &label);
+                assert!(
+                    !app.row.is_overflow_panel_open(),
+                    "{label}: overflow pointer panel stayed open"
+                );
+                assert!(!app.live.panel_open("overflow"));
+                assert!(!app.row.is_revealed() && !app.row.is_revealing());
+                assert_eq!(app.layer_specs()[0].wire_size(), resting.wire_size());
+                assert_eq!(app.layer_specs()[0].margins, resting.margins);
+            }
+        }
     }
 
     #[test]

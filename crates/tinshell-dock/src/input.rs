@@ -850,9 +850,10 @@ impl SurfaceRouter {
             return self.force_leave();
         }
         let from_touch = source == InputSource::Touch;
-        if !from_touch {
-            self.last_pointer = Some((x, y));
+        if from_touch {
+            return Vec::new();
         }
+        self.last_pointer = Some((x, y));
         let target = self.hit(row, config, x, y);
         let mut events = Vec::new();
         if target == self.hover_target {
@@ -1822,6 +1823,27 @@ mod tests {
         assert!(router.last_pointer.is_none());
         assert!(!router.pointer_over(&row, &config, "wifi"));
         assert!(router.route_leave(InputSource::Touch, 30.0).is_empty());
+    }
+
+    #[test]
+    fn touch_release_leaves_no_parked_pointer_hover_or_cursor() {
+        let (config, row, mut router) = row_fixture();
+        let icon_size = config.layout.icon_size;
+        let slot = row.entry("wifi").unwrap().slot - router.band_start;
+        let x = slot + icon_size / 2.0;
+        let y = config.layout.pill_height - icon_size / 2.0;
+        let press = router.route_press(&row, &config, x, y, InputSource::Touch, 20.0);
+        assert!(press.iter().any(|event| matches!(
+            event,
+            RouteEvent::PressOpen {
+                from_touch: true,
+                ..
+            }
+        )));
+        let release = router.route_release(&row, &config, x, y, InputSource::Touch, 30.0);
+        assert!(release.is_empty(), "touch release emitted {release:?}");
+        assert!(router.last_pointer.is_none());
+        assert!(router.hover_target.is_none());
     }
 
     #[test]
