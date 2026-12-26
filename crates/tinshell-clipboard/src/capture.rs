@@ -10,7 +10,9 @@ use std::thread;
 use serde_json::{Value, json};
 use tinshell_paths::Deployment;
 
-use crate::store::{ClipboardEntry, ClipboardStore, EntryMime, ImageExt, content_hash, fresh_id};
+use crate::store::{
+    ClipboardEntry, ClipboardStore, EntryMime, ImageExt, RestoreTextRead, content_hash, fresh_id,
+};
 use crate::thumbs::build_thumbnail;
 use crate::time::{format_iso, now_ms};
 
@@ -216,6 +218,7 @@ pub enum RestoreOutcome {
     MissingPayload,
     RestoredText { id: String },
     RestoredImage { id: String, ext: ImageExt },
+    SkippedOversize { id: String },
 }
 
 /// Result of one watch-triggered probe.
@@ -338,25 +341,20 @@ impl CaptureMachine {
         backend: &mut dyn CaptureBackend,
         clock: CaptureClock,
     ) -> RestoreOutcome {
-        let entries = store.all();
-        let Some(entry) = entries
-            .iter()
-            .reduce(|newest, entry| if entry.ts > newest.ts { entry } else { newest })
-        else {
+        let Some(entry) = store.newest_restore_entry() else {
             return RestoreOutcome::NoHistory;
         };
         match entry.mime {
-            EntryMime::Text => {
-                let Some(text) = entry.text.as_deref().filter(|text| !text.is_empty()) else {
-                    return RestoreOutcome::MissingPayload;
-                };
-                backend.claim_text(text);
-                self.last_own_at_us = Some(clock.monotonic_us);
-                self.last_own_fingerprint = Some(content_hash(text.as_bytes()));
-                RestoreOutcome::RestoredText {
-                    id: entry.id.clone(),
+            EntryMime::Text => match store.read_restore_text(&entry) {
+                RestoreTextRead::Text(text) => {
+                    backend.claim_text(&text);
+                    self.last_own_at_us = Some(clock.monotonic_us);
+                    self.last_own_fingerprint = Some(content_hash(text.as_bytes()));
+                    RestoreOutcome::RestoredText { id: entry.id }
                 }
-            }
+                RestoreTextRead::Oversize => RestoreOutcome::SkippedOversize { id: entry.id },
+                RestoreTextRead::Missing => RestoreOutcome::MissingPayload,
+            },
             EntryMime::Image => {
                 let ext = entry.image_ext.unwrap_or(ImageExt::Png);
                 let Some(image_path) = entry.image_path.as_deref() else {
@@ -371,10 +369,7 @@ impl CaptureMachine {
                 backend.claim_image(&bytes, ext);
                 self.last_own_at_us = Some(clock.monotonic_us);
                 self.last_own_fingerprint = Some(content_hash(&bytes));
-                RestoreOutcome::RestoredImage {
-                    id: entry.id.clone(),
-                    ext,
-                }
+                RestoreOutcome::RestoredImage { id: entry.id, ext }
             }
         }
     }
@@ -1307,6 +1302,84 @@ mod tests {
             vec![(ImageExt::Gif, b"gif-bytes".to_vec())]
         );
         assert_eq!(store.all(), rows);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn write_large_history(dir: &PathBuf, entries: &[ClipboardEntry]) -> PathBuf {
+        let store = ClipboardStore::new(dir);
+        fs::write(
+            store.history_path(),
+            ClipboardStore::serialize_history(entries),
+        )
+        .unwrap();
+        store.history_path()
+    }
+
+    fn fixture_inode(path: &PathBuf) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).unwrap().ino()
+    }
+
+    #[test]
+    fn startup_restore_skips_full_history_load_and_rewrite_for_large_row() {
+        let dir = scratch("restore-large");
+        let giant = "G".repeat(10 * 1024 * 1024 + 9);
+        let path = write_large_history(
+            &dir,
+            &[
+                ClipboardEntry::text("giant", 100, &giant),
+                ClipboardEntry::text("new", 200, "newest"),
+            ],
+        );
+        let store = ClipboardStore::new(&dir);
+        let before_inode = fixture_inode(&path);
+        let mut machine = CaptureMachine::new();
+        let mut backend = StubBackend::new(&["text/plain"]);
+        let outcome = machine.restore_from_history(&store, &mut backend, clock(1_000_000, 2_000));
+        assert_eq!(
+            outcome,
+            RestoreOutcome::RestoredText {
+                id: "new".to_string()
+            }
+        );
+        assert_eq!(backend.claimed_text, vec!["newest"]);
+        assert_eq!(machine.last_own_fingerprint, Some(content_hash(b"newest")));
+        assert_eq!(store.history_read_count(), 0);
+        assert_eq!(store.history_load_count(), 0);
+        assert_eq!(store.meta_read_count(), 1);
+        assert!(!store.history_loaded());
+        assert_eq!(fixture_inode(&path), before_inode);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn startup_restore_skips_oversize_text_row_without_claiming_or_loading_history() {
+        let dir = scratch("restore-oversize");
+        let giant = "H".repeat(10 * 1024 * 1024 + 5);
+        let path = write_large_history(
+            &dir,
+            &[
+                ClipboardEntry::text("small", 100, "small"),
+                ClipboardEntry::text("giant", 200, &giant),
+            ],
+        );
+        let store = ClipboardStore::new(&dir);
+        let before_inode = fixture_inode(&path);
+        let mut machine = CaptureMachine::new();
+        let mut backend = StubBackend::new(&["text/plain"]);
+        let outcome = machine.restore_from_history(&store, &mut backend, clock(1_000_000, 2_000));
+        assert_eq!(
+            outcome,
+            RestoreOutcome::SkippedOversize {
+                id: "giant".to_string()
+            }
+        );
+        assert!(backend.claimed_text.is_empty());
+        assert!(!machine.has_fingerprint());
+        assert_eq!(store.history_load_count(), 0);
+        assert_eq!(store.meta_read_count(), 1);
+        assert!(!store.history_loaded());
+        assert_eq!(fixture_inode(&path), before_inode);
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -898,10 +898,16 @@ Clipboard:
 - At startup the clipboard app re-claims the newest history entry as the active
   selection, text through `wl-copy` or image bytes from its stored blob, and
   records the claim fingerprint so the watcher ignores the echo; history and
-  pins are left unchanged. Development deployments skip the restore and run no
-  `wl-copy`. Clipboard picker layout consumes `OutputEvent` logical output
-  dimensions (mode or physical divided by scale) for monitor width and max
-  height, replacing the 1280x800 fallback defaults.
+  pins are left unchanged. Restore, orphan image GC and thumbnail backfill read
+  row metadata scanned incrementally from the JSONL without loading text
+  payloads; only the newest text row up to 8 MiB is read for `wl-copy`, and
+  larger newest rows are skipped with the file unchanged. An append whose dedup,
+  pin and trim result matches stored history skips the rewrite, and history
+  rewrites stream rows to the temporary file before renaming. Development
+  deployments skip the restore and run no `wl-copy`. Clipboard picker layout
+  consumes `OutputEvent` logical output dimensions (mode or physical divided by
+  scale) for monitor width and max height, replacing the 1280x800 fallback
+  defaults.
 
 Notifications:
 

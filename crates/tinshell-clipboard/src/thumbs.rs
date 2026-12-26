@@ -164,12 +164,16 @@ impl ThumbnailStore {
     }
 
     fn refresh_missing(&mut self) {
-        let revision = self.store.history_revision();
+        let revision = self.store.history_meta_revision();
         if self.scanned_revision == Some(revision) {
             return;
         }
-        let entries = self.store.all();
-        self.pending = self.missing_thumbs(&entries).into_iter().collect();
+        self.pending = self
+            .store
+            .image_rows()
+            .into_iter()
+            .filter(|(id, _)| !self.attempted.contains(id) && !self.has_thumb(id))
+            .collect();
         self.scanned_revision = Some(revision);
     }
 

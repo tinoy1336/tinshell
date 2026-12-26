@@ -1989,6 +1989,73 @@ esac
     }
 
     #[test]
+    fn production_restore_selection_with_large_history_avoids_full_load_and_rewrite() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = scratch("restore-large-app");
+        let clipboard_dir = dir.join("data/clipboard");
+        std::fs::create_dir_all(&clipboard_dir).unwrap();
+        let history = clipboard_dir.join("history.jsonl");
+        let giant = "L".repeat(10 * 1024 * 1024 + 11);
+        let entries = [
+            ClipboardEntry::text("giant", 100, &giant),
+            ClipboardEntry::text("new", 200, "newest"),
+        ];
+        std::fs::write(&history, ClipboardStore::serialize_history(&entries)).unwrap();
+        let inode = std::fs::metadata(&history).unwrap().ino();
+        let before_len = std::fs::metadata(&history).unwrap().len();
+        let mut app = production_app_at(&dir);
+        app.capture_enabled = false;
+        let clock = CaptureClock {
+            monotonic_us: 1_000_000,
+            epoch_ms: 2_000,
+        };
+        let mut stub = Stub {
+            text: Some("newest".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            app.restore_selection(&mut stub, clock),
+            RestoreOutcome::RestoredText {
+                id: "new".to_string()
+            }
+        );
+        assert_eq!(stub.claimed_text, vec!["newest"]);
+        assert_eq!(app.store.history_load_count(), 0);
+        assert_eq!(app.store.meta_read_count(), 1);
+        assert!(!app.store.history_loaded());
+        assert_eq!(std::fs::metadata(&history).unwrap().ino(), inode);
+        assert_eq!(std::fs::metadata(&history).unwrap().len(), before_len);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn development_poll_hook_with_large_history_keeps_payloads_unloaded() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = scratch("startup-large-hook");
+        let clipboard_dir = dir.join("data/clipboard");
+        std::fs::create_dir_all(&clipboard_dir).unwrap();
+        let history = clipboard_dir.join("history.jsonl");
+        let giant = "M".repeat(10 * 1024 * 1024 + 3);
+        let entries = [
+            ClipboardEntry::text("new", 200, "newest"),
+            ClipboardEntry::text("giant", 100, &giant),
+        ];
+        std::fs::write(&history, ClipboardStore::serialize_history(&entries)).unwrap();
+        let inode = std::fs::metadata(&history).unwrap().ino();
+        let mut app = app_at(&dir);
+        let clock = CaptureClock {
+            monotonic_us: 10_000_000,
+            epoch_ms: 10_000,
+        };
+        app.poll_hook(clock);
+        assert_eq!(app.store.history_load_count(), 0);
+        assert!(!app.store.history_loaded());
+        assert_eq!(std::fs::metadata(&history).unwrap().ino(), inode);
+        assert!(!app.thumbs.has_pending_backfill());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn development_restore_selection_is_disabled_without_tools() {
         let dir = scratch("restore-dev");
         let (history, pinned) = seed_restore_history(&dir);
