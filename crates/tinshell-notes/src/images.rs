@@ -390,6 +390,9 @@ pub(crate) fn resolved_images(note_path: Option<&Path>, text: &str) -> Vec<Resol
         let end_char = start_char + line.chars().count();
         if let Some(parsed) = parse_image_line(line)
             && let Some(path) = resolve_image_path(note_path, &parsed.destination)
+            && fs::metadata(&path)
+                .map(|meta| meta.len() <= MAX_PASTE_BYTES as u64)
+                .unwrap_or(false)
             && let Ok(surface) = load_image(&path)
         {
             images.push(ResolvedImage {
@@ -493,6 +496,10 @@ pub(crate) fn prepare_export(
             out.push_str(segment);
             continue;
         };
+        if bytes.len() > MAX_PASTE_BYTES {
+            out.push_str(segment);
+            continue;
+        }
         let Some(format) = format_from_bytes(&bytes) else {
             out.push_str(segment);
             continue;
@@ -749,6 +756,27 @@ mod tests {
         let gif = save_image_asset(&note, &gif_bytes()).unwrap();
         assert_eq!(gif.format, ImageFormat::Gif);
         assert!(gif.file_name.ends_with(".gif"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_oversized_and_escaping_targets_fall_back_to_literal_text() {
+        let dir = scratch("fallback");
+        let note = dir.join("note.md");
+        fs::write(&note, "").unwrap();
+        let assets = assets_dir_for_note(&note);
+        fs::create_dir_all(&assets).unwrap();
+        fs::write(assets.join("corrupt.png"), b"not an image").unwrap();
+        let mut oversized = png_bytes(2, 2);
+        oversized.resize(MAX_PASTE_BYTES + 1, 0);
+        fs::write(assets.join("oversized.png"), &oversized).unwrap();
+        let outside = dir.join("outside.png");
+        fs::write(&outside, png_bytes(2, 2)).unwrap();
+        let text = "![corrupt](note.assets/corrupt.png)\n![big](note.assets/oversized.png)\n![escape](../outside.png)";
+        assert!(!has_resolved_images(Some(&note), text));
+        assert!(image_range_at_cursor(&note, text, 0).is_none());
+        let exported = prepare_export(&note, &dir.join("out/Exported.md"), text).unwrap();
+        assert_eq!(exported, text);
         let _ = fs::remove_dir_all(dir);
     }
 
