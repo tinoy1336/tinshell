@@ -24,6 +24,9 @@ impl ConfirmAction {
 pub const CONFIRM_PADDING: f64 = 12.0;
 /// Minimum outer margin kept from the window edge.
 pub const CONFIRM_MARGIN: f64 = 12.0;
+/// Maximum confirmation popup width in logical pixels.
+pub const CONFIRM_MAX_WIDTH: f64 = 400.0;
+const CONFIRM_MAX_WIDTH_FRACTION: f64 = 0.6;
 const TITLE_SIZE: f64 = 16.0;
 const BODY_SIZE: f64 = 13.0;
 const GLYPH_SIZE: f64 = 14.0;
@@ -73,6 +76,10 @@ impl ConfirmPopup {
     /// Content-sized geometry centered inside `bounds`.
     pub fn layout(&self, bounds: Rect) -> ConfirmPopupLayout {
         let max_content = (bounds.width - 2.0 * (CONFIRM_PADDING + CONFIRM_MARGIN)).max(40.0);
+        let panel_cap = CONFIRM_MAX_WIDTH
+            .min(bounds.width * CONFIRM_MAX_WIDTH_FRACTION)
+            .max(2.0 * CONFIRM_PADDING + 40.0);
+        let width_cap = (panel_cap - 2.0 * CONFIRM_PADDING).clamp(40.0, max_content);
         let title_metrics = measure_text(&self.title, TITLE_SIZE, TextStyleWeight::Bold, None);
         let body_metrics = self
             .body
@@ -87,8 +94,14 @@ impl ConfirmPopup {
             .ceil()
             .max(natural_body)
             .max(actions_width)
-            .clamp(actions_width.min(max_content), max_content);
-        let title_height = title_metrics.logical_height.ceil().max(1.0);
+            .clamp(actions_width.min(width_cap), width_cap);
+        let title_layout_metrics = measure_text(
+            &self.title,
+            TITLE_SIZE,
+            TextStyleWeight::Bold,
+            Some(content_width + 0.5),
+        );
+        let title_height = title_layout_metrics.logical_height.ceil().max(1.0);
         let body_layout_metrics = self.body.as_deref().map(|body| {
             measure_text(
                 body,
@@ -149,66 +162,98 @@ impl ConfirmPopup {
 
     /// Paint the content card, text and glowing glyph actions.
     pub fn paint(&self, canvas: &Canvas, layout: &ConfirmPopupLayout) {
+        let mut cache = None;
+        self.paint_frosted(canvas, layout, 0, &mut cache, 1.0);
+    }
+
+    /// Paint the frosted popup with a caller-owned cache and fade opacity.
+    pub fn paint_frosted(
+        &self,
+        canvas: &Canvas,
+        layout: &ConfirmPopupLayout,
+        key: u64,
+        cache: &mut Option<crate::popup_surface::PopupSurfaceCache>,
+        opacity: f64,
+    ) {
         canvas.mark_backdrop_filter();
         let radii = CornerRadii::uniform(PANEL_RADIUS);
-        for shadow in [
-            GskShadow {
-                offset_x: 0.0,
-                offset_y: 0.0,
-                spread: 1.0,
-                blur_radius: 0.0,
-                colour: Paint::new(0.0, 0.0, 0.0, 0.03),
-            },
-            GskShadow {
-                offset_x: 0.0,
-                offset_y: 1.0,
-                spread: 1.0,
-                blur_radius: 3.0,
-                colour: Paint::new(0.0, 0.0, 0.0, 0.07),
-            },
-            GskShadow {
-                offset_x: 0.0,
-                offset_y: 2.0,
-                spread: 2.0,
-                blur_radius: 6.0,
-                colour: Paint::new(0.0, 0.0, 0.0, 0.03),
-            },
-        ] {
-            canvas.fill_gsk_outset_shadow(layout.panel, radii, &shadow);
-        }
-        canvas.fill_rounded_rect_masked(layout.panel, radii, panel_paint());
-        let title_layout = text_layout(
+        canvas.paint_group(opacity.clamp(0.0, 1.0), |group| {
+            for shadow in [
+                GskShadow {
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    spread: 1.0,
+                    blur_radius: 0.0,
+                    colour: Paint::new(0.0, 0.0, 0.0, 0.03),
+                },
+                GskShadow {
+                    offset_x: 0.0,
+                    offset_y: 1.0,
+                    spread: 1.0,
+                    blur_radius: 3.0,
+                    colour: Paint::new(0.0, 0.0, 0.0, 0.07),
+                },
+                GskShadow {
+                    offset_x: 0.0,
+                    offset_y: 2.0,
+                    spread: 2.0,
+                    blur_radius: 6.0,
+                    colour: Paint::new(0.0, 0.0, 0.0, 0.03),
+                },
+            ] {
+                group.fill_gsk_outset_shadow(layout.panel, radii, &shadow);
+            }
+        });
+        let style = crate::UiStyle::builtin();
+        let spec = crate::popup_surface::PopupSurfaceSpec {
+            fill: panel_paint(),
+            underlay: style.panel,
+            border: Paint::new(0.0, 0.0, 0.0, 0.0),
+            radius: PANEL_RADIUS,
+            blur: 20.0,
+        };
+        crate::popup_surface::paint_frosted_popup(
             canvas,
-            &self.title,
-            TITLE_SIZE,
-            TITLE_INK,
-            TextStyleWeight::Bold,
-            None,
-        );
-        draw_layout_clipped(
-            canvas,
-            layout.title.x,
-            layout.title.y,
-            layout.title,
-            &title_layout,
-        );
-        if let (Some(body), Some(rect)) = (self.body.as_deref(), layout.body) {
-            let body_layout = text_layout(
-                canvas,
-                body,
-                BODY_SIZE,
-                BODY_INK,
-                TextStyleWeight::Normal,
-                Some(rect.width + 0.5),
-            );
-            draw_layout_clipped(canvas, rect.x, rect.y, rect, &body_layout);
-        }
-        self.draw_glyph_action(canvas, layout.cancel, ConfirmAction::Cancel, CANCEL_GLYPH);
-        self.draw_glyph_action(
-            canvas,
-            layout.confirm,
-            ConfirmAction::Confirm,
-            CONFIRM_GLYPH,
+            layout.panel,
+            &spec,
+            key,
+            cache,
+            opacity,
+            |group| {
+                let title_layout = text_layout(
+                    group,
+                    &self.title,
+                    TITLE_SIZE,
+                    TITLE_INK,
+                    TextStyleWeight::Bold,
+                    Some(layout.title.width + 0.5),
+                );
+                draw_layout_clipped(
+                    group,
+                    layout.title.x,
+                    layout.title.y,
+                    layout.title,
+                    &title_layout,
+                );
+                if let (Some(body), Some(rect)) = (self.body.as_deref(), layout.body) {
+                    let body_layout = text_layout(
+                        group,
+                        body,
+                        BODY_SIZE,
+                        BODY_INK,
+                        TextStyleWeight::Normal,
+                        Some(rect.width + 0.5),
+                    );
+                    draw_layout_clipped(group, rect.x, rect.y, rect, &body_layout);
+                }
+                self.draw_glyph_action(group, layout.cancel, ConfirmAction::Cancel, CANCEL_GLYPH);
+                self.draw_glyph_action(
+                    group,
+                    layout.confirm,
+                    ConfirmAction::Confirm,
+                    CONFIRM_GLYPH,
+                );
+            },
         );
     }
 
@@ -386,6 +431,43 @@ mod tests {
     }
 
     #[test]
+    fn popup_caps_width_and_wraps_long_filenames_without_dead_space() {
+        let bounds = Rect::new(0.0, 0.0, 900.0, 600.0);
+        let long_name = "a-very-long-existing-file-name-that-must-wrap-instead-of-stretching-across-the-whole-window-with-no-spaces.txt";
+        let popup = ConfirmPopup::new("File already exists", Some(long_name.into()));
+        let layout = popup.layout(bounds);
+        let cap = CONFIRM_MAX_WIDTH.min(bounds.width * CONFIRM_MAX_WIDTH_FRACTION);
+        assert!(
+            layout.panel.width <= cap + 0.001,
+            "popup respects house max width cap: {} > {cap}",
+            layout.panel.width
+        );
+        assert!(
+            layout.panel.x >= CONFIRM_MARGIN - 0.001
+                && layout.panel.right() <= bounds.right() - CONFIRM_MARGIN + 0.001
+        );
+        let body = layout.body.unwrap();
+        let single_line = measure_text(long_name, BODY_SIZE, TextStyleWeight::Normal, None);
+        assert!(
+            body.height > single_line.logical_height.ceil(),
+            "long filename wraps onto multiple lines"
+        );
+        assert!(body.right() <= layout.panel.right() - CONFIRM_PADDING + 0.001);
+        assert!(body.x >= layout.panel.x + CONFIRM_PADDING - 0.001);
+        let expected_height = CONFIRM_PADDING * 2.0
+            + layout.title.height
+            + TITLE_BODY_GAP
+            + body.height
+            + BODY_ACTIONS_GAP
+            + layout.cancel.height;
+        assert!((layout.panel.height - expected_height).abs() < 1e-9);
+        assert_eq!(
+            layout.cancel.bottom(),
+            layout.panel.bottom() - CONFIRM_PADDING
+        );
+    }
+
+    #[test]
     fn popup_fill_matches_shared_promptd_glass_token() {
         let style = crate::UiStyle::builtin();
         let fill = panel_paint();
@@ -412,11 +494,12 @@ mod tests {
                 pixel.copy_from_slice(&data[index..index + 4]);
             })
             .unwrap();
-        assert_eq!(pixel[3], (fill.a * 255.0).round() as u8);
+        let glass = crate::popup_surface::glass_fill(fill, style.panel);
+        assert_eq!(pixel[3], (glass.a * 255.0).round() as u8);
         let expected = [
-            (fill.b * fill.a * 255.0) as u8,
-            (fill.g * fill.a * 255.0) as u8,
-            (fill.r * fill.a * 255.0) as u8,
+            (glass.b * glass.a * 255.0).round() as u8,
+            (glass.g * glass.a * 255.0).round() as u8,
+            (glass.r * glass.a * 255.0).round() as u8,
         ];
         assert_eq!(&pixel[..3], &expected);
     }
@@ -570,6 +653,54 @@ mod tests {
         assert!(text_bbox[0] < text_bbox[1] && text_bbox[2] < text_bbox[3]);
         assert!(text_bbox[0] as f64 >= layout.panel.x + CONFIRM_PADDING - 1.0);
         assert!(text_bbox[1] as f64 <= layout.panel.right() - CONFIRM_PADDING + 1.0);
+    }
+
+    #[test]
+    fn popup_frost_blurs_underlay_and_fades_in_and_out() {
+        let bounds = Rect::new(0.0, 0.0, 400.0, 260.0);
+        let popup = ConfirmPopup::new("Move to trash?", Some("asset.bin".into()));
+        let layout = popup.layout(bounds);
+        let render = |opacity: f64, underlay_colour: Paint| {
+            let mut cache = None;
+            HeadlessSurface::render(RenderTarget::new(400.0, 260.0, 1.0), |canvas| {
+                canvas.fill_rect(Rect::new(0.0, 0.0, 400.0, 260.0), underlay_colour);
+                canvas.fill_rect(
+                    Rect::new(layout.panel.x + 8.0, layout.panel.y + 8.0, 48.0, 24.0),
+                    Paint::new(0.95, 0.2, 0.1, 1.0),
+                );
+                popup.paint_frosted(canvas, &layout, 11, &mut cache, opacity);
+            })
+            .unwrap()
+        };
+        let full_a = render(1.0, Paint::new(0.15, 0.2, 0.3, 1.0));
+        let full_b = render(1.0, Paint::new(0.4, 0.1, 0.2, 1.0));
+        let half = render(0.5, Paint::new(0.15, 0.2, 0.3, 1.0));
+        let zero = render(0.0, Paint::new(0.15, 0.2, 0.3, 1.0));
+        let pixel = |surface: &cairo::ImageSurface, x: i32, y: i32| -> [u8; 4] {
+            let mut out = [0u8; 4];
+            surface
+                .with_data(|data| {
+                    let index = y as usize * surface.stride() as usize + x as usize * 4;
+                    out.copy_from_slice(&data[index..index + 4]);
+                })
+                .unwrap();
+            out
+        };
+        let sample_x = (layout.panel.right() - 6.0) as i32;
+        let sample_y = (layout.panel.bottom() - 6.0) as i32;
+        assert_ne!(
+            pixel(&full_a, sample_x, sample_y),
+            pixel(&full_b, sample_x, sample_y),
+            "underlay content bleeds through the frosted popup"
+        );
+        assert_ne!(
+            pixel(&full_a, sample_x, sample_y),
+            pixel(&zero, sample_x, sample_y)
+        );
+        assert_ne!(
+            pixel(&full_a, sample_x, sample_y),
+            pixel(&half, sample_x, sample_y)
+        );
     }
 
     #[test]

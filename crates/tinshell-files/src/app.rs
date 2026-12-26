@@ -126,6 +126,7 @@ pub struct FilesApp {
     unload_requested: bool,
     pointer_pressed_control: Option<(u64, u64)>,
     divider_dragging: bool,
+    divider_drag_origin: Option<(u64, f64, f64)>,
     divider_snapped: bool,
     column_drag: Option<ColumnDrag>,
     scrollbar_drag: Option<ScrollbarDrag>,
@@ -171,13 +172,12 @@ impl tinshell_app::HyprlandBridge for UnavailableHyprland {
 
 const POINTER_PRIMARY: u32 = 0x110;
 const HIT_PATH_ENTRY: u64 = 9;
-const HIT_PATH_EDGE_LEFT: u64 = crate::render::PATH_EDGE_LEFT_HIT_ID;
-const HIT_PATH_EDGE_RIGHT: u64 = crate::render::PATH_EDGE_RIGHT_HIT_ID;
 const HIT_LIST: u64 = 10;
 const HIT_STATUS: u64 = 11;
 const HIT_STATUS_NAME: u64 = 12;
 const HIT_PREVIEW_DETAILS: u64 = 13;
-const HIT_SEGMENT_BASE: u64 = 100;
+const HIT_SEGMENT_BASE: u64 = crate::render::PATH_SEGMENT_HIT_BASE;
+const HIT_SEGMENT_END: u64 = crate::render::PATH_SEGMENT_HIT_END;
 const HIT_COLUMN_HEADER: u64 = 200;
 const HIT_PREVIEW_OPEN: u64 = 300;
 const HIT_PREVIEW_DIVIDER: u64 = 400;
@@ -187,6 +187,7 @@ const HIT_BREADCRUMB_ROW_BASE: u64 = crate::render::BREADCRUMB_ROW_HIT_BASE;
 const HIT_ROW_BASE: u64 = 1000;
 const DOUBLE_CLICK_MS: u64 = 400;
 const PATH_DRAG_THRESHOLD: f64 = 4.0;
+#[cfg(test)]
 const PANED_STRIP: f64 = 9.0;
 
 impl FilesApp {
@@ -222,6 +223,7 @@ impl FilesApp {
             unload_requested: false,
             pointer_pressed_control: None,
             divider_dragging: false,
+            divider_drag_origin: None,
             divider_snapped: false,
             column_drag: None,
             scrollbar_drag: None,
@@ -427,6 +429,7 @@ impl FilesApp {
         self.preview_touch = None;
         self.column_drag = None;
         self.divider_dragging = false;
+        self.divider_drag_origin = None;
         self.divider_snapped = false;
         self.status_rename_drag = None;
         self.path_edit_drag = None;
@@ -821,6 +824,7 @@ impl FilesApp {
                     window.debounce.deadline(),
                     window.monitor.next_deadline_ms(),
                     window.preview_deadline_ms(),
+                    window.popup_deadline_ms(self.now),
                     window.flick_deadline_ms(self.now),
                 ]
             })
@@ -879,6 +883,29 @@ impl FilesApp {
             } else {
                 0u8.hash(&mut hasher);
             }
+            window
+                .breadcrumb_fade
+                .map(|fade| fade.opacity(window.now_ms).to_bits())
+                .hash(&mut hasher);
+            window
+                .closing_breadcrumb_menu
+                .as_ref()
+                .map(|closing| {
+                    (
+                        closing.menu.arrow_index,
+                        closing.fade.opacity(window.now_ms).to_bits(),
+                    )
+                })
+                .hash(&mut hasher);
+            window
+                .confirm_fade
+                .map(|fade| fade.opacity(window.now_ms).to_bits())
+                .hash(&mut hasher);
+            window
+                .closing_confirmation
+                .as_ref()
+                .map(|closing| closing.fade.opacity(window.now_ms).to_bits())
+                .hash(&mut hasher);
             window.hover_status_name.hash(&mut hasher);
             window
                 .column_widths
@@ -1283,12 +1310,33 @@ impl FilesApp {
         })
     }
 
-    fn update_divider_drag(&mut self, window_id: u64, x: f64) {
+    fn begin_divider_drag(&mut self, window_id: u64, x: f64) {
         let Some(window) = self.registry.get(window_id) else {
             return;
         };
-        let body_right = crate::render::window_width(window);
-        let asked = (body_right - x - 1.0 - PANED_STRIP).max(0.0);
+        let start_width = window
+            .preview
+            .width
+            .max(0.0)
+            .min(crate::render::preview_max_width(window));
+        self.divider_dragging = true;
+        self.divider_drag_origin = Some((window_id, x, start_width));
+        self.divider_snapped = false;
+    }
+
+    fn update_divider_drag(&mut self, window_id: u64, x: f64) {
+        let Some((owner, start_x, start_width)) = self.divider_drag_origin else {
+            return;
+        };
+        if owner != window_id {
+            return;
+        }
+        let limit = self
+            .registry
+            .get(window_id)
+            .map(crate::render::preview_max_width)
+            .unwrap_or(f64::INFINITY);
+        let asked = (start_width - (x - start_x)).clamp(0.0, limit.max(0.0));
         let reenable = self.divider_snapped && asked >= PREVIEW_SNAP_SHUT_WIDTH;
         let preview_store = &mut self.preview_store;
         let Some(window) = self.registry.get_mut(window_id) else {
@@ -1405,11 +1453,9 @@ impl FilesApp {
         {
             window.cancel_flicks();
         }
-        if self
-            .registry
-            .get(window_id)
-            .is_some_and(|window| window.pending_confirmation.is_some())
-        {
+        if self.registry.get(window_id).is_some_and(|window| {
+            window.pending_confirmation.is_some() && window.confirmation_interactive()
+        }) {
             let point = Point::new(x, y);
             match kind {
                 PointerKind::Motion | PointerKind::Enter => {
@@ -1516,16 +1562,8 @@ impl FilesApp {
                 {
                     let dx = x - drag.start_x;
                     if drag.moved || dx.abs() > PATH_DRAG_THRESHOLD {
-                        let layout = self
-                            .registry
-                            .get(window_id)
-                            .map(crate::render::compute_layout);
-                        if let (Some(window), Some(layout)) =
-                            (self.registry.get_mut(window_id), layout)
-                        {
-                            let offset =
-                                (drag.start_offset - dx).clamp(0.0, layout.path_scroll.max_offset);
-                            window.path_scroll = Some(offset);
+                        if let Some(window) = self.registry.get_mut(window_id) {
+                            crate::render::scroll_path_bar_to(window, drag.start_offset - dx);
                             window.hover_segment = None;
                             window.path_tooltip = None;
                         }
@@ -1541,15 +1579,20 @@ impl FilesApp {
                         .get(window_id)
                         .and_then(|window| Self::control_for_id(window, id.0))
                 });
+                let row_count = self
+                    .registry
+                    .get(window_id)
+                    .map_or(0, |window| window.rows.len() as u64);
                 let row = if self.column_drag.is_some() || self.divider_dragging {
                     None
                 } else {
                     hit.and_then(|id| {
-                        (id.0 >= HIT_ROW_BASE).then(|| (id.0 - HIT_ROW_BASE) as usize)
+                        (id.0 >= HIT_ROW_BASE && id.0 < HIT_ROW_BASE + row_count)
+                            .then(|| (id.0 - HIT_ROW_BASE) as usize)
                     })
                 };
                 let segment = hit.and_then(|id| {
-                    (HIT_SEGMENT_BASE..=199)
+                    (HIT_SEGMENT_BASE..=HIT_SEGMENT_END)
                         .contains(&id.0)
                         .then(|| (id.0 - HIT_SEGMENT_BASE) as usize)
                 });
@@ -1658,14 +1701,12 @@ impl FilesApp {
                 if self.begin_scrollbar_drag(window_id, x, y) {
                     return true;
                 }
-                if self
-                    .registry
-                    .get(window_id)
-                    .is_some_and(|window| window.breadcrumb_menu.is_some())
-                {
+                if self.registry.get(window_id).is_some_and(|window| {
+                    window.breadcrumb_menu.is_some() && window.breadcrumb_menu_interactive()
+                }) {
                     let caret_press = self.registry.get(window_id).and_then(|window| {
                         let id = hit?;
-                        if !(HIT_SEGMENT_BASE..=199).contains(&id.0) {
+                        if !(HIT_SEGMENT_BASE..=HIT_SEGMENT_END).contains(&id.0) {
                             return None;
                         }
                         let index = (id.0 - HIT_SEGMENT_BASE) as usize;
@@ -1748,10 +1789,6 @@ impl FilesApp {
                 let Some(id) = hit else {
                     return self.in_listing_scrollbar_gutter(window_id, x, y);
                 };
-                if id.0 == HIT_PATH_EDGE_LEFT || id.0 == HIT_PATH_EDGE_RIGHT {
-                    self.scroll_path_indicator(window_id, id.0 == HIT_PATH_EDGE_LEFT);
-                    return true;
-                }
                 if id.0 == HIT_STATUS_NAME {
                     if let Some(window) = self.registry.get_mut(window_id) {
                         window.begin_status_rename();
@@ -1769,9 +1806,7 @@ impl FilesApp {
                     return true;
                 }
                 if id.0 == HIT_PREVIEW_DIVIDER {
-                    self.divider_dragging = true;
-                    self.divider_snapped = false;
-                    self.update_divider_drag(window_id, x);
+                    self.begin_divider_drag(window_id, x);
                     return true;
                 }
                 if let Some(control) = self
@@ -1785,7 +1820,11 @@ impl FilesApp {
                     self.pointer_pressed_control = Some((window_id, id.0));
                     return true;
                 }
-                if id.0 >= HIT_ROW_BASE {
+                let row_count = self
+                    .registry
+                    .get(window_id)
+                    .map_or(0, |window| window.rows.len() as u64);
+                if id.0 >= HIT_ROW_BASE && id.0 < HIT_ROW_BASE + row_count {
                     let index = (id.0 - HIT_ROW_BASE) as usize;
                     let now = Instant::now();
                     let double = matches!(
@@ -1825,14 +1864,14 @@ impl FilesApp {
                     }
                     return true;
                 }
-                if (id.0 == HIT_PATH_ENTRY || (HIT_SEGMENT_BASE..=199).contains(&id.0))
+                if (id.0 == HIT_PATH_ENTRY || (HIT_SEGMENT_BASE..=HIT_SEGMENT_END).contains(&id.0))
                     && !self
                         .registry
                         .get(window_id)
                         .is_some_and(|window| window.path_bar.is_editing())
                     && let Some(start_offset) = self.registry.get(window_id).and_then(|window| {
-                        let layout = crate::render::compute_layout(window);
-                        (layout.path_scroll.max_offset > 0.0).then_some(layout.path_scroll.offset)
+                        let (_, offset, max_offset) = crate::render::path_bar_scroll_bounds(window);
+                        (max_offset > 0.0).then_some(offset)
                     })
                 {
                     self.path_drag = Some(PathScrollDrag {
@@ -1877,7 +1916,7 @@ impl FilesApp {
                     }
                     return true;
                 }
-                id.0 == HIT_LIST || (HIT_SEGMENT_BASE..=199).contains(&id.0)
+                id.0 == HIT_LIST || (HIT_SEGMENT_BASE..=HIT_SEGMENT_END).contains(&id.0)
             }
             PointerKind::Release(button) if button == POINTER_PRIMARY => {
                 if let Some((press_window, press_index)) = self.pressed_path_caret.take()
@@ -1885,7 +1924,7 @@ impl FilesApp {
                 {
                     {
                         let release_caret = self.pointer_hit(window_id, x, y).and_then(|id| {
-                            if !(HIT_SEGMENT_BASE..=199).contains(&id.0) {
+                            if !(HIT_SEGMENT_BASE..=HIT_SEGMENT_END).contains(&id.0) {
                                 return None;
                             }
                             let index = (id.0 - HIT_SEGMENT_BASE) as usize;
@@ -1926,7 +1965,7 @@ impl FilesApp {
                                     window.click_path_tail();
                                     window.hover_segment = None;
                                 }
-                            } else if (HIT_SEGMENT_BASE..=199).contains(&id.0) {
+                            } else if (HIT_SEGMENT_BASE..=HIT_SEGMENT_END).contains(&id.0) {
                                 let index = (id.0 - HIT_SEGMENT_BASE) as usize;
                                 self.activate_segment_hit(window_id, index);
                             }
@@ -1955,6 +1994,7 @@ impl FilesApp {
                 if self.divider_dragging {
                     self.update_divider_drag(window_id, x);
                     self.divider_dragging = false;
+                    self.divider_drag_origin = None;
                     self.divider_snapped = false;
                     return true;
                 }
@@ -1996,7 +2036,7 @@ impl FilesApp {
                     }
                     return true;
                 }
-                if (HIT_SEGMENT_BASE..=199).contains(&id.0) {
+                if (HIT_SEGMENT_BASE..=HIT_SEGMENT_END).contains(&id.0) {
                     let index = (id.0 - HIT_SEGMENT_BASE) as usize;
                     self.activate_segment_hit(window_id, index);
                     return true;
@@ -2059,25 +2099,22 @@ impl FilesApp {
         let Some(window) = self.registry.get(window_id) else {
             return false;
         };
-        let layout = crate::render::compute_layout(window);
         let point = Point::new(x, y);
+        let (path_area, path_offset, max_path_offset) =
+            crate::render::path_bar_scroll_bounds(window);
         let path_scrollable = !window.path_bar.is_editing()
-            && layout.path_scroll.max_offset > 0.0
-            && point.x >= layout.path_area.x
-            && point.x < layout.path_area.right()
-            && point.y >= layout.path_area.y
-            && point.y < layout.path_area.bottom();
+            && max_path_offset > 0.0
+            && point.x >= path_area.x
+            && point.x < path_area.right()
+            && point.y >= path_area.y
+            && point.y < path_area.bottom();
         if path_scrollable {
-            let max = layout.path_scroll.max_offset;
             if let Some(window) = self.registry.get_mut(window_id) {
                 window.flicks.path.input(dx, dy, source, stop, timestamp_ms);
                 let delta = if dx != 0.0 { dx } else { dy };
                 if delta != 0.0 {
-                    let current = window
-                        .path_scroll
-                        .unwrap_or(layout.path_scroll.offset)
-                        .clamp(0.0, max);
-                    let next = (current + delta).clamp(0.0, max);
+                    let current = path_offset.clamp(0.0, max_path_offset);
+                    let next = (current + delta).clamp(0.0, max_path_offset);
                     if (next - current).abs() > f64::EPSILON || window.path_scroll.is_none() {
                         window.path_scroll = Some(next);
                     }
@@ -2088,6 +2125,7 @@ impl FilesApp {
             }
             return true;
         }
+        let layout = crate::render::compute_layout(window);
         let map = layout.hit_map(window);
         if matches!(
             map.hit(point),
@@ -2097,7 +2135,7 @@ impl FilesApp {
                 || id.0 == HIT_COLUMN_HEADER
                 || matches!(id.0, 500..=502)
                 || (1..=9).contains(&id.0)
-                || (HIT_SEGMENT_BASE..=199).contains(&id.0)
+                || (HIT_SEGMENT_BASE..=HIT_SEGMENT_END).contains(&id.0)
         ) {
             return true;
         }
@@ -2184,21 +2222,25 @@ impl FilesApp {
                     }
                     self.registry.focus(window_id);
                 }
+                let Some(window) = self.registry.get(window_id) else {
+                    return false;
+                };
+                let (path_area, path_offset, max_path_offset) =
+                    crate::render::path_bar_scroll_bounds(window);
+                if !window.path_bar.is_editing()
+                    && max_path_offset > 0.0
+                    && x >= path_area.x
+                    && x < path_area.right()
+                    && y >= path_area.y
+                    && y < path_area.bottom()
+                {
+                    self.path_touch = Some((window_id, x, path_offset));
+                    return true;
+                }
                 let Some(window) = self.registry.get_mut(window_id) else {
                     return false;
                 };
                 let layout = crate::render::compute_layout(window);
-                if !window.path_bar.is_editing()
-                    && layout.path_scroll.max_offset > 0.0
-                    && x >= layout.path_area.x
-                    && x < layout.path_area.right()
-                    && y >= layout.path_area.y
-                    && y < layout.path_area.bottom()
-                {
-                    let start_offset = layout.path_scroll.offset;
-                    self.path_touch = Some((window_id, x, start_offset));
-                    return true;
-                }
                 let Some(preview) = layout.preview else {
                     return false;
                 };
@@ -2221,15 +2263,8 @@ impl FilesApp {
                     if owner != window_id {
                         return false;
                     }
-                    let layout = self
-                        .registry
-                        .get(window_id)
-                        .map(crate::render::compute_layout);
-                    if let (Some(window), Some(layout)) = (self.registry.get_mut(window_id), layout)
-                    {
-                        let offset = (start_offset + (start_x - x))
-                            .clamp(0.0, layout.path_scroll.max_offset);
-                        window.path_scroll = Some(offset);
+                    if let Some(window) = self.registry.get_mut(window_id) {
+                        crate::render::scroll_path_bar_to(window, start_offset + (start_x - x));
                         window.hover_segment = None;
                         window.path_tooltip = None;
                     }
@@ -2301,6 +2336,7 @@ impl FilesApp {
         let Some(window) = self.registry.get_mut(window_id) else {
             return;
         };
+        window.now_ms = self.now;
         window.open_breadcrumb_menu(arrow_index);
         let layout = crate::render::compute_layout(window);
         let (Some(menu), Some(menu_layout)) =
@@ -2321,28 +2357,6 @@ impl FilesApp {
                 offset
             };
             menu.scroll_offset = desired.clamp(0.0, menu_layout.max_scroll);
-        }
-    }
-
-    fn scroll_path_indicator(&mut self, window_id: u64, left: bool) {
-        let Some(window) = self.registry.get(window_id) else {
-            return;
-        };
-        let layout = crate::render::compute_layout(window);
-        let scroll = layout.path_scroll;
-        if scroll.max_offset <= 0.0 {
-            return;
-        }
-        let step = (scroll.viewport_width * 0.5).max(80.0);
-        let target = if left {
-            scroll.offset - step
-        } else {
-            scroll.offset + step
-        };
-        if let Some(window) = self.registry.get_mut(window_id) {
-            window.path_scroll = Some(target.clamp(0.0, scroll.max_offset));
-            window.hover_segment = None;
-            window.path_tooltip = None;
         }
     }
 
@@ -3305,7 +3319,7 @@ mod tests {
     }
 
     #[test]
-    fn breadcrumb_path_scroll_axis_drag_touch_indicators_and_segment_hits() {
+    fn breadcrumb_path_scroll_axis_drag_touch_inert_pipes_and_segment_hits() {
         let dir = scratch("path-scroll");
         let mut deep = dir.clone();
         for name in [
@@ -3342,8 +3356,8 @@ mod tests {
             .enumerate()
             .filter(|(_, segment)| {
                 let cx = segment.rect.x + segment.rect.width / 2.0;
-                cx > layout.path_area.x + 22.0
-                    && cx < layout.path_area.right() - 22.0
+                cx > layout.path_area.x + 4.0
+                    && cx < layout.path_area.right() - 4.0
                     && !segment.label.is_empty()
             })
             .map(|(index, segment)| (index, segment.rect))
@@ -3398,20 +3412,17 @@ mod tests {
         assert!(left.path_scroll.left_indicator.is_none());
         let right_indicator = left.path_scroll.right_indicator.unwrap();
         let (rx, ry) = center(right_indicator);
+        let key = format!("files-{id}");
+        assert_eq!(app.pointer_cursor(&key, rx, ry), CursorRole::Default);
+        let path_before_inert = app.registry.get(id).unwrap().path.clone();
+        app.handle_pointer(id, PointerKind::Motion, rx, ry);
+        assert_eq!(app.registry.get(id).unwrap().hover_segment, None);
         app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), rx, ry);
-        let after_click = crate::render::compute_layout(app.registry.get(id).unwrap());
-        assert!(after_click.path_scroll.offset > 0.0);
-        assert_eq!(
-            app.registry.get(id).unwrap().path_scroll,
-            Some(after_click.path_scroll.offset)
-        );
-        let left_indicator = after_click.path_scroll.left_indicator.unwrap();
-        let (lx, ly) = center(left_indicator);
-        app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), lx, ly);
-        let after_left_click = crate::render::compute_layout(app.registry.get(id).unwrap());
-        assert!(after_left_click.path_scroll.offset < after_click.path_scroll.offset);
+        app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), rx, ry);
+        assert_eq!(app.registry.get(id).unwrap().path, path_before_inert);
+        assert_eq!(app.registry.get(id).unwrap().path_scroll, Some(0.0));
 
-        let drag_start = after_left_click.path_scroll.offset;
+        let drag_start = left.path_scroll.offset;
         let path_before = app.registry.get(id).unwrap().path.clone();
         app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), path_x, path_y);
         assert!(app.path_drag.is_some());
@@ -3452,9 +3463,9 @@ mod tests {
                 let cx = segment.rect.x + segment.rect.width / 2.0;
                 (!segment.target.is_empty()
                     && !segment.current
-                    && cx > left.path_area.x + 22.0
-                    && cx < left.path_area.right() - 22.0
-                    && Path::new(&segment.target).is_dir())
+                    && cx > left.path_area.x + 4.0
+                    && cx < left.path_area.right() - 4.0
+                    && Path::new(segment.target.as_ref()).is_dir())
                 .then(|| (index, segment.rect, segment.target.clone()))
             })
             .unwrap();
@@ -3466,8 +3477,111 @@ mod tests {
         );
         app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), tx, ty);
         app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), tx, ty);
-        assert_eq!(app.registry.get(id).unwrap().path, target_path);
+        assert_eq!(app.registry.get(id).unwrap().path, target_path.as_ref());
         assert_eq!(app.registry.get(id).unwrap().path_scroll, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn breadcrumb_deep_path_axis_scroll_is_fractional_and_reuses_cached_layout() {
+        let dir = scratch("deep-scroll");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let mut deep = String::new();
+        for index in 0..180 {
+            deep.push_str(&format!("/segment-{index:03}"));
+        }
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            window.width = 520.0;
+            window.path = deep.clone();
+            window.path_bar.set_path(deep);
+        }
+        let layout = crate::render::compute_layout(app.registry.get(id).unwrap());
+        let builds = app
+            .registry
+            .get(id)
+            .unwrap()
+            .render_cache
+            .borrow()
+            .path_segment_builds;
+        let max = layout.path_scroll.max_offset;
+        assert!(max > 200.0);
+        let (path_x, path_y) = center(layout.path_area);
+        assert!(app.handle_pointer(id, PointerKind::Axis { dx: -0.5, dy: 0.0 }, path_x, path_y));
+        assert_eq!(app.registry.get(id).unwrap().path_scroll, Some(max - 0.5));
+        assert!(app.handle_pointer(id, PointerKind::Axis { dx: -0.25, dy: 0.0 }, path_x, path_y));
+        assert_eq!(app.registry.get(id).unwrap().path_scroll, Some(max - 0.75));
+        for _ in 0..120 {
+            assert!(app.handle_pointer(
+                id,
+                PointerKind::Axis { dx: -1.0, dy: 0.0 },
+                path_x,
+                path_y
+            ));
+        }
+        assert_eq!(
+            app.registry.get(id).unwrap().path_scroll,
+            Some(max - 120.75)
+        );
+        assert_eq!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .render_cache
+                .borrow()
+                .path_segment_builds,
+            builds,
+            "axis scrolling never rebuilds cached path layout"
+        );
+        let before_drag = app.registry.get(id).unwrap().path_scroll.unwrap();
+        let drag_window = app.registry.get(id).unwrap();
+        let drag_layout = crate::render::compute_layout(drag_window);
+        let drag_hits = drag_layout.hit_map(drag_window);
+        let (drag_x, drag_y) = drag_layout
+            .segments
+            .iter()
+            .enumerate()
+            .find_map(|(index, segment)| {
+                let cx = segment.rect.x + segment.rect.width / 2.0;
+                let cy = segment.rect.y + segment.rect.height / 2.0;
+                if cx > drag_layout.path_area.x + 4.0
+                    && cx < drag_layout.path_area.right() - 4.0
+                    && drag_hits.hit(Point::new(cx, cy))
+                        == Some(WidgetId(HIT_SEGMENT_BASE + index as u64))
+                {
+                    Some((cx, cy))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), drag_x, drag_y));
+        assert!(app.path_drag.is_some());
+        assert!(app.handle_pointer(id, PointerKind::Motion, drag_x - 7.5, drag_y));
+        assert_eq!(
+            app.registry.get(id).unwrap().path_scroll,
+            Some((before_drag + 7.5).min(max))
+        );
+        app.handle_pointer(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            drag_x - 7.5,
+            drag_y,
+        );
+        assert_eq!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .render_cache
+                .borrow()
+                .path_segment_builds,
+            builds,
+            "drag scrolling reuses cached path layout"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4026,6 +4140,121 @@ mod tests {
         app.handle_pointer(first, PointerKind::Motion, open_x, 150.0);
         assert!(!app.registry.get(first).unwrap().preview_session.enabled);
         assert_eq!(app.preview_settings().width, initial_width);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn divider_press_after_resize_keeps_width_and_drag_tracks_cursor_delta() {
+        let dir = scratch("divider-resize-drag");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("note.txt"), b"hello").unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert_eq!(
+            app.handle_control(id, BrowserControl::Preview),
+            ControlOutcome::Handled
+        );
+        let key = format!("files-{id}");
+        for (width, height) in [(940_u32, 520_u32), (560, 400), (1_000, 640), (620, 390)] {
+            app.preview_store.set_width(260);
+            app.refresh_all();
+            app.window_event(
+                &key,
+                &WindowEvent::Configure {
+                    window: tinshell_app::WindowId(0),
+                    width,
+                    height,
+                },
+            );
+            for scale in [1.0, 2.0] {
+                let window = app.registry.get(id).unwrap();
+                let png = crate::render::render_browser_png(window, scale).unwrap();
+                let surface =
+                    cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(&png)).unwrap();
+                assert_eq!(surface.width(), (f64::from(width) * scale).round() as i32);
+            }
+            let divider = {
+                let window = app.registry.get(id).unwrap();
+                assert_eq!(window.preview.width, 260.0);
+                let layout = crate::render::compute_layout(window);
+                let divider = layout.divider_x.unwrap();
+                let window_w = crate::render::window_width(window);
+                assert!(divider < window_w - 1.0);
+                divider
+            };
+            assert_eq!(
+                app.pointer_cursor(&key, divider, 150.0),
+                CursorRole::EwResize,
+                "{width} wide divider stays under the cursor"
+            );
+            app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), divider, 150.0);
+            assert_eq!(
+                app.registry.get(id).unwrap().preview.width,
+                260.0,
+                "{width} press leaves preview width unchanged"
+            );
+            let after_press = app
+                .registry
+                .get(id)
+                .and_then(|window| crate::render::compute_layout(window).divider_x)
+                .unwrap();
+            assert_eq!(
+                after_press, divider,
+                "{width} press leaves divider in place"
+            );
+            app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), divider, 150.0);
+            assert_eq!(app.registry.get(id).unwrap().preview.width, 260.0);
+
+            let drag_left = divider - 20.0;
+            app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), divider, 150.0);
+            app.handle_pointer(id, PointerKind::Motion, drag_left, 150.0);
+            let widened = app.registry.get(id).unwrap().preview.width;
+            assert_eq!(
+                widened, 280.0,
+                "{width} drag delta changes preview width exactly by delta"
+            );
+            let moved = app
+                .registry
+                .get(id)
+                .and_then(|window| crate::render::compute_layout(window).divider_x)
+                .unwrap();
+            assert_eq!(moved, drag_left, "{width} divider follows the cursor");
+            assert_eq!(
+                app.pointer_cursor(&key, drag_left, 150.0),
+                CursorRole::EwResize
+            );
+            app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), drag_left, 150.0);
+            assert_eq!(app.registry.get(id).unwrap().preview.width, 280.0);
+            let settled = app
+                .registry
+                .get(id)
+                .and_then(|window| crate::render::compute_layout(window).divider_x)
+                .unwrap();
+            assert_eq!(settled, drag_left);
+
+            let drag_right = settled + 12.0;
+            app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), settled, 150.0);
+            app.handle_pointer(id, PointerKind::Motion, drag_right, 150.0);
+            assert_eq!(
+                app.registry.get(id).unwrap().preview.width,
+                268.0,
+                "{width} opposite drag delta changes width exactly"
+            );
+            let narrowed = app
+                .registry
+                .get(id)
+                .and_then(|window| crate::render::compute_layout(window).divider_x)
+                .unwrap();
+            assert_eq!(
+                narrowed, drag_right,
+                "{width} divider tracks rightward delta"
+            );
+            app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), drag_right, 150.0);
+            assert_eq!(app.registry.get(id).unwrap().preview.width, 268.0);
+            assert_eq!(app.preview_settings().width, 268);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -5036,7 +5265,7 @@ mod tests {
             let next = layout
                 .segments
                 .iter()
-                .position(|segment| segment.target == target)
+                .position(|segment| segment.target.as_ref() == target)
                 .unwrap();
             (next - 1, layout.segments[next - 1].rect)
         };
@@ -5156,7 +5385,7 @@ mod tests {
                         && layout
                             .segments
                             .get(index + 1)
-                            .is_some_and(|next| next.target == work_text)
+                            .is_some_and(|next| next.target.as_ref() == work_text.as_str())
                 })
                 .map(|(index, _)| index)
                 .unwrap();
@@ -5439,7 +5668,7 @@ mod tests {
             let home_point = layout
                 .segments
                 .iter()
-                .find(|segment| segment.target == "/")
+                .find(|segment| segment.target.as_ref() == "/")
                 .map(|segment| center(segment.rect))
                 .unwrap();
             (
@@ -5643,9 +5872,9 @@ mod tests {
             let index = layout
                 .segments
                 .iter()
-                .position(|segment| segment.target == "/")
+                .position(|segment| segment.target.as_ref() == "/")
                 .unwrap();
-            assert_eq!(layout.segments[index].label, "/");
+            assert_eq!(layout.segments[index].label.as_ref(), "/");
             (index, center(layout.segments[index].rect))
         };
         app.handle_pointer(id, PointerKind::Motion, home_point.0, home_point.1);
@@ -6293,6 +6522,7 @@ mod tests {
         };
         app.open_breadcrumb_menu(id, arrow_index);
         assert!(app.registry.get(id).unwrap().breadcrumb_menu.is_some());
+        app.tick(1_000);
         let stable = app.render_fingerprint();
         app.poll_listings();
         app.poll_previews();
@@ -7453,6 +7683,7 @@ mod tests {
         };
         assert!(layout.panel.width < 620.0);
         assert!(layout.panel.x > 0.0 && layout.panel.right() < 620.0);
+        app.tick(1_000);
         let confirm = center(layout.confirm);
         let cancel = center(layout.cancel);
         let before = crate::render::render_browser_png(app.registry.get(id).unwrap(), 1.0).unwrap();

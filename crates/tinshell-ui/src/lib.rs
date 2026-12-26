@@ -22,6 +22,7 @@ pub mod layout;
 pub mod menu;
 pub mod path_autofill;
 pub mod popup;
+pub mod popup_surface;
 pub mod row;
 pub mod scroll;
 pub mod style;

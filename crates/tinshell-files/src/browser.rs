@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tinshell_config::ConfigStore;
 use tinshell_ui::card::{CardFrame, CardFrameSpec, CardHeaderState, CardStatusBar, PathBarState};
-use tinshell_ui::confirm_popup::{ConfirmAction, ConfirmPopup};
+use tinshell_ui::confirm_popup::{ConfirmAction, ConfirmPopup, ConfirmPopupLayout};
 use tinshell_ui::input::{Key, Modifiers};
 use tinshell_ui::path_autofill::{AutofillResult, PathAutofill};
+use tinshell_ui::popup_surface::{PopupFade, PopupSurfaceCache};
 use tinshell_ui::scroll::{FlickScroll, Scrollbar};
 use tinshell_ui::text_input::TextInput;
 
@@ -241,6 +242,20 @@ impl FilesFlicks {
     }
 }
 
+/// Breadcrumb popup retained while its close fade finishes.
+pub struct ClosingBreadcrumbMenu {
+    pub menu: BreadcrumbMenu,
+    pub layout: crate::render::BreadcrumbMenuLayout,
+    pub fade: PopupFade,
+}
+
+/// Confirmation popup retained while its close fade finishes.
+pub struct ClosingConfirmation {
+    pub popup: ConfirmPopup,
+    pub layout: ConfirmPopupLayout,
+    pub fade: PopupFade,
+}
+
 /// One browser window.
 pub struct BrowserWindow {
     pub id: u64,
@@ -268,6 +283,11 @@ pub struct BrowserWindow {
     pub hover_segment: Option<usize>,
     pub hover_column: Option<SortKey>,
     pub breadcrumb_menu: Option<BreadcrumbMenu>,
+    pub breadcrumb_fade: Option<PopupFade>,
+    pub closing_breadcrumb_menu: Option<ClosingBreadcrumbMenu>,
+    pub confirm_fade: Option<PopupFade>,
+    pub closing_confirmation: Option<ClosingConfirmation>,
+    pub now_ms: u64,
     pub hover_breadcrumb_menu_row: Option<usize>,
     pub hover_status_name: bool,
     pub column_widths: ColumnWidths,
@@ -299,7 +319,8 @@ pub struct BrowserWindow {
     pub tooltip_since: Option<Instant>,
     pub path_tooltip: Option<usize>,
     pub path_tooltip_since: Option<Instant>,
-    pub(crate) menu_frost_cache: std::cell::RefCell<Option<crate::render::MenuFrostCache>>,
+    pub(crate) menu_frost_cache: std::cell::RefCell<Option<PopupSurfaceCache>>,
+    pub(crate) confirm_frost_cache: std::cell::RefCell<Option<PopupSurfaceCache>>,
     pub(crate) render_cache: std::cell::RefCell<crate::render::BrowserRenderCache>,
     pub(crate) rows_revision: u64,
     pub status: CardStatusBar,
@@ -357,6 +378,11 @@ impl BrowserWindow {
             hover_segment: None,
             hover_column: None,
             breadcrumb_menu: None,
+            breadcrumb_fade: None,
+            closing_breadcrumb_menu: None,
+            confirm_fade: None,
+            closing_confirmation: None,
+            now_ms: 0,
             hover_breadcrumb_menu_row: None,
             hover_status_name: false,
             column_widths: ColumnWidths::default(),
@@ -389,6 +415,7 @@ impl BrowserWindow {
             path_tooltip: None,
             path_tooltip_since: None,
             menu_frost_cache: std::cell::RefCell::new(None),
+            confirm_frost_cache: std::cell::RefCell::new(None),
             render_cache: std::cell::RefCell::new(crate::render::BrowserRenderCache::default()),
             rows_revision: 0,
             status: CardStatusBar::new(),
@@ -472,7 +499,9 @@ impl BrowserWindow {
                 .then_with(|| left.label.cmp(&right.label))
         });
         self.hover_breadcrumb_menu_row = None;
+        self.closing_breadcrumb_menu = None;
         self.menu_frost_cache.borrow_mut().take();
+        self.breadcrumb_fade = Some(PopupFade::opening(self.now_ms));
         self.breadcrumb_menu = Some(BreadcrumbMenu {
             arrow_index,
             parent,
@@ -483,9 +512,57 @@ impl BrowserWindow {
     }
 
     pub fn close_breadcrumb_menu(&mut self) {
-        self.breadcrumb_menu = None;
+        if let Some(menu) = self.breadcrumb_menu.take()
+            && let Some(layout) = crate::render::compute_layout(self).breadcrumb_menu
+        {
+            self.closing_breadcrumb_menu = Some(ClosingBreadcrumbMenu {
+                menu,
+                layout,
+                fade: PopupFade::closing(self.now_ms),
+            });
+        }
+        self.breadcrumb_fade = None;
         self.hover_breadcrumb_menu_row = None;
-        self.menu_frost_cache.borrow_mut().take();
+    }
+
+    pub fn breadcrumb_menu_interactive(&self) -> bool {
+        self.breadcrumb_menu.is_some()
+            && self.breadcrumb_fade.as_ref().is_none_or(|fade| {
+                !matches!(
+                    fade.phase,
+                    tinshell_ui::popup_surface::PopupFadePhase::Closing
+                        | tinshell_ui::popup_surface::PopupFadePhase::Closed
+                )
+            })
+    }
+
+    pub fn confirmation_interactive(&self) -> bool {
+        self.pending_confirmation.is_some()
+            && self.confirm_fade.as_ref().is_none_or(|fade| {
+                !matches!(
+                    fade.phase,
+                    tinshell_ui::popup_surface::PopupFadePhase::Closing
+                        | tinshell_ui::popup_surface::PopupFadePhase::Closed
+                )
+            })
+    }
+
+    pub fn popup_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        [
+            self.breadcrumb_fade
+                .and_then(|fade| fade.next_deadline_ms(now_ms)),
+            self.closing_breadcrumb_menu
+                .as_ref()
+                .and_then(|closing| closing.fade.next_deadline_ms(now_ms)),
+            self.confirm_fade
+                .and_then(|fade| fade.next_deadline_ms(now_ms)),
+            self.closing_confirmation
+                .as_ref()
+                .and_then(|closing| closing.fade.next_deadline_ms(now_ms)),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Show a resolved path without touching history.
@@ -498,7 +575,7 @@ impl BrowserWindow {
         self.generation += 1;
         self.debounce.cancel();
         self.path = path.to_string();
-        self.pending_confirmation = None;
+        self.close_pending_confirmation_for_fade();
         self.path_autofill.reset();
         self.rename_autofill
             .set_base_dir(Some(std::path::PathBuf::from(path)));
@@ -757,6 +834,37 @@ impl BrowserWindow {
             return;
         }
         self.advance_flicks(now_ms);
+        self.now_ms = now_ms;
+        if let Some(fade) = self.breadcrumb_fade.as_mut() {
+            fade.tick(now_ms);
+        }
+        let mut close_breadcrumb = false;
+        if let Some(closing) = self.closing_breadcrumb_menu.as_mut() {
+            closing.fade.tick(now_ms);
+            close_breadcrumb =
+                closing.fade.phase == tinshell_ui::popup_surface::PopupFadePhase::Closed;
+        }
+        if close_breadcrumb {
+            self.closing_breadcrumb_menu = None;
+            if self.breadcrumb_menu.is_none() {
+                self.menu_frost_cache.borrow_mut().take();
+            }
+        }
+        if let Some(fade) = self.confirm_fade.as_mut() {
+            fade.tick(now_ms);
+        }
+        let mut close_confirmation = false;
+        if let Some(closing) = self.closing_confirmation.as_mut() {
+            closing.fade.tick(now_ms);
+            close_confirmation =
+                closing.fade.phase == tinshell_ui::popup_surface::PopupFadePhase::Closed;
+        }
+        if close_confirmation {
+            self.closing_confirmation = None;
+            if self.pending_confirmation.is_none() {
+                self.confirm_frost_cache.borrow_mut().take();
+            }
+        }
         self.preview.tick_loading(now_ms);
         self.listing_scrollbar.tick(now_ms as f64);
         self.update_tooltip();
@@ -1273,6 +1381,9 @@ impl BrowserWindow {
                 "\"{}\" already exists. Overwrite it with \"{}\"?",
                 clean, selected.display_name
             );
+            self.confirm_fade = Some(PopupFade::opening(self.now_ms));
+            self.closing_confirmation = None;
+            self.confirm_frost_cache.borrow_mut().take();
             self.pending_confirmation = Some(PendingConfirmation {
                 popup: ConfirmPopup::new("File already exists", Some(body)),
                 kind: PendingConfirmationKind::RenameOverwrite {
@@ -1298,6 +1409,9 @@ impl BrowserWindow {
         } else {
             "Delete permanently?"
         };
+        self.confirm_fade = Some(PopupFade::opening(self.now_ms));
+        self.closing_confirmation = None;
+        self.confirm_frost_cache.borrow_mut().take();
         self.pending_confirmation = Some(PendingConfirmation {
             popup: ConfirmPopup::new(title, Some(selected.display_name)),
             kind: PendingConfirmationKind::Trash {
@@ -1308,13 +1422,49 @@ impl BrowserWindow {
         Ok(())
     }
 
+    fn close_pending_confirmation_for_fade(&mut self) {
+        if let Some(pending) = self.pending_confirmation.take()
+            && let Some(layout) = crate::render::compute_layout(self).confirm_popup
+        {
+            self.closing_confirmation = Some(ClosingConfirmation {
+                popup: pending.popup,
+                layout,
+                fade: PopupFade::closing(self.now_ms),
+            });
+        }
+        self.confirm_fade = None;
+    }
+
     pub fn cancel_pending_confirmation(&mut self) {
-        self.pending_confirmation = None;
+        self.close_pending_confirmation_for_fade();
     }
 
     pub fn confirm_pending_confirmation(&mut self, hub: &ListingHub) -> Result<(), String> {
+        if let Some(layout) = crate::render::compute_layout(self).confirm_popup
+            && let Some(pending) = self.pending_confirmation.take()
+        {
+            self.closing_confirmation = Some(ClosingConfirmation {
+                popup: pending.popup,
+                layout,
+                fade: PopupFade::closing(self.now_ms),
+            });
+            self.confirm_fade = None;
+            return self.apply_pending_confirmation(pending.kind, hub);
+        }
         let Some(pending) = self.pending_confirmation.take() else {
             return Ok(());
+        };
+        self.apply_pending_confirmation(pending.kind, hub)
+    }
+
+    fn apply_pending_confirmation(
+        &mut self,
+        kind: PendingConfirmationKind,
+        hub: &ListingHub,
+    ) -> Result<(), String> {
+        let pending = PendingConfirmation {
+            popup: ConfirmPopup::new("", None),
+            kind,
         };
         match pending.kind {
             PendingConfirmationKind::Trash { path, use_trash } => {
@@ -1686,7 +1836,13 @@ impl BrowserWindow {
         self.monitor.cancel();
         self.debounce.cancel();
         self.menu_frost_cache.borrow_mut().take();
+        self.confirm_frost_cache.borrow_mut().take();
         self.pending_confirmation = None;
+        self.breadcrumb_menu = None;
+        self.breadcrumb_fade = None;
+        self.closing_breadcrumb_menu = None;
+        self.confirm_fade = None;
+        self.closing_confirmation = None;
         *self.render_cache.borrow_mut() = crate::render::BrowserRenderCache::default();
         self.rows_revision = self.rows_revision.wrapping_add(1);
         self.preview.clear();
