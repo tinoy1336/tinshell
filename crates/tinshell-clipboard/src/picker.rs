@@ -855,7 +855,8 @@ pub fn compute_layout(state: &PickerRenderState<'_>) -> PickerLayout {
         .map(|row| approx_row_height(row.mime == crate::store::EntryMime::Image))
         .collect();
     let rows_natural: f64 = if rows.is_empty() {
-        2.0
+        // Match the bottom spacing a result row leaves inside the card.
+        ROW_PADDING_V
     } else {
         row_heights
             .iter()
@@ -2243,8 +2244,68 @@ mod tests {
         let layout = compute_layout(&state);
         assert!(layout.rows.is_empty());
         assert_eq!(layout.card.width, 652.0);
-        assert_eq!(layout.card.height, ENTRY_HEIGHT + 2.0 + 2.0 * CARD_PADDING);
-        assert_eq!(layout.rows_viewport.height, 2.0);
+        assert_eq!(
+            layout.card.height,
+            ENTRY_HEIGHT + ROW_PADDING_V + 2.0 * CARD_PADDING
+        );
+        assert_eq!(layout.rows_viewport.height, ROW_PADDING_V);
+        assert_eq!(
+            layout.card.bottom() - layout.entry_rect.bottom(),
+            ROW_PADDING_V + CARD_PADDING
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn empty_search_results_keep_bottom_padding_and_render_card() {
+        let dir = scratch("empty-search-padding");
+        let p = paths(&dir);
+        let store = config::open(&p);
+        let style = ClipboardStyle::from_config(&store);
+        let entries = entries();
+        let pinned = pinned_long();
+        let mut state = render_state(&style, &entries, &pinned);
+        state.query = "no-such-entry";
+        state.query_cursor = state.query.len();
+        state.selected = None;
+        let layout = compute_layout(&state);
+        assert!(layout.rows.is_empty());
+        assert_eq!(layout.rows_viewport.height, ROW_PADDING_V);
+        assert_eq!(
+            layout.card.bottom() - layout.entry_rect.bottom(),
+            ROW_PADDING_V + CARD_PADDING
+        );
+
+        let surface = render_picker_surface(&mut state, 1.0).unwrap();
+        assert_eq!(
+            (surface.width(), surface.height()),
+            (
+                layout.card.width.round() as i32,
+                layout.card.height.round() as i32
+            )
+        );
+        let cx = surface.width() / 2;
+        let pad_y = layout.card.bottom().round() as i32 - 2;
+        let pad_pixel = surface_pixel(&surface, cx, pad_y);
+        assert!(
+            pad_pixel[3] > 0,
+            "bottom padding paints card background: {pad_pixel:?}"
+        );
+        let entry_pixel =
+            surface_pixel(&surface, cx, layout.entry_rect.bottom().round() as i32 - 2);
+        assert_ne!(pad_pixel, entry_pixel);
+
+        let first = render_picker_png(&mut state, 2.0).unwrap();
+        let second = render_picker_png(&mut state, 2.0).unwrap();
+        assert_eq!(first, second);
+        let png = cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(&first)).unwrap();
+        assert_eq!(
+            (png.width(), png.height()),
+            (
+                (layout.card.width * 2.0).round() as i32,
+                (layout.card.height * 2.0).round() as i32
+            )
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
