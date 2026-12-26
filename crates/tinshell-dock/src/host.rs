@@ -23,6 +23,14 @@ use crate::row::RowAction;
 const PRIMARY_POINTER_BUTTON: u32 = 0x110;
 const MOVE_DOUBLE_PRESS_MS: f64 = 400.0;
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum MoveExitCause {
+    Timeout,
+    Pointer { x: f64, y: f64 },
+    Touch,
+    Explicit,
+}
+
 fn full_input_region(width: f64, height: f64) -> InputRegion {
     crate::panels::menu_input_region(tinshell_draw::Rect::new(0.0, 0.0, width, height))
 }
@@ -619,7 +627,7 @@ impl DockApp {
             return;
         }
         let action = self.row.commit_move();
-        self.apply_row_action(action, now_ms as f64);
+        self.apply_row_action_with_exit(action, now_ms as f64, MoveExitCause::Explicit);
         self.update_clock_readouts(now_ms);
         self.sync_model_visibility();
         self.refresh_live_samples();
@@ -724,6 +732,9 @@ impl DockApp {
                 RouteEvent::Motion(name) => {
                     self.row.note_interaction(name, now_ms);
                     self.live.cancel_leave(name);
+                    if self.live.is_closing(name) && !self.row.is_move_mode() {
+                        self.open_panel_from_route(name, PanelOrigin::Pointer, now_ms, false);
+                    }
                 }
                 RouteEvent::PressOpen {
                     name,
@@ -773,6 +784,21 @@ impl DockApp {
             if self.row.is_overflow_panel_open() {
                 if toggle {
                     self.close_overflow_panel(now_ms);
+                } else if self.live.is_closing("overflow") {
+                    let config = self.typed_config.clone();
+                    let outcome = self.live.open_panel("overflow", origin, now_ms, &config);
+                    self.row.set_overflow_panel_open(true, now_ms);
+                    self.row.set_panel_open("overflow", true);
+                    self.clock.panel_toggled = true;
+                    self.panel_hub.set_origin(origin);
+                    self.panel_auto_close.set_panel_state(true, origin, now_ms);
+                    if outcome == PanelOpenOutcome::Reopened {
+                        self.apply_panel_growth("overflow");
+                    }
+                    self.router
+                        .recompute_band(&self.row, &self.typed_config, now_ms);
+                    self.refresh_live_samples();
+                    return;
                 } else {
                     self.live.cancel_leave("overflow");
                 }
@@ -1611,7 +1637,7 @@ impl DockApp {
                 }
                 self.router.clear_touch_press();
                 if self.move_double_press(now) {
-                    self.commit_move_cancel(now);
+                    self.commit_move_cancel(now, InputSource::Pointer, Some((x, y)));
                     return true;
                 }
                 self.move_last_press_ms = Some(now);
@@ -1667,7 +1693,7 @@ impl DockApp {
                 }
                 self.router.note_touch_press(now);
                 if self.move_double_press(now) {
-                    self.commit_move_cancel(now);
+                    self.commit_move_cancel(now, InputSource::Touch, None);
                     return true;
                 }
                 self.move_last_press_ms = Some(now);
@@ -1708,7 +1734,7 @@ impl DockApp {
             .is_some_and(|last| now - last >= 0.0 && now - last <= MOVE_DOUBLE_PRESS_MS)
     }
 
-    fn commit_move_cancel(&mut self, now: f64) {
+    fn commit_move_cancel(&mut self, now: f64, source: InputSource, pointer: Option<(f64, f64)>) {
         self.move_last_press_ms = None;
         self.move_pointer_down = false;
         self.move_drag_origin = None;
@@ -1716,11 +1742,34 @@ impl DockApp {
             self.state.set_position(&position);
         }
         self.move_cancel_rearm = true;
+        let cause = match source {
+            InputSource::Pointer => {
+                let (x, y) = pointer.unwrap_or((0.0, 0.0));
+                MoveExitCause::Pointer { x, y }
+            }
+            InputSource::Touch => MoveExitCause::Touch,
+        };
         let action = self.row.commit_move();
-        self.apply_row_action(action, now);
+        self.apply_row_action_with_exit(action, now, cause);
         self.update_clock_readouts(now.max(0.0) as u64);
         self.sync_model_visibility();
         self.refresh_live_samples();
+    }
+
+    fn clear_row_cursor_state(&mut self, now: f64) {
+        let names: Vec<String> = self.row.cursor_inside().iter().cloned().collect();
+        for name in names {
+            self.row.cursor_leave(&name, now);
+        }
+    }
+
+    fn prepare_pointer_after_move(&mut self, x: f64, y: f64, now: f64) {
+        self.router.clear_hover_target();
+        self.router.clear_touch_press();
+        self.router.last_leave = None;
+        self.router.last_pointer = Some((x, y));
+        self.router.last_in_bounds_motion_ms = now;
+        self.router.now_ms = now;
     }
 
     fn clear_move_mode_state(&mut self, now_ms: u64) {
@@ -1739,6 +1788,8 @@ impl DockApp {
         if self.panel_hub.current() == Some("overflow") {
             self.panel_hub.close_open_panel();
         }
+        self.panel_auto_close
+            .set_panel_state(false, PanelOrigin::Pointer, now);
         self.row.set_overflow_panel_open(false, now);
         self.row.set_panel_open("overflow", false);
         self.row.detach_panel("overflow");
@@ -1752,18 +1803,34 @@ impl DockApp {
         };
         self.models.overflow.set_direct(mode_step);
         self.router.clear_touch_press();
+        self.router.set_band_frozen(false);
     }
 
-    /// Switch the overflow applet to the clock face immediately after move exit.
-    fn rearm_clock_after_move(&mut self, now_ms: f64) {
+    /// Resume the overflow clock after move exit according to how it ended.
+    fn rearm_clock_after_move(&mut self, now_ms: f64, cause: MoveExitCause) {
         let now_u = now_ms.max(0.0) as u64;
+        let now = now_ms.max(0.0);
         if !self.typed_config.appearance.clock.enabled {
             self.clock_deadline_ms = None;
             return;
         }
         let interval = self.typed_config.timing.clock_tick_ms.max(1.0) as u64;
         self.clock_deadline_ms = Some(now_u.saturating_add(interval));
-        let mut state = self.clock_timeline.show_now(wall_dial_time());
+        let config = self.typed_config.clone();
+        let active = self.clock_is_active();
+        let mut state = match cause {
+            MoveExitCause::Timeout | MoveExitCause::Explicit => {
+                self.clock_timeline.show_now(wall_dial_time())
+            }
+            MoveExitCause::Touch => self.clock_timeline.fade_in_now(now, &config),
+            MoveExitCause::Pointer { .. } => {
+                if active {
+                    self.clock_timeline.advance(now, true, &config)
+                } else {
+                    self.clock_timeline.fade_in_now(now, &config)
+                }
+            }
+        };
         state.panel_toggled = self.clock.panel_toggled;
         state.cursor_in_overflow = self.clock.cursor_in_overflow;
         state.notch = self.clock.notch.take();
@@ -2489,6 +2556,10 @@ impl DockApp {
     }
 
     fn apply_row_action(&mut self, action: RowAction, now_ms: f64) {
+        self.apply_row_action_with_exit(action, now_ms, MoveExitCause::Timeout);
+    }
+
+    fn apply_row_action_with_exit(&mut self, action: RowAction, now_ms: f64, cause: MoveExitCause) {
         match action {
             RowAction::None => {}
             RowAction::Collapse => {
@@ -2510,24 +2581,64 @@ impl DockApp {
                 }
                 self.rebuild_row();
                 self.clear_move_mode_state(now_ms.max(0.0) as u64);
-                self.rearm_clock_after_move(now_ms);
+                self.clear_row_cursor_state(now_ms);
+                match cause {
+                    MoveExitCause::Pointer { x, y } => {
+                        self.prepare_pointer_after_move(x, y, now_ms);
+                        let events =
+                            self.router
+                                .rearm_after_move(&self.row, &self.typed_config, now_ms);
+                        self.apply_route_events(events, now_ms);
+                    }
+                    MoveExitCause::Touch => {
+                        self.router.clear_hover_target();
+                        self.router.forget_pointer();
+                        self.router.clear_touch_press();
+                    }
+                    MoveExitCause::Timeout | MoveExitCause::Explicit => {
+                        self.router.clear_hover_target();
+                        self.router.forget_pointer();
+                        self.router.clear_touch_press();
+                    }
+                }
+                self.rearm_clock_after_move(now_ms, cause);
             }
             RowAction::ExitMoveMode => {
-                self.router.set_band_frozen(false);
-                let cancelled = std::mem::take(&mut self.move_cancel_rearm);
                 self.clear_move_mode_state(now_ms.max(0.0) as u64);
-                let mut events = self
-                    .router
-                    .settle_band(&self.row, &self.typed_config, now_ms);
-                if !cancelled {
-                    self.router.forget_pointer();
-                }
-                events.extend(
-                    self.router
-                        .rearm_after_move(&self.row, &self.typed_config, now_ms),
-                );
+                self.clear_row_cursor_state(now_ms);
+                let events = match cause {
+                    MoveExitCause::Pointer { x, y } => {
+                        self.router.clear_hover_target();
+                        self.router.forget_pointer();
+                        self.router.clear_touch_press();
+                        let mut events =
+                            self.router
+                                .settle_band(&self.row, &self.typed_config, now_ms);
+                        self.prepare_pointer_after_move(x, y, now_ms);
+                        events.extend(self.router.rearm_after_move(
+                            &self.row,
+                            &self.typed_config,
+                            now_ms,
+                        ));
+                        events
+                    }
+                    MoveExitCause::Touch => {
+                        self.router.clear_hover_target();
+                        self.router.forget_pointer();
+                        self.router.clear_touch_press();
+                        self.router
+                            .settle_band(&self.row, &self.typed_config, now_ms)
+                    }
+                    MoveExitCause::Timeout | MoveExitCause::Explicit => {
+                        self.router.clear_hover_target();
+                        self.router.forget_pointer();
+                        self.router.clear_touch_press();
+                        self.router
+                            .settle_band(&self.row, &self.typed_config, now_ms)
+                    }
+                };
                 self.apply_route_events(events, now_ms);
-                self.rearm_clock_after_move(now_ms);
+                self.rearm_clock_after_move(now_ms, cause);
             }
         }
     }
@@ -4327,7 +4438,7 @@ mod tests {
     }
 
     #[test]
-    fn move_exit_paths_show_overflow_clock_immediately() {
+    fn move_exit_paths_restore_overflow_clock() {
         let mut app = move_clock_app("move-touch-drag-exit");
         let (x, y) = point_for(&app, "overflow");
         let up = touch_drag_overflow(&mut app, x, y, 1_800);
@@ -4343,7 +4454,11 @@ mod tests {
         assert!(!app.row.is_move_mode(), "touch drag-drop commit exits");
         assert_eq!(app.state.position(), app.row.geometry().position);
         assert_eq!(app.row.geometry().position, snap_pos);
-        assert_overflow_clock_view_now(&app, "touch drag-drop commit");
+        assert_overflow_clock_crossfades_and_stays(
+            &mut app,
+            press_at + 80,
+            "touch drag-drop commit",
+        );
 
         let mut app = move_clock_app("move-touch-cancel-clock");
         let (x, y) = point_for(&app, "overflow");
@@ -4352,7 +4467,7 @@ mod tests {
         send_touch(&mut app, TouchPhase::Down, x, y, 1_880);
         assert!(!app.row.is_move_mode(), "touch double press cancels");
         assert_eq!(app.state.position(), "bottom-middle");
-        assert_overflow_clock_view_now(&app, "touch double-press cancel");
+        assert_overflow_clock_crossfades_and_stays(&mut app, 1_880, "touch double-press cancel");
 
         let mut app = move_clock_app("move-touch-timeout-clock");
         let (x, y) = point_for(&app, "overflow");
@@ -4388,22 +4503,27 @@ mod tests {
     }
 
     #[test]
-    fn move_mode_cancel_and_completion_rearm_the_clock_timeline() {
-        let mut app = app("move-clock-rearm");
-        app.set_screen_size(1440.0, 900.0);
-        app.apply_overflow_mode(crate::state::OverflowMode::Show);
-        app.commit_position("bottom-middle");
-        app.sync_model_visibility();
-        app.register_window(WindowId(1), DockWindowRole::Pill);
-        app.router.note_geometry_commit(-1_000.0);
-        app.tick_with_clock(1_000, Some(DialTime::fixed(8, 9, 10)));
-        assert!(app.clock.fade > 0.999);
-        app.run_step_action("overflow", 3, 1_000);
-        assert!(app.row.is_move_mode());
-        app.tick_with_clock(1_000, Some(DialTime::fixed(8, 9, 10)));
-        app.tick_with_clock(1_700, Some(DialTime::fixed(8, 9, 11)));
-        assert!(app.clock.fade <= 0.001);
+    fn hide_mode_move_exit_paths_restore_clock_and_pointer_behavior() {
+        let mut app = move_clock_app_with_mode("hide-move-timeout", OverflowMode::Hide);
+        let timeout = app.typed_config.timing.move_mode_timeout.ceil() as u64;
+        let completion = 1_000 + timeout;
+        app.tick_with_clock(completion, Some(DialTime::fixed(8, 9, 20)));
+        assert!(!app.row.is_move_mode(), "hide timeout exits move mode");
+        assert_overflow_clock_view_now(&app, "hide timeout");
+        assert!(app.router.last_pointer.is_none());
+        assert!(app.router.hover_target.is_none());
+        let later = completion + 800;
+        app.tick_with_clock(later, Some(DialTime::fixed(8, 9, 21)));
+        app.tick_with_clock(
+            later + app.typed_config.appearance.clock.reappear_ms.ceil() as u64 + 20,
+            Some(DialTime::fixed(8, 9, 23)),
+        );
+        assert_eq!(app.clock.fade, 1.0);
+        assert_eq!(overflow_clock_fade(&app), 1.0);
+        assert!(!app.row.is_revealed());
+        assert!(!app.row.is_overflow_panel_open());
 
+        let mut app = move_clock_app_with_mode("hide-pointer-over", OverflowMode::Hide);
         let (x, y) = point_for(&app, "overflow");
         send_pointer(
             &mut app,
@@ -4426,8 +4546,433 @@ mod tests {
             y,
             1_880,
         );
+        assert!(!app.row.is_move_mode(), "pointer cancel exits move mode");
+        assert_eq!(app.router.last_pointer, Some((x, y)));
+        assert_eq!(app.router.hover_target.as_deref(), Some("overflow"));
+        assert!(
+            app.row.is_overflow_panel_open(),
+            "pointer cancel over overflow opens the panel"
+        );
+        assert!(
+            app.row.is_revealed(),
+            "pointer cancel over overflow reveals hidden applets"
+        );
+        assert!(app.live.panel_open("overflow"));
+        assert!(!app.live.is_closing("overflow"));
+        assert!(app.clock.panel_toggled);
+        assert!(app.clock.cursor_in_overflow);
+        assert!(app.row.entry("overflow").unwrap().panel_open);
+        assert!(
+            app.clock.fade <= 0.01,
+            "pointer cancel must not force clock while cursor opens overflow: {}",
+            app.clock.fade
+        );
+
+        let mut app = move_clock_app_with_mode("hide-pointer-elsewhere", OverflowMode::Hide);
+        app.commit_move_cancel(1_880.0, InputSource::Pointer, Some((0.5, 0.5)));
         assert!(!app.row.is_move_mode());
-        assert!(app.clock.fade > 0.999, "cancel shows the clock immediately");
+        assert_eq!(app.router.last_pointer, Some((0.5, 0.5)));
+        assert!(app.router.hover_target.is_none());
+        assert!(!app.row.is_overflow_panel_open());
+        assert!(!app.row.is_revealed());
+        assert_overflow_clock_crossfades_and_stays(&mut app, 1_880, "hide pointer elsewhere");
+
+        let mut app = move_clock_app_with_mode("hide-touch-cancel", OverflowMode::Hide);
+        let (x, y) = point_for(&app, "overflow");
+        send_touch(&mut app, TouchPhase::Down, x, y, 1_800);
+        send_touch(&mut app, TouchPhase::Up, x, y, 1_840);
+        send_touch(&mut app, TouchPhase::Down, x, y, 1_880);
+        assert!(!app.row.is_move_mode(), "touch cancel exits move mode");
+        assert_overflow_clock_crossfades_and_stays(&mut app, 1_880, "hide touch cancel");
+        assert!(app.router.last_pointer.is_none());
+        assert!(app.router.hover_target.is_none());
+
+        let mut app = move_clock_app_with_mode("hide-touch-drag", OverflowMode::Hide);
+        let (x, y) = point_for(&app, "overflow");
+        let up = touch_drag_overflow(&mut app, x, y, 1_800);
+        let snap_pos = app.row.move_snap_pos().expect("snap target").to_string();
+        let fly_end = up + app.typed_config.timing.move_snap.ceil() as u64 + 5;
+        app.tick_with_clock(fly_end, Some(DialTime::fixed(8, 9, 12)));
+        assert!(app.row.is_move_mode());
+        let press_at = fly_end + 10;
+        send_touch(&mut app, TouchPhase::Down, x, y, press_at);
+        send_touch(&mut app, TouchPhase::Up, x, y, press_at + 40);
+        send_touch(&mut app, TouchPhase::Down, x, y, press_at + 80);
+        assert!(!app.row.is_move_mode(), "touch drag-drop commit exits");
+        assert_eq!(app.state.position(), app.row.geometry().position);
+        assert_eq!(app.row.geometry().position, snap_pos);
+        assert_overflow_clock_crossfades_and_stays(
+            &mut app,
+            press_at + 80,
+            "hide touch drag-drop commit",
+        );
+        assert!(app.router.last_pointer.is_none());
+        assert!(app.router.hover_target.is_none());
+    }
+
+    #[test]
+    fn pointer_corner_trajectories_open_applets_repeatedly() {
+        let mut app = volume_app("corner-trajectories");
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(OverflowMode::Show);
+        app.commit_position("bottom-middle");
+        app.sync_model_visibility();
+        app.tick(1_000);
+        let mut now = 1_100u64;
+        for cycle in 0..3 {
+            for name in ["wifi", "bluetooth"] {
+                for corner in 0..4 {
+                    let corner_pt = applet_corner(&app, name, corner);
+                    send_pointer(&mut app, PointerKind::Enter, corner_pt.0, corner_pt.1, now);
+                    if cycle == 0 && corner == 2 {
+                        send_pointer(
+                            &mut app,
+                            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+                            corner_pt.0,
+                            corner_pt.1,
+                            now + 2,
+                        );
+                        send_pointer(
+                            &mut app,
+                            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+                            corner_pt.0,
+                            corner_pt.1,
+                            now + 4,
+                        );
+                        assert_eq!(
+                            app.panel_hub.current(),
+                            None,
+                            "corner press must stay a no-op"
+                        );
+                    }
+                    let center = point_for(&app, name);
+                    send_pointer(&mut app, PointerKind::Motion, center.0, center.1, now + 8);
+                    assert_eq!(
+                        app.panel_hub.current(),
+                        Some(name),
+                        "cycle {cycle} {name} corner {corner} did not open"
+                    );
+                    assert!(app.row.entry(name).unwrap().panel_open);
+                    now += 20;
+                    now = settle_panel_closed(&mut app, name, now);
+                }
+            }
+            let corner = applet_corner(&app, "wifi", 3);
+            let (bx, by) = point_for(&app, "bluetooth");
+            send_pointer(&mut app, PointerKind::Enter, corner.0, corner.1, now);
+            send_pointer(&mut app, PointerKind::Motion, bx, by, now + 8);
+            assert_eq!(
+                app.panel_hub.current(),
+                Some("bluetooth"),
+                "cycle {cycle}: corner to neighboring disc did not open"
+            );
+            now += 20;
+            now = settle_panel_closed(&mut app, "bluetooth", now);
+        }
+    }
+
+    #[test]
+    fn hover_motion_reopens_after_menu_close_cycles() {
+        let mut app = volume_app("menu-close-hover");
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(OverflowMode::Show);
+        app.commit_position("bottom-middle");
+        app.sync_model_visibility();
+        app.tick(1_000);
+        let mut now = 1_100u64;
+        for cycle in 0..3 {
+            pointer_enter(&mut app, "wifi", now);
+            app.tick(now + 300);
+            now += 320;
+            assert_eq!(app.panel_hub.current(), Some("wifi"));
+            app.run_step_action("wifi", 3, now);
+            assert!(app.menus.open.is_some());
+            now += 20;
+            app.close_menu(now);
+            assert!(app.menus.open.is_none());
+            assert!(app.live.panel.closing);
+            let center = point_for(&app, "wifi");
+            send_pointer(&mut app, PointerKind::Motion, center.0, center.1, now + 8);
+            assert_eq!(
+                app.panel_hub.current(),
+                Some("wifi"),
+                "cycle {cycle}: menu close motion did not reopen wifi"
+            );
+            assert!(
+                !app.live.panel.closing,
+                "cycle {cycle}: menu close was not cancelled"
+            );
+            app.tick(now + 350);
+            assert_eq!(app.panel_hub.current(), Some("wifi"));
+            now += 360;
+            now = settle_panel_closed(&mut app, "wifi", now);
+        }
+    }
+
+    #[test]
+    fn hover_corner_entry_reopens_through_closing_timings() {
+        for delay in [0u64, 150, 280, 340] {
+            let mut app = volume_app(&format!("panel-close-timing-{delay}"));
+            app.set_screen_size(1440.0, 900.0);
+            app.apply_overflow_mode(OverflowMode::Show);
+            app.commit_position("bottom-middle");
+            app.sync_model_visibility();
+            app.tick(1_000);
+            let mut now = 1_100u64;
+            for cycle in 0..2 {
+                pointer_enter(&mut app, "wifi", now);
+                app.tick(now + 300);
+                now += 320;
+                assert_eq!(app.panel_hub.current(), Some("wifi"));
+                let close_start = now;
+                app.begin_close_open_panel(close_start as f64);
+                assert!(app.live.panel.closing);
+                pointer_leave(&mut app, close_start);
+                if delay < 300 {
+                    let t = close_start + delay;
+                    enter_from_corner_into_disc(&mut app, "wifi", cycle % 4, t);
+                    assert_eq!(
+                        app.panel_hub.current(),
+                        Some("wifi"),
+                        "panel close delay {delay} cycle {cycle}"
+                    );
+                    assert!(
+                        !app.live.panel.closing,
+                        "close not cancelled at delay {delay}"
+                    );
+                    assert!(app.row.entry("wifi").unwrap().panel_open);
+                    app.tick(t + 350);
+                    assert_eq!(app.panel_hub.current(), Some("wifi"));
+                    now = t + 360;
+                } else {
+                    app.tick(close_start + 320);
+                    assert_eq!(app.panel_hub.current(), None);
+                    assert!(!app.row.entry("wifi").unwrap().panel_open);
+                    let t = close_start + 330;
+                    enter_from_corner_into_disc(&mut app, "wifi", cycle % 4, t);
+                    assert_eq!(
+                        app.panel_hub.current(),
+                        Some("wifi"),
+                        "just-after panel close delay {delay} cycle {cycle}"
+                    );
+                    app.tick(t + 350);
+                    assert_eq!(app.panel_hub.current(), Some("wifi"));
+                    now = t + 360;
+                }
+                now = settle_panel_closed(&mut app, "wifi", now);
+            }
+        }
+
+        for delay in [0u64, 110, 210, 540] {
+            let mut app = volume_app(&format!("leave-grace-timing-{delay}"));
+            app.set_screen_size(1440.0, 900.0);
+            app.apply_overflow_mode(OverflowMode::Show);
+            app.commit_position("bottom-middle");
+            app.sync_model_visibility();
+            app.tick(1_000);
+            let mut now = 1_100u64;
+            for cycle in 0..2 {
+                pointer_enter(&mut app, "wifi", now);
+                app.tick(now + 300);
+                now += 320;
+                assert_eq!(app.panel_hub.current(), Some("wifi"));
+                let leave_at = now;
+                pointer_leave(&mut app, leave_at);
+                if delay < 220 {
+                    let t = leave_at + delay;
+                    enter_from_corner_into_disc(&mut app, "wifi", cycle % 4, t);
+                    assert_eq!(
+                        app.panel_hub.current(),
+                        Some("wifi"),
+                        "leave grace delay {delay} cycle {cycle}"
+                    );
+                    assert!(!app.live.panel.closing);
+                    app.tick(leave_at + 220 + 300 + 50);
+                    assert_eq!(
+                        app.panel_hub.current(),
+                        Some("wifi"),
+                        "leave grace cancel did not stick at delay {delay}"
+                    );
+                    now = leave_at + 900;
+                } else {
+                    app.tick(leave_at + 220);
+                    app.tick(leave_at + 220 + 300 + 20);
+                    assert_eq!(app.panel_hub.current(), None);
+                    let t = leave_at + 540;
+                    enter_from_corner_into_disc(&mut app, "wifi", cycle % 4, t);
+                    assert_eq!(
+                        app.panel_hub.current(),
+                        Some("wifi"),
+                        "just-after leave close delay {delay} cycle {cycle}"
+                    );
+                    app.tick(t + 350);
+                    assert_eq!(app.panel_hub.current(), Some("wifi"));
+                    now = t + 360;
+                }
+                now = settle_panel_closed(&mut app, "wifi", now);
+            }
+        }
+
+        for delay in [0u64, 150, 280, 340] {
+            let mut app = volume_app(&format!("panel-switch-timing-{delay}"));
+            app.set_screen_size(1440.0, 900.0);
+            app.apply_overflow_mode(OverflowMode::Show);
+            app.commit_position("bottom-middle");
+            app.sync_model_visibility();
+            app.tick(1_000);
+            let mut now = 1_100u64;
+            for cycle in 0..2 {
+                pointer_enter(&mut app, "wifi", now);
+                app.tick(now + 300);
+                now += 320;
+                assert_eq!(app.panel_hub.current(), Some("wifi"));
+                let switch_at = now;
+                app.open_panel_from_route(
+                    "bluetooth",
+                    PanelOrigin::Pointer,
+                    switch_at as f64,
+                    false,
+                );
+                assert_eq!(app.panel_hub.current(), Some("bluetooth"));
+                assert!(app.live.is_closing("wifi"));
+                pointer_leave(&mut app, switch_at);
+                if delay < 300 {
+                    let t = switch_at + delay;
+                    enter_from_corner_into_disc(&mut app, "wifi", cycle % 4, t);
+                    assert_eq!(
+                        app.panel_hub.current(),
+                        Some("wifi"),
+                        "panel switch delay {delay} cycle {cycle}"
+                    );
+                    assert!(
+                        !app.live.is_closing("wifi"),
+                        "switched-away panel close not cancelled at delay {delay}"
+                    );
+                    app.tick(t + 350);
+                    assert_eq!(app.panel_hub.current(), Some("wifi"));
+                    now = t + 360;
+                } else {
+                    app.tick(switch_at + 320);
+                    assert_eq!(app.panel_hub.current(), Some("bluetooth"));
+                    assert!(!app.live.is_closing("wifi"));
+                    let t = switch_at + 340;
+                    enter_from_corner_into_disc(&mut app, "wifi", cycle % 4, t);
+                    assert_eq!(
+                        app.panel_hub.current(),
+                        Some("wifi"),
+                        "just-after panel switch delay {delay} cycle {cycle}"
+                    );
+                    app.tick(t + 350);
+                    assert_eq!(app.panel_hub.current(), Some("wifi"));
+                    now = t + 360;
+                }
+                now = settle_panel_closed(&mut app, "wifi", now);
+            }
+        }
+    }
+
+    #[test]
+    fn hover_corner_entry_reopens_overflow_through_collapse_and_move_exit() {
+        for delay in [0u64, 300, 580, 620] {
+            let mut app = overflow_dock_app(
+                &format!("overflow-collapse-timing-{delay}"),
+                "bottom-middle",
+                OverflowMode::Auto,
+            );
+            app.typed_config.timing.overflow_idle = 50.0;
+            app.row.sync_config(app.typed_config.clone());
+            pointer_enter(&mut app, "overflow", 1_100);
+            app.tick(1_400);
+            assert!(app.row.is_overflow_panel_open());
+            assert!(app.row.is_revealed());
+            pointer_leave(&mut app, 1_500);
+            app.tick(1_720);
+            app.tick(2_060);
+            assert!(!app.row.is_overflow_panel_open());
+            let collapse_at = 2_140;
+            app.tick(collapse_at);
+            assert!(
+                app.row.is_revealing(),
+                "delay {delay}: collapse did not start"
+            );
+            assert!(!app.row.is_revealed());
+            if delay < 600 {
+                let t = collapse_at + delay;
+                enter_from_corner_into_disc(&mut app, "overflow", 0, t);
+                assert!(
+                    app.row.is_overflow_panel_open(),
+                    "overflow collapse delay {delay}: panel did not reopen"
+                );
+                assert!(
+                    app.row.is_revealed(),
+                    "overflow collapse delay {delay}: reveal did not reopen"
+                );
+                assert!(app.live.panel_open("overflow"));
+                app.tick(t + 500);
+                assert!(app.row.is_overflow_panel_open());
+                assert!(app.row.is_revealed());
+            } else {
+                app.tick(collapse_at + 620);
+                assert!(!app.row.is_revealing());
+                assert!(!app.row.is_revealed());
+                let t = collapse_at + 640;
+                enter_from_corner_into_disc(&mut app, "overflow", 0, t);
+                assert!(
+                    app.row.is_overflow_panel_open(),
+                    "just-after overflow collapse did not reopen"
+                );
+                assert!(app.row.is_revealed());
+                app.tick(t + 500);
+                assert!(app.row.is_overflow_panel_open());
+                assert!(app.row.is_revealed());
+            }
+        }
+
+        let mut app = move_clock_app_with_mode("move-corner-reopen", OverflowMode::Hide);
+        let corner = applet_corner(&app, "overflow", 0);
+        app.commit_move_cancel(1_880.0, InputSource::Pointer, Some(corner));
+        assert!(!app.row.is_move_mode());
+        assert_eq!(app.router.last_pointer, Some(corner));
+        assert!(app.router.hover_target.is_none());
+        assert!(!app.row.is_overflow_panel_open());
+        assert!(app.clock.fade < 0.01);
+        let center = point_for(&app, "overflow");
+        send_pointer(&mut app, PointerKind::Motion, center.0, center.1, 1_900);
+        assert!(
+            app.row.is_overflow_panel_open(),
+            "motion from move-exit corner into overflow disc did not open"
+        );
+        assert!(app.row.is_revealed());
+        assert_eq!(app.router.last_pointer, Some(center));
+        assert_eq!(app.router.hover_target.as_deref(), Some("overflow"));
+    }
+
+    #[test]
+    fn move_mode_cancel_and_completion_rearm_the_clock_timeline() {
+        let mut app = app("move-clock-rearm");
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(crate::state::OverflowMode::Show);
+        app.commit_position("bottom-middle");
+        app.sync_model_visibility();
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1_000.0);
+        app.tick_with_clock(1_000, Some(DialTime::fixed(8, 9, 10)));
+        assert!(app.clock.fade > 0.999);
+        app.run_step_action("overflow", 3, 1_000);
+        assert!(app.row.is_move_mode());
+        app.tick_with_clock(1_000, Some(DialTime::fixed(8, 9, 10)));
+        app.tick_with_clock(1_700, Some(DialTime::fixed(8, 9, 11)));
+        assert!(app.clock.fade <= 0.001);
+
+        app.commit_move_cancel(1_880.0, InputSource::Pointer, Some((0.5, 0.5)));
+        assert!(!app.row.is_move_mode());
+        assert_eq!(app.router.last_pointer, Some((0.5, 0.5)));
+        assert!(app.clock.fade < 0.01);
+        assert!(app.next_deadline_ms().is_some());
+        app.tick(1_897);
+        assert!(app.clock.fade > 0.0 && app.clock.fade < 1.0);
+        app.tick(1_880 + app.typed_config.timing.pill_anim.ceil() as u64 + 2);
+        assert!(app.clock.fade > 0.999, "pointer cancel fades clock in");
         assert!(!app.clock_timeline.reappear_pending());
         assert_eq!(overflow_clock_fade(&app), 1.0);
         let next = app.next_deadline_ms().expect("clock deadline after cancel");
@@ -4551,6 +5096,34 @@ mod tests {
             },
             now_ms,
         );
+    }
+
+    fn applet_corner(app: &DockApp, name: &str, corner: usize) -> (f64, f64) {
+        let (cx, cy) = point_for(app, name);
+        let offset = app.typed_config.layout.icon_size / 2.0 - 2.0;
+        let sx = if corner.is_multiple_of(2) { -1.0 } else { 1.0 };
+        let sy = if corner < 2 { -1.0 } else { 1.0 };
+        (cx + sx * offset, cy + sy * offset)
+    }
+
+    fn enter_from_corner_into_disc(app: &mut DockApp, name: &str, corner: usize, now_ms: u64) {
+        let corner_pt = applet_corner(app, name, corner);
+        let center = point_for(app, name);
+        send_pointer(app, PointerKind::Enter, corner_pt.0, corner_pt.1, now_ms);
+        send_pointer(app, PointerKind::Motion, center.0, center.1, now_ms + 8);
+    }
+
+    fn settle_panel_closed(app: &mut DockApp, name: &str, mut now: u64) -> u64 {
+        pointer_leave(app, now);
+        let grace = app.typed_config.timing.leave_grace.ceil() as u64;
+        let anim = app.typed_config.timing.pill_anim.ceil() as u64;
+        app.tick(now + grace);
+        now += grace;
+        app.tick(now + anim + 20);
+        now += anim + 20;
+        assert_eq!(app.panel_hub.current(), None, "{name} panel did not close");
+        assert!(!app.row.entry(name).unwrap().panel_open);
+        now + 30
     }
 
     fn open_settled_volume(app: &mut DockApp, volume: f64, kind: SpeakerKind, now_ms: u64) {
@@ -6384,10 +6957,10 @@ mod tests {
         );
     }
 
-    fn move_clock_app(name: &str) -> DockApp {
+    fn move_clock_app_with_mode(name: &str, mode: crate::state::OverflowMode) -> DockApp {
         let mut app = app(name);
         app.set_screen_size(1440.0, 900.0);
-        app.apply_overflow_mode(crate::state::OverflowMode::Show);
+        app.apply_overflow_mode(mode);
         app.commit_position("bottom-middle");
         app.sync_model_visibility();
         app.register_window(WindowId(1), DockWindowRole::Pill);
@@ -6399,6 +6972,51 @@ mod tests {
         app.tick_with_clock(1_700, Some(DialTime::fixed(8, 9, 11)));
         assert!(app.clock.fade <= 0.001);
         app
+    }
+
+    fn move_clock_app(name: &str) -> DockApp {
+        move_clock_app_with_mode(name, crate::state::OverflowMode::Show)
+    }
+
+    fn assert_overflow_clock_crossfades_and_stays(app: &mut DockApp, exit_ms: u64, context: &str) {
+        assert!(!app.row.is_move_mode(), "{context}: still in move mode");
+        assert!(!app.row.is_revealed(), "{context}: overflow still revealed");
+        assert!(
+            !app.row.is_overflow_panel_open(),
+            "{context}: overflow panel still open"
+        );
+        assert!(
+            !app.clock.panel_toggled && !app.clock.cursor_in_overflow,
+            "{context}: parked overflow flags"
+        );
+        assert!(
+            app.clock.fade < 0.01,
+            "{context}: clock snapped to {}",
+            app.clock.fade
+        );
+        let frame = app.next_deadline_ms().expect("crossfade frame deadline");
+        assert!(
+            frame > exit_ms && frame <= exit_ms + 32,
+            "{context}: frame deadline {frame} after exit {exit_ms}"
+        );
+        app.tick(frame);
+        assert!(
+            app.clock.fade > 0.0 && app.clock.fade < 1.0,
+            "{context}: crossfade did not progress: {}",
+            app.clock.fade
+        );
+        assert!((overflow_clock_fade(app) - app.clock.fade).abs() < 0.02);
+        let done = exit_ms + app.typed_config.timing.pill_anim.ceil() as u64 + 2;
+        app.tick(done);
+        assert_overflow_clock_view_now(app, context);
+        let later = done + 700;
+        app.tick(later);
+        app.tick(later + app.typed_config.appearance.clock.reappear_ms.ceil() as u64 + 20);
+        assert_eq!(app.clock.fade, 1.0, "{context}: clock did not stay");
+        assert_eq!(overflow_clock_fade(app), 1.0);
+        assert!(!app.clock_timeline.reappear_pending());
+        assert!(app.router.hover_target.is_none());
+        assert!(app.router.touch_press_at_ms.is_none());
     }
 
     fn touch_drag_overflow(app: &mut DockApp, x: f64, y: f64, start_ms: u64) -> u64 {

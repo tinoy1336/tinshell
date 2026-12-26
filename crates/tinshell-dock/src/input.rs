@@ -760,6 +760,10 @@ impl SurfaceRouter {
         let target = self.hit(row, config, x, y);
         self.last_leave = None;
         let mut events = Vec::new();
+        let same_point = prev.is_some_and(|(px, py)| (x - px).abs() < 0.5 && (y - py).abs() < 0.5);
+        let touch_blocked = self.touch_hover_blocked(now_ms);
+        let suppressed = self.open_suppressed(now_ms, config);
+        let allowed = !from_touch && !touch_blocked && !same_point && !suppressed;
         if target != self.hover_target {
             if let Some(old) = self.hover_target.take() {
                 events.push(RouteEvent::Leave(old.clone()));
@@ -770,20 +774,37 @@ impl SurfaceRouter {
             self.cancel_enter_open();
             if let Some(name) = target {
                 events.push(RouteEvent::HoverEnter(name.clone()));
-                if self.hover_open_allowed(config, x, y, prev, from_touch) {
+                if allowed {
                     events.push(RouteEvent::Enter(name));
                 } else {
+                    let panel_open = row.entry(&name).is_some_and(|entry| entry.panel_open);
+                    if !from_touch && !panel_open {
+                        if same_point && !touch_blocked && !suppressed {
+                            self.schedule_enter_open(&name, x, y, now_ms);
+                        } else {
+                            self.pending_open = Some(name.clone());
+                        }
+                    }
                     events.push(RouteEvent::Motion(name));
                 }
             }
         } else if let Some(name) = target {
-            if self.pending_open.as_deref() == Some(name.as_str())
-                && self.hover_open_allowed(config, x, y, prev, from_touch)
-            {
+            if self.pending_open.as_deref() == Some(name.as_str()) && allowed {
                 self.pending_open = None;
                 events.push(RouteEvent::HoverEnter(name.clone()));
                 events.push(RouteEvent::Enter(name));
             } else {
+                let panel_open = row.entry(&name).is_some_and(|entry| entry.panel_open);
+                if !from_touch && !panel_open {
+                    if allowed || (same_point && !touch_blocked && !suppressed) {
+                        self.pending_open = None;
+                        if self.enter_open.is_none() {
+                            self.schedule_enter_open(&name, x, y, now_ms);
+                        }
+                    } else {
+                        self.pending_open = Some(name.clone());
+                    }
+                }
                 events.push(RouteEvent::Motion(name));
             }
         }
@@ -812,6 +833,7 @@ impl SurfaceRouter {
     ) -> Vec<RouteEvent> {
         self.now_ms = now_ms;
         self.cancel_enter_open();
+        self.pending_open = None;
         if !self.in_bounds(row, config, x, y) {
             return Vec::new();
         }
@@ -855,6 +877,8 @@ impl SurfaceRouter {
         }
         self.last_pointer = Some((x, y));
         let target = self.hit(row, config, x, y);
+        self.cancel_enter_open();
+        self.pending_open = None;
         let mut events = Vec::new();
         if target == self.hover_target {
             if let Some(name) = target {
@@ -1239,6 +1263,271 @@ mod tests {
                 !input.contains(x as i32, y as i32),
                 "{position}: backdrop outside strip {x},{y} must stay click-through"
             );
+        }
+    }
+
+    #[test]
+    fn pointer_from_square_corners_and_gaps_opens_disc_immediately() {
+        for position in ["bottom-middle", "top-middle", "left-middle", "right-middle"] {
+            let (config, row, mut router) = oriented_row(position);
+            let icon = config.layout.icon_size;
+            let radius = icon / 2.0;
+            let flush = flush_for(&row, &config);
+            let slots = visible_slots(&row, &router);
+            let wifi_slot = slots.iter().find(|(name, _)| name == "wifi").unwrap().1;
+            let next_slot = slots
+                .iter()
+                .find(|(name, _)| name == "workspaces")
+                .unwrap()
+                .1;
+            let center = row_grow_point(&row, wifi_slot + radius, flush + radius);
+            let mut now = 100.0;
+            for (dr, dg) in [
+                (2.0, 2.0),
+                (icon - 2.0, 2.0),
+                (2.0, icon - 2.0),
+                (icon - 2.0, icon - 2.0),
+            ] {
+                router.route_leave(InputSource::Pointer, now);
+                now += 1.0;
+                let corner = row_grow_point(&row, wifi_slot + dr, flush + dg);
+                assert_eq!(router.hit(&row, &config, corner.0, corner.1), None);
+                let enter = router.route_enter(
+                    &row,
+                    &config,
+                    corner.0,
+                    corner.1,
+                    InputSource::Pointer,
+                    now,
+                );
+                assert!(
+                    enter.is_empty(),
+                    "{position} corner {dr},{dg} enter should be a no-op: {enter:?}"
+                );
+                now += 10.0;
+                let motion = router.route_motion(
+                    &row,
+                    &config,
+                    center.0,
+                    center.1,
+                    InputSource::Pointer,
+                    now,
+                );
+                assert!(
+                    motion.contains(&RouteEvent::Enter("wifi".into())),
+                    "{position} corner {dr},{dg} to disc did not open: {motion:?}"
+                );
+                now += 10.0;
+                router.route_leave(InputSource::Pointer, now);
+                now += 10.0;
+                let corner_motion = router.route_motion(
+                    &row,
+                    &config,
+                    corner.0,
+                    corner.1,
+                    InputSource::Pointer,
+                    now,
+                );
+                assert!(
+                    corner_motion.iter().all(|event| matches!(
+                        event,
+                        RouteEvent::Leave(_) | RouteEvent::HoverLeave(_)
+                    )),
+                    "{position} corner motion should stay no-op: {corner_motion:?}"
+                );
+                now += 10.0;
+                let motion = router.route_motion(
+                    &row,
+                    &config,
+                    center.0,
+                    center.1,
+                    InputSource::Pointer,
+                    now,
+                );
+                assert!(
+                    motion.contains(&RouteEvent::Enter("wifi".into())),
+                    "{position} corner motion {dr},{dg} to disc did not open: {motion:?}"
+                );
+                now += 10.0;
+            }
+            let gap_x = wifi_slot + icon + (next_slot - (wifi_slot + icon)) / 2.0;
+            let gap = row_grow_point(&row, gap_x, flush + radius);
+            assert_eq!(router.hit(&row, &config, gap.0, gap.1), None);
+            router.route_leave(InputSource::Pointer, now);
+            now += 10.0;
+            let _ = router.route_enter(&row, &config, gap.0, gap.1, InputSource::Pointer, now);
+            now += 10.0;
+            let neighbor = row_grow_point(&row, next_slot + radius, flush + radius);
+            let crossed = router.route_motion(
+                &row,
+                &config,
+                neighbor.0,
+                neighbor.1,
+                InputSource::Pointer,
+                now,
+            );
+            assert!(
+                crossed.contains(&RouteEvent::Enter("workspaces".into())),
+                "{position} gap to neighbor disc did not open: {crossed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pointer_crossing_disc_edge_within_half_pixel_arms_hover_timer() {
+        let (config, row, mut router) = row_fixture();
+        let icon = config.layout.icon_size;
+        let flush = flush_for(&row, &config);
+        let slots = visible_slots(&row, &router);
+        let wifi_slot = slots.iter().find(|(name, _)| name == "wifi").unwrap().1;
+        let mut pair = None;
+        'scan: for dy in 1..icon as i32 {
+            for dx in 1..icon as i32 {
+                let row_coord = wifi_slot + dx as f64;
+                let grow = flush + dy as f64;
+                let inside = row_grow_point(&row, row_coord, grow);
+                let outside = row_grow_point(&row, row_coord - 0.2, grow);
+                if router.hit(&row, &config, inside.0, inside.1) == Some("wifi".to_string())
+                    && router.hit(&row, &config, outside.0, outside.1).is_none()
+                {
+                    pair = Some((inside, outside));
+                    break 'scan;
+                }
+            }
+        }
+        let (inside, outside) = pair.expect("disc edge pixel pair");
+        assert!((inside.0 - outside.0).abs() < 0.5 && (inside.1 - outside.1).abs() < 0.5);
+        let entered = router.route_enter(
+            &row,
+            &config,
+            outside.0,
+            outside.1,
+            InputSource::Pointer,
+            300.0,
+        );
+        assert!(entered.is_empty());
+        assert_eq!(router.hover_target, None);
+        let motion = router.route_motion(
+            &row,
+            &config,
+            inside.0,
+            inside.1,
+            InputSource::Pointer,
+            310.0,
+        );
+        assert!(
+            !motion
+                .iter()
+                .any(|event| matches!(event, RouteEvent::Enter(_))),
+            "sub-half-pixel edge crossing must wait for the enter timer: {motion:?}"
+        );
+        assert_eq!(router.next_deadline_ms(), Some(370.0));
+        let opened = router.tick(&row, &config, 370.0);
+        assert_eq!(opened, vec![RouteEvent::Enter("wifi".into())]);
+        assert!(router.next_deadline_ms().is_none());
+    }
+
+    #[test]
+    fn motion_inside_same_applet_rearms_hover_after_panel_close_cycles() {
+        let (config, mut row, mut router) = row_fixture();
+        let icon = config.layout.icon_size;
+        let flush = flush_for(&row, &config);
+        let slots = visible_slots(&row, &router);
+        let wifi_slot = slots.iter().find(|(name, _)| name == "wifi").unwrap().1;
+        let (x, y) = row_grow_point(&row, wifi_slot + icon / 2.0, flush + icon / 2.0);
+        let mut now = 300.0;
+        router.route_enter(&row, &config, x, y, InputSource::Pointer, now);
+        now += 60.0;
+        assert_eq!(
+            router.tick(&row, &config, now),
+            vec![RouteEvent::Enter("wifi".into())]
+        );
+        for cycle in 0..4 {
+            row.set_panel_open("wifi", true);
+            let inside =
+                router.route_motion(&row, &config, x + 1.0, y, InputSource::Pointer, now + 10.0);
+            assert!(
+                !inside
+                    .iter()
+                    .any(|event| matches!(event, RouteEvent::Enter(_))),
+                "open panel cycle {cycle} must not re-enter"
+            );
+            now += 20.0;
+            row.set_panel_open("wifi", false);
+            let motion = router.route_motion(&row, &config, x + 2.0, y, InputSource::Pointer, now);
+            assert!(
+                !motion
+                    .iter()
+                    .any(|event| matches!(event, RouteEvent::Enter(_)))
+            );
+            let deadline = router
+                .next_deadline_ms()
+                .unwrap_or_else(|| panic!("cycle {cycle}: hover timer not armed"));
+            assert!(
+                (deadline - (now + ENTER_OPEN_DELAY_MS)).abs() < 1e-6,
+                "cycle {cycle}: deadline {deadline}, motion now {now}"
+            );
+            let opened = router.tick(&row, &config, deadline);
+            assert_eq!(
+                opened,
+                vec![RouteEvent::Enter("wifi".into())],
+                "cycle {cycle}: motion inside after close did not reopen"
+            );
+            row.set_panel_open("wifi", true);
+            now = deadline + 10.0;
+            router.route_motion(&row, &config, x + 3.0, y, InputSource::Pointer, now);
+            now += 10.0;
+        }
+    }
+
+    #[test]
+    fn motion_reopens_after_press_release_outside_and_hover_clear_cycles() {
+        let (config, row, mut router) = row_fixture();
+        let icon = config.layout.icon_size;
+        let flush = flush_for(&row, &config);
+        let slots = visible_slots(&row, &router);
+        let wifi_slot = slots.iter().find(|(name, _)| name == "wifi").unwrap().1;
+        let (x, y) = row_grow_point(&row, wifi_slot + icon / 2.0, flush + icon / 2.0);
+        let mut now = 400.0;
+        for cycle in 0..4 {
+            router.route_leave(InputSource::Pointer, now);
+            now += 300.0;
+            router.route_enter(&row, &config, x, y, InputSource::Pointer, now);
+            now += 60.0;
+            assert_eq!(
+                router.tick(&row, &config, now),
+                vec![RouteEvent::Enter("wifi".into())],
+                "cycle {cycle}: initial enter"
+            );
+            let press = router.route_press(&row, &config, x, y, InputSource::Pointer, now + 5.0);
+            assert!(press.iter().any(|event| matches!(
+                event,
+                RouteEvent::PressOpen { name, .. } if name == "wifi"
+            )));
+            let release =
+                router.route_release(&row, &config, -10.0, y, InputSource::Pointer, now + 10.0);
+            assert!(
+                !release
+                    .iter()
+                    .any(|event| matches!(event, RouteEvent::Enter(_))),
+                "cycle {cycle}: release must never open"
+            );
+            assert!(router.hover_target.is_none());
+            assert!(router.last_pointer.is_none());
+            now += 20.0;
+            let motion = router.route_motion(&row, &config, x + 1.0, y, InputSource::Pointer, now);
+            assert!(
+                motion.contains(&RouteEvent::Enter("wifi".into())),
+                "cycle {cycle}: motion after press/release outside did not reopen: {motion:?}"
+            );
+            now += 10.0;
+            router.clear_hover_target();
+            let motion = router.route_motion(&row, &config, x + 2.0, y, InputSource::Pointer, now);
+            assert!(
+                motion.contains(&RouteEvent::Enter("wifi".into())),
+                "cycle {cycle}: motion after menu/hover clear did not reopen: {motion:?}"
+            );
+            now += 10.0;
         }
     }
 

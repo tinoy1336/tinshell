@@ -966,10 +966,10 @@ impl DockRow {
     }
 
     pub fn begin_reveal(&mut self, now_ms: f64) -> bool {
-        if self.revealed || self.revealing || !self.dock_visible {
+        if self.revealed || !self.dock_visible {
             return false;
         }
-        if self.is_animating() {
+        if self.is_animating() || self.revealing {
             self.settle_animations();
         }
         let hidden: Vec<String> = self

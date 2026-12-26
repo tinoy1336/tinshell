@@ -290,6 +290,15 @@ impl ClockTimeline {
         self.sample()
     }
 
+    /// Fade the clock face in from its current visibility immediately, without
+    /// arming the idle reappear delay.
+    pub fn fade_in_now(&mut self, now_ms: f64, config: &DockConfig) -> ClockState {
+        self.active = false;
+        self.reappear_at_ms = None;
+        self.start_tween(1.0, now_ms, config);
+        self.sample()
+    }
+
     /// Start a fade toward `to` over the configured pill animation span.
     fn start_tween(&mut self, to: f64, now_ms: f64, config: &DockConfig) {
         if (to - self.fade).abs() < 0.001 {
