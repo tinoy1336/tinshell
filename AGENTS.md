@@ -842,7 +842,7 @@ Notifications:
 - The popup layer uses Overlay with `TOP|LEFT|RIGHT` anchors and an explicit
   computed content height. Live popup cards stack by rendered layout height
   rather than fixed per-kind heights, so wrapped or short bodies settle at
-  their painted extent. Live popup cards use v1 measurement: header at
+  their painted extent. Live popup cards measure: header at
   `card+24`, body offset `+93` with a thumbnail or `+60` for text, close at
   `width - 28`, wrapped Pango body height, action rows of up to seven columns at
   39 px height with 4/8 px flow padding, and card height from rendered rows.
@@ -962,8 +962,8 @@ Notes, files, annotate and media:
   primary click within 400 ms selects the word under the pointer. Typing,
   navigation, paste, undo/redo and context edits autoscroll the least amount
   that keeps the caret inside the viewport; unfocused notes draw no caret. The
-  note wheel uses the raw surface-local logical delta with no multiplier,
-  matching the v1 GTK scrolled window. Window movement stays with the
+  note wheel uses the raw surface-local logical delta with no multiplier.
+  Window movement stays with the
   compositor move binding. Up/Down move one wrapped visual line and
   preserve horizontal offset across wraps and paragraph boundaries. Selection
   fill is clipped per line to the card rounded-rect path and a 4 px inset from
@@ -1137,7 +1137,7 @@ Dock and applets:
   placement. A band resize keeps the old buffer and margin for the resize commit
   and applies the new margin with the configured-size buffer, so overflow reveal
   keeps its content anchor without a stale-buffer frame. Reveal fan-out follows
-  the v1 cubic-out slot glide and cubic-in appear timeline.
+  the cubic-out slot glide and cubic-in appear timeline.
 - Media applet progress ticks only while playing and visible: closed applets
   quantize the progress ring to 0.5% steps on a 1 s cadence, open panels keep
   the 50 ms smooth cadence with exact progress, and applets hidden in overflow
@@ -1240,7 +1240,7 @@ Dock and applets:
   screen. Fractional-scale arithmetic uses `logical_output_size_at_scale` when
   a fractional scale is available; `OutputInfo.scale` is still integer-only.
 - `ValueTick` and `RingSmoother` advance one eased frame per host tick and
-  rebase after a missed frame deadline, matching the v1 smoother frame callback
+  rebase after a missed frame deadline
   instead of catching up multiple steps in one tick. A 40 to 70 walk takes 143
   frames and a 70 to 50 walk 127 frames at 60 fps.
 - Workspace applet has ten steps covering workspaces 1 to 11; dispatch fires
@@ -1288,20 +1288,6 @@ Keyboard and installer:
   offset pointer and touch coordinates by the panel top.
 - The installer runs `loginctl enable-linger` for the session user so the boot
   warm service runs at login.
-
-## Approved divergences
-
-These deliberate departures from the v1 product contract stay in the contract:
-
-- `keyboard.enabled` defaults to false and the keyboard gate starts disabled.
-- promptd renders approve payload `error` text and blocks Escape during the
-  final cache re-check.
-- Masked polkit ask dialogs suppress the placeholder hint while masked
-  approvals keep it.
-- Annotate save-as and custom colour dialogs are custom Cairo windows.
-- Notes window movement stays with the compositor move binding.
-- Greeter preview screens render from deterministic fixtures with no live
-  sysfs, proc or session socket reads.
 
 ## Build, test and checks
 
