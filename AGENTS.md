@@ -207,7 +207,10 @@ paths, names or machine state.
   `RuntimeEvent::Service`, `RuntimeEvent::Window` and `RuntimeEvent::Ipc`.
   `Runtime::attach_ipc` binds `Paths::instance_socket_path` and forwards each
   client request to the app loop through a reply channel. `TimerQueue` is the
-  deterministic timer model with the uint32 millisecond clamp.
+  deterministic timer model with the uint32 millisecond clamp. Every runtime in
+  one process shares one monotonic millisecond clock from process start, so
+  host window-event timestamps and each app service's tick and deadline clock
+  compare directly with no per-service mount offset.
 - `Runtime::wake_handle()` returns a cloneable eventfd `RuntimeWake` that wakes
   `Runtime::poll(None)` from worker threads or callbacks. `Runtime::control()`
   adds `RuntimeFdWatch` readable-socket sources on the loop thread, and dropping
@@ -325,6 +328,27 @@ paths, names or machine state.
   and `popup` provide the shared widgets and placement arithmetic.
   `ScrollState` exposes offset clamping, visible row ranges and scrollbar thumb
   geometry.
+- `tinshell_ui::scroll` owns the shared `FlickScroll` kinetic engine and
+  `ScrollSource`; the host batches Wayland pointer axis frames into
+  `PointerKind::ScrollAxis` for finger and continuous sources while wheel
+  frames keep `PointerKind::Axis`. The host maps Wayland axis event times onto
+  the runtime clock to preserve protocol spacing across batched frame dispatch,
+  emits a stop frame separately from any final motion delta, and keeps the
+  axis source sticky through a gesture. Touchpad deltas apply directly while
+  fingers are down; `FlickScroll` fits velocity by least squares over a 100 ms
+  sample window, caps it at 6 px/ms, discards stale velocity when release
+  pauses 40 ms, and continues from that release velocity with GTK exponential
+  friction (`dv/dt = -4 v`, tau 250 ms, 0.02 px/ms stop threshold) on frame
+  deadlines, with no displacement on the release event. Wheel stays discrete
+  raw logical deltas and cancels glides, and press, key, touch-down, leave or
+  boundary clamping cancels or stops the coast. Files, notes, launcher,
+  notifications centre, portal, dock menus, promptd choices, clipboard picker
+  and annotate tools and save-as use the shared engine.
+- `tinshell_ui::glow` owns the shared blur and radial glyph glow painters and
+  their painted extent and clip padding so glow surfaces expand clips and
+  popups without cutting hover glow. The shared confirmation popup uses the
+  glass panel fill, promptd-style outset shadows and compact padding with
+  content-sized wrapped text and glyph-only glowing cancel and confirm actions.
 - `card` provides the shared floating card window framework: `CardFrameSpec`,
   `CardFrame` and `CardGeometry` split header, body, status line and action bar;
   header controls, status bar, action bar, key bindings, path bar state and
@@ -907,7 +931,10 @@ Clipboard:
   deployments skip the restore and run no `wl-copy`. Clipboard picker layout
   consumes `OutputEvent` logical output dimensions (mode or physical divided by
   scale) for monitor width and max height, replacing the 1280x800 fallback
-  defaults.
+  defaults. The picker listing uses the shared thin-strip `Scrollbar` with
+  interactive thumb drags and track clicks clamped above row hit regions;
+  hover and scroll wake its fade deadlines, touchpad flick glides rows and
+  wheel stays discrete.
 
 Notifications:
 
@@ -971,6 +998,11 @@ Promptd:
   returns `error: cancelled` or the approve cancel object. The password file is
   mode 0600 with trailing newline. Only text mode seeds a path-shaped
   placeholder as entry text; masked and number modes never seed.
+- Dialog layout renders its natural padded outer card in logical pixels with
+  uniform content scale: content rects translate by card padding, window specs
+  and 1x/2x surfaces share that natural extent with no anisotropic squeezing,
+  and choice lists use shared touchpad flick with discrete wheel and press and
+  key cancellation.
 
 Polkit:
 
@@ -1043,8 +1075,10 @@ Notes, files, annotate and media:
   navigation, paste, undo/redo and context edits autoscroll the least amount
   that keeps the caret inside the viewport; unfocused notes draw no caret. The
   note wheel uses the raw surface-local logical delta with no multiplier.
-  Window movement stays with the
-  compositor move binding. Up/Down move one wrapped visual line and
+  The text viewport keeps symmetric left and right padding and centres the
+  retractable thin scrollbar strip inside the right padding gutter without
+  overlapping the text edge or changing wrapping. Window movement stays with
+  the compositor move binding. Up/Down move one wrapped visual line and
   preserve horizontal offset across wraps and paragraph boundaries. Selection
   fill is clipped per line to the card rounded-rect path and a 4 px inset from
   the card edge, keeping highlighted lines off the corners. Note windows
@@ -1118,7 +1152,10 @@ Notes, files, annotate and media:
   cycling with Right acceptance and Enter navigation/commit. Confirmations
   (trash and rename collisions) use the shared content-sized confirmation
   popup with glowing glyph cancel/confirm actions and never overwrite existing
-  files until confirmed.
+  files until confirmed. The breadcrumb path bar scrolls horizontally on
+  overflow with edge chevrons, drag and wheel input and auto-scroll to the
+  current directory; breadcrumb popups toggle on release with symmetric glow
+  padding, and meta column values reserve dedicated left and right cell inset.
 - Shared media preview state syncs across processes and windows through the
   store watcher: external file writes update open Files, Media and Portal
   windows, and divider drags in one window update sibling windows.
@@ -1369,7 +1406,10 @@ Dock and applets:
   and wheel routing stay on row hit geometry and fitting or closed menus stay
   idle. Their
   right-hand values align on one logical advance edge across status labels and
-  inline entries. The menu layer stays a fixed centred
+  inline entries. Touchpad scroll samples feed the shared flick engine while
+  wheel notches stay discrete, and a panel backed by a menu or option visit
+  stays pinned through leave grace until the visit settles or the menu closes
+  deliberately. The menu layer stays a fixed centred
   `MenuShellGeometry` shell; open menus paint their measured panel inside it
   and sync the panel input region, and closed or empty menus clear the input
   region. Panel sync updates the input region and `window_content_generation`
