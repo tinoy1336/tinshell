@@ -35,6 +35,18 @@ pub(crate) fn password_eye_rect(row_rect: Rect, config: &DockConfig) -> Rect {
     )
 }
 
+pub(crate) fn password_entry_field_rect(row_rect: Rect, config: &DockConfig) -> Rect {
+    let eye_rect = password_eye_rect(row_rect, config);
+    let entry_left = row_rect.x + ROW_L;
+    let entry_right = eye_rect.x - 8.0 - ROW_R;
+    Rect::new(
+        entry_left,
+        row_rect.y,
+        (entry_right - entry_left).max(0.0),
+        row_rect.height,
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Role {
     Text,
@@ -514,6 +526,209 @@ fn draw_menu_row(
 }
 
 #[allow(clippy::too_many_arguments)]
+struct InlineEntryWindow {
+    label_layout: tinshell_ui::pango::Layout,
+    label_x: f64,
+    field_x: f64,
+    field_w: f64,
+    content_right: f64,
+}
+
+fn inline_entry_window(
+    canvas: &Canvas,
+    config: &DockConfig,
+    row_rect: Rect,
+    label: &str,
+) -> InlineEntryWindow {
+    let menu = &config.appearance.menu;
+    let content_left = row_rect.x + ROW_L;
+    let content_right = row_rect.right() - ROW_R;
+    let leading_paint = paint(menu.text, menu.text.alpha.min(1.0));
+    let label_layout = label_layout(canvas, config, label, menu.font_size, leading_paint);
+    let metrics = canvas.layout_metrics(&label_layout);
+    let margin_start = (12.0 - metrics.ink_x - metrics.ink_width / 2.0)
+        .max(0.0)
+        .round();
+    let label_x = content_left + margin_start;
+    let field_x = label_x + metrics.logical_width + 12.0;
+    let field_w = (content_right - field_x).max(0.0);
+    InlineEntryWindow {
+        label_layout,
+        label_x,
+        field_x,
+        field_w,
+        content_right,
+    }
+}
+
+fn inline_entry_text_layout(
+    canvas: &Canvas,
+    config: &DockConfig,
+    row_rect: Rect,
+    label: &str,
+    value: &str,
+    cursor: Option<usize>,
+) -> (String, tinshell_ui::pango::Layout, f64, Rect) {
+    let menu = &config.appearance.menu;
+    let window = inline_entry_window(canvas, config, row_rect, label);
+    let field = Rect::new(window.field_x, row_rect.y, window.field_w, row_rect.height);
+    let shown = value.to_string();
+    let mut plain_style =
+        TextStyle::new(menu.font_size, paint(menu.text, menu.text.alpha.min(1.0)));
+    plain_style.family = config.fonts.family.clone();
+    let total_metrics = canvas.layout_metrics(&canvas.pango_layout_logical(&shown, &plain_style));
+    let prefix_count = cursor
+        .unwrap_or_else(|| shown.chars().count())
+        .min(shown.chars().count());
+    let prefix: String = shown.chars().take(prefix_count).collect();
+    let prefix_width = canvas
+        .layout_metrics(&canvas.pango_layout_logical(&prefix, &plain_style))
+        .logical_width;
+    let scroll =
+        tinshell_ui::entry_scroll_offset(total_metrics.logical_width, window.field_w, prefix_width);
+    let mut layout_style = plain_style;
+    if scroll > 0.0 {
+        layout_style.wrap_width = None;
+    } else {
+        layout_style.wrap_width = Some(window.field_w);
+    }
+    let layout = canvas.pango_layout_logical(&shown, &layout_style);
+    let metrics = canvas.layout_metrics(&layout);
+    let value_x = if scroll > 0.0 {
+        window.field_x - scroll
+    } else {
+        (window.content_right - metrics.logical_width).max(window.field_x)
+    };
+    (shown, layout, value_x, field)
+}
+
+/// Field rectangle in surface coordinates for an inline entry row.
+#[cfg(test)]
+pub(crate) fn inline_entry_field_rect(
+    canvas: &Canvas,
+    config: &DockConfig,
+    row_rect: Rect,
+    label: &str,
+) -> Rect {
+    let window = inline_entry_window(canvas, config, row_rect, label);
+    Rect::new(window.field_x, row_rect.y, window.field_w, row_rect.height)
+}
+
+/// Character index under a surface x for a screengrab inline entry.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inline_entry_index_at_x(
+    canvas: &Canvas,
+    config: &DockConfig,
+    row_rect: Rect,
+    label: &str,
+    value: &str,
+    cursor: Option<usize>,
+    x: f64,
+) -> usize {
+    if value.is_empty() {
+        return 0;
+    }
+    let (shown, layout, value_x, _) =
+        inline_entry_text_layout(canvas, config, row_rect, label, value, cursor);
+    tinshell_ui::layout_index_at_x(&layout, &shown, x - value_x)
+}
+
+/// Surface x of one character boundary in a screengrab inline entry.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inline_entry_char_x(
+    canvas: &Canvas,
+    config: &DockConfig,
+    row_rect: Rect,
+    label: &str,
+    value: &str,
+    cursor: Option<usize>,
+    index: usize,
+) -> f64 {
+    let (shown, layout, value_x, _) =
+        inline_entry_text_layout(canvas, config, row_rect, label, value, cursor);
+    value_x + tinshell_ui::layout_caret_x(&layout, &shown, index.min(shown.chars().count()))
+}
+
+fn password_entry_text_layout(
+    canvas: &Canvas,
+    config: &DockConfig,
+    row_rect: Rect,
+    value: &str,
+    visible: bool,
+    cursor: Option<usize>,
+) -> (String, tinshell_ui::pango::Layout, f64) {
+    let menu = &config.appearance.menu;
+    let field = password_entry_field_rect(row_rect, config);
+    let shown = if value.is_empty() {
+        String::new()
+    } else if visible {
+        value.to_string()
+    } else {
+        "•".repeat(value.chars().count())
+    };
+    let mut plain_style =
+        TextStyle::new(menu.font_size, paint(menu.text, menu.text.alpha.min(1.0)));
+    plain_style.family = config.fonts.family.clone();
+    plain_style.letter_spacing = 3.0;
+    let total_metrics = canvas.layout_metrics(&canvas.pango_layout_logical(&shown, &plain_style));
+    let prefix_count = cursor
+        .unwrap_or_else(|| shown.chars().count())
+        .min(shown.chars().count());
+    let prefix: String = shown.chars().take(prefix_count).collect();
+    let prefix_metrics = canvas.layout_metrics(&canvas.pango_layout_logical(&prefix, &plain_style));
+    let scroll = tinshell_ui::entry_scroll_offset(
+        total_metrics.logical_width,
+        field.width,
+        prefix_metrics.logical_width,
+    );
+    let mut style = plain_style;
+    style.ellipsize = true;
+    style.wrap_width = Some(field.width);
+    if scroll > 0.0 {
+        style.wrap_width = None;
+        style.ellipsize = false;
+    }
+    let layout = canvas.pango_layout_logical(&shown, &style);
+    (shown, layout, field.x - scroll)
+}
+
+/// Character index under a surface x for the wifi password entry.
+pub(crate) fn password_entry_index_at_x(
+    canvas: &Canvas,
+    config: &DockConfig,
+    row_rect: Rect,
+    value: &str,
+    visible: bool,
+    cursor: Option<usize>,
+    x: f64,
+) -> usize {
+    if value.is_empty() {
+        return 0;
+    }
+    let (shown, layout, origin) =
+        password_entry_text_layout(canvas, config, row_rect, value, visible, cursor);
+    tinshell_ui::layout_index_at_x(&layout, &shown, x - origin)
+}
+
+/// Surface x of one character boundary in the wifi password entry.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn password_entry_char_x(
+    canvas: &Canvas,
+    config: &DockConfig,
+    row_rect: Rect,
+    value: &str,
+    visible: bool,
+    cursor: Option<usize>,
+    index: usize,
+) -> f64 {
+    let (shown, layout, origin) =
+        password_entry_text_layout(canvas, config, row_rect, value, visible, cursor);
+    origin + tinshell_ui::layout_caret_x(&layout, &shown, index.min(shown.chars().count()))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_inline_entry_row(
     canvas: &Canvas,
     config: &DockConfig,
@@ -528,24 +743,18 @@ fn draw_inline_entry_row(
     selection: Option<(usize, usize)>,
 ) {
     let menu = &config.appearance.menu;
-    let content_left = row_rect.x + ROW_L;
-    let content_right = row_rect.right() - ROW_R;
-    let label_size = menu.font_size;
-    let leading_paint = paint(menu.text, menu.text.alpha.min(1.0));
-    let layout = label_layout(canvas, config, label, label_size, leading_paint);
-    let metrics = canvas.layout_metrics(&layout);
-    let margin_start = (12.0 - metrics.ink_x - metrics.ink_width / 2.0)
-        .max(0.0)
-        .round();
-    let label_x = content_left + margin_start;
+    let InlineEntryWindow {
+        label_layout: layout,
+        label_x,
+        field_x,
+        field_w,
+        content_right,
+    } = inline_entry_window(canvas, config, row_rect, label);
     let (_, pixel_h) = canvas.layout_pixel_size(&layout);
     let label_y = row_rect.y + ((row_rect.height - f64::from(pixel_h)) / 2.0).floor();
     canvas.draw_layout(label_x, label_y, &layout);
-    let label_w = metrics.logical_width;
     let value_colour = if hovered { menu.text } else { menu.muted_text };
     let value_alpha = value_colour.alpha.min(1.0);
-    let field_x = label_x + label_w + 12.0;
-    let field_w = (content_right - field_x).max(0.0);
     let value_style =
         TextStyle::new(menu.font_size, paint(value_colour, value_alpha)).with_wrap_width(field_w);
     let mut value_style = value_style;
@@ -1170,6 +1379,20 @@ pub enum ScreengrabField {
     JpegQuality,
     FrameRate,
     NameTemplate,
+}
+
+/// One dock menu text field that can own an active pointer drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuTextTarget {
+    Entry(ScreengrabField),
+    Password,
+}
+
+/// Active pointer selection drag in an editable menu row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuTextDrag {
+    pub target: MenuTextTarget,
+    pub row: usize,
 }
 
 /// Active inline edit in the screengrab settings menu.
@@ -2490,5 +2713,168 @@ mod tests {
         assert_eq!(capture_overlay_button_at(40.0, 20.0), Some(1));
         assert_eq!(capture_overlay_button_at(108.0, 20.0), Some(3));
         assert_eq!(capture_overlay_button_at(20.0, 39.0), None);
+    }
+
+    fn click_canvas() -> (cairo::ImageSurface, cairo::Context) {
+        let (surface, cr) = Canvas::new_surface(8, 8).unwrap();
+        (surface, cr)
+    }
+
+    #[test]
+    fn inline_entry_click_mapping_handles_boundaries_trailing_edge_and_scroll() {
+        let config = DockConfig::default();
+        let (_surface, cr) = click_canvas();
+        let canvas = Canvas::new(&cr);
+        let row_rect = Rect::new(0.0, 0.0, 420.0, ROW_HEIGHT);
+        let label = "Save folder";
+        let value = "abcdef";
+        let field = inline_entry_field_rect(&canvas, &config, row_rect, label);
+        assert!(field.width > 20.0);
+        for index in [0usize, 1, 3, 5, 6] {
+            let x = inline_entry_char_x(&canvas, &config, row_rect, label, value, None, index);
+            assert_eq!(
+                inline_entry_index_at_x(&canvas, &config, row_rect, label, value, None, x),
+                index,
+                "inline boundary {index} at x={x}"
+            );
+        }
+        assert_eq!(
+            inline_entry_index_at_x(
+                &canvas,
+                &config,
+                row_rect,
+                label,
+                value,
+                None,
+                field.x - 4.0
+            ),
+            0
+        );
+        assert_eq!(
+            inline_entry_index_at_x(
+                &canvas,
+                &config,
+                row_rect,
+                label,
+                value,
+                None,
+                field.x + field.width + 8.0
+            ),
+            6
+        );
+
+        let long = "a".repeat(160);
+        let end = inline_entry_char_x(&canvas, &config, row_rect, label, &long, Some(160), 160);
+        assert!(end > field.x && end <= field.x + field.width + 1.0);
+        assert_eq!(
+            inline_entry_index_at_x(&canvas, &config, row_rect, label, &long, Some(160), end),
+            160
+        );
+        let middle = inline_entry_index_at_x(
+            &canvas,
+            &config,
+            row_rect,
+            label,
+            &long,
+            Some(160),
+            field.x + field.width / 2.0,
+        );
+        assert!(
+            middle > 0 && middle < 160,
+            "scrolled middle maps to {middle}"
+        );
+    }
+
+    #[test]
+    fn password_entry_click_mapping_tracks_mask_and_scroll_boundaries() {
+        let config = DockConfig::default();
+        let (_surface, cr) = click_canvas();
+        let canvas = Canvas::new(&cr);
+        let row_rect = Rect::new(0.0, 0.0, 420.0, ROW_HEIGHT);
+        let value = "secret";
+        let field = password_entry_field_rect(row_rect, &config);
+        for visible in [false, true] {
+            for index in [0usize, 1, 3, 6] {
+                let x = password_entry_char_x(
+                    &canvas,
+                    &config,
+                    row_rect,
+                    value,
+                    visible,
+                    Some(6),
+                    index,
+                );
+                assert_eq!(
+                    password_entry_index_at_x(
+                        &canvas,
+                        &config,
+                        row_rect,
+                        value,
+                        visible,
+                        Some(6),
+                        x
+                    ),
+                    index,
+                    "password visible={visible} boundary {index} at x={x}"
+                );
+            }
+            assert_eq!(
+                password_entry_index_at_x(
+                    &canvas,
+                    &config,
+                    row_rect,
+                    value,
+                    visible,
+                    Some(6),
+                    field.x - 4.0
+                ),
+                0
+            );
+            assert_eq!(
+                password_entry_index_at_x(
+                    &canvas,
+                    &config,
+                    row_rect,
+                    value,
+                    visible,
+                    Some(6),
+                    field.x + field.width + 8.0
+                ),
+                6
+            );
+        }
+        assert_eq!(
+            password_entry_index_at_x(
+                &canvas,
+                &config,
+                row_rect,
+                "",
+                false,
+                Some(0),
+                field.x + field.width / 2.0
+            ),
+            0
+        );
+
+        let long = "z".repeat(160);
+        let end = password_entry_char_x(&canvas, &config, row_rect, &long, false, Some(160), 160);
+        assert!(end > field.x && end <= field.x + field.width + 1.0);
+        assert_eq!(
+            password_entry_index_at_x(&canvas, &config, row_rect, &long, false, Some(160), end),
+            160
+        );
+        let middle = password_entry_index_at_x(
+            &canvas,
+            &config,
+            row_rect,
+            &long,
+            false,
+            Some(160),
+            field.x + field.width / 2.0,
+        );
+        assert!(
+            middle > 0 && middle < 160,
+            "scrolled password maps to {middle}"
+        );
     }
 }

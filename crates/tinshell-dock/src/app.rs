@@ -73,6 +73,7 @@ pub struct MenuState {
     pub scroll: f64,
     pub capture_video: bool,
     pub edit: Option<crate::menu::MenuEdit>,
+    pub text_drag: Option<crate::menu::MenuTextDrag>,
 }
 
 impl MenuState {
@@ -94,6 +95,7 @@ impl MenuState {
         self.scroll = 0.0;
         self.capture_video = false;
         self.edit = None;
+        self.text_drag = None;
         true
     }
 
@@ -105,6 +107,7 @@ impl MenuState {
         self.scroll = 0.0;
         self.capture_video = false;
         self.edit = None;
+        self.text_drag = None;
     }
 
     pub fn debug_info(&self, config: &DockConfig) -> String {
@@ -744,6 +747,13 @@ impl DockApp {
                 if let Some(active) = update.value.as_bool() {
                     self.models.lock_session.apply_inhibit_status(active, true);
                     let _ = self.sync_model_visibility();
+                    self.refresh_live_samples();
+                }
+                return;
+            }
+            ("notifications", "isDndEnabled") | ("notifications", "dndEnabled") => {
+                if let Some(enabled) = update.value.as_bool() {
+                    self.models.lock_session.apply_dnd_state(enabled);
                     self.refresh_live_samples();
                 }
                 return;
@@ -1865,6 +1875,7 @@ impl DockApp {
         let now = now_ms as f64;
         if !matches!(action, crate::menu::MenuAction::SgEdit { .. }) {
             self.menus.edit = None;
+            self.menus.text_drag = None;
         }
         match action {
             crate::menu::MenuAction::WifiClick { ssid, security } => {
@@ -2166,6 +2177,7 @@ impl DockApp {
         }
         if keysym == 0xff1b {
             self.menus.edit = None;
+            self.menus.text_drag = None;
             self.sync_open_menu_panel();
             self.refresh_live_samples();
             return true;
@@ -2219,6 +2231,7 @@ impl DockApp {
         };
         let _ = self.config.set(path, value);
         self.menus.edit = None;
+        self.menus.text_drag = None;
         self.sync_config();
     }
 
@@ -2241,6 +2254,7 @@ impl DockApp {
             self.models.wifi.password_for = None;
             self.models.wifi.password_buffer.set_text("");
             self.models.wifi.password_visible = false;
+            self.menus.text_drag = None;
             self.refresh_live_samples();
             return true;
         }
@@ -2921,9 +2935,13 @@ fn hash_step_icon<H: Hasher>(hasher: &mut H, icon: &crate::live::StepIcon) {
             elapsed.hash(hasher);
         }
         StepIcon::Keyboard => 5u8.hash(hasher),
-        StepIcon::LockSession { inhibit } => {
+        StepIcon::LockSession {
+            inhibit,
+            dnd_enabled,
+        } => {
             6u8.hash(hasher);
             inhibit.hash(hasher);
+            dnd_enabled.hash(hasher);
         }
         StepIcon::Power { uptime } => {
             7u8.hash(hasher);
@@ -3173,8 +3191,18 @@ mod tests {
         let state_path = env.paths.state_file("power", "state.json");
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut app = power_mount(env.clone(), &state_path, &log);
-        let blocked = app.typed_config.appearance.icons.sleep_blocked.clone();
-        let allowed = app.typed_config.appearance.icons.sleep_allowed.clone();
+        let blocked = app
+            .typed_config
+            .appearance
+            .icons
+            .lock_session_locked_allowed
+            .clone();
+        let allowed = app
+            .typed_config
+            .appearance
+            .icons
+            .lock_session_unlocked_allowed
+            .clone();
         assert!(!app.models.lock_session.inhibit);
         assert_eq!(
             app.models.step_emojis("lockSession", &app.typed_config)[0],
@@ -3205,7 +3233,10 @@ mod tests {
                 assert_eq!(step.steps[0], blocked);
                 assert_eq!(
                     step.icon,
-                    crate::live::StepIcon::LockSession { inhibit: true }
+                    crate::live::StepIcon::LockSession {
+                        inhibit: true,
+                        dnd_enabled: false,
+                    }
                 );
             }
             other => panic!("unexpected sample {other:?}"),
@@ -3276,8 +3307,18 @@ mod tests {
         let state_path = env.paths.state_file("power", "state.json");
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut app = power_mount(env, &state_path, &log);
-        let blocked = app.typed_config.appearance.icons.sleep_blocked.clone();
-        let allowed = app.typed_config.appearance.icons.sleep_allowed.clone();
+        let blocked = app
+            .typed_config
+            .appearance
+            .icons
+            .lock_session_locked_allowed
+            .clone();
+        let allowed = app
+            .typed_config
+            .appearance
+            .icons
+            .lock_session_unlocked_allowed
+            .clone();
         let external = app.external.clone();
         let select_sleep = |app: &mut DockApp, now_ms: u64| {
             crate::applet_live::execute_step_action(

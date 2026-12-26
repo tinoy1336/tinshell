@@ -62,8 +62,18 @@ pub fn logical_output_size_at_scale(info: &OutputInfo, scale: f64) -> Option<(f6
     Some((f64::from(width) / scale, f64::from(height) / scale))
 }
 
-/// Logical output size in surface coordinates.
+/// Logical output size in surface coordinates. Prefers the compositor
+/// zxdg_output_v1 logical size when present, which covers transform changes
+/// that Hyprland applies through soft monitor rules without wl_output.done.
 pub fn logical_output_size(info: &OutputInfo) -> Option<(f64, f64)> {
+    if let (Some(width), Some(height)) = (info.logical_width, info.logical_height)
+        && width.is_finite()
+        && height.is_finite()
+        && width > 0.0
+        && height > 0.0
+    {
+        return Some((width, height));
+    }
     let scale = if info.scale > 0 {
         info.scale as f64
     } else {
@@ -308,8 +318,14 @@ impl DockApp {
             self.move_pointer_down = false;
             self.move_drag_origin = None;
             self.move_last_press_ms = None;
+            self.router.clear_hover_target();
+            self.router.clear_touch_press();
             self.scene_dirty = true;
+            self.deadline_cache = Some(0);
             self.bindings_revision = self.bindings_revision.wrapping_add(1);
+        } else {
+            self.scene_dirty = true;
+            self.deadline_cache = Some(0);
         }
     }
 
@@ -456,6 +472,7 @@ impl DockApp {
                             InputSource::Touch,
                             now,
                         );
+                        self.menus.text_drag = None;
                     }
                     return Vec::new();
                 }
@@ -653,6 +670,17 @@ impl DockApp {
     ) {
         if self.row.is_move_mode() {
             return;
+        }
+        if name == "lockSession" {
+            let config = self.typed_config.clone();
+            self.models.refresh_group(
+                &mut self.backend,
+                &config,
+                "lockSession",
+                now_ms.max(0.0) as u64,
+                None,
+                None,
+            );
         }
         if !toggle
             && let Some(current) = self.panel_hub.current()
@@ -1115,6 +1143,204 @@ impl DockApp {
         row_at
     }
 
+    fn menu_row_rect(
+        &self,
+        rows_len: usize,
+        panel: tinshell_draw::Rect,
+        index: usize,
+    ) -> tinshell_draw::Rect {
+        let row_width = self.menu_row_width(rows_len, panel);
+        tinshell_draw::Rect::new(
+            panel.x + crate::menu::MENU_PAD,
+            panel.y + crate::menu::MENU_PAD + index as f64 * crate::menu::ROW_HEIGHT
+                - self.menus.scroll,
+            row_width,
+            crate::menu::ROW_HEIGHT,
+        )
+    }
+
+    fn press_menu_text_row(
+        &mut self,
+        index: usize,
+        rows: &[crate::menu::Row],
+        bindings: &[crate::menu::MenuBinding],
+        panel: tinshell_draw::Rect,
+        x: f64,
+        y: f64,
+    ) -> bool {
+        let Some(row) = rows.get(index) else {
+            return false;
+        };
+        let row_rect = self.menu_row_rect(rows.len(), panel, index);
+        match &row.kind {
+            crate::menu::RowKind::Entry {
+                label,
+                value,
+                cursor,
+                ..
+            } => {
+                let Some(crate::menu::MenuAction::SgEdit { field }) = bindings
+                    .get(index)
+                    .and_then(|binding| binding.body.clone().or_else(|| binding.trailing.clone()))
+                else {
+                    return false;
+                };
+                let Ok((_surface, cr)) = tinshell_draw::Canvas::new_surface(8, 8) else {
+                    return false;
+                };
+                let canvas = tinshell_draw::Canvas::new(&cr);
+                let click_index = crate::menu::inline_entry_index_at_x(
+                    &canvas,
+                    &self.typed_config,
+                    row_rect,
+                    label,
+                    value,
+                    *cursor,
+                    x,
+                );
+                let already_editing = self
+                    .menus
+                    .edit
+                    .as_ref()
+                    .is_some_and(|edit| edit.field == field);
+                if !already_editing {
+                    self.apply_menu_action(
+                        crate::menu::MenuAction::SgEdit { field },
+                        self.host_now_ms,
+                    );
+                }
+                if let Some(edit) = self.menus.edit.as_mut()
+                    && edit.field == field
+                {
+                    let index = click_index.min(edit.buffer.char_count());
+                    edit.buffer.set_cursor(index);
+                    edit.buffer.move_cursor_to(index, true);
+                }
+                self.menus.text_drag = Some(crate::menu::MenuTextDrag {
+                    target: crate::menu::MenuTextTarget::Entry(field),
+                    row: index,
+                });
+                true
+            }
+            crate::menu::RowKind::PasswordEntry {
+                value,
+                visible,
+                cursor,
+                ..
+            } => {
+                let eye = crate::menu::password_eye_rect(row_rect, &self.typed_config);
+                if x >= eye.x && x <= eye.right() && y >= eye.y && y <= eye.bottom() {
+                    return false;
+                }
+                let Ok((_surface, cr)) = tinshell_draw::Canvas::new_surface(8, 8) else {
+                    return false;
+                };
+                let canvas = tinshell_draw::Canvas::new(&cr);
+                let click_index = crate::menu::password_entry_index_at_x(
+                    &canvas,
+                    &self.typed_config,
+                    row_rect,
+                    value,
+                    *visible,
+                    *cursor,
+                    x,
+                );
+                let cursor_index = click_index.min(self.models.wifi.password_buffer.char_count());
+                self.models.wifi.password_buffer.set_cursor(cursor_index);
+                self.models
+                    .wifi
+                    .password_buffer
+                    .move_cursor_to(cursor_index, true);
+                self.menus.text_drag = Some(crate::menu::MenuTextDrag {
+                    target: crate::menu::MenuTextTarget::Password,
+                    row: index,
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn drag_menu_text_row(
+        &mut self,
+        drag: crate::menu::MenuTextDrag,
+        rows: &[crate::menu::Row],
+        panel: tinshell_draw::Rect,
+        x: f64,
+    ) -> bool {
+        let Some(row) = rows.get(drag.row) else {
+            self.menus.text_drag = None;
+            return false;
+        };
+        let row_rect = self.menu_row_rect(rows.len(), panel, drag.row);
+        match (drag.target, &row.kind) {
+            (
+                crate::menu::MenuTextTarget::Entry(field),
+                crate::menu::RowKind::Entry {
+                    label,
+                    value,
+                    cursor,
+                    ..
+                },
+            ) => {
+                if !self
+                    .menus
+                    .edit
+                    .as_ref()
+                    .is_some_and(|edit| edit.field == field)
+                {
+                    self.menus.text_drag = None;
+                    return false;
+                }
+                let Ok((_surface, cr)) = tinshell_draw::Canvas::new_surface(8, 8) else {
+                    return false;
+                };
+                let canvas = tinshell_draw::Canvas::new(&cr);
+                let index = crate::menu::inline_entry_index_at_x(
+                    &canvas,
+                    &self.typed_config,
+                    row_rect,
+                    label,
+                    value,
+                    *cursor,
+                    x,
+                );
+                let Some(edit) = self.menus.edit.as_mut() else {
+                    return false;
+                };
+                edit.buffer.move_cursor_to(index, true)
+            }
+            (
+                crate::menu::MenuTextTarget::Password,
+                crate::menu::RowKind::PasswordEntry {
+                    value,
+                    visible,
+                    cursor,
+                    ..
+                },
+            ) => {
+                let Ok((_surface, cr)) = tinshell_draw::Canvas::new_surface(8, 8) else {
+                    return false;
+                };
+                let canvas = tinshell_draw::Canvas::new(&cr);
+                let index = crate::menu::password_entry_index_at_x(
+                    &canvas,
+                    &self.typed_config,
+                    row_rect,
+                    value,
+                    *visible,
+                    *cursor,
+                    x,
+                );
+                self.models.wifi.password_buffer.move_cursor_to(index, true)
+            }
+            _ => {
+                self.menus.text_drag = None;
+                false
+            }
+        }
+    }
+
     fn handle_menu_pointer(
         &mut self,
         kind: &PointerKind,
@@ -1150,11 +1376,15 @@ impl DockApp {
         match kind {
             PointerKind::Motion | PointerKind::Enter => {
                 self.update_menu_hover(&rows, panel, x, y, pointer, now);
+                if let Some(drag) = self.menus.text_drag {
+                    self.drag_menu_text_row(drag, &rows, panel, x);
+                }
                 self.refresh_live_samples();
             }
             PointerKind::Leave => {
                 self.menus.hovered_row = None;
                 self.menus.hovered_eye_row = None;
+                self.menus.text_drag = None;
                 self.refresh_live_samples();
             }
             PointerKind::Axis { dy, .. } => {
@@ -1166,32 +1396,41 @@ impl DockApp {
             }
             PointerKind::Press(button) if *button == PRIMARY_POINTER_BUTTON => {
                 let row_at = self.update_menu_hover(&rows, panel, x, y, pointer, now);
-                if let Some(index) = row_at
-                    && let Some(binding) = bindings.get(index).cloned()
-                {
-                    let row_width = self.menu_row_width(rows.len(), panel);
-                    let row_right = panel.x + crate::menu::MENU_PAD + row_width;
-                    let trailing_zone = row_right - crate::menu::ROW_R - crate::menu::ACTION_BOX;
-                    let action = if x >= trailing_zone {
-                        binding.trailing.or(binding.body)
-                    } else {
-                        binding.body.clone()
-                    };
-                    if let Some(action) = action {
-                        self.apply_menu_action(action, self.host_now_ms);
-                        if self.menus.open.is_some() {
-                            self.sync_menu_panel();
-                            if let Some(model) = self.live_menu_model() {
-                                let rows = model.rows;
-                                let panel =
-                                    crate::menu::shell_menu_panel(&self.typed_config, &rows)
-                                        .unwrap_or(panel);
-                                self.update_menu_hover(&rows, panel, x, y, pointer, now);
-                            }
-                            self.refresh_live_samples();
+                let mut handled = false;
+                if let Some(index) = row_at {
+                    handled = self.press_menu_text_row(index, &rows, &bindings, panel, x, y);
+                    if !handled && let Some(binding) = bindings.get(index).cloned() {
+                        let row_width = self.menu_row_width(rows.len(), panel);
+                        let row_right = panel.x + crate::menu::MENU_PAD + row_width;
+                        let trailing_zone =
+                            row_right - crate::menu::ROW_R - crate::menu::ACTION_BOX;
+                        let action = if x >= trailing_zone {
+                            binding.trailing.or(binding.body)
+                        } else {
+                            binding.body.clone()
+                        };
+                        if let Some(action) = action {
+                            self.apply_menu_action(action, self.host_now_ms);
+                            handled = true;
                         }
                     }
                 }
+                if handled && self.menus.open.is_some() {
+                    self.sync_menu_panel();
+                    if let Some(model) = self.live_menu_model() {
+                        let rows = model.rows;
+                        let panel = crate::menu::shell_menu_panel(&self.typed_config, &rows)
+                            .unwrap_or(panel);
+                        self.update_menu_hover(&rows, panel, x, y, pointer, now);
+                    }
+                    self.refresh_live_samples();
+                }
+            }
+            PointerKind::Release(button)
+                if *button == PRIMARY_POINTER_BUTTON && self.menus.text_drag.is_some() =>
+            {
+                self.menus.text_drag = None;
+                self.refresh_live_samples();
             }
             _ => {}
         }
@@ -1350,8 +1589,37 @@ impl DockApp {
         self.move_cancel_rearm = true;
         let action = self.row.commit_move();
         self.apply_row_action(action, now);
+        self.update_clock_readouts(now.max(0.0) as u64);
         self.sync_model_visibility();
         self.refresh_live_samples();
+    }
+
+    /// Restart the clock visibility timeline after the row leaves move mode.
+    fn rearm_clock_after_move(&mut self, now_ms: f64) {
+        if !self.typed_config.appearance.clock.enabled {
+            return;
+        }
+        let now_u = now_ms.max(0.0) as u64;
+        if self
+            .clock_deadline_ms
+            .is_none_or(|deadline| deadline <= now_u)
+        {
+            self.clock_timeline.stamp(wall_dial_time());
+            let interval = self.typed_config.timing.clock_tick_ms.max(1.0) as u64;
+            self.clock_deadline_ms = Some(now_u.saturating_add(interval));
+        }
+        let mut state = self
+            .clock_timeline
+            .advance(now_ms, false, &self.typed_config);
+        state.panel_toggled = self.clock.panel_toggled;
+        state.cursor_in_overflow = self.clock.cursor_in_overflow;
+        state.notch = self.clock.notch.take();
+        state.notch_layers = self.clock.notch_layers.take();
+        state.text_layers = self.clock.text_layers.take();
+        state.recording_pulse = self.clock.recording_pulse;
+        self.clock = state;
+        self.scene_dirty = true;
+        self.deadline_cache = Some(0);
     }
 
     /// Handle pointer events that belong to the open applet panel.
@@ -2097,6 +2365,7 @@ impl DockApp {
                 self.move_last_press_ms = None;
                 self.move_cancel_rearm = false;
                 self.rebuild_row();
+                self.rearm_clock_after_move(now_ms);
             }
             RowAction::ExitMoveMode => {
                 self.move_pointer_down = false;
@@ -2115,6 +2384,7 @@ impl DockApp {
                         .rearm_after_move(&self.row, &self.typed_config, now_ms),
                 );
                 self.apply_route_events(events, now_ms);
+                self.rearm_clock_after_move(now_ms);
             }
         }
     }
@@ -2212,6 +2482,32 @@ mod tests {
             crate::layout::Axis::X => (row_coord, grow_coord),
             crate::layout::Axis::Y => (grow_coord, row_coord),
         }
+    }
+
+    fn layer_bounds(
+        spec: &tinshell_window::LayerSurfaceSpec,
+        screen_w: f64,
+        screen_h: f64,
+    ) -> (f64, f64, f64, f64) {
+        let (width, height) = spec.wire_size();
+        let width = f64::from(width);
+        let height = f64::from(height);
+        let margins = spec.margins;
+        let x = if spec.anchors.contains(tinshell_window::Anchors::LEFT) {
+            f64::from(margins.left)
+        } else if spec.anchors.contains(tinshell_window::Anchors::RIGHT) {
+            screen_w - f64::from(margins.right) - width
+        } else {
+            (screen_w - width) / 2.0
+        };
+        let y = if spec.anchors.contains(tinshell_window::Anchors::TOP) {
+            f64::from(margins.top)
+        } else if spec.anchors.contains(tinshell_window::Anchors::BOTTOM) {
+            screen_h - f64::from(margins.bottom) - height
+        } else {
+            (screen_h - height) / 2.0
+        };
+        (x, y, width, height)
     }
 
     #[test]
@@ -3480,6 +3776,431 @@ mod tests {
             ..OutputInfo::default()
         };
         assert_eq!(logical_output_size(&millimetres_only), None);
+        for transform in [
+            OutputTransform::Normal,
+            OutputTransform::Rotate180,
+            OutputTransform::Flipped,
+            OutputTransform::Flipped180,
+        ] {
+            let info = OutputInfo {
+                mode_width: 2880,
+                mode_height: 1800,
+                scale: 2,
+                transform,
+                ..OutputInfo::default()
+            };
+            assert_eq!(logical_output_size(&info), Some((1440.0, 900.0)));
+        }
+        let stale_transform = OutputInfo {
+            mode_width: 2880,
+            mode_height: 1800,
+            scale: 2,
+            transform: OutputTransform::Normal,
+            logical_width: Some(900.0),
+            logical_height: Some(1440.0),
+            ..OutputInfo::default()
+        };
+        assert_eq!(
+            logical_output_size(&stale_transform),
+            Some((900.0, 1440.0)),
+            "xdg logical size wins over stale wl_output transform"
+        );
+        let fractional = OutputInfo {
+            mode_width: 2880,
+            mode_height: 1800,
+            scale: 2,
+            transform: OutputTransform::Rotate90,
+            logical_width: Some(1200.0),
+            logical_height: Some(1920.0),
+            ..OutputInfo::default()
+        };
+        assert_eq!(logical_output_size(&fractional), Some((1200.0, 1920.0)));
+    }
+
+    #[test]
+    fn live_soft_rotation_uses_xdg_logical_size_with_stale_transform() {
+        let mut app = app("soft-portrait-rotation");
+        app.apply_overflow_mode(crate::state::OverflowMode::Show);
+        app.commit_position("top-right");
+        app.sync_model_visibility();
+        app.handle_runtime_event(
+            RuntimeEvent::Output(OutputEvent {
+                output: OutputInfo {
+                    id: OutputId(1),
+                    x: 0,
+                    y: 0,
+                    mode_width: 2880,
+                    mode_height: 1800,
+                    scale: 2,
+                    transform: OutputTransform::Normal,
+                    logical_width: Some(1440.0),
+                    logical_height: Some(900.0),
+                    ..OutputInfo::default()
+                },
+                change: Default::default(),
+            }),
+            1_000,
+        );
+        assert_eq!(app.screen_size, (1440.0, 900.0));
+        let landscape = layer_bounds(&app.layer_specs()[0], 1440.0, 900.0);
+
+        // Hyprland soft monitor-rule transform updates keep wl_output.transform
+        // stale at Normal while zxdg_output_v1 reports the rotated logical size.
+        app.handle_runtime_event(
+            RuntimeEvent::Output(OutputEvent {
+                output: OutputInfo {
+                    id: OutputId(1),
+                    x: 0,
+                    y: 0,
+                    mode_width: 2880,
+                    mode_height: 1800,
+                    scale: 2,
+                    transform: OutputTransform::Normal,
+                    logical_width: Some(900.0),
+                    logical_height: Some(1440.0),
+                    ..OutputInfo::default()
+                },
+                change: Default::default(),
+            }),
+            2_000,
+        );
+        assert_eq!(app.screen_size, (900.0, 1440.0));
+        assert_eq!(app.row.screen_size(), (900.0, 1440.0));
+        assert_eq!(app.row.geometry().position, "top-right");
+        assert_eq!(app.state.position(), "top-right");
+        let portrait = layer_bounds(&app.layer_specs()[0], 900.0, 1440.0);
+        assert!(
+            portrait.0 >= 0.0
+                && portrait.1 >= 0.0
+                && portrait.0 + portrait.2 <= 900.0 + 0.001
+                && portrait.1 + portrait.3 <= 1440.0 + 0.001,
+            "portrait pill {portrait:?}"
+        );
+        assert_ne!(portrait.0, landscape.0);
+        let region = app
+            .router
+            .capture_region(&app.row, &app.typed_config)
+            .extents()
+            .expect("portrait capture region");
+        assert!(f64::from(region.x) >= 0.0 && f64::from(region.y) >= 0.0);
+        assert!(f64::from(region.x) + f64::from(region.width) <= portrait.2 + 0.001);
+        assert!(f64::from(region.y) + f64::from(region.height) <= portrait.3 + 0.001);
+        let bindings = <DockApp as WindowApplication>::window_bindings(&app);
+        assert!(
+            bindings[0]
+                .input_region
+                .as_ref()
+                .is_some_and(|region| !region.is_empty())
+        );
+
+        app.handle_runtime_event(
+            RuntimeEvent::Output(OutputEvent {
+                output: OutputInfo {
+                    id: OutputId(1),
+                    x: 0,
+                    y: 0,
+                    mode_width: 2880,
+                    mode_height: 1800,
+                    scale: 2,
+                    transform: OutputTransform::Normal,
+                    logical_width: Some(1440.0),
+                    logical_height: Some(900.0),
+                    ..OutputInfo::default()
+                },
+                change: Default::default(),
+            }),
+            3_000,
+        );
+        assert_eq!(app.screen_size, (1440.0, 900.0));
+        let restored = layer_bounds(&app.layer_specs()[0], 1440.0, 900.0);
+        assert_eq!(restored, landscape);
+        assert_eq!(app.state.position(), "top-right");
+    }
+
+    #[test]
+    fn rotated_and_flipped_portrait_outputs_keep_dock_menu_and_overlay_on_screen() {
+        let transforms = [
+            OutputTransform::Rotate90,
+            OutputTransform::Rotate270,
+            OutputTransform::Flipped90,
+            OutputTransform::Flipped270,
+        ];
+        let mut app = app("portrait-outputs");
+        let mut now = 1_000u64;
+        for transform in transforms {
+            app.handle_runtime_event(
+                RuntimeEvent::Output(OutputEvent {
+                    output: OutputInfo {
+                        id: OutputId(1),
+                        x: 0,
+                        y: 0,
+                        mode_width: 2880,
+                        mode_height: 1800,
+                        scale: 2,
+                        transform,
+                        ..OutputInfo::default()
+                    },
+                    change: Default::default(),
+                }),
+                now,
+            );
+            assert_eq!(app.screen_size, (900.0, 1440.0));
+            assert_eq!(app.row.screen_size(), (900.0, 1440.0));
+            let icon = app.typed_config.layout.icon_size;
+            for position in crate::layout::POSITIONS {
+                for mode in [
+                    crate::state::OverflowMode::Auto,
+                    crate::state::OverflowMode::Show,
+                    crate::state::OverflowMode::Hide,
+                ] {
+                    now += 1_000;
+                    app.apply_overflow_mode(mode);
+                    app.commit_position(position);
+                    app.sync_model_visibility();
+                    app.tick(now);
+                    assert_eq!(app.row.geometry().position, position);
+                    assert_eq!(app.state.position(), position);
+                    let geometry = app.row.geometry();
+                    let screen_len = match geometry.row_axis {
+                        crate::layout::Axis::X => 900.0,
+                        crate::layout::Axis::Y => 1440.0,
+                    };
+                    for entry in app.row.entries() {
+                        assert!(
+                            entry.slot >= -0.001 && entry.slot + icon <= screen_len + 0.001,
+                            "{position} {mode:?} {} slot {} outside {screen_len}",
+                            entry.name,
+                            entry.slot
+                        );
+                    }
+                    let specs = app.layer_specs();
+                    let (x, y, width, height) = layer_bounds(&specs[0], 900.0, 1440.0);
+                    assert!(
+                        x >= 0.0
+                            && y >= 0.0
+                            && x + width <= 900.0 + 0.001
+                            && y + height <= 1440.0 + 0.001,
+                        "{transform:?} {position} {mode:?} pill ({x},{y},{width},{height})"
+                    );
+                    assert_eq!(
+                        specs[0].wire_size(),
+                        match geometry.grow_axis {
+                            crate::layout::Axis::Y => (app.router.band_len.round() as u32, 140),
+                            crate::layout::Axis::X => (140, app.router.band_len.round() as u32),
+                        }
+                    );
+                    let region = app
+                        .router
+                        .capture_region(&app.row, &app.typed_config)
+                        .extents()
+                        .expect("visible capture region");
+                    let local_x = f64::from(region.x);
+                    let local_y = f64::from(region.y);
+                    let local_w = f64::from(region.width);
+                    let local_h = f64::from(region.height);
+                    assert!(
+                        local_x >= 0.0
+                            && local_y >= 0.0
+                            && local_x + local_w <= width + 0.001
+                            && local_y + local_h <= height + 0.001,
+                        "{transform:?} {position} {mode:?} capture ({local_x},{local_y},{local_w},{local_h}) in ({width},{height})"
+                    );
+                    assert!(
+                        x + local_x + local_w <= 900.0 + 0.001
+                            && y + local_y + local_h <= 1440.0 + 0.001
+                    );
+                    let bindings = <DockApp as WindowApplication>::window_bindings(&app);
+                    assert!(
+                        bindings[0]
+                            .input_region
+                            .as_ref()
+                            .is_some_and(|region| !region.is_empty())
+                    );
+                }
+            }
+
+            app.menus.open = Some(MenuKind::Wifi);
+            app.sync_open_menu_panel();
+            let specs = app.layer_specs();
+            let (mx, my, mw, mh) = layer_bounds(&specs[1], 900.0, 1440.0);
+            assert!(
+                mx >= 0.0 && my >= 0.0 && mx + mw <= 900.0 && my + mh <= 1440.0,
+                "{transform:?} menu ({mx},{my},{mw},{mh})"
+            );
+            app.menus.open = Some(MenuKind::ScreengrabCapture);
+            let specs = app.layer_specs();
+            let (ox, oy, ow, oh) = layer_bounds(&specs[1], 900.0, 1440.0);
+            assert!(
+                ox >= 0.0 && oy >= 0.0 && ox + ow <= 900.0 && oy + oh <= 1440.0,
+                "{transform:?} overlay ({ox},{oy},{ow},{oh})"
+            );
+            let bindings = <DockApp as WindowApplication>::window_bindings(&app);
+            assert!(
+                bindings[1]
+                    .input_region
+                    .as_ref()
+                    .is_some_and(|region| !region.is_empty())
+            );
+            app.menus.close();
+        }
+        let fractional = OutputInfo {
+            mode_width: 2880,
+            mode_height: 1800,
+            scale: 2,
+            transform: OutputTransform::Rotate90,
+            ..OutputInfo::default()
+        };
+        let (fw, fh) = logical_output_size_at_scale(&fractional, 1.5).unwrap();
+        assert_eq!((fw, fh), (1200.0, 1920.0));
+        app.set_screen_size(fw, fh);
+        app.commit_position("right-bottom");
+        app.sync_model_visibility();
+        app.tick(now + 1_000);
+        let (x, y, width, height) = layer_bounds(&app.layer_specs()[0], fw, fh);
+        assert!(
+            x >= 0.0 && y >= 0.0 && x + width <= fw + 0.001 && y + height <= fh + 0.001,
+            "fractional right-bottom ({x},{y},{width},{height}) in {fw}x{fh}"
+        );
+    }
+
+    #[test]
+    fn live_rotation_during_overflow_reveal_reflows_entries_inside_portrait_output() {
+        let mut app = app("rotate-reveal");
+        app.apply_overflow_mode(crate::state::OverflowMode::Auto);
+        app.commit_position("top-right");
+        app.sync_model_visibility();
+        app.handle_runtime_event(
+            RuntimeEvent::Output(OutputEvent {
+                output: OutputInfo {
+                    id: OutputId(1),
+                    x: 0,
+                    y: 0,
+                    mode_width: 2880,
+                    mode_height: 1800,
+                    scale: 2,
+                    transform: OutputTransform::Normal,
+                    ..OutputInfo::default()
+                },
+                change: Default::default(),
+            }),
+            1_000,
+        );
+        app.tick(1_000);
+        let icon = app.typed_config.layout.icon_size;
+        assert!(app.row.begin_reveal(1_100.0));
+        if let Some((start, end)) = app.row.revealed_band(icon) {
+            app.router.provision_band(start, end, 1_100.0);
+        }
+        app.tick(1_150);
+        app.handle_runtime_event(
+            RuntimeEvent::Output(OutputEvent {
+                output: OutputInfo {
+                    id: OutputId(1),
+                    x: 0,
+                    y: 0,
+                    mode_width: 2880,
+                    mode_height: 1800,
+                    scale: 2,
+                    transform: OutputTransform::Rotate270,
+                    ..OutputInfo::default()
+                },
+                change: Default::default(),
+            }),
+            1_200,
+        );
+        app.tick(1_500);
+        assert_eq!(app.screen_size, (900.0, 1440.0));
+        assert_eq!(app.row.geometry().position, "top-right");
+        assert_eq!(app.state.position(), "top-right");
+        for entry in app.row.entries() {
+            if entry.hidden {
+                continue;
+            }
+            assert!(
+                entry.slot >= -0.001 && entry.slot + icon <= 900.0 + 0.001,
+                "{} slot {} outside rotated width",
+                entry.name,
+                entry.slot
+            );
+        }
+        let (x, y, width, height) = layer_bounds(&app.layer_specs()[0], 900.0, 1440.0);
+        assert!(x >= 0.0 && y >= 0.0 && x + width <= 900.0 + 0.001 && y + height <= 1440.0 + 0.001);
+    }
+
+    #[test]
+    fn move_mode_cancel_and_completion_rearm_the_clock_timeline() {
+        let mut app = app("move-clock-rearm");
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(crate::state::OverflowMode::Show);
+        app.commit_position("bottom-middle");
+        app.sync_model_visibility();
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1_000.0);
+        app.tick_with_clock(1_000, Some(DialTime::fixed(8, 9, 10)));
+        assert!(app.clock.fade > 0.999);
+        app.run_step_action("overflow", 3, 1_000);
+        assert!(app.row.is_move_mode());
+        app.tick_with_clock(1_000, Some(DialTime::fixed(8, 9, 10)));
+        app.tick_with_clock(1_700, Some(DialTime::fixed(8, 9, 11)));
+        assert!(app.clock.fade <= 0.001);
+
+        let (x, y) = point_for(&app, "overflow");
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            1_800,
+        );
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            1_840,
+        );
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            1_880,
+        );
+        assert!(!app.row.is_move_mode());
+        let reappear = app.typed_config.appearance.clock.reappear_ms.ceil() as u64;
+        assert!(app.clock_timeline.reappear_pending());
+        assert!(
+            app.clock_timeline
+                .reappear_at_ms()
+                .is_some_and(|at| at <= 1_880.0 + reappear as f64)
+        );
+        let next = app.next_deadline_ms().expect("clock deadline after cancel");
+        assert!(next <= 1_880 + reappear + 1);
+        let reappear_at = 1_880 + reappear;
+        app.tick_with_clock(reappear_at, Some(DialTime::fixed(8, 9, 12)));
+        assert!(app.clock_timeline.next_deadline_ms().is_some());
+        app.tick_with_clock(
+            reappear_at + app.typed_config.timing.pill_anim.ceil() as u64,
+            Some(DialTime::fixed(8, 9, 13)),
+        );
+        assert!(app.clock.fade > 0.999);
+
+        app.run_step_action("overflow", 3, 5_000);
+        app.tick_with_clock(5_000, Some(DialTime::fixed(8, 9, 15)));
+        app.tick_with_clock(5_800, Some(DialTime::fixed(8, 9, 16)));
+        assert!(app.row.is_move_mode());
+        assert!(app.clock.fade <= 0.001);
+        let timeout = app.typed_config.timing.move_mode_timeout.ceil() as u64;
+        let completion = 5_000 + timeout + 1;
+        app.tick_with_clock(completion, Some(DialTime::fixed(8, 9, 20)));
+        assert!(!app.row.is_move_mode());
+        assert!(app.clock_timeline.reappear_pending());
+        assert!(
+            app.clock_timeline
+                .reappear_at_ms()
+                .is_some_and(|at| at <= completion as f64 + reappear as f64)
+        );
+        assert!(app.next_deadline_ms().is_some());
     }
 
     #[test]
@@ -4585,6 +5306,19 @@ mod tests {
         );
     }
 
+    fn menu_release(app: &mut DockApp, x: f64, y: f64, now_ms: u64) {
+        app.handle_window_event(
+            &WindowEvent::Pointer {
+                window: WindowId(9),
+                kind: PointerKind::Release(PRIMARY_POINTER_BUTTON),
+                source: RuntimeInputSource::Pointer,
+                x,
+                y,
+            },
+            now_ms,
+        );
+    }
+
     fn menu_motion(app: &mut DockApp, x: f64, y: f64, now_ms: u64) {
         app.handle_window_event(
             &WindowEvent::Pointer {
@@ -5064,29 +5798,31 @@ mod tests {
     }
 
     #[test]
-    fn lock_session_notifications_step_calls_the_applet_domain() {
+    fn lock_session_notifications_step_toggles_dnd_through_the_applet_domain() {
         struct NotifyFake {
-            calls: std::sync::Arc<std::sync::Mutex<u32>>,
+            calls: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
         }
         impl tinshell_applets::domains::Domain for NotifyFake {
             fn name(&self) -> &'static str {
                 "notifications"
             }
             fn members(&self) -> &'static [&'static str] {
-                &["toggleCentre"]
+                &["isDndEnabled", "setDnd"]
             }
             fn call(
                 &mut self,
                 member: &str,
-                _args: &[serde_json::Value],
+                args: &[serde_json::Value],
             ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
-                if member == "toggleCentre" {
-                    *self.calls.lock().unwrap() += 1;
+                if member == "setDnd" {
+                    let desired = args[0].as_bool().expect("bool setDnd argument");
+                    self.calls.lock().unwrap().push(desired);
+                    return Ok(serde_json::Value::Bool(desired));
                 }
-                Ok(serde_json::Value::Null)
+                Ok(serde_json::Value::Bool(false))
             }
         }
-        let calls = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut backend = tinshell_applets::Backend::empty();
         backend.register_domain(Box::new(NotifyFake {
             calls: calls.clone(),
@@ -5105,7 +5841,22 @@ mod tests {
             &external,
             std::path::Path::new("/tmp"),
         );
-        assert_eq!(*calls.lock().unwrap(), 1);
+        assert_eq!(calls.lock().unwrap().as_slice(), &[true]);
+        assert!(models.lock_session.dnd_enabled);
+        assert_eq!(models.step_emojis("lockSession", &config)[1], "\u{f1f6}");
+        crate::applet_live::execute_step_action(
+            &mut backend,
+            &mut models,
+            &config,
+            "lockSession",
+            1,
+            2_000,
+            &external,
+            std::path::Path::new("/tmp"),
+        );
+        assert_eq!(calls.lock().unwrap().as_slice(), &[true, false]);
+        assert!(!models.lock_session.dnd_enabled);
+        assert_eq!(models.step_emojis("lockSession", &config)[1], "\u{f0f3}");
     }
 
     #[test]
@@ -7135,28 +7886,30 @@ mod tests {
     }
 
     #[test]
-    fn lock_session_action_click_keeps_disc_at_default_without_skipping_notifications() {
+    fn lock_session_action_click_keeps_disc_at_default_and_toggles_notifications() {
         use std::sync::{Arc, Mutex};
-        struct NotificationsDomain(Arc<Mutex<u32>>);
+        struct NotificationsDomain(Arc<Mutex<Vec<bool>>>);
         impl tinshell_applets::domains::Domain for NotificationsDomain {
             fn name(&self) -> &'static str {
                 "notifications"
             }
             fn members(&self) -> &'static [&'static str] {
-                &["toggleCentre"]
+                &["isDndEnabled", "setDnd"]
             }
             fn call(
                 &mut self,
                 member: &str,
-                _args: &[serde_json::Value],
+                args: &[serde_json::Value],
             ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
-                if member == "toggleCentre" {
-                    *self.0.lock().unwrap() += 1;
+                if member == "setDnd" {
+                    let desired = args[0].as_bool().expect("bool setDnd argument");
+                    self.0.lock().unwrap().push(desired);
+                    return Ok(serde_json::Value::Bool(desired));
                 }
-                Ok(serde_json::Value::Null)
+                Ok(serde_json::Value::Bool(false))
             }
         }
-        let calls = Arc::new(Mutex::new(0));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let mut app = volume_app("lock-session-disc");
         let mut backend = tinshell_applets::Backend::empty();
         backend.register_domain(Box::new(NotificationsDomain(calls.clone())));
@@ -7176,7 +7929,8 @@ mod tests {
             origin: PanelOrigin::Pointer,
         });
         app.finish_panel_drag(x, y, 1_000.0);
-        assert_eq!(*calls.lock().unwrap(), 1);
+        assert_eq!(calls.lock().unwrap().as_slice(), &[true]);
+        assert!(app.models.lock_session.dnd_enabled);
         let step = app
             .models
             .step_live("lockSession")
@@ -7192,6 +7946,202 @@ mod tests {
             .step_live("lockSession")
             .expect("lockSession step");
         assert_eq!((step.display, step.target), (0.0, 0.0));
+    }
+
+    #[test]
+    fn lock_session_option_and_disc_glyphs_map_all_states() {
+        let mut app = app("lock-session-glyphs");
+        let config = app.typed_config.clone();
+        let icons = &config.appearance.icons;
+        assert_eq!(icons.notifications, "\u{f0f3}");
+        assert_eq!(icons.notifications_blocked, "\u{f1f6}");
+        assert_eq!(icons.lock_session_disc_glyph(false, false), "\u{f033f}");
+        assert_eq!(icons.lock_session_disc_glyph(false, true), "\u{f16ac}");
+        assert_eq!(icons.lock_session_disc_glyph(true, false), "\u{f033e}");
+        assert_eq!(icons.lock_session_disc_glyph(true, true), "\u{f16a9}");
+        let danger = config.appearance.menu.danger;
+        let normal_disc = crate::config::ConfigColour {
+            rgb: [0.9, 0.9, 0.9],
+            alpha: 1.0,
+        };
+        assert_eq!(config.lock_session_disc_colour(false, false), normal_disc);
+        assert_eq!(config.lock_session_disc_colour(false, true), danger);
+        assert_eq!(config.lock_session_disc_colour(true, false), danger);
+        assert_eq!(config.lock_session_disc_colour(true, true), danger);
+        let step_colours = &config.appearance.step_colours.lock_session;
+        assert_eq!(
+            config.lock_session_step_colour(0, false, false),
+            normal_disc
+        );
+        assert_eq!(config.lock_session_step_colour(0, false, true), normal_disc);
+        assert!(config.lock_session_option_matches_disc(false, false, "\u{f033f}", normal_disc));
+        assert!(config.lock_session_option_matches_disc(true, false, "\u{f033e}", danger));
+        assert!(!config.lock_session_option_matches_disc(false, true, "\u{f033f}", normal_disc));
+        assert!(!config.lock_session_option_matches_disc(true, true, "\u{f033e}", danger));
+        assert!(!config.lock_session_option_matches_disc(false, false, "\u{f033f}", danger));
+        assert_eq!(config.lock_session_step_colour(0, true, false), danger);
+        assert_eq!(config.lock_session_step_colour(0, true, true), danger);
+        assert_eq!(
+            config.lock_session_step_colour(1, false, false),
+            step_colours[1]
+        );
+        assert_eq!(config.lock_session_step_colour(1, false, true), danger);
+        assert_eq!(config.lock_session_step_colour(1, true, true), danger);
+        assert_eq!(
+            config.lock_session_step_colour(2, true, true),
+            step_colours[2]
+        );
+        assert_eq!(
+            config.lock_session_step_colour(3, true, true),
+            step_colours[3]
+        );
+        for (inhibit, dnd_enabled, expected) in [
+            (false, false, "\u{f033f}"),
+            (false, true, "\u{f16ac}"),
+            (true, false, "\u{f033e}"),
+            (true, true, "\u{f16a9}"),
+        ] {
+            app.models.lock_session.inhibit = inhibit;
+            app.models.lock_session.dnd_enabled = dnd_enabled;
+            let sample = app
+                .models
+                .step_sample("lockSession", &config, 0.0, 0.0, None);
+            assert_eq!(
+                sample.icon,
+                crate::live::StepIcon::LockSession {
+                    inhibit,
+                    dnd_enabled,
+                }
+            );
+            assert_eq!(
+                app.typed_config
+                    .appearance
+                    .icons
+                    .lock_session_disc_glyph(inhibit, dnd_enabled),
+                expected
+            );
+        }
+
+        app.models.lock_session.inhibit = false;
+        app.models.lock_session.dnd_enabled = false;
+        let initial = app.models.step_emojis("lockSession", &config);
+        assert_eq!(initial[0], "\u{f033f}");
+        assert_eq!(initial[1], "\u{f0f3}");
+        assert_eq!(initial[2], icons.lock);
+        assert_eq!(initial[3], icons.logout);
+        app.models.lock_session.inhibit = true;
+        let locked = app.models.step_emojis("lockSession", &config);
+        assert_eq!(locked[0], "\u{f033e}");
+        assert_eq!(locked[1], "\u{f0f3}");
+        app.models.lock_session.dnd_enabled = true;
+        let locked_blocked = app.models.step_emojis("lockSession", &config);
+        assert_eq!(locked_blocked[0], "\u{f033e}");
+        assert_eq!(locked_blocked[1], "\u{f1f6}");
+        app.models.lock_session.inhibit = false;
+        let unlocked_blocked = app.models.step_emojis("lockSession", &config);
+        assert_eq!(unlocked_blocked[0], "\u{f033f}");
+        assert_eq!(unlocked_blocked[1], "\u{f1f6}");
+        app.models.lock_session.dnd_enabled = false;
+        let state_path = app.env.paths.state_file("notifications", "state.json");
+
+        app.run_step_action("lockSession", 1, 1_000);
+        assert!(app.models.lock_session.dnd_enabled);
+        let blocked = app.models.step_emojis("lockSession", &app.typed_config);
+        assert_eq!(blocked[1], "\u{f1f6}");
+        assert_eq!(blocked[0], initial[0]);
+        assert_eq!(blocked[2], initial[2]);
+        assert_eq!(blocked[3], initial[3]);
+        let sample = app
+            .models
+            .step_sample("lockSession", &app.typed_config, 1_000.0, 0.0, None);
+        assert_eq!(sample.steps[1], "\u{f1f6}");
+        assert_eq!(
+            sample.icon,
+            crate::live::StepIcon::LockSession {
+                inhibit: false,
+                dnd_enabled: true,
+            }
+        );
+        let stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(stored["dndEnabled"], serde_json::Value::Bool(true));
+
+        app.run_step_action("lockSession", 1, 2_000);
+        assert!(!app.models.lock_session.dnd_enabled);
+        let allowed = app.models.step_emojis("lockSession", &app.typed_config);
+        assert_eq!(allowed[1], "\u{f0f3}");
+        assert_eq!(allowed[0], initial[0]);
+        assert_eq!(allowed[2], initial[2]);
+        assert_eq!(allowed[3], initial[3]);
+        let sample = app
+            .models
+            .step_sample("lockSession", &app.typed_config, 2_000.0, 0.0, None);
+        assert_eq!(sample.steps[1], "\u{f0f3}");
+        assert_eq!(
+            sample.icon,
+            crate::live::StepIcon::LockSession {
+                inhibit: false,
+                dnd_enabled: false,
+            }
+        );
+        let stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(stored["dndEnabled"], serde_json::Value::Bool(false));
+    }
+
+    #[test]
+    fn lock_session_reflects_external_dnd_state_and_pushed_updates() {
+        let mut app = app("lock-session-dnd-external");
+        app.backend = tinshell_applets::Backend::for_paths(&app.env.paths);
+        let state_path = app.env.paths.state_file("notifications", "state.json");
+
+        match app
+            .backend
+            .call("notifications", "setDnd", &[serde_json::json!(true)])
+        {
+            tinshell_ipc::applets::AppletEnvelope::Ok(value) => {
+                assert_eq!(value, serde_json::json!(true));
+            }
+            other => panic!("unexpected setDnd reply {other:?}"),
+        }
+        assert!(!app.models.lock_session.dnd_enabled);
+        app.backend_poll_deadlines.clear();
+        app.backend_poll_deadlines
+            .insert("lockSession".to_string(), 5_000);
+        app.poll_backend(1_000);
+        assert!(app.models.lock_session.dnd_enabled);
+        assert_eq!(
+            app.models.step_emojis("lockSession", &app.typed_config)[1],
+            "\u{f1f6}"
+        );
+
+        std::fs::write(
+            &state_path,
+            "{\n  \"version\": 1,\n  \"dndEnabled\": false\n}\n",
+        )
+        .unwrap();
+        app.models.lock_session.apply_dnd_state(true);
+        app.backend_poll_deadlines
+            .insert("lockSession".to_string(), 900);
+        app.poll_backend(1_000);
+        assert!(!app.models.lock_session.dnd_enabled);
+        assert_eq!(
+            app.models.step_emojis("lockSession", &app.typed_config)[1],
+            "\u{f0f3}"
+        );
+
+        std::fs::write(
+            &state_path,
+            "{\n  \"version\": 1,\n  \"dndEnabled\": true\n}\n",
+        )
+        .unwrap();
+        app.models.lock_session.apply_dnd_state(false);
+        app.open_panel_from_route("lockSession", PanelOrigin::Pointer, 3_000.0, false);
+        assert!(app.models.lock_session.dnd_enabled);
+        assert_eq!(
+            app.models.step_emojis("lockSession", &app.typed_config)[1],
+            "\u{f1f6}"
+        );
     }
 
     #[test]
@@ -7594,6 +8544,215 @@ mod tests {
         );
         menu_leave(&mut app, 1_060);
         assert_eq!(app.menus.hovered_eye_row, None);
+    }
+
+    #[test]
+    fn menu_inline_entry_clicks_place_caret_and_drag_selects() {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut app = app("menu-entry-caret");
+        app.backend = fake_menu_backend(&calls);
+        app.typed_config.screengrab.dir = "abcdef".to_string();
+        app.menus.open = Some(MenuKind::ScreengrabSettings);
+        app.sync_open_menu_panel();
+        app.register_window(WindowId(9), DockWindowRole::Menu);
+        app.refresh_live_samples();
+        let model = app.live_menu_model().expect("settings model");
+        let row = model
+            .rows
+            .iter()
+            .position(|row| matches!(row.kind, crate::menu::RowKind::Entry { .. }))
+            .expect("inline entry row");
+        let panel = crate::menu::shell_menu_panel(&app.typed_config, &model.rows).unwrap();
+        let row_rect = app.menu_row_rect(model.rows.len(), panel, row);
+        let label = match &model.rows[row].kind {
+            crate::menu::RowKind::Entry { label, .. } => label.clone(),
+            _ => unreachable!(),
+        };
+        let (_surface, cr) = tinshell_draw::Canvas::new_surface(8, 8).unwrap();
+        let canvas = tinshell_draw::Canvas::new(&cr);
+        let y = row_rect.y + row_rect.height / 2.0;
+        let x2 = crate::menu::inline_entry_char_x(
+            &canvas,
+            &app.typed_config,
+            row_rect,
+            &label,
+            "abcdef",
+            None,
+            2,
+        );
+        menu_press(&mut app, x2, y, 1_000);
+        let edit = app.menus.edit.as_ref().expect("inline edit started");
+        assert_eq!(edit.field, crate::menu::ScreengrabField::Dir);
+        assert_eq!(edit.buffer.cursor(), 2);
+        assert_eq!(
+            app.menus.text_drag,
+            Some(crate::menu::MenuTextDrag {
+                target: crate::menu::MenuTextTarget::Entry(crate::menu::ScreengrabField::Dir),
+                row,
+            })
+        );
+
+        let x5 = crate::menu::inline_entry_char_x(
+            &canvas,
+            &app.typed_config,
+            row_rect,
+            &label,
+            "abcdef",
+            Some(2),
+            5,
+        );
+        menu_motion(&mut app, x5, y, 1_010);
+        let edit = app.menus.edit.as_ref().expect("inline edit");
+        assert_eq!(edit.buffer.selection(), Some((2, 5)));
+        menu_release(&mut app, x5, y, 1_020);
+        assert!(app.menus.text_drag.is_none());
+        assert_eq!(
+            app.menus.edit.as_ref().unwrap().buffer.selection(),
+            Some((2, 5))
+        );
+
+        let field =
+            crate::menu::inline_entry_field_rect(&canvas, &app.typed_config, row_rect, &label);
+        menu_press(&mut app, field.x + field.width + 8.0, y, 1_030);
+        assert_eq!(app.menus.edit.as_ref().unwrap().buffer.cursor(), 6);
+        menu_release(&mut app, field.x + field.width + 8.0, y, 1_040);
+        menu_press(&mut app, field.x - 4.0, y, 1_050);
+        assert_eq!(app.menus.edit.as_ref().unwrap().buffer.cursor(), 0);
+        menu_release(&mut app, field.x - 4.0, y, 1_060);
+
+        let long = "a".repeat(160);
+        app.typed_config.screengrab.dir = long.clone();
+        if let Some(edit) = app.menus.edit.as_mut() {
+            edit.buffer.set_text(long.clone());
+        }
+        app.refresh_live_samples();
+        let model = app.live_menu_model().expect("settings model");
+        let row_rect = app.menu_row_rect(model.rows.len(), panel, row);
+        let end = crate::menu::inline_entry_char_x(
+            &canvas,
+            &app.typed_config,
+            row_rect,
+            &label,
+            &long,
+            Some(160),
+            160,
+        );
+        menu_press(&mut app, end, y, 1_070);
+        assert_eq!(app.menus.edit.as_ref().unwrap().buffer.cursor(), 160);
+        menu_release(&mut app, end, y, 1_080);
+    }
+
+    #[test]
+    fn menu_password_entry_clicks_place_caret_drag_and_eye_still_toggles() {
+        use tinshell_draw::Rect;
+        let mut app = long_wifi_menu_app("menu-password-caret");
+        app.models.wifi.password_for = Some("Cafe0".into());
+        app.models.wifi.password_buffer.set_text("secret");
+        app.models.wifi.password_visible = false;
+        app.models.wifi.password_buffer.set_cursor(6);
+        app.models.wifi.password_buffer.move_cursor_to(6, true);
+        app.sync_open_menu_panel();
+        app.refresh_live_samples();
+        let model = app.live_menu_model().expect("wifi model");
+        let row = model
+            .rows
+            .iter()
+            .position(|row| matches!(row.kind, crate::menu::RowKind::PasswordEntry { .. }))
+            .expect("password row");
+        scroll_menu_to_row(&mut app, row);
+        app.sync_open_menu_panel();
+        app.refresh_live_samples();
+        let model = app.live_menu_model().expect("wifi model");
+        let panel = crate::menu::shell_menu_panel(&app.typed_config, &model.rows).unwrap();
+        let row_rect = app.menu_row_rect(model.rows.len(), panel, row);
+        let (_surface, cr) = tinshell_draw::Canvas::new_surface(8, 8).unwrap();
+        let canvas = tinshell_draw::Canvas::new(&cr);
+        let y = row_rect.y + row_rect.height / 2.0;
+        let field = crate::menu::password_entry_field_rect(row_rect, &app.typed_config);
+        let x2 = crate::menu::password_entry_char_x(
+            &canvas,
+            &app.typed_config,
+            row_rect,
+            "secret",
+            false,
+            Some(6),
+            2,
+        );
+        menu_press(&mut app, x2, y, 1_000);
+        assert_eq!(app.models.wifi.password_buffer.cursor(), 2);
+        assert_eq!(
+            app.menus.text_drag,
+            Some(crate::menu::MenuTextDrag {
+                target: crate::menu::MenuTextTarget::Password,
+                row,
+            })
+        );
+        let x5 = crate::menu::password_entry_char_x(
+            &canvas,
+            &app.typed_config,
+            row_rect,
+            "secret",
+            false,
+            Some(2),
+            5,
+        );
+        menu_motion(&mut app, x5, y, 1_010);
+        assert_eq!(app.models.wifi.password_buffer.selection(), Some((2, 5)));
+        menu_release(&mut app, x5, y, 1_020);
+        assert!(app.menus.text_drag.is_none());
+        assert_eq!(app.models.wifi.password_buffer.selection(), Some((2, 5)));
+
+        menu_press(&mut app, field.x + field.width + 8.0, y, 1_030);
+        assert_eq!(app.models.wifi.password_buffer.cursor(), 6);
+        menu_release(&mut app, field.x + field.width + 8.0, y, 1_040);
+        menu_press(&mut app, field.x - 4.0, y, 1_050);
+        assert_eq!(app.models.wifi.password_buffer.cursor(), 0);
+        menu_release(&mut app, field.x - 4.0, y, 1_060);
+
+        let eye = crate::menu::password_eye_rect(row_rect, &app.typed_config);
+        let eye_point = (eye.x + eye.width / 2.0, eye.y + eye.height / 2.0);
+        let previous_cursor = app.models.wifi.password_buffer.cursor();
+        menu_press(&mut app, eye_point.0, eye_point.1, 1_070);
+        assert!(app.models.wifi.password_visible);
+        assert!(app.menus.text_drag.is_none());
+        assert_eq!(app.models.wifi.password_buffer.cursor(), previous_cursor);
+        menu_release(&mut app, eye_point.0, eye_point.1, 1_080);
+        let model = app.live_menu_model().expect("wifi model");
+        let panel = crate::menu::shell_menu_panel(&app.typed_config, &model.rows).unwrap();
+        let row_rect: Rect = app.menu_row_rect(model.rows.len(), panel, row);
+        let x4 = crate::menu::password_entry_char_x(
+            &canvas,
+            &app.typed_config,
+            row_rect,
+            "secret",
+            true,
+            Some(0),
+            4,
+        );
+        menu_press(&mut app, x4, y, 1_090);
+        assert_eq!(app.models.wifi.password_buffer.cursor(), 4);
+        menu_release(&mut app, x4, y, 1_100);
+
+        let long = "z".repeat(160);
+        app.models.wifi.password_buffer.set_text(long.clone());
+        app.models.wifi.password_visible = false;
+        app.refresh_live_samples();
+        let model = app.live_menu_model().expect("wifi model");
+        let panel = crate::menu::shell_menu_panel(&app.typed_config, &model.rows).unwrap();
+        let row_rect = app.menu_row_rect(model.rows.len(), panel, row);
+        let end = crate::menu::password_entry_char_x(
+            &canvas,
+            &app.typed_config,
+            row_rect,
+            &long,
+            false,
+            Some(160),
+            160,
+        );
+        let click_x = end.min(row_rect.x + row_rect.width - crate::menu::ROW_R - 40.0);
+        menu_press(&mut app, click_x, y, 1_110);
+        assert!(app.models.wifi.password_buffer.cursor() > 0);
+        menu_release(&mut app, click_x, y, 1_120);
     }
 
     #[test]

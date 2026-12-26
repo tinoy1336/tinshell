@@ -559,6 +559,21 @@
             "notifications": {
               "type": "string"
             },
+            "notificationsBlocked": {
+              "type": "string"
+            },
+            "lockSessionLockedAllowed": {
+              "type": "string"
+            },
+            "lockSessionLockedBlocked": {
+              "type": "string"
+            },
+            "lockSessionUnlockedAllowed": {
+              "type": "string"
+            },
+            "lockSessionUnlockedBlocked": {
+              "type": "string"
+            },
             "mediaReturn": {
               "type": "string"
             },

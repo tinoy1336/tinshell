@@ -379,6 +379,14 @@ impl DockRow {
             if self.move_mode {
                 self.reset_move_for_screen();
             } else {
+                if self.is_animating() || self.revealing {
+                    self.finish_animations();
+                    self.entry_anims.clear();
+                    self.pending_appear.clear();
+                    self.caret_anim = None;
+                    self.settle_after_anim = false;
+                    self.revealing = false;
+                }
                 self.apply_offsets(self.revealed);
             }
         }

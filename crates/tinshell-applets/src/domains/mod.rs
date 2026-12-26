@@ -83,6 +83,7 @@ pub const PUSH_MEMBERS: &[&str] = &[
     "bluetooth listBluetoothDevices",
     "bluetooth subscribeBluetoothStatus",
     "mpris mprisState",
+    "notifications dndEnabled",
     "power-profile onProfileChanged",
     "power-supply-events onPowerSupplyEvent",
     "screengrab recordingState",
@@ -200,7 +201,7 @@ pub fn register_all(domains: &mut BTreeMap<String, Box<dyn Domain>>) {
         Box::new(media_window::MediaWindowDomain),
         Box::new(mpris::MprisDomain),
         Box::new(network::NetworkDomain),
-        Box::new(notifications::NotificationsDomain),
+        Box::new(notifications::NotificationsDomain::default()),
         Box::new(power::PowerDomain),
         Box::new(power_profile::PowerProfileDomain::default()),
         Box::new(power_supply_events::PowerSupplyEventsDomain),
@@ -289,6 +290,7 @@ mod tests {
     #[test]
     fn push_member_table_matches_stream_members() {
         assert!(is_push_member("mpris", "mprisState"));
+        assert!(is_push_member("notifications", "dndEnabled"));
         assert!(is_push_member("workspaces", "onWorkspaceEvents"));
         assert!(!is_push_member("mpris", "playPause"));
         assert!(!is_push_member("wifi", "mprisState"));

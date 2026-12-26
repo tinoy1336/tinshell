@@ -863,6 +863,7 @@ pub enum StepIcon {
     Keyboard,
     LockSession {
         inhibit: bool,
+        dnd_enabled: bool,
     },
     Power {
         uptime: Option<String>,

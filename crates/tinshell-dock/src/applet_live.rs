@@ -1079,6 +1079,7 @@ pub struct LockSessionLive {
     pub inhibit: bool,
     pub pending_inhibit: Option<bool>,
     pub pending_inhibit_previous: Option<bool>,
+    pub dnd_enabled: bool,
     pub step: StepLive,
 }
 
@@ -1088,6 +1089,7 @@ impl Default for LockSessionLive {
             inhibit: false,
             pending_inhibit: None,
             pending_inhibit_previous: None,
+            dnd_enabled: false,
             step: StepLive::new(0),
         }
     }
@@ -1096,6 +1098,21 @@ impl Default for LockSessionLive {
 impl LockSessionLive {
     pub fn pending_inhibit(&self) -> Option<bool> {
         self.pending_inhibit
+    }
+
+    /// True while notifications popups are allowed (DND disabled).
+    pub fn notifications_allowed(&self) -> bool {
+        !self.dnd_enabled
+    }
+
+    pub fn notifications_blocked(&self) -> bool {
+        self.dnd_enabled
+    }
+
+    /// Apply the notifications DND state from a poll or pushed event.
+    pub fn apply_dnd_state(&mut self, enabled: bool) -> bool {
+        self.dnd_enabled = enabled;
+        true
     }
 
     /// Apply an inhibit reading. A mismatching poll or push is stale while a
@@ -1361,11 +1378,15 @@ impl LiveModels {
             ],
             "lockSession" => vec![
                 if self.lock_session.inhibit {
-                    icons.sleep_blocked.clone()
+                    icons.lock_session_locked_allowed.clone()
                 } else {
-                    icons.sleep_allowed.clone()
+                    icons.lock_session_unlocked_allowed.clone()
                 },
-                icons.notifications.clone(),
+                if self.lock_session.dnd_enabled {
+                    icons.notifications_blocked.clone()
+                } else {
+                    icons.notifications.clone()
+                },
                 icons.lock.clone(),
                 icons.logout.clone(),
             ],
@@ -1461,6 +1482,7 @@ impl LiveModels {
             "keyboard" => StepIcon::Keyboard,
             "lockSession" => StepIcon::LockSession {
                 inhibit: self.lock_session.inhibit,
+                dnd_enabled: self.lock_session.dnd_enabled,
             },
             "power" => StepIcon::Power {
                 uptime: self.power.text.clone(),
@@ -1616,8 +1638,10 @@ impl LiveModels {
                 self.keyboard.step.display
             )),
             "lockSession" => Some(format!(
-                "lockSession inhibit={} step={:.1}",
-                self.lock_session.inhibit, self.lock_session.step.display
+                "lockSession inhibit={} dndEnabled={} step={:.1}",
+                self.lock_session.inhibit,
+                self.lock_session.dnd_enabled,
+                self.lock_session.step.display
             )),
             "overflow" => Some(format!(
                 "overflowStep value={:.1} target={:.1} spin={:?} tablet={} seeded={}",
@@ -2912,6 +2936,9 @@ impl LiveModels {
         if let Some(active) = call_bool(backend, "power", "isInhibitActive", &[]) {
             self.lock_session.apply_inhibit_status(active, false);
         }
+        if let Some(enabled) = call_bool(backend, "notifications", "isDndEnabled", &[]) {
+            self.lock_session.apply_dnd_state(enabled);
+        }
     }
 
     fn refresh_tablet(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
@@ -3155,7 +3182,14 @@ pub fn execute_step_action(
                 }
             }
             1 => {
-                let _ = backend.call("notifications", "toggleCentre", &[]);
+                let desired = !models.lock_session.dnd_enabled;
+                match backend.call("notifications", "setDnd", &[Value::Bool(desired)]) {
+                    AppletEnvelope::Ok(value) => {
+                        let reported = value.as_bool().unwrap_or(desired);
+                        models.lock_session.apply_dnd_state(reported);
+                    }
+                    AppletEnvelope::Error(_) => {}
+                }
             }
             2 => {
                 let _ = backend.call(

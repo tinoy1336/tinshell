@@ -1,8 +1,9 @@
 //! Lock-session dock applet module.
 //!
-//! Parked in overflow by default. Steps toggle the sleep inhibitor, toggle the
-//! notifications centre, lock the session and log out. The Sleep step glyph
-//! tracks the live inhibit state.
+//! Parked in overflow by default. Steps toggle the sleep inhibitor, toggle
+//! notification popups through notifications DND, lock the session and log out.
+//! The Sleep step glyph tracks the live inhibit state and the Notifications
+//! step glyph tracks the current DND state.
 
 use serde_json::Value;
 use tinshell_draw::{Canvas, Paint, TextStyleWeight};
@@ -16,6 +17,11 @@ pub struct LockSessionIcons {
     pub sleep_blocked: String,
     pub sleep_allowed: String,
     pub notifications: String,
+    pub notifications_blocked: String,
+    pub lock_session_locked_allowed: String,
+    pub lock_session_locked_blocked: String,
+    pub lock_session_unlocked_allowed: String,
+    pub lock_session_unlocked_blocked: String,
     pub lock: String,
     pub logout: String,
 }
@@ -26,6 +32,11 @@ impl Default for LockSessionIcons {
             sleep_blocked: "\u{f023}".into(),
             sleep_allowed: "\u{f09c}".into(),
             notifications: "\u{f0f3}".into(),
+            notifications_blocked: "\u{f1f6}".into(),
+            lock_session_locked_allowed: "\u{f033e}".into(),
+            lock_session_locked_blocked: "\u{f16a9}".into(),
+            lock_session_unlocked_allowed: "\u{f033f}".into(),
+            lock_session_unlocked_blocked: "\u{f16ac}".into(),
             lock: "\u{edcc}".into(),
             logout: "\u{f08b}".into(),
         }
@@ -43,6 +54,7 @@ pub struct LockSessionConfig {
     pub text_shadow_offset: f64,
     pub icons: LockSessionIcons,
     pub step_colours: [Paint; 4],
+    pub danger: Paint,
 }
 
 impl Default for LockSessionConfig {
@@ -62,6 +74,7 @@ impl Default for LockSessionConfig {
                 Paint::new(0.3, 0.6, 0.95, 0.9),
                 Paint::new(0.85, 0.25, 0.25, 0.8),
             ],
+            danger: Paint::new(0.9, 0.3, 0.3, 0.9),
         }
     }
 }
@@ -151,10 +164,36 @@ impl LockSessionConfig {
                     icons.and_then(|v| v.get("notifications")),
                     &fallback.notifications,
                 ),
+                notifications_blocked: string_at(
+                    icons.and_then(|v| v.get("notificationsBlocked")),
+                    &fallback.notifications_blocked,
+                ),
+                lock_session_locked_allowed: string_at(
+                    icons.and_then(|v| v.get("lockSessionLockedAllowed")),
+                    &fallback.lock_session_locked_allowed,
+                ),
+                lock_session_locked_blocked: string_at(
+                    icons.and_then(|v| v.get("lockSessionLockedBlocked")),
+                    &fallback.lock_session_locked_blocked,
+                ),
+                lock_session_unlocked_allowed: string_at(
+                    icons.and_then(|v| v.get("lockSessionUnlockedAllowed")),
+                    &fallback.lock_session_unlocked_allowed,
+                ),
+                lock_session_unlocked_blocked: string_at(
+                    icons.and_then(|v| v.get("lockSessionUnlockedBlocked")),
+                    &fallback.lock_session_unlocked_blocked,
+                ),
                 lock: string_at(icons.and_then(|v| v.get("lock")), &fallback.lock),
                 logout: string_at(icons.and_then(|v| v.get("logout")), &fallback.logout),
             },
             step_colours: steps,
+            danger: parse_paint(
+                appearance
+                    .and_then(|v| v.get("menu"))
+                    .and_then(|v| v.get("danger")),
+                defaults.danger,
+            ),
         }
     }
 
@@ -200,6 +239,7 @@ pub struct LockSessionApplet {
     inhibit_active: bool,
     pending_inhibit: Option<bool>,
     pending_inhibit_previous: Option<bool>,
+    dnd_enabled: bool,
     hidden: bool,
 }
 
@@ -214,8 +254,26 @@ impl LockSessionApplet {
             inhibit_active: false,
             pending_inhibit: None,
             pending_inhibit_previous: None,
+            dnd_enabled: false,
             hidden: true,
         }
+    }
+
+    pub fn dnd_enabled(&self) -> bool {
+        self.dnd_enabled
+    }
+
+    pub fn notifications_allowed(&self) -> bool {
+        !self.dnd_enabled
+    }
+
+    pub fn set_dnd_enabled(&mut self, enabled: bool) {
+        self.dnd_enabled = enabled;
+    }
+
+    pub fn apply_dnd_state(&mut self, enabled: bool) -> bool {
+        self.dnd_enabled = enabled;
+        true
     }
 
     pub fn config(&self) -> &LockSessionConfig {
@@ -317,16 +375,45 @@ impl LockSessionApplet {
         self.hidden = hidden;
     }
 
+    /// Closed disc glyph for the current lock and notifications state.
+    pub fn disc_glyph(&self) -> &str {
+        let icons = &self.config.icons;
+        match (self.inhibit_active, self.dnd_enabled) {
+            (true, false) => &icons.lock_session_locked_allowed,
+            (true, true) => &icons.lock_session_locked_blocked,
+            (false, false) => &icons.lock_session_unlocked_allowed,
+            (false, true) => &icons.lock_session_unlocked_blocked,
+        }
+    }
+
     pub fn initial_step(&self) -> u8 {
         0
     }
 
     pub fn step_colour(&self, index: usize) -> Paint {
+        let alert = match index {
+            0 => self.inhibit_active,
+            1 => self.dnd_enabled,
+            _ => false,
+        };
+        if alert {
+            return self.config.danger;
+        }
         self.config
             .step_colours
             .get(index)
             .copied()
             .unwrap_or(self.config.step_colours[0])
+    }
+
+    /// Disc glyph colour: danger red for locked or blocked states, normal ink
+    /// for unlocked and notifications allowed.
+    pub fn disc_colour(&self) -> Paint {
+        if self.inhibit_active || self.dnd_enabled {
+            self.config.danger
+        } else {
+            Paint::new(0.9, 0.9, 0.9, 0.9)
+        }
     }
 
     /// Step definitions read the live inhibit state for the Sleep glyph.
@@ -336,14 +423,22 @@ impl LockSessionApplet {
             LockSessionStep {
                 label: "Sleep",
                 emoji: if self.inhibit_active {
-                    icons.sleep_blocked.clone()
+                    icons.lock_session_locked_allowed.clone()
                 } else {
-                    icons.sleep_allowed.clone()
+                    icons.lock_session_unlocked_allowed.clone()
                 },
             },
             LockSessionStep {
-                label: "Notifs",
-                emoji: icons.notifications.clone(),
+                label: if self.dnd_enabled {
+                    "Notifications blocked"
+                } else {
+                    "Notifications allowed"
+                },
+                emoji: if self.dnd_enabled {
+                    icons.notifications_blocked.clone()
+                } else {
+                    icons.notifications.clone()
+                },
             },
             LockSessionStep {
                 label: "Lock",
@@ -359,18 +454,17 @@ impl LockSessionApplet {
     /// Closed-state glyph identity for the dock, with its fixed colour.
     pub fn dock_glyph(&self) -> DockGlyph {
         DockGlyph {
-            emoji: if self.inhibit_active {
-                self.config.icons.sleep_blocked.clone()
-            } else {
-                self.config.icons.sleep_allowed.clone()
-            },
-            colour: Paint::new(0.9, 0.9, 0.9, 0.9),
+            emoji: self.disc_glyph().to_string(),
+            colour: self.disc_colour(),
         }
     }
 
     pub fn on_select(&mut self, step: u8) -> LockSessionStepEffect {
         if step == 0 {
             self.begin_inhibit_toggle();
+        }
+        if step == 1 {
+            self.dnd_enabled = !self.dnd_enabled;
         }
         match step {
             0 => LockSessionStepEffect {
@@ -409,11 +503,8 @@ impl LockSessionApplet {
     pub fn draw_at(&self, canvas: &Canvas, cx: f64, cy: f64, size: f64, ring_fill: f64) {
         let ring_fill = ring_fill.clamp(0.0, 1.0);
         canvas.fill_circle(cx, cy, size / 2.0, self.config.disc_paint());
-        let glyph = if self.inhibit_active {
-            &self.config.icons.sleep_blocked
-        } else {
-            &self.config.icons.sleep_allowed
-        };
+        let glyph = self.disc_glyph();
+        let colour = self.disc_colour();
         let shadow = (
             self.config
                 .shadow_paint(self.config.text_shadow.a * ring_fill),
@@ -425,7 +516,7 @@ impl LockSessionApplet {
             glyph,
             &self.config.font_family,
             self.config.font_icon_size,
-            Paint::new(0.9, 0.9, 0.9, ring_fill),
+            Paint::new(colour.r, colour.g, colour.b, colour.a * ring_fill),
             TextStyleWeight::Normal,
             Some(shadow),
         );
@@ -448,19 +539,28 @@ impl Applet for LockSessionApplet {
     }
 
     fn on_backend_update(&mut self, update: &BackendUpdate) {
-        if update.domain != "power" {
-            return;
-        }
-        if update.member == "isInhibitActive" {
-            if let Some(active) = update.value.as_bool() {
-                let _ = self.apply_inhibit_status(active, true);
+        match update.domain.as_str() {
+            "power" => {
+                if update.member == "isInhibitActive" {
+                    if let Some(active) = update.value.as_bool() {
+                        let _ = self.apply_inhibit_status(active, true);
+                    }
+                } else if update.member == "powerActionResult" {
+                    let ok = update.value.get("ok").and_then(Value::as_bool);
+                    let reported = update.value.get("inhibit").and_then(Value::as_bool);
+                    if let Some(ok) = ok {
+                        let _ = self.resolve_inhibit_result(ok, reported);
+                    }
+                }
             }
-        } else if update.member == "powerActionResult" {
-            let ok = update.value.get("ok").and_then(Value::as_bool);
-            let reported = update.value.get("inhibit").and_then(Value::as_bool);
-            if let Some(ok) = ok {
-                let _ = self.resolve_inhibit_result(ok, reported);
+            "notifications" => {
+                if matches!(update.member.as_str(), "isDndEnabled" | "dndEnabled")
+                    && let Some(enabled) = update.value.as_bool()
+                {
+                    self.apply_dnd_state(enabled);
+                }
             }
+            _ => {}
         }
     }
 }
@@ -476,15 +576,29 @@ mod tests {
         assert_eq!(config.icons.sleep_blocked, "\u{f023}");
         assert_eq!(config.icons.sleep_allowed, "\u{f09c}");
         assert_eq!(config.icons.notifications, "\u{f0f3}");
+        assert_eq!(config.icons.notifications_blocked, "\u{f1f6}");
+        assert_eq!(config.icons.lock_session_locked_allowed, "\u{f033e}");
+        assert_eq!(config.icons.lock_session_locked_blocked, "\u{f16a9}");
+        assert_eq!(config.icons.lock_session_unlocked_allowed, "\u{f033f}");
+        assert_eq!(config.icons.lock_session_unlocked_blocked, "\u{f16ac}");
         assert_eq!(config.icons.lock, "\u{edcc}");
         assert_eq!(config.icons.logout, "\u{f08b}");
         assert_eq!(config.step_colours[2], Paint::new(0.3, 0.6, 0.95, 0.9));
+        assert_eq!(config.danger, Paint::new(0.9, 0.3, 0.3, 0.9));
         assert!((config.effective_disc_alpha() - 0.1).abs() < 1e-12);
 
         let root = serde_json::json!({
             "fonts": {"family": "Mono", "iconSize": 16},
             "appearance": {
-                "icons": {"sleepBlocked": "B", "lock": "L"},
+                "icons": {
+                    "sleepBlocked": "B",
+                    "notificationsBlocked": "N",
+                    "lockSessionLockedAllowed": "LA",
+                    "lockSessionLockedBlocked": "LB",
+                    "lockSessionUnlockedAllowed": "UA",
+                    "lockSessionUnlockedBlocked": "UB",
+                    "lock": "L"
+                },
                 "stepColours": {"lockSession": [
                     {"rgb": [0.1, 0.1, 0.1], "alpha": 1},
                     {"rgb": [0.2, 0.2, 0.2], "alpha": 1},
@@ -497,9 +611,19 @@ mod tests {
         assert_eq!(parsed.font_family, "Mono");
         assert_eq!(parsed.font_icon_size, 16.0);
         assert_eq!(parsed.icons.sleep_blocked, "B");
+        assert_eq!(parsed.icons.notifications_blocked, "N");
+        assert_eq!(parsed.icons.lock_session_locked_allowed, "LA");
+        assert_eq!(parsed.icons.lock_session_locked_blocked, "LB");
+        assert_eq!(parsed.icons.lock_session_unlocked_allowed, "UA");
+        assert_eq!(parsed.icons.lock_session_unlocked_blocked, "UB");
         assert_eq!(parsed.icons.lock, "L");
         assert_eq!(parsed.icons.sleep_allowed, "\u{f09c}");
         assert_eq!(parsed.step_colours[3], Paint::new(0.4, 0.4, 0.4, 1.0));
+        assert_eq!(parsed.danger, Paint::new(0.9, 0.3, 0.3, 0.9));
+        let themed = LockSessionConfig::from_dock_config(&serde_json::json!({
+            "appearance": {"menu": {"danger": {"rgb": [1.0, 0.0, 0.0], "alpha": 1.0}}}
+        }));
+        assert_eq!(themed.danger, Paint::new(1.0, 0.0, 0.0, 1.0));
     }
 
     #[test]
@@ -509,9 +633,9 @@ mod tests {
         assert_eq!(applet.initial_step(), 0);
         let steps = applet.steps();
         assert_eq!(steps[0].label, "Sleep");
-        assert_eq!(steps[0].emoji, applet.config.icons.sleep_allowed);
-        assert_eq!(steps[1].label, "Notifs");
-        assert_eq!(steps[1].emoji, applet.config.icons.notifications);
+        assert_eq!(steps[0].emoji, "\u{f033f}");
+        assert_eq!(steps[1].label, "Notifications allowed");
+        assert_eq!(steps[1].emoji, "\u{f0f3}");
         assert_eq!(steps[2].label, "Lock");
         assert_eq!(steps[2].emoji, applet.config.icons.lock);
         assert_eq!(steps[3].label, "Logout");
@@ -519,17 +643,45 @@ mod tests {
         assert_eq!(
             applet.dock_glyph(),
             DockGlyph {
-                emoji: applet.config.icons.sleep_allowed.clone(),
+                emoji: "\u{f033f}".to_string(),
                 colour: Paint::new(0.9, 0.9, 0.9, 0.9)
             }
         );
 
         applet.set_inhibit_active(true);
         let active = applet.steps();
-        assert_eq!(active[0].emoji, applet.config.icons.sleep_blocked);
-        assert_eq!(applet.dock_glyph().emoji, applet.config.icons.sleep_blocked);
+        assert_eq!(active[0].emoji, "\u{f033e}");
+        assert_eq!(applet.dock_glyph().emoji, "\u{f033e}");
+        assert_eq!(applet.dock_glyph().colour, applet.config.danger);
+        assert_eq!(applet.step_colour(0), applet.config.danger);
         applet.set_inhibit_active(false);
-        assert_eq!(applet.steps()[0].emoji, applet.config.icons.sleep_allowed);
+        assert_eq!(applet.steps()[0].emoji, "\u{f033f}");
+        assert_eq!(applet.step_colour(0), applet.config.step_colours[0]);
+    }
+
+    #[test]
+    fn disc_glyph_maps_all_four_locked_and_notification_states() {
+        let mut applet = LockSessionApplet::new();
+        assert_eq!(applet.disc_glyph(), "\u{f033f}");
+        assert_eq!(applet.dock_glyph().emoji, "\u{f033f}");
+        applet.set_dnd_enabled(true);
+        assert_eq!(applet.disc_glyph(), "\u{f16ac}");
+        assert_eq!(applet.dock_glyph().colour, applet.config.danger);
+        assert_eq!(applet.steps()[0].emoji, "\u{f033f}");
+        assert_eq!(applet.steps()[1].emoji, "\u{f1f6}");
+        assert_eq!(applet.step_colour(0), applet.config.step_colours[0]);
+        assert_eq!(applet.step_colour(1), applet.config.danger);
+        applet.set_inhibit_active(true);
+        assert_eq!(applet.disc_glyph(), "\u{f16a9}");
+        assert_eq!(applet.steps()[0].emoji, "\u{f033e}");
+        assert_eq!(applet.step_colour(0), applet.config.danger);
+        applet.set_dnd_enabled(false);
+        assert_eq!(applet.disc_glyph(), "\u{f033e}");
+        assert_eq!(applet.steps()[1].emoji, "\u{f0f3}");
+        assert_eq!(applet.step_colour(1), applet.config.step_colours[1]);
+        applet.set_dnd_enabled(true);
+        assert_eq!(applet.steps()[1].emoji, "\u{f1f6}");
+        assert_eq!(applet.dock_glyph().colour, applet.config.danger);
     }
 
     #[test]
@@ -545,6 +697,13 @@ mod tests {
         assert_eq!(notifs.power_action, None);
         assert!(notifs.notification_toggle);
         assert!(!notifs.close);
+        assert!(applet.dnd_enabled());
+        assert_eq!(applet.steps()[1].emoji, "\u{f1f6}");
+        let notifs = applet.on_select(1);
+        assert!(notifs.notification_toggle);
+        assert!(!applet.dnd_enabled());
+        assert!(applet.notifications_allowed());
+        assert_eq!(applet.steps()[1].emoji, "\u{f0f3}");
 
         let lock = applet.on_select(2);
         assert_eq!(lock.power_action, Some(PowerAction::Lock));
@@ -575,6 +734,28 @@ mod tests {
     }
 
     #[test]
+    fn notifications_glyph_tracks_dnd_state_and_backend_updates() {
+        let mut applet = LockSessionApplet::new();
+        assert!(!applet.dnd_enabled());
+        assert_eq!(applet.steps()[1].emoji, "\u{f0f3}");
+        applet.on_backend_update(&BackendUpdate::new(
+            "notifications",
+            "isDndEnabled",
+            serde_json::json!(true),
+        ));
+        assert!(applet.dnd_enabled());
+        assert_eq!(applet.steps()[1].emoji, "\u{f1f6}");
+        assert_eq!(applet.steps()[1].label, "Notifications blocked");
+        applet.on_backend_update(&BackendUpdate::new(
+            "notifications",
+            "dndEnabled",
+            serde_json::json!(false),
+        ));
+        assert!(!applet.dnd_enabled());
+        assert_eq!(applet.steps()[1].emoji, "\u{f0f3}");
+    }
+
+    #[test]
     fn backend_inhibit_update_changes_sleep_glyph() {
         let mut applet = LockSessionApplet::new();
         applet.on_backend_update(&BackendUpdate::new(
@@ -583,13 +764,14 @@ mod tests {
             serde_json::json!(true),
         ));
         assert!(applet.inhibit_active());
-        assert_eq!(applet.steps()[0].emoji, applet.config.icons.sleep_blocked);
+        assert_eq!(applet.steps()[0].emoji, "\u{f033e}");
         applet.on_backend_update(&BackendUpdate::new(
             "power",
             "isInhibitActive",
             serde_json::json!(false),
         ));
         assert!(!applet.inhibit_active());
+        assert_eq!(applet.steps()[0].emoji, "\u{f033f}");
     }
 
     #[test]
@@ -599,8 +781,9 @@ mod tests {
         assert_eq!(effect.power_action, Some(PowerAction::Inhibit));
         assert_eq!(applet.pending_inhibit(), Some(true));
         assert!(applet.inhibit_active());
-        assert_eq!(applet.steps()[0].emoji, applet.config.icons.sleep_blocked);
-        assert_eq!(applet.dock_glyph().emoji, applet.config.icons.sleep_blocked);
+        assert_eq!(applet.steps()[0].emoji, "\u{f033e}");
+        assert_eq!(applet.dock_glyph().emoji, "\u{f033e}");
+        assert_eq!(applet.dock_glyph().colour, applet.config.danger);
 
         assert!(!applet.apply_inhibit_status(false, false));
         assert_eq!(applet.pending_inhibit(), Some(true));
@@ -620,7 +803,7 @@ mod tests {
         assert!(!applet.resolve_inhibit_result(false, Some(true)));
         assert_eq!(applet.pending_inhibit(), None);
         assert!(!applet.inhibit_active());
-        assert_eq!(applet.steps()[0].emoji, applet.config.icons.sleep_allowed);
+        assert_eq!(applet.steps()[0].emoji, "\u{f033f}");
 
         applet.apply_inhibit_status(true, true);
         applet.on_select(0);
@@ -666,7 +849,7 @@ mod tests {
         ));
         assert_eq!(applet.pending_inhibit(), None);
         assert!(!applet.inhibit_active());
-        assert_eq!(applet.steps()[0].emoji, applet.config.icons.sleep_allowed);
+        assert_eq!(applet.steps()[0].emoji, "\u{f033f}");
 
         applet.on_select(0);
         applet.on_backend_update(&BackendUpdate::new(

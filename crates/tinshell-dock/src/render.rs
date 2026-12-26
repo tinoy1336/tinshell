@@ -917,15 +917,26 @@ fn draw_visual_entry(
         }
         LiveVisual::Step(sample) => {
             let colours = step_colour_list(config, &sample.key);
+            let (lock_inhibit, lock_dnd) = match sample.icon {
+                crate::live::StepIcon::LockSession {
+                    inhibit,
+                    dnd_enabled,
+                } => (inhibit, dnd_enabled),
+                _ => (false, false),
+            };
             let options: Vec<(String, crate::config::ConfigColour)> = sample
                 .steps
                 .iter()
                 .enumerate()
                 .map(|(index, emoji)| {
-                    let colour = colours
-                        .get(index)
-                        .copied()
-                        .unwrap_or(config.appearance.glyph_colour);
+                    let colour = if sample.key == "lockSession" {
+                        config.lock_session_step_colour(index, lock_inhibit, lock_dnd)
+                    } else {
+                        colours
+                            .get(index)
+                            .copied()
+                            .unwrap_or(config.appearance.glyph_colour)
+                    };
                     (emoji.clone(), colour)
                 })
                 .collect();

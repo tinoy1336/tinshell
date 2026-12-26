@@ -464,12 +464,15 @@ pub fn draw_step_icon(
                 false,
             );
         }
-        crate::live::StepIcon::LockSession { inhibit } => {
-            let glyph = if *inhibit {
-                &config.appearance.icons.sleep_blocked
-            } else {
-                &config.appearance.icons.sleep_allowed
-            };
+        crate::live::StepIcon::LockSession {
+            inhibit,
+            dnd_enabled,
+        } => {
+            let glyph = config
+                .appearance
+                .icons
+                .lock_session_disc_glyph(*inhibit, *dnd_enabled);
+            let colour = config.lock_session_disc_colour(*inhibit, *dnd_enabled);
             draw_glyph_centered(
                 config,
                 canvas,
@@ -477,7 +480,12 @@ pub fn draw_step_icon(
                 cy,
                 glyph,
                 config.fonts.icon_size,
-                [0.9, 0.9, 0.9, gf],
+                [
+                    colour.rgb[0],
+                    colour.rgb[1],
+                    colour.rgb[2],
+                    colour.alpha * gf,
+                ],
                 config.appearance.text_shadow.alpha * gf,
                 false,
             );
@@ -993,8 +1001,17 @@ pub fn draw_step_panel(
     let _ = cr.paint();
     let _ = cr.restore();
 
-    let same_as_step0 = matches!(key, "media" | "lockSession");
+    let same_as_step0 = matches!(key, "media");
     let same_as_option0 = same_as_step0 && display.round() <= 0.0;
+    let lock_same_option0 = key == "lockSession"
+        && display.round() <= 0.0
+        && options.first().is_some_and(|(glyph, colour)| match icon {
+            crate::live::StepIcon::LockSession {
+                inhibit,
+                dnd_enabled,
+            } => config.lock_session_option_matches_disc(*inhibit, *dnd_enabled, glyph, *colour),
+            _ => false,
+        });
     let v1_reference = glyph_reveal == crate::render::StepGlyphReveal::V1Reference;
     // Live panels retract the ring from panel growth even when the selected
     // circle stays on option 0, where the glyph itself must stay opaque.
@@ -1003,8 +1020,15 @@ pub fn draw_step_panel(
     } else {
         1.0 - growth
     };
-    let glyph_fill = if same_as_option0 { 1.0 } else { 1.0 - growth };
-    let skip0 = same_as_option0 && geometry.grow_axis == Axis::Y && skip_step0;
+    // A same-glyph, same-colour leading option stays opaque; changed glyphs
+    // or colours crossfade with the applet's own fading icon.
+    let glyph_fill = if same_as_option0 || lock_same_option0 {
+        1.0
+    } else {
+        1.0 - growth
+    };
+    let skip0 = (same_as_option0 && geometry.grow_axis == Axis::Y && skip_step0)
+        || (lock_same_option0 && skip_step0);
     let (ix, iy) = match geometry.grow_axis {
         Axis::Y => (slot, icon_top),
         Axis::X => (icon_top, slot),
@@ -1366,30 +1390,6 @@ mod tests {
                 "{position}: moving selection keeps v1 glyph fade"
             );
         }
-        let lock = crate::live::StepIcon::LockSession { inhibit: false };
-        for position in ["top-right", "bottom-middle", "right-middle"] {
-            let geometry = dock_geometry(position, &config.layout);
-            let (_, still) = count_step_pixels(
-                &geometry,
-                "lockSession",
-                &lock,
-                0.0,
-                1.0,
-                StepGlyphReveal::Curved,
-            );
-            let (_, moving) = count_step_pixels(
-                &geometry,
-                "lockSession",
-                &lock,
-                2.0,
-                1.0,
-                StepGlyphReveal::Curved,
-            );
-            assert!(
-                still > 0 && moving == 0,
-                "{position}: option 1 glyph stays opaque"
-            );
-        }
     }
 
     #[test]
@@ -1470,6 +1470,448 @@ mod tests {
             "cap tip centre painted"
         );
         assert!(alpha(&horizontal, 140, 71, 1) > 0, "wall past cap painted");
+    }
+
+    #[test]
+    fn lock_session_panel_option0_paints_option_glyph_and_red_locked_colour() {
+        let config = DockConfig::default();
+        let render = |position: &str, option_glyph: &str, locked: bool| -> Vec<u8> {
+            let geometry = dock_geometry(position, &config.layout);
+            let (w, h) = match geometry.grow_axis {
+                Axis::Y => (34u32, 140u32),
+                Axis::X => (140u32, 34u32),
+            };
+            let colour = config.lock_session_step_colour(0, locked, false);
+            let options = vec![
+                (option_glyph.to_string(), colour),
+                ("\u{f0f3}".to_string(), colour),
+                ("\u{f0f6}".to_string(), colour),
+                ("\u{f08b}".to_string(), colour),
+            ];
+            let (surface, cr) = Canvas::new_surface(w as i32, h as i32).unwrap();
+            let canvas = Canvas::new(&cr);
+            canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+            draw_step_panel(
+                &canvas,
+                &config,
+                &geometry,
+                0.0,
+                0.0,
+                options.len(),
+                0.5,
+                &options,
+                true,
+                &crate::live::StepIcon::LockSession {
+                    inhibit: locked,
+                    dnd_enabled: false,
+                },
+                "lockSession",
+                None,
+                0.0,
+                StepGlyphReveal::Curved,
+            );
+            surface.flush();
+            let mut bytes = Vec::new();
+            surface
+                .with_data(|data| bytes.extend_from_slice(data))
+                .unwrap();
+            bytes
+        };
+        let red_dominant = |bytes: &[u8]| {
+            bytes
+                .chunks_exact(4)
+                .filter(|pixel| {
+                    pixel[3] > 0
+                        && u16::from(pixel[2]) > u16::from(pixel[1]) + 30
+                        && u16::from(pixel[2]) > u16::from(pixel[0]) + 30
+                })
+                .count()
+        };
+        for position in ["bottom-middle", "right-middle"] {
+            let unlocked = render(position, "\u{f033f}", false);
+            let locked_glyph = render(position, "\u{f033e}", false);
+            assert_ne!(
+                unlocked, locked_glyph,
+                "{position}: option 0 paints options[0] glyph rather than the four-state disc glyph"
+            );
+            let locked = render(position, "\u{f033e}", true);
+            assert_eq!(
+                red_dominant(&unlocked),
+                0,
+                "{position}: unlocked option 0 stays neutral"
+            );
+            assert!(
+                red_dominant(&locked) > 0,
+                "{position}: locked option 0 is danger red"
+            );
+            assert_ne!(
+                locked_glyph, locked,
+                "{position}: locked option 0 colour differs"
+            );
+        }
+    }
+
+    #[test]
+    fn lock_session_panel_glyphs_crossfade_with_open_and_close_growth() {
+        let config = DockConfig::default();
+        let render = |position: &str,
+                      growth: f64,
+                      icon: &crate::live::StepIcon,
+                      options: &[(String, crate::config::ConfigColour)]|
+         -> Vec<u8> {
+            let geometry = dock_geometry(position, &config.layout);
+            let (w, h) = match geometry.grow_axis {
+                Axis::Y => (34u32, 140u32),
+                Axis::X => (140u32, 34u32),
+            };
+            let (surface, cr) = Canvas::new_surface(w as i32, h as i32).unwrap();
+            let canvas = Canvas::new(&cr);
+            canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+            draw_step_panel(
+                &canvas,
+                &config,
+                &geometry,
+                0.0,
+                0.0,
+                options.len(),
+                growth,
+                options,
+                true,
+                icon,
+                "lockSession",
+                None,
+                0.0,
+                StepGlyphReveal::Curved,
+            );
+            surface.flush();
+            let mut bytes = Vec::new();
+            surface
+                .with_data(|data| bytes.extend_from_slice(data))
+                .unwrap();
+            bytes
+        };
+        let red_dominant = |bytes: &[u8]| {
+            bytes
+                .chunks_exact(4)
+                .filter(|pixel| {
+                    pixel[3] > 20
+                        && u16::from(pixel[2]) > u16::from(pixel[1]) + 30
+                        && u16::from(pixel[2]) > u16::from(pixel[0]) + 30
+                })
+                .count()
+        };
+        let danger = config.appearance.menu.danger;
+        let option0 = vec![
+            ("\u{f033e}".to_string(), danger),
+            (String::new(), danger),
+            (String::new(), danger),
+            (String::new(), danger),
+        ];
+        let empty = vec![
+            (String::new(), danger),
+            (String::new(), danger),
+            (String::new(), danger),
+            (String::new(), danger),
+        ];
+        let closed = crate::live::StepIcon::LockSession {
+            inhibit: true,
+            dnd_enabled: true,
+        };
+        let growths = [0.0, 0.25, 0.5, 1.0];
+        for position in ["bottom-middle", "right-middle"] {
+            let option_counts: Vec<usize> = growths
+                .iter()
+                .map(|growth| {
+                    red_dominant(&render(
+                        position,
+                        *growth,
+                        &crate::live::StepIcon::None,
+                        &option0,
+                    ))
+                })
+                .collect();
+            assert_eq!(
+                option_counts[0], 0,
+                "{position}: option 0 alpha starts at zero"
+            );
+            assert!(
+                option_counts[1] > 0
+                    && option_counts[2] > option_counts[1]
+                    && option_counts[3] > option_counts[2],
+                "{position}: option 0 fades in with growth: {option_counts:?}"
+            );
+            let closing: Vec<usize> = growths
+                .iter()
+                .rev()
+                .map(|growth| {
+                    red_dominant(&render(
+                        position,
+                        *growth,
+                        &crate::live::StepIcon::None,
+                        &option0,
+                    ))
+                })
+                .collect();
+            assert_eq!(
+                closing,
+                option_counts.iter().rev().copied().collect::<Vec<_>>()
+            );
+
+            let closed_counts: Vec<usize> = growths
+                .iter()
+                .map(|growth| red_dominant(&render(position, *growth, &closed, &empty)))
+                .collect();
+            assert!(
+                closed_counts[0] > closed_counts[2]
+                    && closed_counts[2] > 0
+                    && closed_counts[3] == 0,
+                "{position}: closed applet glyph fades out with growth: {closed_counts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lock_session_panel_matches_shared_applet_panel_fade_and_clip() {
+        let config = DockConfig::default();
+        let render = |key: &str, position: &str, growth: f64, reveal: StepGlyphReveal| -> Vec<u8> {
+            let geometry = dock_geometry(position, &config.layout);
+            let (w, h) = match geometry.grow_axis {
+                Axis::Y => (34u32, 140u32),
+                Axis::X => (140u32, 34u32),
+            };
+            let colour = config.appearance.glyph_colour;
+            let options = vec![
+                ("\u{f033e}".to_string(), colour),
+                ("\u{f0f3}".to_string(), colour),
+                ("\u{f0f6}".to_string(), colour),
+                ("\u{f08b}".to_string(), colour),
+            ];
+            let (surface, cr) = Canvas::new_surface(w as i32, h as i32).unwrap();
+            let canvas = Canvas::new(&cr);
+            canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+            draw_step_panel(
+                &canvas,
+                &config,
+                &geometry,
+                0.0,
+                0.0,
+                options.len(),
+                growth,
+                &options,
+                true,
+                &crate::live::StepIcon::None,
+                key,
+                None,
+                0.0,
+                reveal,
+            );
+            surface.flush();
+            let mut bytes = Vec::new();
+            surface
+                .with_data(|data| bytes.extend_from_slice(data))
+                .unwrap();
+            bytes
+        };
+        for position in ["bottom-middle", "right-middle"] {
+            for reveal in [StepGlyphReveal::Curved, StepGlyphReveal::V1Reference] {
+                for growth in [0.0, 0.25, 0.5, 1.0] {
+                    assert_eq!(
+                        render("lockSession", position, growth, reveal),
+                        render("wifi", position, growth, reveal),
+                        "{position} growth={growth} {reveal:?}: lockSession uses shared panel fade and clip"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lock_session_same_glyph_colour_option0_stays_opaque_and_changed_states_crossfade() {
+        let config = DockConfig::default();
+        let render = |position: &str, growth: f64, inhibit: bool, dnd_enabled: bool| -> Vec<u8> {
+            let geometry = dock_geometry(position, &config.layout);
+            let (w, h) = match geometry.grow_axis {
+                Axis::Y => (34u32, 140u32),
+                Axis::X => (140u32, 34u32),
+            };
+            let icons = &config.appearance.icons;
+            let glyph0 = if inhibit {
+                icons.lock_session_locked_allowed.clone()
+            } else {
+                icons.lock_session_unlocked_allowed.clone()
+            };
+            let colour = config.lock_session_step_colour(0, inhibit, dnd_enabled);
+            let options = vec![
+                (glyph0, colour),
+                (String::new(), colour),
+                (String::new(), colour),
+                (String::new(), colour),
+            ];
+            let (surface, cr) = Canvas::new_surface(w as i32, h as i32).unwrap();
+            let canvas = Canvas::new(&cr);
+            canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+            draw_step_panel(
+                &canvas,
+                &config,
+                &geometry,
+                0.0,
+                0.0,
+                options.len(),
+                growth,
+                &options,
+                true,
+                &crate::live::StepIcon::LockSession {
+                    inhibit,
+                    dnd_enabled,
+                },
+                "lockSession",
+                None,
+                0.0,
+                StepGlyphReveal::Curved,
+            );
+            surface.flush();
+            let mut bytes = Vec::new();
+            surface
+                .with_data(|data| bytes.extend_from_slice(data))
+                .unwrap();
+            bytes
+        };
+        let white_pixels = |bytes: &[u8]| {
+            bytes
+                .chunks_exact(4)
+                .filter(|pixel| {
+                    pixel[3] > 20
+                        && pixel[0] > 25
+                        && pixel[1] > 25
+                        && pixel[2] > 25
+                        && pixel[2].max(pixel[1]).max(pixel[0])
+                            - pixel[2].min(pixel[1]).min(pixel[0])
+                            < 20
+                })
+                .count()
+        };
+        let red_pixels = |bytes: &[u8]| {
+            bytes
+                .chunks_exact(4)
+                .filter(|pixel| {
+                    pixel[3] > 20
+                        && u16::from(pixel[2]) > u16::from(pixel[1]) + 30
+                        && u16::from(pixel[2]) > u16::from(pixel[0]) + 30
+                })
+                .count()
+        };
+        for position in ["bottom-middle", "right-middle"] {
+            let unlocked: Vec<usize> = [0.0, 0.25, 0.5, 1.0]
+                .iter()
+                .map(|growth| white_pixels(&render(position, *growth, false, false)))
+                .collect();
+            assert!(
+                unlocked[0] > 0,
+                "{position}: unlocked option 0 starts visible"
+            );
+            assert!(
+                unlocked.iter().all(|count| *count == unlocked[0]),
+                "{position}: same glyph and colour stays opaque: {unlocked:?}"
+            );
+
+            let locked: Vec<usize> = [0.0, 0.25, 0.5, 1.0]
+                .iter()
+                .map(|growth| red_pixels(&render(position, *growth, true, false)))
+                .collect();
+            assert!(locked[0] > 0, "{position}: locked option 0 starts visible");
+            assert!(
+                locked.iter().all(|count| *count == locked[0]),
+                "{position}: locked same glyph and danger red stays opaque: {locked:?}"
+            );
+
+            let option0: Vec<usize> = [0.0, 0.25, 0.5, 1.0]
+                .iter()
+                .map(|growth| white_pixels(&render(position, *growth, false, true)))
+                .collect();
+            let closed: Vec<usize> = [0.0, 0.25, 0.5, 1.0]
+                .iter()
+                .map(|growth| red_pixels(&render(position, *growth, false, true)))
+                .collect();
+            assert_eq!(
+                option0[0], 0,
+                "{position}: blocked option 0 fades in from zero"
+            );
+            assert!(
+                option0[1] > 0 && option0[2] > option0[1] && option0[3] > option0[2],
+                "{position}: blocked option 0 crossfades with growth: {option0:?}"
+            );
+            assert!(
+                closed[0] > closed[2] && closed[2] > 0 && closed[3] == 0,
+                "{position}: blocked closed glyph fades out with growth: {closed:?}"
+            );
+
+            let blocked_a = render(position, 0.0, true, true);
+            let blocked_mid = render(position, 0.5, true, true);
+            let blocked_b = render(position, 1.0, true, true);
+            assert_ne!(blocked_a, blocked_b);
+            assert_ne!(blocked_mid, blocked_a);
+            assert_ne!(blocked_mid, blocked_b);
+        }
+    }
+
+    #[test]
+    fn lock_session_alert_states_paint_danger_red_and_allowed_stays_neutral() {
+        let config = DockConfig::default();
+        let render = |inhibit: bool, dnd_enabled: bool| -> Vec<u8> {
+            let (surface, cr) = Canvas::new_surface(34, 34).unwrap();
+            let canvas = Canvas::new(&cr);
+            canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+            draw_step_icon(
+                &canvas,
+                &config,
+                "lockSession",
+                &crate::live::StepIcon::LockSession {
+                    inhibit,
+                    dnd_enabled,
+                },
+                17.0,
+                17.0,
+                34.0,
+                1.0,
+                1.0,
+                false,
+            );
+            surface.flush();
+            let mut bytes = Vec::new();
+            surface
+                .with_data(|data| bytes.extend_from_slice(data))
+                .unwrap();
+            bytes
+        };
+        let red_dominant = |bytes: &[u8]| {
+            bytes
+                .chunks_exact(4)
+                .filter(|pixel| {
+                    pixel[3] > 0
+                        && u16::from(pixel[2]) > u16::from(pixel[1]) + 30
+                        && u16::from(pixel[2]) > u16::from(pixel[0]) + 30
+                })
+                .count()
+        };
+        let outer_red = |bytes: &[u8]| {
+            bytes
+                .chunks_exact(4)
+                .enumerate()
+                .filter(|(index, pixel)| {
+                    let x = index % 34;
+                    x >= 31
+                        && pixel[3] > 0
+                        && u16::from(pixel[2]) > u16::from(pixel[1]) + 30
+                        && u16::from(pixel[2]) > u16::from(pixel[0]) + 30
+                })
+                .count()
+        };
+        assert_eq!(red_dominant(&render(false, false)), 0);
+        for (inhibit, dnd) in [(false, true), (true, false), (true, true)] {
+            let frame = render(inhibit, dnd);
+            assert!(red_dominant(&frame) > 0);
+            assert_eq!(outer_red(&frame), 0, "no lockSession ring decoration");
+        }
     }
 
     #[test]

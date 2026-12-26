@@ -161,6 +161,11 @@ pub struct IconsConfig {
     pub lock: String,
     pub logout: String,
     pub notifications: String,
+    pub notifications_blocked: String,
+    pub lock_session_locked_allowed: String,
+    pub lock_session_locked_blocked: String,
+    pub lock_session_unlocked_allowed: String,
+    pub lock_session_unlocked_blocked: String,
     pub sleep: String,
     pub overflow: String,
     pub overflow_show_all: String,
@@ -198,6 +203,84 @@ pub struct IconsConfig {
     pub menu_spinner: String,
     pub menu_eye: String,
     pub menu_eye_off: String,
+}
+
+impl IconsConfig {
+    /// Closed lockSession disc glyph for the current sleep-inhibit and
+    /// notifications DND state.
+    pub fn lock_session_disc_glyph(&self, inhibit: bool, dnd_enabled: bool) -> &str {
+        match (inhibit, dnd_enabled) {
+            (true, false) => &self.lock_session_locked_allowed,
+            (true, true) => &self.lock_session_locked_blocked,
+            (false, false) => &self.lock_session_unlocked_allowed,
+            (false, true) => &self.lock_session_unlocked_blocked,
+        }
+    }
+}
+
+impl DockConfig {
+    /// True while lockSession represents a locked or blocked state.
+    pub fn lock_session_alert(&self, inhibit: bool, dnd_enabled: bool) -> bool {
+        inhibit || dnd_enabled
+    }
+
+    /// Colour for the lockSession closed disc glyph; alert states use the
+    /// house danger red while unlocked and allowed keeps the normal glyph ink.
+    pub fn lock_session_disc_colour(&self, inhibit: bool, dnd_enabled: bool) -> ConfigColour {
+        if self.lock_session_alert(inhibit, dnd_enabled) {
+            self.appearance.menu.danger
+        } else {
+            ConfigColour {
+                rgb: [0.9, 0.9, 0.9],
+                alpha: 1.0,
+            }
+        }
+    }
+
+    /// Option glyph colour for one lockSession step. Locked option 0 and
+    /// blocked option 1 use the danger red; other steps keep their configured
+    /// step colours.
+    pub fn lock_session_step_colour(
+        &self,
+        index: usize,
+        inhibit: bool,
+        dnd_enabled: bool,
+    ) -> ConfigColour {
+        let alert = match index {
+            0 => inhibit,
+            1 => dnd_enabled,
+            _ => false,
+        };
+        if alert {
+            self.appearance.menu.danger
+        } else if index == 0 {
+            self.lock_session_disc_colour(false, false)
+        } else {
+            self.appearance
+                .step_colours
+                .lock_session
+                .get(index)
+                .copied()
+                .unwrap_or(self.appearance.glyph_colour)
+        }
+    }
+
+    /// True when lockSession option 0 paints exactly the same glyph and
+    /// colour as the applet's own closed disc glyph.
+    pub fn lock_session_option_matches_disc(
+        &self,
+        inhibit: bool,
+        dnd_enabled: bool,
+        option_glyph: &str,
+        option_colour: ConfigColour,
+    ) -> bool {
+        option_glyph
+            == self
+                .appearance
+                .icons
+                .lock_session_disc_glyph(inhibit, dnd_enabled)
+            && option_colour == self.lock_session_disc_colour(inhibit, dnd_enabled)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -441,6 +524,24 @@ mod tests {
         assert_eq!(config.appearance.clock.digital_layout, ClockLayout::Stacked);
         assert_eq!(config.appearance.clock.minor_ticks_per_gap, 3);
         assert_eq!(config.appearance.icons.overflow, "\u{f0d8}");
+        assert_eq!(config.appearance.icons.notifications, "\u{f0f3}");
+        assert_eq!(config.appearance.icons.notifications_blocked, "\u{f1f6}");
+        assert_eq!(
+            config.appearance.icons.lock_session_locked_allowed,
+            "\u{f033e}"
+        );
+        assert_eq!(
+            config.appearance.icons.lock_session_locked_blocked,
+            "\u{f16a9}"
+        );
+        assert_eq!(
+            config.appearance.icons.lock_session_unlocked_allowed,
+            "\u{f033f}"
+        );
+        assert_eq!(
+            config.appearance.icons.lock_session_unlocked_blocked,
+            "\u{f16ac}"
+        );
         assert_eq!(config.appearance.step_colours.overflow.len(), 4);
         assert_eq!(config.timing.pill_anim, 300.0);
         assert_eq!(config.timing.fade_anim, 180.0);

@@ -76,6 +76,9 @@ impl Backend {
         backend.register_domain(Box::new(crate::domains::power::PowerDomain::for_paths(
             paths,
         )));
+        backend.register_domain(Box::new(
+            crate::domains::notifications::NotificationsDomain::for_paths(paths),
+        ));
         backend
     }
 
