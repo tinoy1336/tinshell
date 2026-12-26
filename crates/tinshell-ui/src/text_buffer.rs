@@ -364,7 +364,13 @@ impl TextBuffer {
     pub fn move_line_down(&mut self, extend: bool) -> bool {
         let (line, column) = self.line_col(self.cursor);
         if line + 1 >= self.line_count() {
-            return false;
+            let target = self.line_end(self.cursor);
+            if target == self.cursor {
+                return false;
+            }
+            self.set_anchor(extend);
+            self.cursor = target;
+            return true;
         }
         let end = self.line_end(self.cursor);
         let next_start = end + 1;
@@ -572,6 +578,33 @@ mod tests {
         assert_eq!(buffer.cursor(), 2);
         assert_eq!(buffer.selection(), None);
         assert!(!buffer.move_cursor_to(2, false));
+    }
+
+    #[test]
+    fn down_at_last_line_moves_to_line_end_and_extends_selection() {
+        let mut buffer = TextBuffer::with_text("alpha\nbeta");
+        buffer.set_cursor(7);
+        assert!(buffer.handle_key(&Key::Down, &Modifiers::default()));
+        assert_eq!(buffer.cursor(), 10);
+        assert!(!buffer.handle_key(&Key::Down, &Modifiers::default()));
+        assert_eq!(buffer.cursor(), 10);
+
+        buffer.set_cursor(7);
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert!(buffer.handle_key(&Key::Down, &shift));
+        assert_eq!(buffer.cursor(), 10);
+        assert_eq!(buffer.selection(), Some((7, 10)));
+        buffer.set_cursor(0);
+        assert!(!buffer.handle_key(&Key::Up, &Modifiers::default()));
+        assert_eq!(buffer.cursor(), 0);
+        buffer.set_cursor(7);
+        assert!(buffer.handle_key(&Key::Home, &Modifiers::default()));
+        assert_eq!(buffer.cursor(), 6);
+        assert!(buffer.handle_key(&Key::End, &Modifiers::default()));
+        assert_eq!(buffer.cursor(), 10);
     }
 
     #[test]

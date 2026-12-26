@@ -1386,7 +1386,7 @@ fn visual_move_with_cache(
         } else if line_index + 1 < model.lines.len() {
             (line_index + 1, 0)
         } else {
-            return None;
+            return Some(line.end_char);
         };
         let (target_line_index, target_visual) = target;
         let target_line = &model.lines[target_line_index];
@@ -2737,6 +2737,36 @@ mod tests {
         let second_caret = note_geometry(&style, &second, 250.0, 250.0).caret.unwrap();
         assert!(second_caret.y > first_caret.y);
         assert!((first_caret.x - second_caret.x).abs() < 12.0);
+    }
+
+    #[test]
+    fn visual_down_at_last_line_moves_to_line_end_including_wrapped_rows() {
+        let style = style();
+        let text = "alpha\nbeta gamma";
+        assert_eq!(
+            visual_caret_move(&style, text, 7, 250.0, 250.0, false),
+            Some(text.chars().count())
+        );
+        let last_line_start = 6;
+        assert_eq!(
+            visual_caret_move(&style, text, last_line_start, 250.0, 250.0, false),
+            Some(text.chars().count())
+        );
+        assert_eq!(
+            visual_caret_move(&style, text, text.chars().count(), 250.0, 250.0, false),
+            Some(text.chars().count())
+        );
+        let long = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau omega";
+        let last = long.chars().count();
+        let on_last_row = (0..last).rev().find(|cursor| {
+            visual_caret_move(&style, long, *cursor, 250.0, 250.0, false) == Some(last)
+        });
+        assert!(on_last_row.is_some());
+        assert_eq!(
+            visual_caret_move(&style, long, 3, 250.0, 250.0, false)
+                .and_then(|down| visual_caret_move(&style, long, down, 250.0, 250.0, true)),
+            Some(3)
+        );
     }
 
     #[test]

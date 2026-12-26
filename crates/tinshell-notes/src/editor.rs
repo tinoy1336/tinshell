@@ -2040,6 +2040,44 @@ mod tests {
     }
 
     #[test]
+    fn down_on_last_line_moves_caret_to_line_end_and_shift_extends() {
+        let mut scratch = scratch("down-last");
+        let mut editor = editor_at(&scratch, "lines.md", "alpha\nbeta gamma");
+        let style = crate::style::NotesStyle::from_store(&scratch.store);
+        editor.buffer_mut().set_cursor(7);
+        assert_eq!(
+            editor.handle_key_in_view(Key::Down, Modifiers::default(), 1000, &style, 250.0, 250.0,),
+            NoteKeyAction::Handled
+        );
+        assert_eq!(editor.buffer().cursor(), 16);
+        editor.handle_key_in_view(Key::Down, Modifiers::default(), 1000, &style, 250.0, 250.0);
+        assert_eq!(editor.buffer().cursor(), 16);
+        editor.buffer_mut().set_cursor(7);
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            editor.handle_key_in_view(Key::Down, shift, 1000, &style, 250.0, 250.0,),
+            NoteKeyAction::Handled
+        );
+        assert_eq!(editor.buffer().selection(), Some((7, 16)));
+        editor.buffer_mut().set_cursor(8);
+        assert_eq!(
+            editor.handle_key_in_view(Key::Home, Modifiers::default(), 1000, &style, 250.0, 250.0,),
+            NoteKeyAction::Handled
+        );
+        assert_eq!(editor.buffer().cursor(), 6);
+        assert_eq!(
+            editor.handle_key_in_view(Key::End, Modifiers::default(), 1000, &style, 250.0, 250.0,),
+            NoteKeyAction::Handled
+        );
+        assert_eq!(editor.buffer().cursor(), 16);
+        editor.teardown(&mut scratch.state, 1100);
+        let _ = std::fs::remove_dir_all(scratch.dir);
+    }
+
+    #[test]
     fn read_only_foreign_history_is_used_for_undo_but_never_written() {
         let mut scratch = scratch("readonly");
         let path = store::storage_dir(&scratch.paths, &scratch.store).join("shared.md");
