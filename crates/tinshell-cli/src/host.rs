@@ -15,19 +15,22 @@ use std::time::{Duration, Instant};
 use cairo::ImageSurface;
 use serde_json::json;
 use tinshell_annotate::app::AnnotateApp;
+use tinshell_app::event::OutputChange;
 use tinshell_app::event::{CommandResponder, IpcRequest, RuntimeEvent, WindowId};
 use tinshell_app::frame_log::{self, FrameRecord, FrameRecorder};
 use tinshell_app::{
-    AppEnv, AppIdentity, LazyAppSpec, LazyHost, OutputEvent, Runtime, RuntimeControl, Service,
-    ServiceHooks, WindowApplication, WindowBinding, WindowBridge, WindowEvent,
+    AppEnv, AppIdentity, LazyAppSpec, LazyHost, OutputEvent, OutputInfo, Runtime, RuntimeControl,
+    Service, ServiceHooks, WindowApplication, WindowBinding, WindowBridge, WindowEvent,
 };
 use tinshell_clipboard::app::ClipboardApp;
 use tinshell_dock::app::DockApp;
 use tinshell_files::app::FilesApp;
+use tinshell_files::state::FilesState;
 use tinshell_ipc::{Call, ErrorKind, Reply, Request};
 use tinshell_keyboard::app::KeyboardApp;
 use tinshell_launcher::app::LauncherApp;
 use tinshell_log::Logger;
+use tinshell_media::MediaState;
 use tinshell_media::app::MediaApp;
 use tinshell_notes::app::NotesApp;
 use tinshell_notes::state::NotesState;
@@ -862,12 +865,14 @@ type WindowFingerprintsCallback<A> = Box<dyn Fn(&A) -> Vec<(&'static str, u64)>>
 type BindingsRevisionCallback<A> = Box<dyn Fn(&A) -> Option<u64>>;
 type CommandCallback<A> = Box<dyn FnMut(&mut A)>;
 type PointerCursorCallback<A> = Box<dyn Fn(&A, &str, f64, f64) -> CursorRole>;
+type RestoreCallback<A> = Box<dyn FnOnce(&mut A)>;
 
 struct HostServiceBox<A> {
     service: Service<A>,
     take_unload: Option<BoolCallback<A>>,
     take_quit: Option<BoolCallback<A>>,
     shutdown: Option<ShutdownCallback<A>>,
+    restore: Option<RestoreCallback<A>>,
     windows: Option<WindowsCallback<A>>,
     window_event: Option<WindowEventCallback<A>>,
     render: Option<RenderCallback<A>>,
@@ -900,6 +905,7 @@ impl<A: 'static> HostServiceBox<A> {
             take_unload: None,
             take_quit: None,
             shutdown: None,
+            restore: None,
             windows: None,
             window_event: None,
             render: None,
@@ -1054,6 +1060,11 @@ impl<A: 'static> HostServiceBox<A> {
         self
     }
 
+    fn on_restore(mut self, callback: impl FnOnce(&mut A) + 'static) -> Self {
+        self.restore = Some(Box::new(callback));
+        self
+    }
+
     fn into_host(self) -> Box<dyn HostService> {
         Box::new(self)
     }
@@ -1077,6 +1088,7 @@ trait HostService {
     fn take_unload_request(&mut self) -> bool;
     fn take_quit_request(&mut self) -> bool;
     fn shutdown(&mut self);
+    fn restore_session(&mut self) {}
     fn window_bindings(&self) -> Vec<WindowBinding> {
         Vec::new()
     }
@@ -1264,6 +1276,12 @@ impl<A: 'static> HostService for HostServiceBox<A> {
         }
     }
 
+    fn restore_session(&mut self) {
+        if let Some(callback) = self.restore.take() {
+            callback(&mut self.service.state);
+        }
+    }
+
     fn window_bindings(&self) -> Vec<WindowBinding> {
         self.windows
             .as_ref()
@@ -1383,6 +1401,8 @@ struct HostState {
     window_bridges: BTreeMap<String, WindowBridge>,
     frame_runs: Vec<ActiveFrameRun>,
     wayland_connected: bool,
+    outputs: Vec<OutputInfo>,
+    claim_retry_at: Option<Instant>,
     quit: bool,
 }
 
@@ -1404,6 +1424,11 @@ impl HostState {
                 push_ms(remaining);
             }
         }
+        if let Some(deadline) = self.claim_retry_at {
+            push_ms(ceil_millis(
+                deadline.saturating_duration_since(Instant::now()),
+            ));
+        }
         if !self.frame_runs.is_empty() {
             let now = Instant::now();
             for run in &self.frame_runs {
@@ -1420,18 +1445,41 @@ impl HostState {
 
     fn mount_app(&mut self, app: &str, args: &[String], lazy_restore: bool) -> Result<(), String> {
         if self.services.contains_key(app) {
+            if lazy_restore && let Some(service) = self.services.get_mut(app) {
+                service.restore_session();
+            }
             return Ok(());
         }
-        let service = build_app_service(
-            &self.paths,
-            &self.instance,
-            self.resident,
-            app,
-            args,
-            lazy_restore,
-        )?;
+        let service = build_app_service(&self.paths, &self.instance, self.resident, app, args)?;
         self.services.insert(app.to_string(), service);
+        self.send_outputs_to(app);
+        if lazy_restore && let Some(service) = self.services.get_mut(app) {
+            service.restore_session();
+        }
         Ok(())
+    }
+
+    fn send_outputs_to(&mut self, app: &str) {
+        if self.outputs.is_empty() {
+            return;
+        }
+        let Some(service) = self.services.get_mut(app) else {
+            return;
+        };
+        for output in &self.outputs {
+            service.output_event(&OutputEvent {
+                output: output.clone(),
+                change: OutputChange::Added,
+            });
+        }
+    }
+
+    fn restore_explicit_persistent(&mut self) {
+        for app in persistent_restore_order(&self.set) {
+            if let Some(service) = self.services.get_mut(app) {
+                service.restore_session();
+            }
+        }
     }
 
     fn unmount_app(&mut self, app: &str) {
@@ -1772,7 +1820,6 @@ fn build_app_service(
     resident: bool,
     app: &str,
     args: &[String],
-    lazy_restore: bool,
 ) -> Result<Box<dyn HostService>, String> {
     let env = AppEnv {
         identity: identity_for(app, paths, instance),
@@ -1912,24 +1959,21 @@ fn build_app_service(
         "notes" => {
             let mut app = NotesApp::mount(env, args).map_err(|error| error.to_string())?;
             app.quit_when_empty = !resident;
-            if lazy_restore {
-                app.cancel_cold_start_default();
-                app.mount_lazy()?;
-            }
             let service = app.service().map_err(|error| error.to_string())?;
             let boxed = HostServiceBox::new_windowed(service)
                 .on_deadline(|app: &NotesApp| app.next_deadline())
                 .redraw_at_deadline()
                 .on_unload(|app: &mut NotesApp| app.take_unload_request())
                 .on_quit(|app: &mut NotesApp| app.take_quit_request())
+                .on_restore(|app: &mut NotesApp| {
+                    app.cancel_cold_start_default();
+                    let _ = app.mount_lazy();
+                })
                 .on_shutdown(|app: &mut NotesApp| app.unmount_lazy());
             Ok(boxed.into_host())
         }
         "files" => {
             let mut app = FilesApp::mount(env, args).map_err(|error| error.to_string())?;
-            if lazy_restore {
-                app.mount_lazy()?;
-            }
             let registry = app.register_commands();
             let mut service = Service::new(app, registry).map_err(|error| error.to_string())?;
             FilesApp::attach_service_hooks(&mut service);
@@ -1937,14 +1981,14 @@ fn build_app_service(
                 .on_deadline(|app: &FilesApp| app.next_deadline_ms())
                 .on_fingerprint(|app: &FilesApp| app.render_fingerprint())
                 .on_unload(|app: &mut FilesApp| app.take_unload_request())
+                .on_restore(|app: &mut FilesApp| {
+                    let _ = app.mount_lazy();
+                })
                 .on_shutdown(|app: &mut FilesApp| app.unmount_lazy());
             Ok(boxed.into_host())
         }
         "annotate" => {
             let mut app = AnnotateApp::mount(env, args).map_err(|error| error.to_string())?;
-            if lazy_restore {
-                app.mount_lazy()?;
-            }
             let registry = app.register_commands();
             let mut service = Service::new(app, registry).map_err(|error| error.to_string())?;
             AnnotateApp::attach_service_hooks(&mut service);
@@ -1952,14 +1996,14 @@ fn build_app_service(
                 .on_deadline(|app: &AnnotateApp| app.next_deadline_ms())
                 .on_fingerprint(|app: &AnnotateApp| app.render_fingerprint())
                 .on_unload(|app: &mut AnnotateApp| app.take_unload_request())
+                .on_restore(|app: &mut AnnotateApp| {
+                    let _ = app.mount_lazy();
+                })
                 .on_shutdown(|app: &mut AnnotateApp| app.unmount_lazy());
             Ok(boxed.into_host())
         }
         "media" => {
             let mut app = MediaApp::mount(env, args).map_err(|error| error.to_string())?;
-            if lazy_restore {
-                app.mount_lazy()?;
-            }
             let registry = app.register_commands();
             let mut service = Service::new(app, registry).map_err(|error| error.to_string())?;
             MediaApp::attach_service_hooks(&mut service);
@@ -1967,6 +2011,9 @@ fn build_app_service(
                 .on_deadline(|app: &MediaApp| app.next_deadline_ms())
                 .on_fingerprint(|app: &MediaApp| app.render_fingerprint())
                 .on_unload(|app: &mut MediaApp| app.take_unload_request())
+                .on_restore(|app: &mut MediaApp| {
+                    let _ = app.mount_lazy();
+                })
                 .on_shutdown(|app: &mut MediaApp| app.unmount_lazy());
             Ok(boxed.into_host())
         }
@@ -2010,12 +2057,42 @@ fn unmount_lazy_media(state: &mut HostState) {
     unmount_lazy(state, "media");
 }
 
-fn notes_restore_wanted(state: &HostState) -> bool {
-    NotesState::for_paths(&state.paths).restore_signal()
+/// Deterministic persistent app restore order after outputs are known.
+pub const PERSISTENT_RESTORE_ORDER: &[&str] = &["notes", "files", "annotate", "media"];
+
+/// Persistent apps present in `set` in restore order.
+pub fn persistent_restore_order(set: &[String]) -> Vec<&'static str> {
+    PERSISTENT_RESTORE_ORDER
+        .iter()
+        .copied()
+        .filter(|app| set.iter().any(|member| member == app))
+        .collect()
 }
 
-fn never_restore(_: &HostState) -> bool {
-    false
+fn restore_wanted(state: &HostState, app: &str) -> bool {
+    match app {
+        "notes" => NotesState::for_paths(&state.paths).restore_signal(),
+        "files" => files_restore_wanted(state),
+        "annotate" => annotate_restore_wanted(state),
+        "media" => media_restore_wanted(state),
+        _ => false,
+    }
+}
+
+fn notes_restore_wanted(state: &HostState) -> bool {
+    restore_wanted(state, "notes")
+}
+
+fn files_restore_wanted(state: &HostState) -> bool {
+    FilesState::for_paths(&state.paths).restore_wanted()
+}
+
+fn annotate_restore_wanted(state: &HostState) -> bool {
+    AnnotateApp::restore_wanted(&state.paths)
+}
+
+fn media_restore_wanted(state: &HostState) -> bool {
+    MediaState::for_paths(&state.paths).restore_signal()
 }
 
 fn register_lazy_apps(lazy: &mut LazyHost<HostState>, set: &[String]) {
@@ -2027,11 +2104,11 @@ fn register_lazy_apps(lazy: &mut LazyHost<HostState>, set: &[String]) {
             "notes" => LazyAppSpec::new("notes", mount_lazy_notes, unmount_lazy_notes)
                 .restore_if(notes_restore_wanted),
             "files" => LazyAppSpec::new("files", mount_lazy_files, unmount_lazy_files)
-                .restore_if(never_restore),
+                .restore_if(files_restore_wanted),
             "annotate" => LazyAppSpec::new("annotate", mount_lazy_annotate, unmount_lazy_annotate)
-                .restore_if(never_restore),
+                .restore_if(annotate_restore_wanted),
             "media" => LazyAppSpec::new("media", mount_lazy_media, unmount_lazy_media)
-                .restore_if(never_restore),
+                .restore_if(media_restore_wanted),
             _ => continue,
         };
         lazy.register(spec);
@@ -2050,12 +2127,18 @@ fn serve_host(set: &[String], instance: &str, extra_argv: &[String]) -> Result<(
         window_bridges: BTreeMap::new(),
         frame_runs: Vec::new(),
         wayland_connected: false,
+        outputs: Vec::new(),
+        claim_retry_at: None,
         quit: false,
     };
     let logger = Logger::new("[host]");
     if resident && tinshell_ui::image::warm_gpu_images() {
         logger.log("gpu image warm-up started");
     }
+    let mut runtime = Runtime::new().map_err(|error| error.to_string())?;
+    state.attach_wake(runtime.control());
+    state.wayland_connected = runtime.connect_wayland().is_ok();
+    state.outputs = runtime.outputs();
     for app in CANONICAL_ORDER {
         if !state.set.iter().any(|member| member == app) {
             continue;
@@ -2067,6 +2150,7 @@ fn serve_host(set: &[String], instance: &str, extra_argv: &[String]) -> Result<(
         };
         state.mount_app(app, args, false)?;
     }
+    state.restore_explicit_persistent();
     let mut lazy = LazyHost::with_restore(
         paths.clone(),
         instance.to_string(),
@@ -2078,6 +2162,13 @@ fn serve_host(set: &[String], instance: &str, extra_argv: &[String]) -> Result<(
         let report = lazy.restore(&mut state);
         if !report.loaded.is_empty() {
             logger.log(&format!("restored lazy apps: {}", report.loaded.join(" ")));
+        }
+        if !report.claim_busy.is_empty() {
+            logger.log(&format!(
+                "lazy restore waiting for claims: {}",
+                report.claim_busy.join(" ")
+            ));
+            state.claim_retry_at = Some(Instant::now() + Duration::from_millis(250));
         }
         for failed in &report.failed {
             logger.log(&format!(
@@ -2094,12 +2185,9 @@ fn serve_host(set: &[String], instance: &str, extra_argv: &[String]) -> Result<(
         }
     }
     let socket_path = paths.instance_socket_path(instance);
-    let mut runtime = Runtime::new().map_err(|error| error.to_string())?;
-    state.attach_wake(runtime.control());
     runtime
         .attach_ipc(&socket_path)
         .map_err(|error| error.to_string())?;
-    state.wayland_connected = runtime.connect_wayland().is_ok();
     logger.log(&format!("instance '{instance}' hosting: {}", set.join(" ")));
     let result = serve_loop(&mut runtime, &mut state, &mut lazy);
     if state.wayland_connected {
@@ -2242,6 +2330,17 @@ fn dispatch_window_event(runtime: &mut Runtime, state: &mut HostState, event: &W
 }
 
 fn dispatch_output_event(state: &mut HostState, event: &OutputEvent) {
+    if event.change == OutputChange::Removed {
+        state.outputs.retain(|output| output.id != event.output.id);
+    } else if let Some(existing) = state
+        .outputs
+        .iter_mut()
+        .find(|output| output.id == event.output.id)
+    {
+        *existing = event.output.clone();
+    } else {
+        state.outputs.push(event.output.clone());
+    }
     for service in state.services.values_mut() {
         service.output_event(event);
     }
@@ -2315,6 +2414,17 @@ fn poll_services(state: &mut HostState, lazy: &mut LazyHost<HostState>, now_ms: 
         state.quit = true;
     }
     let _ = lazy.poll_unloads(state, now_ms);
+    if state
+        .claim_retry_at
+        .is_some_and(|deadline| Instant::now() >= deadline)
+    {
+        let report = lazy.retry_claim_busy(state);
+        if report.claim_busy.is_empty() {
+            state.claim_retry_at = None;
+        } else {
+            state.claim_retry_at = Some(Instant::now() + Duration::from_millis(250));
+        }
+    }
 }
 
 fn handle_ipc(state: &mut HostState, lazy: &mut LazyHost<HostState>, ipc: IpcRequest) {
@@ -3083,6 +3193,8 @@ mod tests {
             window_bridges: BTreeMap::new(),
             frame_runs: Vec::new(),
             wayland_connected: false,
+            outputs: Vec::new(),
+            claim_retry_at: None,
             quit: false,
         }
     }
@@ -3712,6 +3824,172 @@ mod tests {
         assert!(try_lock_restart(&path).unwrap().is_some());
         let dev = restart_lock_path(&dir, Deployment::Development);
         assert_eq!(dev.file_name().unwrap(), "v2-restart-shell.lock");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct RecordingService {
+        name: &'static str,
+        log: Rc<std::cell::RefCell<Vec<String>>>,
+    }
+
+    impl HostService for RecordingService {
+        fn namespaces(&self) -> Vec<String> {
+            vec![self.name.to_string()]
+        }
+        fn has_route(&self, _namespace: &str, _path: &[&str]) -> bool {
+            false
+        }
+        fn serve(&mut self, _request: Request, _responder: CommandResponder) {}
+        fn poll(&mut self) {}
+        fn take_unload_request(&mut self) -> bool {
+            false
+        }
+        fn take_quit_request(&mut self) -> bool {
+            false
+        }
+        fn shutdown(&mut self) {}
+        fn output_event(&mut self, event: &OutputEvent) {
+            self.log
+                .borrow_mut()
+                .push(format!("output:{}:{}", self.name, event.output.id.0));
+        }
+        fn restore_session(&mut self) {
+            self.log.borrow_mut().push(format!("restore:{}", self.name));
+        }
+    }
+
+    #[test]
+    fn persistent_restore_waits_for_outputs_and_uses_fixed_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-host-restore-order-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = host_paths_at(&dir);
+        let log = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut state = empty_host_state(&paths);
+        state.set = vec![
+            "media".into(),
+            "annotate".into(),
+            "files".into(),
+            "notes".into(),
+        ];
+        for app in ["media", "annotate", "files", "notes"] {
+            state.services.insert(
+                app.to_string(),
+                Box::new(RecordingService {
+                    name: app,
+                    log: Rc::clone(&log),
+                }),
+            );
+        }
+        assert!(
+            !log.borrow()
+                .iter()
+                .any(|entry| entry.starts_with("output:"))
+        );
+        state.outputs.push(OutputInfo {
+            id: tinshell_app::OutputId(1),
+            mode_width: 1920,
+            mode_height: 1080,
+            scale: 1,
+            ..OutputInfo::default()
+        });
+        state.send_outputs_to("notes");
+        state.restore_explicit_persistent();
+        let recorded = log.borrow().clone();
+        let note_output = recorded
+            .iter()
+            .position(|entry| entry == "output:notes:1")
+            .unwrap();
+        let first_restore = recorded
+            .iter()
+            .position(|entry| entry.starts_with("restore:"))
+            .unwrap();
+        assert!(note_output < first_restore);
+        let order: Vec<&str> = recorded
+            .iter()
+            .filter_map(|entry| entry.strip_prefix("restore:"))
+            .collect();
+        assert_eq!(order, vec!["notes", "files", "annotate", "media"]);
+        assert_eq!(
+            persistent_restore_order(&state.set),
+            vec!["notes", "files", "annotate", "media"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistent_restore_predicates_read_durable_app_state() {
+        use serde_json::json;
+        use tinshell_annotate::{AnnotateState, AnnotateWindowPayload};
+        use tinshell_app::session::{WindowGeometry, WindowRecord, WindowSession};
+        use tinshell_media::{MediaState, MediaWindowMode, MediaWindowPayload, MediaZoomPayload};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-host-restore-predicates-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = host_paths_at(&dir);
+        let state = empty_host_state(&paths);
+        assert!(!files_restore_wanted(&state));
+        assert!(!annotate_restore_wanted(&state));
+        assert!(!media_restore_wanted(&state));
+
+        let folder = dir.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        let image = dir.join("image.png");
+        fs::write(&image, b"x").unwrap();
+        let session = |key: &str, payload| WindowSession {
+            windows: vec![
+                WindowRecord::new(key, key, WindowGeometry::new(10.0, 20.0, 400.0, 300.0))
+                    .with_state(payload),
+            ],
+            active: Some(key.to_string()),
+        };
+
+        let files = session(
+            "files-1",
+            json!({"path": folder.to_string_lossy().into_owned()}),
+        );
+        assert!(FilesState::for_paths(&paths).set_session(&files));
+        assert!(files_restore_wanted(&state));
+
+        let annotate_payload = AnnotateWindowPayload {
+            source_path: Some(image.to_string_lossy().into_owned()),
+            ..AnnotateWindowPayload::default()
+        };
+        assert!(
+            AnnotateState::for_paths(&paths)
+                .set_windows(&session("annotate-1", annotate_payload.to_value()))
+        );
+        assert!(annotate_restore_wanted(&state));
+
+        let media_payload = MediaWindowPayload {
+            mode: MediaWindowMode::Viewer,
+            path: String::new(),
+            ring_path: None,
+            ring_index: -1,
+            playlist: Vec::new(),
+            playlist_pos: -1,
+            volume: 100.0,
+            muted: false,
+            speed: 1.0,
+            zoom: MediaZoomPayload::Fit,
+            animation_frame: None,
+            time_pos: None,
+            paused: true,
+            width: 400.0,
+            height: 300.0,
+        };
+        assert!(
+            MediaState::for_paths(&paths)
+                .set_session(&session("media-1", media_payload.to_value()))
+        );
+        assert!(media_restore_wanted(&state));
         let _ = fs::remove_dir_all(&dir);
     }
 }
