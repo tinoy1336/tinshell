@@ -59,7 +59,9 @@ const FILES_CARET_INK: Paint = Paint::new(166.0 / 255.0, 166.0 / 255.0, 166.0 / 
 const SORT_CARET_HALF_WIDTH: f64 = 4.0;
 const SORT_CARET_HALF_HEIGHT: f64 = 2.5;
 const HEADER_BUTTON_EXTRA: f64 = 35.0;
-const META_CELL_EXTRA: f64 = 13.0;
+const META_CELL_PAD_LEFT: f64 = 7.0;
+const META_CELL_PAD_RIGHT: f64 = 12.0;
+const META_CELL_EXTRA: f64 = META_CELL_PAD_LEFT + META_CELL_PAD_RIGHT;
 const CELL_PAD_X: f64 = 6.0;
 const CELL_PAD_Y: f64 = 8.0;
 const CELL_BORDER_LEFT: f64 = 1.0;
@@ -3274,7 +3276,7 @@ fn right_aligned_meta_label(
     content_height: f64,
     text_width: f64,
 ) -> Rect {
-    let right = cell_x + cell_width - CELL_PAD_X;
+    let right = cell_x + cell_width - META_CELL_PAD_RIGHT;
     Rect::new(right - text_width, content_y, text_width, content_height)
 }
 
@@ -4375,9 +4377,9 @@ mod tests {
         assert_eq!(layout.list, Some(Rect::new(0.0, 45.0, 612.0, 319.0)));
         assert_eq!(layout.status, Rect::new(0.0, 364.0, 620.0, 26.0));
         let columns = layout.columns.unwrap();
-        assert_eq!(columns.modified_column.unwrap().width, 99.0);
-        assert_eq!(columns.size_column.unwrap().width, 68.0);
-        assert_eq!(columns.name_column.width, 612.0 - 68.0 - 99.0);
+        assert_eq!(columns.modified_column.unwrap().width, 105.0);
+        assert_eq!(columns.size_column.unwrap().width, 74.0);
+        assert_eq!(columns.name_column.width, 612.0 - 74.0 - 105.0);
         assert_eq!(
             row_rect(layout.list.unwrap(), 0, 0.0),
             Rect::new(2.0, 75.0, 608.0, 46.0)
@@ -5088,9 +5090,9 @@ mod tests {
         window.rerender();
         let layout = compute_layout(&window);
         let columns = layout.columns.unwrap();
-        assert_eq!(columns.size_column.unwrap().width, 76.0);
+        assert_eq!(columns.size_column.unwrap().width, 82.0);
         assert_eq!(columns.modified_column.unwrap().width, 93.0);
-        assert_eq!(columns.name_column.width, 612.0 - 76.0 - 93.0);
+        assert_eq!(columns.name_column.width, 612.0 - 82.0 - 93.0);
 
         let rows = vec![
             crate::preview::DetailRow {
@@ -5196,7 +5198,7 @@ mod tests {
         assert_eq!(surface.width(), (width * 2.0).round() as i32);
 
         let base = 620.0;
-        let list_min = 63.0 + 76.0 + 93.0;
+        let list_min = 63.0 + 82.0 + 93.0;
         let seed = (base - 409.0 - PANED_HANDLE_STRIP).max(list_min + PANED_HANDLE_STRIP);
         let position = (seed * width / base).round();
         assert_eq!(layout.divider_x, Some(position - 1.0));
@@ -7640,7 +7642,7 @@ mod tests {
         );
         assert_eq!(
             label.right(),
-            cell_x + columns.modified_column.unwrap().width - CELL_PAD_X
+            cell_x + columns.modified_column.unwrap().width - META_CELL_PAD_RIGHT
         );
         let mut min_ink = i32::MAX;
         let mut max_ink = i32::MIN;
@@ -7661,10 +7663,76 @@ mod tests {
             "modified text reaches the right column edge: max={max_ink}, right={}",
             label.right()
         );
+        let modified_column = columns.modified_column.unwrap();
         assert!(
-            min_ink > (cell_x + CELL_PAD_X + 2.0) as i32,
+            modified_column.right() - label.right() >= 8.0,
+            "modified text keeps a clear right inset from the column edge"
+        );
+        assert!(
+            modified_column.right() - (max_ink + 1) as f64 >= 8.0,
+            "modified ink keeps a clear right inset from the column edge"
+        );
+        assert!(
+            min_ink > (cell_x + META_CELL_PAD_LEFT).floor() as i32,
             "modified text is not left-aligned: min={min_ink}"
         );
+    }
+
+    #[test]
+    fn meta_cells_keep_right_inset_from_columns_and_listing_edges() {
+        let mut window = sample_window(false, 620.0, 390.0);
+        window.selection = None;
+        window.hover_row = None;
+        let layout = compute_layout(&window);
+        let list = layout.list.unwrap();
+        let columns = layout.columns.unwrap();
+        let row = row_rect(list, 0, window.scroll.offset);
+        let image = render_rgba(&window, 1.0);
+        let size_col = columns.size_column.unwrap();
+        let modified_col = columns.modified_column.unwrap();
+        for (kind, column, text) in [
+            ("size", size_col, listing_size_text(&window.rows[0])),
+            (
+                "modified",
+                modified_col,
+                listing_modified_text(&window.rows[0]),
+            ),
+        ] {
+            if text.is_empty() {
+                continue;
+            }
+            let w = text_width(
+                &UiStyle::builtin(),
+                window.style.meta_size,
+                &text,
+                TextStyleWeight::Normal,
+            );
+            let cell_x = row.x + (column.x - columns.name_column.x);
+            let label = right_aligned_meta_label(
+                cell_x,
+                column.width,
+                row.y + CELL_PAD_Y,
+                ROW_HEIGHT - 2.0 * CELL_PAD_Y,
+                w,
+            );
+            assert_eq!(label.right(), cell_x + column.width - META_CELL_PAD_RIGHT);
+            assert!(column.right() - label.right() >= 8.0, "{kind} label inset");
+            assert!(list.right() - label.right() >= 8.0, "{kind} listing inset");
+            let mut max_ink = i32::MIN;
+            for y in row.y as i32..row.bottom() as i32 {
+                for x in (column.x as i32)..(column.right() as i32) {
+                    if pixel(&image, x, y).3 > 170 {
+                        max_ink = max_ink.max(x);
+                    }
+                }
+            }
+            assert!(max_ink > i32::MIN, "{kind} value paints ink");
+            assert!(
+                column.right() - (max_ink + 1) as f64 >= 8.0,
+                "{kind} ink gap from column edge"
+            );
+        }
+        assert!(modified_col.right() <= list.right() + 0.001);
     }
 
     #[test]
