@@ -67,6 +67,7 @@ const PANED_HANDLE_STRIP: f64 = 9.0;
 const DIVIDER_HIT_WIDTH: f64 = 12.0;
 const COLUMN_SEPARATOR_HIT_WIDTH: f64 = 10.0;
 const HOVER_GLOW_BLUR: f64 = 10.0;
+const LOADING_GLOW_BLUR: f64 = 8.0;
 const HOVER_GLOW_COLOUR: Paint = Paint::new(1.0, 1.0, 1.0, 0.9);
 const HOVER_GLOW_PEAK_ALPHA: f64 = 0.32;
 const COLUMN_SEPARATOR_INK: Paint = Paint::new(1.0, 1.0, 1.0, 0.12);
@@ -489,6 +490,8 @@ pub struct PreviewLayout {
     pub details_value_x: f64,
     pub placeholder_glyph_ink: Option<Rect>,
     pub placeholder_label_ink: Option<Rect>,
+    pub loading_dots: Option<[Rect; 3]>,
+    pub loading_glow_dot: Option<usize>,
     pub open_button: Option<Rect>,
 }
 
@@ -1629,14 +1632,7 @@ fn compute_columns(listing: Rect, window: &BrowserWindow) -> ColumnLayout {
 fn preview_placeholder_content(preview: &PreviewView) -> (&'static str, &'static str) {
     match &preview.content {
         PreviewContent::Placeholder { glyph, note } => (glyph, note),
-        PreviewContent::Loading { frame } => (
-            crate::preview::PREVIEW_GLYPH_FILE,
-            match frame % 3 {
-                0 => ".",
-                1 => "..",
-                _ => "...",
-            },
-        ),
+        PreviewContent::Loading { .. } => (crate::preview::PREVIEW_GLYPH_FILE, "..."),
         _ => (crate::preview::PREVIEW_GLYPH_FILE, "nothing selected"),
     }
 }
@@ -1670,6 +1666,43 @@ fn loading_placeholder_geometry(style: &UiStyle, note_size: f64, view: Rect, not
         width,
         height,
     )
+}
+
+fn loading_dot_rects(style: &UiStyle, note_size: f64, view: Rect, note: &str) -> [Rect; 3] {
+    let label = loading_placeholder_geometry(style, note_size, view, note);
+    let white = Paint::new(1.0, 1.0, 1.0, 1.0);
+    let cached = cached_text_layout(
+        &style.font_family,
+        note,
+        note_size,
+        white,
+        TextStyleWeight::Normal,
+        None,
+        false,
+        || {
+            measure_canvas(|canvas| {
+                let mut text_style = TextStyle::new(note_size, white);
+                text_style.family = style.font_family.clone();
+                let layout = canvas.pango_layout_logical(note, &text_style);
+                let metrics = canvas.layout_metrics(&layout);
+                (layout, metrics)
+            })
+        },
+    );
+    let dot_metrics = text_metrics(style, note_size, white, TextStyleWeight::Normal, ".");
+    let origin_x = (label.x - cached.metrics.ink_x).round();
+    let origin_y = (label.y - cached.metrics.ink_y).round();
+    let scale = f64::from(tinshell_ui::pango::SCALE);
+    [0i32, 1, 2].map(|byte_index| {
+        let pos = cached.layout.index_to_pos(byte_index);
+        let draw_x = (origin_x + f64::from(pos.x()) / scale).round();
+        Rect::new(
+            draw_x + dot_metrics.ink_x,
+            origin_y + dot_metrics.ink_y,
+            dot_metrics.ink_width,
+            dot_metrics.ink_height,
+        )
+    })
 }
 
 fn placeholder_geometry(
@@ -1859,29 +1892,30 @@ fn compute_preview_layout(
         }
         None => (0.0, 0.0),
     };
-    let (placeholder_glyph_ink, placeholder_label_ink) = match &preview.content {
-        PreviewContent::Loading { .. } => (
-            None,
-            Some(loading_placeholder_geometry(
-                style,
-                note_size,
-                view,
-                placeholder_note,
-            )),
-        ),
-        _ if compact_view.is_some() => {
-            let (glyph_rect, note_rect) = placeholder_geometry(
-                style,
-                glyph_size,
-                note_size,
-                view,
-                placeholder_glyph,
-                placeholder_note,
-            );
-            (Some(glyph_rect), Some(note_rect))
-        }
-        _ => (None, None),
-    };
+    let (placeholder_glyph_ink, placeholder_label_ink, loading_dots, loading_glow_dot) =
+        match &preview.content {
+            PreviewContent::Loading { frame } => {
+                let label = loading_placeholder_geometry(style, note_size, view, placeholder_note);
+                (
+                    None,
+                    Some(label),
+                    Some(loading_dot_rects(style, note_size, view, placeholder_note)),
+                    Some(crate::preview::loading_glow_dot(*frame)),
+                )
+            }
+            _ if compact_view.is_some() => {
+                let (glyph_rect, note_rect) = placeholder_geometry(
+                    style,
+                    glyph_size,
+                    note_size,
+                    view,
+                    placeholder_glyph,
+                    placeholder_note,
+                );
+                (Some(glyph_rect), Some(note_rect), None, None)
+            }
+            _ => (None, None, None, None),
+        };
     PreviewLayout {
         pane,
         inner: pane,
@@ -1897,6 +1931,8 @@ fn compute_preview_layout(
         details_value_x,
         placeholder_glyph_ink,
         placeholder_label_ink,
+        loading_dots,
+        loading_glow_dot,
         open_button,
     }
 }
@@ -3352,23 +3388,45 @@ fn draw_preview_view(
             }
         }
         PreviewContent::Loading { .. } => {
-            let (_, note) = preview_placeholder_content(&window.preview);
-            if let Some(label_ink) = preview_layout.placeholder_label_ink {
-                let (note_layout, note_metrics) = text_layout(
-                    canvas,
-                    ui_style,
-                    note_size,
-                    window.style.ink.with_alpha(0.5),
-                    TextStyleWeight::Normal,
-                    note,
-                );
-                draw_layout_at(
-                    canvas,
-                    (label_ink.x - note_metrics.ink_x).round(),
-                    (label_ink.y - note_metrics.ink_y).round(),
-                    &note_layout,
-                );
+            let (Some(dots), Some(glow_dot)) =
+                (preview_layout.loading_dots, preview_layout.loading_glow_dot)
+            else {
+                return;
+            };
+            let (base_layout, base_metrics) = text_layout(
+                canvas,
+                ui_style,
+                note_size,
+                window.style.ink.with_alpha(0.45),
+                TextStyleWeight::Normal,
+                ".",
+            );
+            let (glow_layout, glow_metrics) = text_layout(
+                canvas,
+                ui_style,
+                note_size,
+                window.style.ink,
+                TextStyleWeight::Normal,
+                ".",
+            );
+            for rect in &dots {
+                let x = (rect.x - base_metrics.ink_x).round();
+                let y = (rect.y - base_metrics.ink_y).round();
+                draw_layout_at(canvas, x, y, &base_layout);
             }
+            let rect = dots[glow_dot.min(dots.len() - 1)];
+            let x = (rect.x - glow_metrics.ink_x).round();
+            let y = (rect.y - glow_metrics.ink_y).round();
+            draw_text_shadow(
+                canvas,
+                &glow_layout,
+                x,
+                y,
+                &glow_metrics,
+                HOVER_GLOW_COLOUR,
+                LOADING_GLOW_BLUR,
+            );
+            draw_layout_at(canvas, x, y, &glow_layout);
         }
         PreviewContent::Placeholder { .. } => {
             let (glyph, note) = preview_placeholder_content(&window.preview);
@@ -4829,6 +4887,26 @@ mod tests {
                 (label.y + label.height / 2.0 - (view.y + view.height / 2.0)).abs() <= 0.51,
                 "loading dots vertically centered on image view"
             );
+            let dots = preview_layout.loading_dots.unwrap();
+            assert_eq!(preview_layout.loading_glow_dot, Some(2));
+            let min_x = dots.iter().map(|rect| rect.x).fold(f64::INFINITY, f64::min);
+            let max_x = dots
+                .iter()
+                .map(|rect| rect.right())
+                .fold(f64::NEG_INFINITY, f64::max);
+            let min_y = dots.iter().map(|rect| rect.y).fold(f64::INFINITY, f64::min);
+            let max_y = dots
+                .iter()
+                .map(|rect| rect.bottom())
+                .fold(f64::NEG_INFINITY, f64::max);
+            assert!(
+                ((min_x + max_x) / 2.0 - (view.x + view.width / 2.0)).abs() <= 1.01,
+                "three-dot bounds horizontally centered on image view"
+            );
+            assert!(
+                ((min_y + max_y) / 2.0 - (view.y + view.height / 2.0)).abs() <= 1.01,
+                "three-dot bounds vertically centered on image view"
+            );
             let surface =
                 cairo::ImageSurface::create(cairo::Format::ARgb32, image_width, image_height)
                     .unwrap();
@@ -4857,6 +4935,81 @@ mod tests {
             assert!(
                 (label.y + label.height / 2.0 - (fitted.y + fitted.height / 2.0)).abs() <= 1.01,
                 "placeholder center equals final image destination center vertically"
+            );
+        }
+    }
+
+    fn dot_pixel_score(image: &(i32, i32, usize, Vec<u8>), rect: Rect) -> u32 {
+        let mut best = 0u32;
+        for y in rect.y.floor() as i32..=rect.bottom().ceil() as i32 {
+            for x in rect.x.floor() as i32..=rect.right().ceil() as i32 {
+                let px = pixel(image, x, y);
+                let score = u32::from(px.0) + u32::from(px.1) + u32::from(px.2) + u32::from(px.3);
+                best = best.max(score);
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn loading_placeholder_shows_three_dots_with_ping_pong_glow() {
+        let mut window = sample_window(false, 620.0, 390.0);
+        window.preview.enabled = true;
+        window.preview.mode = PreviewMode::Pane;
+        window.preview.width = 260.0;
+        window.preview.current = window.selected().cloned();
+        window.preview.details = still_preview_details();
+        window.preview.openable = false;
+        let mut first_dots: Option<[Rect; 3]> = None;
+        let expected_glow = [0usize, 1, 2, 1, 0, 1];
+        for (step, expected_dot) in expected_glow.into_iter().enumerate() {
+            window.preview.content = PreviewContent::Loading { frame: step as u8 };
+            let layout = compute_layout(&window);
+            let preview = layout.preview.as_ref().unwrap();
+            let dots = preview.loading_dots.expect("three loading dots");
+            assert_eq!(
+                preview.loading_glow_dot,
+                Some(expected_dot),
+                "glow ping-pongs left-middle-right-middle-left-middle"
+            );
+            match first_dots {
+                None => first_dots = Some(dots),
+                Some(first) => assert_eq!(dots, first, "dots stay fixed at every phase"),
+            }
+            let view = preview.view;
+            let image = render_rgba(&window, 1.0);
+            let background = pixel(
+                &image,
+                (view.x + 2.0).floor() as i32,
+                (view.y + 2.0).floor() as i32,
+            );
+            let background_score = u32::from(background.0)
+                + u32::from(background.1)
+                + u32::from(background.2)
+                + u32::from(background.3);
+            let scores: Vec<u32> = dots
+                .iter()
+                .map(|rect| dot_pixel_score(&image, *rect))
+                .collect();
+            for (index, score) in scores.iter().enumerate() {
+                assert!(
+                    *score > background_score + 30,
+                    "dot {index} stays visible at phase {step}: {score} vs {background_score}"
+                );
+            }
+            let brightest = scores
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, score)| **score)
+                .map(|(index, _)| index)
+                .unwrap();
+            assert_eq!(
+                brightest, expected_dot,
+                "phase {step} glows the expected dot: scores={scores:?}"
+            );
+            assert!(
+                scores[expected_dot] > scores[(expected_dot + 1) % 3] + 20,
+                "active dot is clearly brighter at phase {step}: {scores:?}"
             );
         }
     }

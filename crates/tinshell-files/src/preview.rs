@@ -84,6 +84,18 @@ pub enum PreviewContent {
 }
 
 const PREVIEW_LOADING_FRAME_MS: u64 = 140;
+const PREVIEW_LOADING_FRAME_COUNT: u8 = 4;
+
+/// Ping-pong glow dot index for one loading animation frame:
+/// left (0), middle (1), right (2), middle (1), left (0), ...
+pub fn loading_glow_dot(frame: u8) -> usize {
+    match frame % PREVIEW_LOADING_FRAME_COUNT {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => 1,
+    }
+}
 
 enum PreviewPayloadContent {
     Still {
@@ -233,7 +245,7 @@ impl PreviewView {
         }
         if self.loading_frame_ms.is_none_or(|next| now_ms >= next) {
             if let PreviewContent::Loading { frame } = &mut self.content {
-                *frame = (*frame + 1) % 3;
+                *frame = (*frame + 1) % PREVIEW_LOADING_FRAME_COUNT;
             }
             self.loading_frame_ms = Some(now_ms.saturating_add(PREVIEW_LOADING_FRAME_MS));
             return true;
@@ -859,6 +871,8 @@ mod tests {
         view.follow(Some(&entry));
         assert!(matches!(view.content, PreviewContent::Loading { .. }));
         wait_loaded(&mut view);
+        assert!(!view.is_loading());
+        assert_eq!(view.next_deadline_ms(), None);
         match &view.content {
             PreviewContent::Still { width, height, .. } => {
                 assert_eq!((*width, *height), (2, 2));
@@ -1039,12 +1053,30 @@ mod tests {
         view.sync_layout(PreviewSession { enabled: true }, settings);
         view.follow(Some(&first));
         assert!(matches!(view.content, PreviewContent::Loading { frame: 0 }));
-        assert!(view.next_deadline_ms().is_some());
+        assert_eq!(view.next_deadline_ms(), Some(0));
+        assert_eq!(loading_glow_dot(0), 0);
         assert!(view.tick_loading(0));
         assert!(matches!(view.content, PreviewContent::Loading { frame: 1 }));
+        assert_eq!(view.next_deadline_ms(), Some(140));
+        assert_eq!(loading_glow_dot(1), 1);
         assert!(!view.tick_loading(100));
         assert!(view.tick_loading(140));
         assert!(matches!(view.content, PreviewContent::Loading { frame: 2 }));
+        assert_eq!(view.next_deadline_ms(), Some(280));
+        assert_eq!(loading_glow_dot(2), 2);
+        assert!(view.tick_loading(280));
+        assert!(matches!(view.content, PreviewContent::Loading { frame: 3 }));
+        assert_eq!(view.next_deadline_ms(), Some(420));
+        assert_eq!(loading_glow_dot(3), 1);
+        assert!(view.tick_loading(420));
+        assert!(matches!(view.content, PreviewContent::Loading { frame: 0 }));
+        assert_eq!(view.next_deadline_ms(), Some(560));
+        assert_eq!(loading_glow_dot(0), 0);
+        assert_eq!(
+            [0u8, 1, 2, 3, 4, 5].map(loading_glow_dot),
+            [0, 1, 2, 1, 0, 1],
+            "glow ping-pongs left-middle-right-middle-left-middle"
+        );
 
         let stale_generation = view.generation;
         let stale_identity = view.identity.clone();
