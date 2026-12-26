@@ -4,9 +4,13 @@
 use std::fs;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::thread;
 
-use cairo::ImageSurface;
-use tinshell_ui::load_still;
+use cairo::{Format, ImageSurface};
+use tinshell_ui::{ScrollState, load_still};
 
 use crate::fs::{
     DirEntry, MediaKind, format_details_bytes, format_modified, glyph_for, guess_mime,
@@ -64,6 +68,9 @@ pub struct DetailRow {
 #[derive(Debug)]
 pub enum PreviewContent {
     Empty,
+    Loading {
+        frame: u8,
+    },
     Still {
         surface: Rc<ImageSurface>,
         width: u32,
@@ -73,6 +80,40 @@ pub enum PreviewContent {
         glyph: &'static str,
         note: &'static str,
     },
+}
+
+const PREVIEW_LOADING_FRAME_MS: u64 = 140;
+
+enum PreviewPayloadContent {
+    Still {
+        width: i32,
+        height: i32,
+        stride: i32,
+        data: Vec<u8>,
+    },
+    Placeholder {
+        glyph: &'static str,
+        note: &'static str,
+    },
+}
+
+struct PreviewPayload {
+    content: PreviewPayloadContent,
+    details: Vec<DetailRow>,
+    openable: bool,
+}
+
+struct PreviewLoadMessage {
+    generation: u64,
+    identity: String,
+    payload: PreviewPayload,
+}
+
+struct PreviewLoadJob {
+    generation: u64,
+    identity: String,
+    cancel: Arc<AtomicBool>,
+    receiver: Receiver<PreviewLoadMessage>,
 }
 
 pub const PREVIEW_GLYPH_FILE: &str = "\u{f0214}";
@@ -91,7 +132,11 @@ pub struct PreviewView {
     pub identity: String,
     pub content: PreviewContent,
     pub details: Vec<DetailRow>,
+    pub details_scroll: ScrollState,
     pub openable: bool,
+    pub loading_frame_ms: Option<u64>,
+    generation: u64,
+    loading: Option<PreviewLoadJob>,
 }
 
 impl Default for PreviewView {
@@ -111,8 +156,165 @@ impl PreviewView {
             identity: String::new(),
             content: PreviewContent::Empty,
             details: Vec::new(),
+            details_scroll: ScrollState::default(),
             openable: false,
+            loading_frame_ms: None,
+            generation: 0,
+            loading: None,
         }
+    }
+
+    fn cancel_loading(&mut self) {
+        if let Some(job) = self.loading.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        self.loading_frame_ms = None;
+    }
+
+    fn start_loading(&mut self, entry: &DirEntry) {
+        let generation = self.generation;
+        let identity = self.identity.clone();
+        let (sender, receiver) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let entry = entry.clone();
+        let worker_identity = identity.clone();
+        let spawned = thread::Builder::new()
+            .name("tinshell-files-preview".to_string())
+            .spawn(move || {
+                if let Some(payload) = load_preview_payload(&entry, &worker_cancel)
+                    && !worker_cancel.load(Ordering::Relaxed)
+                {
+                    let _ = sender.send(PreviewLoadMessage {
+                        generation,
+                        identity: worker_identity,
+                        payload,
+                    });
+                }
+            });
+        if spawned.is_ok() {
+            self.loading = Some(PreviewLoadJob {
+                generation,
+                identity,
+                cancel,
+                receiver,
+            });
+            self.loading_frame_ms = Some(0);
+        } else {
+            self.loading = None;
+            self.loading_frame_ms = None;
+            self.content = PreviewContent::Placeholder {
+                glyph: PREVIEW_GLYPH_FILE,
+                note: "cannot preview",
+            };
+            self.openable = true;
+        }
+    }
+
+    /// True while the selected preview is still loading off-thread.
+    pub fn is_loading(&self) -> bool {
+        matches!(self.content, PreviewContent::Loading { .. })
+    }
+
+    /// Next loading animation frame deadline for the host loop.
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        if self.is_loading() {
+            self.loading_frame_ms
+        } else {
+            None
+        }
+    }
+
+    /// Advance the loading ellipsis animation on a host tick.
+    pub fn tick_loading(&mut self, now_ms: u64) -> bool {
+        if !self.is_loading() {
+            return false;
+        }
+        if self.loading_frame_ms.is_none_or(|next| now_ms >= next) {
+            if let PreviewContent::Loading { frame } = &mut self.content {
+                *frame = (*frame + 1) % 3;
+            }
+            self.loading_frame_ms = Some(now_ms.saturating_add(PREVIEW_LOADING_FRAME_MS));
+            return true;
+        }
+        false
+    }
+
+    /// Poll the background preview worker and apply its result when current.
+    pub fn poll_loading(&mut self) -> bool {
+        let Some(job) = self.loading.as_ref() else {
+            return false;
+        };
+        let generation = job.generation;
+        let identity = job.identity.clone();
+        let message = match job.receiver.try_recv() {
+            Ok(message) => message,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {
+                self.loading = None;
+                self.loading_frame_ms = None;
+                if matches!(self.content, PreviewContent::Loading { .. }) {
+                    self.content = PreviewContent::Placeholder {
+                        glyph: PREVIEW_GLYPH_FILE,
+                        note: "cannot preview",
+                    };
+                    self.details.clear();
+                    self.openable = true;
+                    return true;
+                }
+                return false;
+            }
+        };
+        if message.generation != generation || message.identity != identity {
+            self.loading = None;
+            self.loading_frame_ms = None;
+            return false;
+        }
+        self.apply_loaded_message(message.generation, &message.identity, message.payload)
+    }
+
+    fn apply_loaded_message(
+        &mut self,
+        generation: u64,
+        identity: &str,
+        payload: PreviewPayload,
+    ) -> bool {
+        if generation != self.generation
+            || identity != self.identity
+            || !matches!(self.content, PreviewContent::Loading { .. })
+        {
+            return false;
+        }
+        match payload.content {
+            PreviewPayloadContent::Still {
+                width,
+                height,
+                stride,
+                data,
+            } => match ImageSurface::create_for_data(data, Format::ARgb32, width, height, stride) {
+                Ok(surface) => {
+                    self.content = PreviewContent::Still {
+                        surface: Rc::new(surface),
+                        width: width.max(0) as u32,
+                        height: height.max(0) as u32,
+                    };
+                }
+                Err(_) => {
+                    self.content = PreviewContent::Placeholder {
+                        glyph: PREVIEW_GLYPH_IMAGE,
+                        note: "cannot preview",
+                    };
+                }
+            },
+            PreviewPayloadContent::Placeholder { glyph, note } => {
+                self.content = PreviewContent::Placeholder { glyph, note };
+            }
+        }
+        self.details = payload.details;
+        self.openable = payload.openable;
+        self.loading = None;
+        self.loading_frame_ms = None;
+        true
     }
 
     /// Apply this window's switch and the shared mode and width.
@@ -126,17 +328,22 @@ impl PreviewView {
         }
     }
 
-    /// Release the decoded still and detail rows.
+    /// Release the decoded still and detail rows and cancel any load.
     pub fn clear(&mut self) {
+        self.cancel_loading();
+        self.generation = self.generation.wrapping_add(1);
         self.current = None;
         self.identity.clear();
         self.content = PreviewContent::Empty;
         self.details.clear();
+        self.details_scroll = ScrollState::default();
         self.openable = false;
     }
 
     /// Follow the selected entry. A selection-preserving reload with the same
-    /// path, size and modification time keeps the decoded item.
+    /// path, size and modification time keeps the decoded item. New selections
+    /// clear the old preview and show the loading placeholder until the
+    /// background worker completes.
     pub fn follow(&mut self, entry: Option<&DirEntry>) {
         if !self.enabled {
             self.clear();
@@ -150,49 +357,15 @@ impl PreviewView {
         if next == self.identity {
             return;
         }
+        self.cancel_loading();
+        self.generation = self.generation.wrapping_add(1);
         self.identity = next;
         self.current = Some(entry.clone());
         self.details.clear();
-        self.openable = true;
-        let kind = media_kind(&entry.path);
-        if is_still_image(&entry.path) {
-            match load_still(Path::new(&entry.path)) {
-                Ok(surface) => {
-                    let width = surface.width().max(0) as u32;
-                    let height = surface.height().max(0) as u32;
-                    self.content = PreviewContent::Still {
-                        surface: Rc::new(surface),
-                        width,
-                        height,
-                    };
-                    self.details = file_details(&entry.path, kind, Some((width, height)));
-                    // A decoded still fills the pane's action slot, matching
-                    // the shared media pane that hides the open row.
-                    self.openable = false;
-                    return;
-                }
-                Err(_) => {
-                    self.content = PreviewContent::Placeholder {
-                        glyph: PREVIEW_GLYPH_IMAGE,
-                        note: "cannot preview",
-                    };
-                    self.details = file_details(&entry.path, kind, None);
-                    return;
-                }
-            }
-        }
-        let is_dir = fs::metadata(&entry.path).is_ok_and(|meta| meta.is_dir());
-        let (glyph, note) = if is_dir {
-            (PREVIEW_GLYPH_FOLDER, "folder")
-        } else {
-            match kind {
-                MediaKind::Video => (PREVIEW_GLYPH_VIDEO, "video"),
-                MediaKind::Audio => (PREVIEW_GLYPH_AUDIO, "audio"),
-                _ => (PREVIEW_GLYPH_FILE, "no preview"),
-            }
-        };
-        self.content = PreviewContent::Placeholder { glyph, note };
-        self.details = file_details(&entry.path, kind, None);
+        self.details_scroll = ScrollState::default();
+        self.openable = false;
+        self.content = PreviewContent::Loading { frame: 0 };
+        self.start_loading(entry);
     }
 
     /// The entry the pane's open action targets, checked against the path the
@@ -204,6 +377,93 @@ impl PreviewView {
 
     pub fn is_full(&self) -> bool {
         self.full
+    }
+}
+
+impl Drop for PreviewView {
+    fn drop(&mut self) {
+        self.cancel_loading();
+    }
+}
+
+fn load_preview_payload(entry: &DirEntry, cancel: &AtomicBool) -> Option<PreviewPayload> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let path = entry.path.as_str();
+    let kind = media_kind(path);
+    if is_still_image(path) {
+        match load_still(Path::new(path)) {
+            Ok(surface) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                surface.flush();
+                let width = surface.width();
+                let height = surface.height();
+                let stride = surface.stride();
+                if width > 0 && height > 0 && stride > 0 {
+                    let mut data = Vec::new();
+                    if surface
+                        .with_data(|bytes| {
+                            data.extend_from_slice(&bytes[..stride as usize * height as usize]);
+                        })
+                        .is_ok()
+                    {
+                        return Some(PreviewPayload {
+                            content: PreviewPayloadContent::Still {
+                                width,
+                                height,
+                                stride,
+                                data,
+                            },
+                            details: file_details(path, kind, Some((width as u32, height as u32))),
+                            openable: false,
+                        });
+                    }
+                }
+                Some(PreviewPayload {
+                    content: PreviewPayloadContent::Placeholder {
+                        glyph: PREVIEW_GLYPH_IMAGE,
+                        note: "cannot preview",
+                    },
+                    details: file_details(path, kind, None),
+                    openable: true,
+                })
+            }
+            Err(_) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                Some(PreviewPayload {
+                    content: PreviewPayloadContent::Placeholder {
+                        glyph: PREVIEW_GLYPH_IMAGE,
+                        note: "cannot preview",
+                    },
+                    details: file_details(path, kind, None),
+                    openable: true,
+                })
+            }
+        }
+    } else {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let is_dir = fs::metadata(path).is_ok_and(|meta| meta.is_dir());
+        let (glyph, note) = if is_dir {
+            (PREVIEW_GLYPH_FOLDER, "folder")
+        } else {
+            match kind {
+                MediaKind::Video => (PREVIEW_GLYPH_VIDEO, "video"),
+                MediaKind::Audio => (PREVIEW_GLYPH_AUDIO, "audio"),
+                _ => (PREVIEW_GLYPH_FILE, "no preview"),
+            }
+        };
+        Some(PreviewPayload {
+            content: PreviewPayloadContent::Placeholder { glyph, note },
+            details: file_details(path, kind, None),
+            openable: true,
+        })
     }
 }
 
@@ -291,6 +551,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn wait_loaded(view: &mut PreviewView) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            view.poll_loading();
+            if !view.is_loading() {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "preview load timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     fn paths_at(dir: &std::path::Path) -> Paths {
@@ -413,6 +688,8 @@ mod tests {
         };
         view.sync_layout(PreviewSession { enabled: true }, settings);
         view.follow(Some(&note));
+        assert!(matches!(view.content, PreviewContent::Loading { .. }));
+        wait_loaded(&mut view);
         assert!(matches!(
             view.content,
             PreviewContent::Placeholder {
@@ -444,6 +721,7 @@ mod tests {
         );
         assert!(view.is_full());
         view.follow(Some(&note));
+        wait_loaded(&mut view);
         assert!(view.open_target(&note.path).is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -485,6 +763,8 @@ mod tests {
             },
         );
         view.follow(Some(&entry));
+        assert!(matches!(view.content, PreviewContent::Loading { .. }));
+        wait_loaded(&mut view);
         match &view.content {
             PreviewContent::Still { width, height, .. } => {
                 assert_eq!((*width, *height), (2, 2));
@@ -516,6 +796,8 @@ mod tests {
         };
         std::fs::write(&plain.path, b"hello").unwrap();
         view.follow(Some(&plain));
+        assert!(matches!(view.content, PreviewContent::Loading { .. }));
+        wait_loaded(&mut view);
         assert!(view.openable, "plain files keep the open action");
         let video = file_details("/tmp/clip.mp4", MediaKind::Video, None);
         assert!(
@@ -575,6 +857,7 @@ mod tests {
             },
         );
         view.follow(Some(&first_entry));
+        wait_loaded(&mut view);
         let first_surface = match &view.content {
             PreviewContent::Still {
                 surface,
@@ -599,6 +882,7 @@ mod tests {
         }
         drop(first_surface);
         view.follow(Some(&second_entry));
+        wait_loaded(&mut view);
         let second_weak = match &view.content {
             PreviewContent::Still {
                 surface,
@@ -616,6 +900,93 @@ mod tests {
         };
         view.clear();
         assert!(second_weak.upgrade().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn loading_placeholder_animates_and_stale_results_are_ignored() {
+        let dir = scratch("loading");
+        let sample_png = |width: f64, height: f64| {
+            tinshell_ui::HeadlessSurface::render_png(
+                tinshell_ui::RenderTarget::new(width, height, 1.0),
+                |canvas| {
+                    canvas.fill_rect(
+                        tinshell_draw::Rect::new(0.0, 0.0, width, height),
+                        tinshell_draw::Paint::new(0.3, 0.6, 0.9, 1.0),
+                    );
+                },
+            )
+            .unwrap()
+        };
+        let entry_for = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            DirEntry {
+                name: name.into(),
+                display_name: name.into(),
+                path: path.to_string_lossy().into_owned(),
+                kind: crate::fs::EntryKind::File,
+                is_dir: false,
+                is_symlink: false,
+                is_executable: false,
+                hidden: false,
+                size: bytes.len() as u64,
+                modified_ms: 1000,
+            }
+        };
+        let first = entry_for("first.png", &sample_png(2.0, 2.0));
+        let second = entry_for("second.png", &sample_png(4.0, 3.0));
+        let mut view = PreviewView::new();
+        let settings = PreviewSettings {
+            enabled: true,
+            mode: PreviewMode::Pane,
+            width: 260,
+        };
+        view.sync_layout(PreviewSession { enabled: true }, settings);
+        view.follow(Some(&first));
+        assert!(matches!(view.content, PreviewContent::Loading { frame: 0 }));
+        assert!(view.next_deadline_ms().is_some());
+        assert!(view.tick_loading(0));
+        assert!(matches!(view.content, PreviewContent::Loading { frame: 1 }));
+        assert!(!view.tick_loading(100));
+        assert!(view.tick_loading(140));
+        assert!(matches!(view.content, PreviewContent::Loading { frame: 2 }));
+
+        let stale_generation = view.generation;
+        let stale_identity = view.identity.clone();
+        view.follow(Some(&second));
+        assert!(matches!(view.content, PreviewContent::Loading { frame: 0 }));
+        assert_ne!(view.generation, stale_generation);
+        let stale = PreviewPayload {
+            content: PreviewPayloadContent::Placeholder {
+                glyph: PREVIEW_GLYPH_FILE,
+                note: "stale",
+            },
+            details: Vec::new(),
+            openable: true,
+        };
+        assert!(!view.apply_loaded_message(stale_generation, &stale_identity, stale));
+        assert!(matches!(view.content, PreviewContent::Loading { frame: 0 }));
+        wait_loaded(&mut view);
+        match &view.content {
+            PreviewContent::Still { width, height, .. } => {
+                assert_eq!((*width, *height), (4, 3));
+            }
+            other => panic!("expected second still, got {other:?}"),
+        }
+
+        view.follow(Some(&first));
+        assert!(view.is_loading());
+        view.sync_layout(
+            PreviewSession { enabled: false },
+            PreviewSettings {
+                enabled: false,
+                ..settings
+            },
+        );
+        assert!(matches!(view.content, PreviewContent::Empty));
+        assert!(!view.is_loading());
+        assert!(view.next_deadline_ms().is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

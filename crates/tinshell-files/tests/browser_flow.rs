@@ -499,6 +499,7 @@ fn preview_switch_is_per_window_and_shared_preference_survives_remount() {
         .get_mut(first)
         .unwrap()
         .select(Some(photo_index));
+    assert!(app.wait_for_previews(Duration::from_secs(2)));
     match &app.registry.get(first).unwrap().preview.content {
         PreviewContent::Still { width, height, .. } => {
             assert_eq!((*width, *height), (2, 2));

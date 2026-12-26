@@ -348,7 +348,7 @@ pub fn format_modified_with_offset(ms: u64, offset_seconds: i32) -> Option<Strin
     }
     let (year, month, day, hour, minute, _) = parts_with_offset(ms, offset_seconds);
     Some(format!(
-        "{day:2} {} {year} {hour:02}:{minute:02}",
+        "{day} {} {year} {hour:02}:{minute:02}",
         month_name(month)
     ))
 }
@@ -1219,7 +1219,7 @@ mod tests {
         );
         assert_eq!(
             format_modified_with_offset(1_735_689_600_000, 0),
-            Some(" 1 Jan 2025 00:00".to_string())
+            Some("1 Jan 2025 00:00".to_string())
         );
         assert_eq!(
             format_date_with_offset(1_735_689_600_000, 2026, -25_200),
@@ -1231,7 +1231,7 @@ mod tests {
         );
         assert_eq!(
             format_modified_with_offset(1_735_689_600_000, 19_800),
-            Some(" 1 Jan 2025 05:30".to_string())
+            Some("1 Jan 2025 05:30".to_string())
         );
         let mut item = entry("photo.PNG", EntryKind::File);
         item.size = 15;

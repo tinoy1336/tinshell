@@ -1,10 +1,13 @@
 //! Browser window state, navigation history, selection, shortcuts and the
 //! multi-window registry.
 
+use std::time::{Duration, Instant};
+
 use serde_json::Value;
 use tinshell_config::ConfigStore;
 use tinshell_ui::card::{CardFrame, CardFrameSpec, CardHeaderState, CardStatusBar, PathBarState};
 use tinshell_ui::input::{Key, Modifiers};
+use tinshell_ui::text_input::TextInput;
 
 use crate::actions::{PromptRequest, RowAction, row_action};
 use crate::fs::{
@@ -23,6 +26,8 @@ pub const COLUMN_HEADER_HEIGHT: f64 = 30.0;
 pub const HEADER_HEIGHT: f64 = 45.0;
 /// Status bar height.
 pub const STATUS_HEIGHT: f64 = 26.0;
+/// Separator between status bar parts.
+pub(crate) const STATUS_SEPARATOR: &str = "  ·  ";
 
 /// Trash settings read from config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,14 +119,14 @@ impl BrowserControl {
 
     pub fn tooltip(self) -> &'static str {
         match self {
-            BrowserControl::Back => "back (Alt+Left)",
-            BrowserControl::Forward => "forward (Alt+Right)",
-            BrowserControl::Up => "parent directory (Backspace / Alt+Up)",
-            BrowserControl::NewFolder => "new folder (Ctrl+N)",
-            BrowserControl::NewWindow => "new window (Ctrl+Shift+N)",
-            BrowserControl::Hidden => "show hidden files (Ctrl+H)",
-            BrowserControl::Preview => "show the preview pane",
-            BrowserControl::Reload => "reload (Ctrl+R)",
+            BrowserControl::Back => "Back",
+            BrowserControl::Forward => "Forward",
+            BrowserControl::Up => "Up",
+            BrowserControl::NewFolder => "New folder",
+            BrowserControl::NewWindow => "New window",
+            BrowserControl::Hidden => "Hidden files",
+            BrowserControl::Preview => "Preview",
+            BrowserControl::Reload => "Reload",
         }
     }
 }
@@ -147,6 +152,38 @@ pub enum ControlOutcome {
     NewWindow(String),
 }
 
+/// Explicit widths for the resizable listing columns. The name column takes
+/// whatever remains after the fixed size and modified widths.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ColumnWidths {
+    pub size: Option<f64>,
+    pub modified: Option<f64>,
+}
+
+/// Inline rename editor shown in the status bar for the selected entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatusRename {
+    pub target_path: String,
+    pub input: TextInput,
+}
+
+/// One sibling directory in a breadcrumb level popup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BreadcrumbEntry {
+    pub label: String,
+    pub path: String,
+    pub current: bool,
+}
+
+/// Open sibling-directory popup for one breadcrumb separator arrow.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BreadcrumbMenu {
+    pub arrow_index: usize,
+    pub parent: String,
+    pub entries: Vec<BreadcrumbEntry>,
+    pub scroll_offset: f64,
+}
+
 /// One browser window.
 pub struct BrowserWindow {
     pub id: u64,
@@ -170,6 +207,12 @@ pub struct BrowserWindow {
     pub selection: Option<usize>,
     pub hover_row: Option<usize>,
     pub hover_segment: Option<usize>,
+    pub hover_column: Option<SortKey>,
+    pub breadcrumb_menu: Option<BreadcrumbMenu>,
+    pub hover_breadcrumb_menu_row: Option<usize>,
+    pub hover_status_name: bool,
+    pub column_widths: ColumnWidths,
+    pub status_rename: Option<StatusRename>,
     pub free_space: Option<FreeSpace>,
     pub back_stack: Vec<String>,
     pub forward_stack: Vec<String>,
@@ -182,6 +225,8 @@ pub struct BrowserWindow {
     pub header_state: CardHeaderState,
     pub hover_control: Option<BrowserControl>,
     pub pressed_control: Option<BrowserControl>,
+    pub tooltip: Option<BrowserControl>,
+    pub tooltip_since: Option<Instant>,
     pub status: CardStatusBar,
     pub monitor: DirectoryMonitor,
     pub debounce: ReloadDebounce,
@@ -227,6 +272,12 @@ impl BrowserWindow {
             selection: None,
             hover_row: None,
             hover_segment: None,
+            hover_column: None,
+            breadcrumb_menu: None,
+            hover_breadcrumb_menu_row: None,
+            hover_status_name: false,
+            column_widths: ColumnWidths::default(),
+            status_rename: None,
             free_space: None,
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
@@ -239,6 +290,8 @@ impl BrowserWindow {
             header_state: CardHeaderState::default(),
             hover_control: None,
             pressed_control: None,
+            tooltip: None,
+            tooltip_since: None,
             status: CardStatusBar::new(),
             monitor,
             debounce: ReloadDebounce::new(options.reload_debounce_ms),
@@ -288,11 +341,57 @@ impl BrowserWindow {
         self.start_worker(hub);
     }
 
+    /// Open the sibling-directory popup for one breadcrumb separator arrow.
+    pub fn open_breadcrumb_menu(&mut self, arrow_index: usize) {
+        let items = self.path_bar.items();
+        let Some(tinshell_ui::card::PathBarItem::Segment(segment)) = items.get(arrow_index + 1)
+        else {
+            return;
+        };
+        let target = segment.target.clone();
+        let parent = dirname(&target);
+        let mut entries = Vec::new();
+        if let Ok(read) = std::fs::read_dir(&parent) {
+            for entry in read.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let label = entry.file_name().to_string_lossy().into_owned();
+                let path = path.to_string_lossy().into_owned();
+                entries.push(BreadcrumbEntry {
+                    current: path == target,
+                    label,
+                    path,
+                });
+            }
+        }
+        entries.sort_by(|left, right| {
+            left.label
+                .to_lowercase()
+                .cmp(&right.label.to_lowercase())
+                .then_with(|| left.label.cmp(&right.label))
+        });
+        self.hover_breadcrumb_menu_row = None;
+        self.breadcrumb_menu = Some(BreadcrumbMenu {
+            arrow_index,
+            parent,
+            entries,
+            scroll_offset: 0.0,
+        });
+    }
+
+    pub fn close_breadcrumb_menu(&mut self) {
+        self.breadcrumb_menu = None;
+        self.hover_breadcrumb_menu_row = None;
+    }
+
     /// Show a resolved path without touching history.
     pub fn set_path(&mut self, path: &str, hub: &ListingHub) {
         if self.destroyed {
             return;
         }
+        self.close_breadcrumb_menu();
         self.cancel_listing();
         self.generation += 1;
         self.debounce.cancel();
@@ -384,11 +483,43 @@ impl BrowserWindow {
         self.rerender();
     }
 
-    /// Advance the directory monitor and debounce timer.
+    /// Poll the background preview worker.
+    pub fn poll_preview(&mut self) -> bool {
+        if self.destroyed {
+            return false;
+        }
+        self.preview.poll_loading()
+    }
+
+    /// Next preview loading animation deadline.
+    pub fn preview_deadline_ms(&self) -> Option<u64> {
+        self.preview.next_deadline_ms()
+    }
+
+    /// Reveal a hovered header control tooltip after the delay elapses.
+    pub fn update_tooltip(&mut self) {
+        let Some(control) = self.hover_control else {
+            self.tooltip = None;
+            return;
+        };
+        if self.tooltip == Some(control) {
+            return;
+        }
+        if self
+            .tooltip_since
+            .is_some_and(|since| since.elapsed() >= Duration::from_millis(350))
+        {
+            self.tooltip = Some(control);
+        }
+    }
+
+    /// Advance the directory monitor, debounce timer and loading ellipsis.
     pub fn tick(&mut self, now_ms: u64, hub: &ListingHub) {
         if self.destroyed {
             return;
         }
+        self.preview.tick_loading(now_ms);
+        self.update_tooltip();
         if self.monitor.changed(now_ms) {
             self.debounce.schedule(now_ms);
         }
@@ -586,30 +717,125 @@ impl BrowserWindow {
         self.update_status();
     }
 
-    /// Status line text: error, or selection, count and free space.
-    pub fn status_text(&self) -> String {
-        if let Some(error) = &self.error {
-            return format!("error: {error}");
+    /// Selected entry's display label shown at the start of the status bar.
+    pub fn status_name_label(&self) -> Option<String> {
+        if self.error.is_some() {
+            return None;
         }
-        let mut parts = Vec::new();
-        if let Some(selected) = self.selected() {
-            let mut lead = selected.display_name.clone();
-            if selected.is_dir {
-                lead.push('/');
-            }
-            parts.push(lead);
+        let selected = self.selected()?;
+        let mut label = selected.display_name.clone();
+        if selected.is_dir {
+            label.push('/');
         }
-        parts.push(format!(
+        Some(label)
+    }
+
+    /// Count and free-space part of the status line.
+    pub fn status_counts_text(&self) -> String {
+        let mut parts = vec![format!(
             "{} item{}",
             self.rows.len(),
             if self.rows.len() == 1 { "" } else { "s" }
-        ));
+        )];
         if let Some(space) = self.free_space
             && space.total > 0
         {
             parts.push(format!("{} free", crate::fs::format_bytes(space.free)));
         }
-        parts.join("  ·  ")
+        parts.join(STATUS_SEPARATOR)
+    }
+
+    /// Status line text: error, or selection, count and free space.
+    pub fn status_text(&self) -> String {
+        if let Some(error) = &self.error {
+            return format!("error: {error}");
+        }
+        match self.status_name_label() {
+            Some(name) => format!("{name}{STATUS_SEPARATOR}{}", self.status_counts_text()),
+            None => self.status_counts_text(),
+        }
+    }
+
+    /// Begin inline renaming of the selected entry in the status bar.
+    pub fn begin_status_rename(&mut self) -> bool {
+        if self.error.is_some() {
+            return false;
+        }
+        let Some(entry) = self.selected().cloned() else {
+            return false;
+        };
+        let mut input = TextInput::with_text(entry.display_name);
+        input.select_all();
+        self.status_rename = Some(StatusRename {
+            target_path: entry.path,
+            input,
+        });
+        true
+    }
+
+    pub fn cancel_status_rename(&mut self) {
+        self.status_rename = None;
+    }
+
+    /// Commit the status-bar rename through the existing rename path. Invalid
+    /// or conflicting names keep the entry unchanged and surface the error.
+    pub fn commit_status_rename(&mut self, hub: &ListingHub) -> bool {
+        let Some(rename) = self.status_rename.take() else {
+            return false;
+        };
+        if self.selected().map(|entry| entry.path.as_str()) != Some(rename.target_path.as_str()) {
+            return false;
+        }
+        let name = rename.input.text().to_string();
+        match self.rename_selected(&name, hub) {
+            Ok(()) => true,
+            Err(error) => {
+                self.set_error(Some(error));
+                false
+            }
+        }
+    }
+
+    fn handle_status_rename_key(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+        hub: &ListingHub,
+    ) -> BrowserKeyOutcome {
+        if modifiers.alt || modifiers.super_key {
+            return BrowserKeyOutcome::None;
+        }
+        if modifiers.ctrl
+            && !matches!(
+                key,
+                Key::Character('a' | 'A' | 'c' | 'C' | 'x' | 'X' | 'v' | 'V')
+                    | Key::Backspace
+                    | Key::Delete
+                    | Key::Left
+                    | Key::Right
+            )
+        {
+            return BrowserKeyOutcome::None;
+        }
+        match key {
+            Key::Enter => {
+                self.commit_status_rename(hub);
+                BrowserKeyOutcome::Handled
+            }
+            Key::Escape => {
+                self.cancel_status_rename();
+                BrowserKeyOutcome::Handled
+            }
+            other => {
+                let mut clipboard = tinshell_ui::SystemTextClipboard;
+                if let Some(rename) = self.status_rename.as_mut() {
+                    rename
+                        .input
+                        .handle_key_with_clipboard(&other, &modifiers, &mut clipboard);
+                }
+                BrowserKeyOutcome::Handled
+            }
+        }
     }
 
     pub fn empty_text(&self) -> &'static str {
@@ -744,8 +970,15 @@ impl BrowserWindow {
         modifiers: Modifiers,
         hub: &ListingHub,
     ) -> BrowserKeyOutcome {
+        if self.status_rename.is_some() {
+            return self.handle_status_rename_key(key, modifiers, hub);
+        }
         if self.path_bar.is_editing() {
             return self.handle_path_edit_key(key, modifiers, hub);
+        }
+        if key == Key::Escape && self.breadcrumb_menu.is_some() {
+            self.close_breadcrumb_menu();
+            return BrowserKeyOutcome::Handled;
         }
         if modifiers.ctrl && modifiers.shift && matches!(key, Key::Character('N')) {
             return BrowserKeyOutcome::NewWindow(self.path.clone());
@@ -764,6 +997,7 @@ impl BrowserWindow {
             return BrowserKeyOutcome::Handled;
         }
         if modifiers.ctrl && key == Key::Character('l') {
+            self.status_rename = None;
             self.path_bar.begin_edit();
             return BrowserKeyOutcome::Handled;
         }
@@ -875,6 +1109,7 @@ impl BrowserWindow {
     /// Handle a click on the path bar tail, entering edit mode.
     pub fn click_path_tail(&mut self) {
         self.hover_segment = None;
+        self.status_rename = None;
         self.path_bar.begin_edit();
     }
 
