@@ -2730,6 +2730,80 @@ mod tests {
     }
 
     #[test]
+    fn pressing_and_holding_tool_paints_no_rectangular_fill_and_release_selects_blue() {
+        let dir = scratch("tool-press-flat");
+        let mut app = test_app(&dir);
+        let id = app.open_empty();
+        let key = format!("annotate-{id}");
+        let arrow = header_rect(&app, id, ids::ARROW);
+        let (ax, ay) = center(arrow);
+        let pixel = |surface: &ImageSurface, x: i32, y: i32| {
+            let stride = surface.stride() as usize;
+            let mut out = (0u8, 0u8, 0u8, 0u8);
+            let _ = surface.with_data(|data| {
+                let offset = y as usize * stride + x as usize * 4;
+                out = (
+                    data[offset + 2],
+                    data[offset + 1],
+                    data[offset],
+                    data[offset + 3],
+                );
+            });
+            out
+        };
+        let blue_pixels = |surface: &ImageSurface| -> usize {
+            let mut count = 0;
+            for y in arrow.y as i32..arrow.bottom() as i32 {
+                for x in arrow.x as i32..arrow.right() as i32 {
+                    let (r, g, b, a) = pixel(surface, x, y);
+                    if a > 0 && b > r.saturating_add(20) && b > g {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+
+        app.window_event(&key, &pointer(PointerKind::Press(0x110), ax, ay));
+        assert_eq!(app.editor(id).unwrap().pressed, Some(ids::ARROW));
+        assert_eq!(app.editor(id).unwrap().mode, ToolMode::Freehand);
+        let held = app.render_window(&key, 630, 450, 1.0).unwrap();
+        let card = pixel(&held, 300, 200);
+        assert_eq!(
+            pixel(&held, (arrow.x + 3.0) as i32, (arrow.y + 3.0) as i32),
+            card,
+            "held unselected tool paints no rectangular pressed fill"
+        );
+        assert_eq!(blue_pixels(&held), 0);
+
+        app.window_event(&key, &pointer(PointerKind::Release(0x110), ax, ay));
+        assert_eq!(app.editor(id).unwrap().mode, ToolMode::Arrow);
+        assert!(app.editor(id).unwrap().pressed.is_none());
+        let selected = app.render_window(&key, 630, 450, 1.0).unwrap();
+        assert_eq!(
+            pixel(&selected, (arrow.x + 3.0) as i32, (arrow.y + 3.0) as i32),
+            pixel(&selected, 300, 200),
+            "selected tool paints no rectangular highlight fill"
+        );
+        assert!(blue_pixels(&selected) > 20);
+
+        app.window_event(&key, &pointer(PointerKind::Press(0x110), ax, ay));
+        assert_eq!(app.editor(id).unwrap().pressed, Some(ids::ARROW));
+        let held_selected = app.render_window(&key, 630, 450, 1.0).unwrap();
+        assert_eq!(
+            pixel(
+                &held_selected,
+                (arrow.x + 3.0) as i32,
+                (arrow.y + 3.0) as i32
+            ),
+            pixel(&held_selected, 300, 200),
+            "held selected tool paints no rectangular fill"
+        );
+        assert!(blue_pixels(&held_selected) > 20);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn header_tooltips_show_after_delay_and_clear_on_leave_press_focus_and_close() {
         let dir = scratch("tooltip-hover");
         let image = fixture(&dir, "shot.png");

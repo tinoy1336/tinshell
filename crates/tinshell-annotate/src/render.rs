@@ -433,6 +433,16 @@ fn draw_control(
             );
             paint_swatch(canvas, swatch, &editor.colour);
         }
+        ControlKind::Tool(_) => shared_header::draw_header_button_flat(
+            canvas,
+            font_family,
+            placement.rect,
+            placement.glyph,
+            palette.ink,
+            palette.ink_dim,
+            palette.selection,
+            state,
+        ),
         _ => shared_header::draw_header_button(
             canvas,
             font_family,
@@ -796,6 +806,113 @@ mod tests {
         );
         let scaled = editor.render(630.0, 450.0, 2.0, &config).unwrap();
         assert_eq!((scaled.width(), scaled.height()), (1260, 900));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tool_controls_never_paint_rectangular_fill_in_any_state() {
+        use crate::tools::ToolMode;
+
+        let dir = scratch("tool-no-fill");
+        let paths = env_paths(&dir);
+        let config = crate::config::open(&paths);
+        let mut state = crate::state::AnnotateState::for_paths(&paths);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        let layout = editor.layout(630.0, 450.0);
+        let arrow = layout
+            .header
+            .leading
+            .iter()
+            .find(|placement| placement.id == ids::ARROW)
+            .unwrap()
+            .rect;
+        let freehand = layout
+            .header
+            .leading
+            .iter()
+            .find(|placement| placement.id == ids::FREEHAND)
+            .unwrap()
+            .rect;
+        let base_hits = editor.hit_map(630.0, 450.0);
+        let corner = |surface: &ImageSurface, rect: Rect| {
+            pixel(surface, (rect.x + 3.0) as i32, (rect.y + 3.0) as i32)
+        };
+        let region_alpha = |surface: &ImageSurface, rect: Rect| -> u64 {
+            let mut total = 0u64;
+            for y in rect.y as i32..rect.bottom() as i32 {
+                for x in rect.x as i32..rect.right() as i32 {
+                    total += u64::from(pixel(surface, x, y).3);
+                }
+            }
+            total
+        };
+        let blue_pixels = |surface: &ImageSurface, rect: Rect| -> usize {
+            let mut count = 0;
+            for y in rect.y as i32..rect.bottom() as i32 {
+                for x in rect.x as i32..rect.right() as i32 {
+                    let (r, g, b, a) = pixel(surface, x, y);
+                    if a > 0 && b > r.saturating_add(20) && b > g {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+        let render = |editor: &mut EditorWindow| editor.render(630.0, 450.0, 1.0, &config).unwrap();
+        editor.mode = ToolMode::Freehand;
+        editor.hovered = None;
+        editor.pressed = None;
+        let rest = render(&mut editor);
+        let rest_alpha = region_alpha(&rest, arrow);
+        let card = pixel(&rest, 300, 200);
+        let states = [
+            (ToolMode::Freehand, None, None, "rest"),
+            (ToolMode::Freehand, Some(ids::ARROW), None, "hover"),
+            (
+                ToolMode::Freehand,
+                Some(ids::ARROW),
+                Some(ids::ARROW),
+                "pressed while unselected",
+            ),
+            (
+                ToolMode::Arrow,
+                Some(ids::ARROW),
+                Some(ids::ARROW),
+                "pressed while selected",
+            ),
+            (ToolMode::Arrow, None, None, "selected"),
+        ];
+        for (mode, hovered, pressed, label) in states {
+            editor.mode = mode;
+            editor.hovered = hovered;
+            editor.pressed = pressed;
+            let surface = render(&mut editor);
+            assert_eq!(
+                corner(&surface, arrow),
+                card,
+                "no rectangular fill on tool in state: {label}"
+            );
+            assert_eq!(corner(&surface, freehand), card);
+            assert_eq!(editor.hit_map(630.0, 450.0), base_hits);
+            if mode == ToolMode::Arrow {
+                assert!(
+                    blue_pixels(&surface, arrow) > 20,
+                    "selected tool keeps blue glyph/glow in state: {label}"
+                );
+            } else {
+                assert_eq!(
+                    blue_pixels(&surface, arrow),
+                    0,
+                    "unselected tool does not paint selection blue in state: {label}"
+                );
+            }
+            if matches!(label, "hover" | "pressed while unselected") {
+                assert!(
+                    region_alpha(&surface, arrow) > rest_alpha,
+                    "hover/press keeps the white glyph glow in state: {label}"
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
