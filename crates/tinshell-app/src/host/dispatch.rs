@@ -138,195 +138,18 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for LoopData {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            wl_data_device::Event::DataOffer { id } => {
-                let mut host = state.host.borrow_mut();
-                if let Some(old) = host.pending_offer.take() {
-                    old.offer.destroy();
-                }
-                host.pending_offer = Some(DndOfferState::new(id));
-            }
+            wl_data_device::Event::DataOffer { id } => data_device_data_offer(state, id),
             wl_data_device::Event::Enter {
                 serial,
                 surface,
                 x,
                 y,
                 id,
-            } => {
-                let (window, accepts, offer, source_actions) = {
-                    let mut host = state.host.borrow_mut();
-                    let mut chosen = None;
-                    if let Some(id) = id {
-                        let pending_matches = host
-                            .pending_offer
-                            .as_ref()
-                            .is_some_and(|pending| pending.offer.id() == id.id());
-                        let active_matches = host
-                            .dnd_offer
-                            .as_ref()
-                            .is_some_and(|current| current.offer.id() == id.id());
-                        if pending_matches {
-                            chosen = host.pending_offer.take();
-                        } else if !active_matches {
-                            chosen = Some(DndOfferState::new(id));
-                        }
-                    } else if host.dnd_offer.is_none() {
-                        chosen = host.pending_offer.take();
-                    }
-                    if let Some(chosen) = chosen {
-                        if let Some(old) = host.dnd_offer.take() {
-                            old.offer.destroy();
-                        }
-                        host.dnd_offer = Some(chosen);
-                    }
-                    if let Some(stale) = host.pending_offer.take() {
-                        stale.offer.destroy();
-                    }
-                    let window = surface_window(&host, &surface);
-                    let mut accepts = false;
-                    let mut source_actions = wl_data_device_manager::DndAction::empty();
-                    if let Some(current) = host.dnd_offer.as_mut() {
-                        current.window = window;
-                        current.x = x;
-                        current.y = y;
-                        current.serial = serial;
-                        accepts = current.mimes.iter().any(|mime| mime == URI_LIST_MIME);
-                        current.accepted = accepts;
-                        if current.source_actions_received {
-                            source_actions = current.source_actions;
-                        }
-                    }
-                    let offer = host.dnd_offer.as_ref().map(|current| current.offer.clone());
-                    (window, accepts, offer, source_actions)
-                };
-                if let Some(offer) = offer {
-                    if accepts {
-                        offer_accept_uri(&offer, serial, offer.version() >= 3, source_actions);
-                    } else {
-                        offer.accept(serial, None);
-                    }
-                }
-                if let Some(window) = window {
-                    state
-                        .events
-                        .borrow_mut()
-                        .push(RuntimeEvent::Window(WindowEvent::DndEnter {
-                            window,
-                            x,
-                            y,
-                            accepts_uri_list: accepts,
-                        }));
-                }
-            }
-            wl_data_device::Event::Selection { .. } => {
-                let mut host = state.host.borrow_mut();
-                if let Some(pending) = host.pending_offer.take() {
-                    pending.offer.destroy();
-                }
-                if let Some(current) = host.dnd_offer.take() {
-                    if current.window.is_none() {
-                        current.offer.destroy();
-                    } else {
-                        host.dnd_offer = Some(current);
-                    }
-                }
-            }
-            wl_data_device::Event::Motion { x, y, .. } => {
-                let window = {
-                    let mut host = state.host.borrow_mut();
-                    if let Some(current) = host.dnd_offer.as_mut() {
-                        current.x = x;
-                        current.y = y;
-                        current.window
-                    } else {
-                        None
-                    }
-                };
-                if let Some(window) = window {
-                    state
-                        .events
-                        .borrow_mut()
-                        .push(RuntimeEvent::Window(WindowEvent::DndMotion {
-                            window,
-                            x,
-                            y,
-                        }));
-                }
-            }
-            wl_data_device::Event::Leave => {
-                let (window, offer) = {
-                    let mut host = state.host.borrow_mut();
-                    let state = host.dnd_offer.take();
-                    match state {
-                        Some(current) => (current.window, Some(current.offer)),
-                        None => (None, None),
-                    }
-                };
-                if let Some(offer) = offer {
-                    offer.destroy();
-                }
-                if let Some(window) = window {
-                    state
-                        .events
-                        .borrow_mut()
-                        .push(RuntimeEvent::Window(WindowEvent::DndLeave { window }));
-                }
-            }
-            wl_data_device::Event::Drop => {
-                let Some(current) = state.host.borrow_mut().dnd_offer.take() else {
-                    return;
-                };
-                let Some(window) = current.window else {
-                    current.offer.destroy();
-                    return;
-                };
-                if !current.accepted {
-                    current.offer.destroy();
-                    return;
-                }
-                let action = if current.action_received {
-                    current.action
-                } else {
-                    DragAction::Move
-                };
-                let x = current.x;
-                let y = current.y;
-                let offer = current.offer;
-                let finish = offer.version() >= 3
-                    && current.action_received
-                    && current.action != DragAction::None;
-                let Ok((reader, writer)) = std::io::pipe() else {
-                    offer.destroy();
-                    return;
-                };
-                offer.receive(URI_LIST_MIME.to_string(), writer.as_fd());
-                drop(writer);
-                if finish {
-                    offer.finish();
-                }
-                offer.destroy();
-                let sender = state.sender.clone();
-                let _ = std::thread::Builder::new()
-                    .name("tinshell-app-dnd-drop".to_string())
-                    .spawn(move || {
-                        let mut payload = String::new();
-                        let mut reader = reader;
-                        let _ = reader
-                            .by_ref()
-                            .take(MAX_DND_DROP_BYTES as u64 + 1)
-                            .read_to_string(&mut payload);
-                        if payload.len() > MAX_DND_DROP_BYTES {
-                            payload.clear();
-                        }
-                        let paths = parse_file_list(&payload);
-                        let _ = sender.send(RuntimeEvent::Window(WindowEvent::DndDrop {
-                            window,
-                            x,
-                            y,
-                            paths,
-                            action,
-                        }));
-                    });
-            }
+            } => data_device_enter(state, serial, surface, x, y, id),
+            wl_data_device::Event::Selection { .. } => data_device_selection(state),
+            wl_data_device::Event::Motion { x, y, .. } => data_device_motion(state, x, y),
+            wl_data_device::Event::Leave => data_device_leave(state),
+            wl_data_device::Event::Drop => data_device_drop(state),
             _ => {}
         }
     }
@@ -334,6 +157,201 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for LoopData {
     event_created_child!(LoopData, wl_data_device::WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
     ]);
+}
+
+fn data_device_data_offer(state: &mut LoopData, id: wl_data_offer::WlDataOffer) {
+    let mut host = state.host.borrow_mut();
+    if let Some(old) = host.pending_offer.take() {
+        old.offer.destroy();
+    }
+    host.pending_offer = Some(DndOfferState::new(id));
+}
+
+fn data_device_enter(
+    state: &mut LoopData,
+    serial: u32,
+    surface: wl_surface::WlSurface,
+    x: f64,
+    y: f64,
+    id: Option<wl_data_offer::WlDataOffer>,
+) {
+    let (window, accepts, offer, source_actions) = {
+        let mut host = state.host.borrow_mut();
+        let mut chosen = None;
+        if let Some(id) = id {
+            let pending_matches = host
+                .pending_offer
+                .as_ref()
+                .is_some_and(|pending| pending.offer.id() == id.id());
+            let active_matches = host
+                .dnd_offer
+                .as_ref()
+                .is_some_and(|current| current.offer.id() == id.id());
+            if pending_matches {
+                chosen = host.pending_offer.take();
+            } else if !active_matches {
+                chosen = Some(DndOfferState::new(id));
+            }
+        } else if host.dnd_offer.is_none() {
+            chosen = host.pending_offer.take();
+        }
+        if let Some(chosen) = chosen {
+            if let Some(old) = host.dnd_offer.take() {
+                old.offer.destroy();
+            }
+            host.dnd_offer = Some(chosen);
+        }
+        if let Some(stale) = host.pending_offer.take() {
+            stale.offer.destroy();
+        }
+        let window = surface_window(&host, &surface);
+        let mut accepts = false;
+        let mut source_actions = wl_data_device_manager::DndAction::empty();
+        if let Some(current) = host.dnd_offer.as_mut() {
+            current.window = window;
+            current.x = x;
+            current.y = y;
+            current.serial = serial;
+            accepts = current.mimes.iter().any(|mime| mime == URI_LIST_MIME);
+            current.accepted = accepts;
+            if current.source_actions_received {
+                source_actions = current.source_actions;
+            }
+        }
+        let offer = host.dnd_offer.as_ref().map(|current| current.offer.clone());
+        (window, accepts, offer, source_actions)
+    };
+    if let Some(offer) = offer {
+        if accepts {
+            offer_accept_uri(&offer, serial, offer.version() >= 3, source_actions);
+        } else {
+            offer.accept(serial, None);
+        }
+    }
+    if let Some(window) = window {
+        state
+            .events
+            .borrow_mut()
+            .push(RuntimeEvent::Window(WindowEvent::DndEnter {
+                window,
+                x,
+                y,
+                accepts_uri_list: accepts,
+            }));
+    }
+}
+
+fn data_device_selection(state: &mut LoopData) {
+    let mut host = state.host.borrow_mut();
+    if let Some(pending) = host.pending_offer.take() {
+        pending.offer.destroy();
+    }
+    if let Some(current) = host.dnd_offer.take() {
+        if current.window.is_none() {
+            current.offer.destroy();
+        } else {
+            host.dnd_offer = Some(current);
+        }
+    }
+}
+
+fn data_device_motion(state: &mut LoopData, x: f64, y: f64) {
+    let window = {
+        let mut host = state.host.borrow_mut();
+        if let Some(current) = host.dnd_offer.as_mut() {
+            current.x = x;
+            current.y = y;
+            current.window
+        } else {
+            None
+        }
+    };
+    if let Some(window) = window {
+        state
+            .events
+            .borrow_mut()
+            .push(RuntimeEvent::Window(WindowEvent::DndMotion {
+                window,
+                x,
+                y,
+            }));
+    }
+}
+
+fn data_device_leave(state: &mut LoopData) {
+    let (window, offer) = {
+        let mut host = state.host.borrow_mut();
+        let state = host.dnd_offer.take();
+        match state {
+            Some(current) => (current.window, Some(current.offer)),
+            None => (None, None),
+        }
+    };
+    if let Some(offer) = offer {
+        offer.destroy();
+    }
+    if let Some(window) = window {
+        state
+            .events
+            .borrow_mut()
+            .push(RuntimeEvent::Window(WindowEvent::DndLeave { window }));
+    }
+}
+
+fn data_device_drop(state: &mut LoopData) {
+    let Some(current) = state.host.borrow_mut().dnd_offer.take() else {
+        return;
+    };
+    let Some(window) = current.window else {
+        current.offer.destroy();
+        return;
+    };
+    if !current.accepted {
+        current.offer.destroy();
+        return;
+    }
+    let action = if current.action_received {
+        current.action
+    } else {
+        DragAction::Move
+    };
+    let x = current.x;
+    let y = current.y;
+    let offer = current.offer;
+    let finish =
+        offer.version() >= 3 && current.action_received && current.action != DragAction::None;
+    let Ok((reader, writer)) = std::io::pipe() else {
+        offer.destroy();
+        return;
+    };
+    offer.receive(URI_LIST_MIME.to_string(), writer.as_fd());
+    drop(writer);
+    if finish {
+        offer.finish();
+    }
+    offer.destroy();
+    let sender = state.sender.clone();
+    let _ = std::thread::Builder::new()
+        .name("tinshell-app-dnd-drop".to_string())
+        .spawn(move || {
+            let mut payload = String::new();
+            let mut reader = reader;
+            let _ = reader
+                .by_ref()
+                .take(MAX_DND_DROP_BYTES as u64 + 1)
+                .read_to_string(&mut payload);
+            if payload.len() > MAX_DND_DROP_BYTES {
+                payload.clear();
+            }
+            let paths = parse_file_list(&payload);
+            let _ = sender.send(RuntimeEvent::Window(WindowEvent::DndDrop {
+                window,
+                x,
+                y,
+                paths,
+                action,
+            }));
+        });
 }
 
 fn offer_accept_uri(

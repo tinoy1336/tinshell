@@ -305,7 +305,6 @@ pub(crate) fn present(
         stride,
         len: (stride as usize).saturating_mul(height as usize),
     };
-    let mut signature = None;
     let compositor = shared.compositor.clone();
     let background_effect_manager = shared.background_effect_manager.clone();
     let window = shared
@@ -313,62 +312,13 @@ pub(crate) fn present(
         .get_mut(&id)
         .ok_or(HostError::UnknownWindow(id))?;
     cleanup_slots(window, geometry);
-    let existing = window.slots.iter().position(|slot| {
-        !slot.current && slot.released.load(Ordering::Acquire) && slot.geometry == geometry
-    });
-    let (slot_index, signature) = match existing {
-        Some(index) => {
-            let mut result = None;
-            surface
-                .with_data(|data| {
-                    result = Some(window.slots[index].mapping.write_signature(
-                        data,
-                        width as u32,
-                        height as u32,
-                    ));
-                })
-                .map_err(|error| HostError::Shm(error.to_string()))?;
-            let signature = match result {
-                Some(Ok(signature)) => signature,
-                Some(Err(error)) => return Err(error),
-                None => {
-                    return Err(HostError::Shm(SURFACE_DATA_UNAVAILABLE.to_string()));
-                }
-            };
-            if window.last_frame == Some(signature) && window.pending.is_empty() {
-                return Ok(());
-            }
-            (index, signature)
-        }
-        None => {
-            surface
-                .with_data(|data| {
-                    signature = Some(frame_signature(width as u32, height as u32, data));
-                })
-                .map_err(|error| HostError::Shm(error.to_string()))?;
-            let signature =
-                signature.ok_or_else(|| HostError::Shm(SURFACE_DATA_UNAVAILABLE.to_string()))?;
-            if window.last_frame == Some(signature) && window.pending.is_empty() {
-                return Ok(());
-            }
-            window.buffer_generation += 1;
-            let slot = create_slot(&shm, qh, shm_dir, id, window.buffer_generation, geometry)?;
-            window.slots.push(slot);
-            let index = window.slots.len() - 1;
-            let mut write = None;
-            surface
-                .with_data(|data| {
-                    write = Some(window.slots[index].mapping.write(data));
-                })
-                .map_err(|error| HostError::Shm(error.to_string()))?;
-            match write {
-                Some(Ok(())) => {}
-                Some(Err(error)) => return Err(error),
-                None => return Err(HostError::Shm(SURFACE_DATA_UNAVAILABLE.to_string())),
-            }
-            (index, signature)
-        }
+    let Some((slot_index, signature)) =
+        prepare_frame_slot(window, surface, &shm, qh, shm_dir, id, geometry)?
+    else {
+        return Ok(());
     };
+    let width = geometry.width as i32;
+    let height = geometry.height as i32;
     if let Some(old) = window.current_slot {
         window.slots[old].current = false;
     }
@@ -407,6 +357,70 @@ pub(crate) fn present(
     window.last_frame = Some(signature);
     window.size_pending = false;
     Ok(())
+}
+
+fn prepare_frame_slot(
+    window: &mut HostWindow,
+    surface: &ImageSurface,
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<LoopData>,
+    shm_dir: &Path,
+    id: WindowId,
+    geometry: SlotGeometry,
+) -> Result<Option<(usize, FrameSignature)>, HostError> {
+    let width = geometry.width;
+    let height = geometry.height;
+    let existing = window.slots.iter().position(|slot| {
+        !slot.current && slot.released.load(Ordering::Acquire) && slot.geometry == geometry
+    });
+    if let Some(index) = existing {
+        let mut result = None;
+        surface
+            .with_data(|data| {
+                result = Some(
+                    window.slots[index]
+                        .mapping
+                        .write_signature(data, width, height),
+                );
+            })
+            .map_err(|error| HostError::Shm(error.to_string()))?;
+        let signature = match result {
+            Some(Ok(signature)) => signature,
+            Some(Err(error)) => return Err(error),
+            None => return Err(HostError::Shm(SURFACE_DATA_UNAVAILABLE.to_string())),
+        };
+        if window.last_frame == Some(signature) && window.pending.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some((index, signature)));
+    }
+    let mut signature = None;
+    surface
+        .with_data(|data| {
+            signature = Some(frame_signature(width, height, data));
+        })
+        .map_err(|error| HostError::Shm(error.to_string()))?;
+    let Some(signature) = signature else {
+        return Err(HostError::Shm(SURFACE_DATA_UNAVAILABLE.to_string()));
+    };
+    if window.last_frame == Some(signature) && window.pending.is_empty() {
+        return Ok(None);
+    }
+    window.buffer_generation += 1;
+    let slot = create_slot(shm, qh, shm_dir, id, window.buffer_generation, geometry)?;
+    window.slots.push(slot);
+    let index = window.slots.len() - 1;
+    let mut write = None;
+    surface
+        .with_data(|data| {
+            write = Some(window.slots[index].mapping.write(data));
+        })
+        .map_err(|error| HostError::Shm(error.to_string()))?;
+    match write {
+        Some(Ok(())) => Ok(Some((index, signature))),
+        Some(Err(error)) => Err(error),
+        None => Err(HostError::Shm(SURFACE_DATA_UNAVAILABLE.to_string())),
+    }
 }
 
 /// Map or unmap an already created window.

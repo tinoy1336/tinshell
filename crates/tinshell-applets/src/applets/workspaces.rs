@@ -1,8 +1,6 @@
 //! Workspaces dock applet module.
 //!
-//! Continuous slider from workspace 1 to 11 in 10% steps. The icon shows the
-//! active workspace number, or the workspace under the cursor while dragging.
-//! The workspace dispatch happens once on release.
+//! Continuous slider from workspace 1 to 11 in 10% steps; the icon shows the active workspace or the hovered one during a drag, and dispatch fires once on release.
 
 use serde_json::Value;
 use tinshell_draw::{Canvas, Paint, TextStyleWeight};

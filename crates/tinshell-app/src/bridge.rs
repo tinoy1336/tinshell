@@ -1,7 +1,5 @@
 //! Window attach bridge between an app and the shared window host.
-//!
-//! The bridge creates host windows from [`WindowBinding`] values, routes
-//! window events by key and presents changed rendered frames.
+//! The bridge creates host windows from [`WindowBinding`] values, routes window events by key and presents changed rendered frames.
 
 use std::collections::BTreeMap;
 
@@ -539,23 +537,8 @@ impl WindowBridge {
             if outputs_revision.is_some() && self.outputs_revision == outputs_revision {
                 return Ok(());
             }
-            let mut outputs = presenter.outputs();
-            outputs.sort_by_key(|output| output.id);
-            if !outputs.is_empty() {
-                self.set_scale(presenter, shared_output_scale(&outputs))?;
-            }
-            let lock_targets: Vec<(WindowId, f64)> = self
-                .windows
-                .iter()
-                .filter_map(|(id, bound)| {
-                    let output_id = bound.lock_output?;
-                    let scale = output_scale_for(&outputs, output_id).unwrap_or(self.scale);
-                    Some((*id, scale))
-                })
-                .collect();
-            for (id, scale) in lock_targets {
-                self.apply_window_scale(presenter, id, scale)?;
-            }
+            let outputs = self.sorted_outputs(presenter);
+            self.apply_output_scales(presenter, &outputs)?;
             self.outputs_revision = outputs_revision;
             return Ok(());
         }
@@ -569,7 +552,53 @@ impl WindowBridge {
             let key = binding.key.clone();
             wanted.insert(key, resolve_binding(app, binding));
         }
+        self.reconcile_existing_windows(presenter, &wanted)?;
+        let outputs = self.sorted_outputs(presenter);
+        self.apply_output_scales(presenter, &outputs)?;
+        let mut bound_lock_outputs: Vec<crate::event::OutputId> = self
+            .windows
+            .values()
+            .filter_map(|bound| bound.lock_output)
+            .collect();
+        self.sync_remaining_windows(presenter, wanted, &outputs, &mut bound_lock_outputs)?;
+        self.outputs_revision = outputs_revision;
+        Ok(())
+    }
 
+    fn sorted_outputs<P: WindowPresenter + ?Sized>(&self, presenter: &P) -> Vec<OutputInfo> {
+        let mut outputs = presenter.outputs();
+        outputs.sort_by_key(|output| output.id);
+        outputs
+    }
+
+    fn apply_output_scales<P: WindowPresenter + ?Sized>(
+        &mut self,
+        presenter: &mut P,
+        outputs: &[OutputInfo],
+    ) -> Result<(), BridgeError> {
+        if !outputs.is_empty() {
+            self.set_scale(presenter, shared_output_scale(outputs))?;
+        }
+        let lock_targets: Vec<(WindowId, f64)> = self
+            .windows
+            .iter()
+            .filter_map(|(id, bound)| {
+                let output_id = bound.lock_output?;
+                let scale = output_scale_for(outputs, output_id).unwrap_or(self.scale);
+                Some((*id, scale))
+            })
+            .collect();
+        for (id, scale) in lock_targets {
+            self.apply_window_scale(presenter, id, scale)?;
+        }
+        Ok(())
+    }
+
+    fn reconcile_existing_windows<P: WindowPresenter + ?Sized>(
+        &mut self,
+        presenter: &mut P,
+        wanted: &BTreeMap<String, ResolvedBinding>,
+    ) -> Result<(), BridgeError> {
         let mut stale: Vec<WindowId> = Vec::new();
         let mut updates: Vec<(WindowId, ResolvedBinding)> = Vec::new();
         for (id, bound) in &self.windows {
@@ -614,30 +643,16 @@ impl WindowBridge {
                 self.remove_window(presenter, id)?;
             }
         }
+        Ok(())
+    }
 
-        let mut outputs = presenter.outputs();
-        outputs.sort_by_key(|output| output.id);
-        if !outputs.is_empty() {
-            self.set_scale(presenter, shared_output_scale(&outputs))?;
-        }
-        let lock_targets: Vec<(WindowId, f64)> = self
-            .windows
-            .iter()
-            .filter_map(|(id, bound)| {
-                let output_id = bound.lock_output?;
-                let scale = output_scale_for(&outputs, output_id).unwrap_or(self.scale);
-                Some((*id, scale))
-            })
-            .collect();
-        for (id, scale) in lock_targets {
-            self.apply_window_scale(presenter, id, scale)?;
-        }
-
-        let mut bound_lock_outputs: Vec<crate::event::OutputId> = self
-            .windows
-            .values()
-            .filter_map(|bound| bound.lock_output)
-            .collect();
+    fn sync_remaining_windows<P: WindowPresenter + ?Sized>(
+        &mut self,
+        presenter: &mut P,
+        wanted: BTreeMap<String, ResolvedBinding>,
+        outputs: &[OutputInfo],
+        bound_lock_outputs: &mut Vec<crate::event::OutputId>,
+    ) -> Result<(), BridgeError> {
         for (key, resolved) in wanted {
             let binding = &resolved.binding;
             if let Some(id) = self.keys.get(&key).copied() {
@@ -668,7 +683,7 @@ impl WindowBridge {
                 None
             };
             let scale = lock_output
-                .and_then(|id| output_scale_for(&outputs, id))
+                .and_then(|id| output_scale_for(outputs, id))
                 .unwrap_or(self.scale);
             let wire_scale = scale.round().max(1.0) as i32;
             let id = presenter.create_window(binding.spec.clone(), wire_scale)?;
@@ -695,7 +710,6 @@ impl WindowBridge {
             );
             self.keys.insert(key, id);
         }
-        self.outputs_revision = outputs_revision;
         Ok(())
     }
 

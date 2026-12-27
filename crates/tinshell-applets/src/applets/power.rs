@@ -1,7 +1,5 @@
 //! Power dock applet module.
-//!
-//! The disc shows the system uptime when available and the power glyph
-//! otherwise. Steps offer sleep, hibernate, restart and shutdown.
+//! The disc shows system uptime when available and the power glyph otherwise; steps offer sleep, hibernate, restart and shutdown.
 
 use serde_json::Value;
 use tinshell_draw::{Canvas, Paint, TextStyleWeight};
@@ -17,9 +15,7 @@ pub const POWER_GLYPH: &str = "\u{f011}";
 pub const DEFAULT_UPTIME_POLL_MS: u64 = 1000;
 
 /// Format an elapsed seconds reading as `45s`, `12m`, `3h` or `2d`.
-///
-/// Seconds are rounded first, then minutes, hours (under 100) and days, so a
-/// reading never names a unit lower than its own magnitude.
+/// Seconds round first, then minutes, hours (under 100) and days, so a reading never names a unit lower than its magnitude.
 pub fn format_elapsed(seconds: f64) -> String {
     let valid = if seconds.is_finite() && seconds > 0.0 {
         seconds

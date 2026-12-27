@@ -1,10 +1,6 @@
 //! Tablet-mode watchdog domain.
 //!
-//! The latch reads the SW_TABLET_MODE switch and the screen accelerometer.
-//! Entering tablet mode needs the fold signature (switch flipped and screen
-//! tilted off-vertical); leaving needs the unfold signature (switch cleared and
-//! screen landscape-upright). When the accelerometer is untrusted the watchdog
-//! falls back to the raw switch so exit is always possible.
+//! The latch reads SW_TABLET_MODE and the accelerometer: fold needs switch and tilt, unfold needs cleared switch and landscape-upright, and untrusted tilt falls back to the raw switch.
 
 use std::collections::BTreeMap;
 use std::fs;

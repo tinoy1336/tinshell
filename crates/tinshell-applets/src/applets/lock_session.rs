@@ -1,9 +1,6 @@
 //! Lock-session dock applet module.
 //!
-//! Parked in overflow by default. Steps toggle the sleep inhibitor, toggle
-//! notification popups through notifications DND, lock the session and log out.
-//! The Sleep step glyph tracks the live inhibit state and the Notifications
-//! step glyph tracks the current DND state.
+//! Parked in overflow by default; steps toggle the sleep inhibitor, DND popups, session lock and logout, with glyphs tracking live inhibit and DND state.
 
 use serde_json::Value;
 use tinshell_draw::{Canvas, Paint, TextStyleWeight};

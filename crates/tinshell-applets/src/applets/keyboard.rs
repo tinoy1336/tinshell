@@ -1,8 +1,6 @@
 //! Keyboard dock applet module.
 //!
-//! Steps select the on-screen keyboard show policy and cycle the layout. When
-//! `keyboard.enabled` is false the applet stays visible but every step no-ops.
-//! Outside tablet mode the dock deactivates the applet and steps no-op.
+//! Steps select the on-screen keyboard show policy and cycle the layout; steps no-op when `keyboard.enabled` is false or outside tablet mode.
 
 use serde_json::Value;
 use tinshell_draw::{Canvas, Paint, TextStyleWeight};

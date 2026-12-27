@@ -1,8 +1,6 @@
 //! Bluetooth dock applet module.
 //!
-//! Draws the adapter/pairing glyph and exposes the step selector and the
-//! pairing menu model. BlueZ drops adapter power across reboots, so the applet
-//! restores the stored choice once the adapter appears.
+//! Draws the adapter/pairing glyph and exposes the step selector and pairing menu; BlueZ drops adapter power across reboots, so the applet restores the stored choice once the adapter appears.
 
 use std::f64::consts::PI;
 

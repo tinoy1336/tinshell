@@ -1,9 +1,6 @@
 //! Power actions and sleep inhibit domain.
 //!
-//! The logind inhibitor fd dies with the backend process, so the user's
-//! inhibit choice lives in the `power` state store and is re-applied at
-//! startup. Toggling is optimistic: the UI sees the pending state immediately,
-//! and a failed acquisition rolls the stored intent back to false.
+//! The logind inhibitor fd dies with the backend process, so the `power` state store re-applies the choice at startup; toggling is optimistic and a failed acquisition rolls stored intent back to false.
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};

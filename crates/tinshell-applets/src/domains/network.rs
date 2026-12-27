@@ -122,9 +122,7 @@ pub fn find_iface(dev: &str) -> Option<String> {
 }
 
 /// Parse one `/proc/net/dev` line into `(rx_bytes, tx_bytes)`.
-///
-/// The first number after the colon is rx_bytes and the ninth is tx_bytes.
-/// Lines with fewer than nine counters or a non-numeric counter are rejected.
+/// The first number after the colon is rx_bytes and the ninth is tx_bytes; fewer than nine counters or a non-numeric counter rejects the line.
 pub fn parse_counters(line: &str) -> Option<(u64, u64)> {
     let trimmed = line.trim();
     let (name, rest) = trimmed.split_once(':')?;

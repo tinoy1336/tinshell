@@ -1,8 +1,6 @@
 //! Applets backend socket protocol, listener and peer policy.
 //!
-//! Frames are the length-prefixed JSON messages from `tinshell_ipc::applets`.
-//! The socket serves the `tinshell-greeter` group while `fs` stays unexposed
-//! and mutating or store-destructive members stay owner-only.
+//! Frames are the length-prefixed JSON messages from `tinshell_ipc::applets`; the `tinshell-greeter` group is served while `fs` stays unexposed and mutating or store-destructive members stay owner-only.
 
 use std::fs;
 use std::io;

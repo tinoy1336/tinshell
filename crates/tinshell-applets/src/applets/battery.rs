@@ -499,94 +499,10 @@ pub fn draw_battery_icon(
     let overlay_alpha = fill;
     let pct_text_alpha = 1.0 - fill;
     if overlay_alpha > 0.001 {
-        let cap = state.cap_verified.then(|| clamp_pct(state.threshold_value));
-        let bands = battery_ring_bands(&state.reading, state.thresholds, state.ring_colours, cap);
-        if let Some(level) = bands.first() {
-            let reserved: Vec<RingSpec> = bands
-                .iter()
-                .skip(1)
-                .map(|band| RingSpec {
-                    start: band.start,
-                    end: band.end,
-                    colour: band.colour,
-                })
-                .collect();
-            icon.canvas.draw_rings(
-                cx,
-                cy,
-                radius,
-                thickness,
-                &reserved,
-                fill,
-                tinshell_draw::LineCapStyle::Round,
-            );
-            icon.canvas.draw_rings(
-                cx,
-                cy,
-                radius,
-                thickness,
-                &[RingSpec {
-                    start: level.start,
-                    end: level.end,
-                    colour: level.colour,
-                }],
-                fill,
-                tinshell_draw::LineCapStyle::Round,
-            );
-        }
+        draw_battery_ring(icon, state, cx, cy, radius, thickness, overlay_alpha);
         let colour = state.watt_colour.with_alpha(0.9 * overlay_alpha);
         let shadow = SHADOW.with_alpha(SHADOW.a * overlay_alpha);
-        let family = &icon.style.font_family;
-        match center_content(state) {
-            CenterContent::Counter(text) => {
-                let _ = icon.canvas.draw_glyph(
-                    cx,
-                    cy,
-                    &text,
-                    family,
-                    LABEL_SIZE,
-                    colour,
-                    TextStyleWeight::Normal,
-                    Some((shadow, 1.0)),
-                );
-            }
-            CenterContent::IdleGlyph => {
-                let _ = icon.canvas.draw_glyph(
-                    cx,
-                    cy,
-                    BATTERY_IDLE_GLYPH,
-                    family,
-                    GLYPH_SIZE,
-                    colour,
-                    TextStyleWeight::Normal,
-                    Some((shadow, 1.0)),
-                );
-            }
-            CenterContent::Watt(text) => {
-                let _ = icon.canvas.draw_glyph(
-                    cx,
-                    cy,
-                    &text,
-                    family,
-                    LABEL_SIZE,
-                    colour,
-                    TextStyleWeight::Normal,
-                    Some((shadow, 1.0)),
-                );
-            }
-            CenterContent::Missing => {
-                let _ = icon.canvas.draw_glyph(
-                    cx,
-                    cy,
-                    "--W",
-                    family,
-                    LABEL_SIZE,
-                    colour,
-                    TextStyleWeight::Normal,
-                    Some((shadow, 1.0)),
-                );
-            }
-        }
+        draw_battery_center(icon, state, cx, cy, colour, shadow);
     }
 
     if pct_text_alpha > 0.001 {
@@ -603,6 +519,79 @@ pub fn draw_battery_icon(
             None,
         );
     }
+}
+
+fn draw_battery_ring(
+    icon: &AppletIcon<'_>,
+    state: &BatteryState,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    thickness: f64,
+    fill: f64,
+) {
+    let cap = state.cap_verified.then(|| clamp_pct(state.threshold_value));
+    let bands = battery_ring_bands(&state.reading, state.thresholds, state.ring_colours, cap);
+    let Some(level) = bands.first() else {
+        return;
+    };
+    let reserved: Vec<RingSpec> = bands
+        .iter()
+        .skip(1)
+        .map(|band| RingSpec {
+            start: band.start,
+            end: band.end,
+            colour: band.colour,
+        })
+        .collect();
+    icon.canvas.draw_rings(
+        cx,
+        cy,
+        radius,
+        thickness,
+        &reserved,
+        fill,
+        tinshell_draw::LineCapStyle::Round,
+    );
+    icon.canvas.draw_rings(
+        cx,
+        cy,
+        radius,
+        thickness,
+        &[RingSpec {
+            start: level.start,
+            end: level.end,
+            colour: level.colour,
+        }],
+        fill,
+        tinshell_draw::LineCapStyle::Round,
+    );
+}
+
+fn draw_battery_center(
+    icon: &AppletIcon<'_>,
+    state: &BatteryState,
+    cx: f64,
+    cy: f64,
+    colour: Paint,
+    shadow: Paint,
+) {
+    let family = &icon.style.font_family;
+    let (text, size) = match center_content(state) {
+        CenterContent::Counter(text) | CenterContent::Watt(text) => (text, LABEL_SIZE),
+        CenterContent::IdleGlyph => (BATTERY_IDLE_GLYPH.to_string(), GLYPH_SIZE),
+        CenterContent::Missing => ("--W".to_string(), LABEL_SIZE),
+    };
+    let _ = icon.canvas.draw_glyph(
+        cx,
+        cy,
+        &text,
+        family,
+        size,
+        colour,
+        TextStyleWeight::Normal,
+        Some((shadow, 1.0)),
+    );
 }
 
 pub struct BatteryApplet {

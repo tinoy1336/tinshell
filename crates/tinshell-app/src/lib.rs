@@ -1,8 +1,5 @@
-//! Shared app runtime, command dispatch and Wayland window hosting for
-//! tinshell v2 apps.
-//!
-//! Apps expose a [`CommandRegistry`], receive events through [`Runtime`] and
-//! resolve paths and names through [`AppIdentity`].
+//! Shared app runtime, command dispatch and Wayland window hosting.
+//! Apps expose a [`CommandRegistry`], receive events through [`Runtime`] and resolve paths and names through [`AppIdentity`].
 
 pub mod bridge;
 pub mod clipboard;

@@ -1,8 +1,6 @@
 //! Lazy app lifecycle, loaded-set memory and exclusive restore claims.
 //!
-//! Apps load on first use and unload after their last window closes. Loaded
-//! sets live per owner; exclusive per-app claims stop two resident instances
-//! from mounting one app on the same durable data.
+//! Apps load on first use and unload after their last window closes; loaded sets live per owner and exclusive claims stop two instances mounting one app.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};

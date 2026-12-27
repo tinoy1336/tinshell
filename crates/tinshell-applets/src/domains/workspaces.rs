@@ -1,10 +1,6 @@
 //! Workspace state domain.
 //!
-//! Active workspace reads come from `hyprctl -j activeworkspace`. Workspace
-//! switches dispatch through Hyprland's Lua API so the same command works on
-//! the current compositor version. The event socket emits `workspace>>`,
-//! `focusedmon>>` and `configreload>>` lines; the line parser here is the
-//! shared shape clients match.
+//! Reads use `hyprctl -j activeworkspace`; switches dispatch through Hyprland's Lua API, and the line parser matches the shared `workspace>>`, `focusedmon>>` and `configreload>>` event shape.
 
 use std::sync::OnceLock;
 use std::time::Duration;
