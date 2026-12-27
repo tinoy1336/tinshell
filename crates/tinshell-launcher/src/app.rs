@@ -491,6 +491,7 @@ impl LauncherApp {
     pub fn poll_async(&mut self, now_ms: u64) -> bool {
         self.host_now_ms = now_ms;
         self.window.tick(now_ms);
+        self.persist_history();
         let mut changed = self.drain_async();
         let Some((sequence, debounce_ms)) = self
             .window
@@ -714,6 +715,10 @@ impl LauncherApp {
             self.window.apply_batch(batch, &self.config);
             changed = true;
         }
+        if changed {
+            self.window.commit_noninteractive_async(query);
+            self.persist_history();
+        }
         changed
     }
 
@@ -851,6 +856,7 @@ impl LauncherApp {
         self.executor.reset_target();
         self.window.anim_clock_ms = self.host_now_ms;
         self.window.hide();
+        self.persist_history();
         self.update_content_generation();
     }
 

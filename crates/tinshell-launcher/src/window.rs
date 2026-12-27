@@ -242,6 +242,17 @@ impl LauncherLayout {
     }
 }
 
+fn row_executes(action: &RowAction) -> bool {
+    matches!(
+        action,
+        RowAction::Copy(_)
+            | RowAction::Open(_)
+            | RowAction::Launch { .. }
+            | RowAction::Spawn(_)
+            | RowAction::CreateOpen { .. }
+    )
+}
+
 /// Launcher window state.
 pub struct LauncherWindow {
     pub visible: bool,
@@ -282,6 +293,9 @@ pub struct LauncherWindow {
     pub pending_records: Vec<String>,
     pub last_activation: Option<Activation>,
     pub pending_history: Vec<String>,
+    provisional_history: Option<String>,
+    noninteractive_deadline_ms: Option<u64>,
+    suppress_noninteractive_hide: bool,
     last_click: Option<(usize, std::time::Instant)>,
     card_width_override: Option<f64>,
     cursor_blink_origin_ms: u64,
@@ -337,6 +351,9 @@ impl LauncherWindow {
             pending_records: Vec::new(),
             last_activation: None,
             pending_history: Vec::new(),
+            provisional_history: None,
+            noninteractive_deadline_ms: None,
+            suppress_noninteractive_hide: false,
             last_click: None,
             card_width_override: None,
             cursor_blink_origin_ms: 0,
@@ -379,6 +396,9 @@ impl LauncherWindow {
     }
 
     pub fn show(&mut self, ctx: &SourceContext<'_>) {
+        self.provisional_history = None;
+        self.noninteractive_deadline_ms = None;
+        self.suppress_noninteractive_hide = false;
         self.input.set_text("");
         self.selected = 0;
         self.results.clear();
@@ -411,6 +431,22 @@ impl LauncherWindow {
     }
 
     pub fn hide(&mut self) {
+        if self.visible
+            && !self.suppress_noninteractive_hide
+            && !self.busy
+            && self.combiner.pending_work().is_none()
+        {
+            let query = self.input.text().trim().to_string();
+            if !query.is_empty()
+                && self.combiner.query().trim() == query
+                && self.results.iter().any(|row| row_executes(&row.action))
+            {
+                self.record_noninteractive_history(&query);
+            }
+        }
+        self.provisional_history = None;
+        self.noninteractive_deadline_ms = None;
+        self.suppress_noninteractive_hide = false;
         self.visible = false;
         self.focused = false;
         self.show_cursor = false;
@@ -471,6 +507,7 @@ impl LauncherWindow {
     pub fn apply_batch(&mut self, batch: ResultBatch, store: &ConfigStore) {
         let previous = self.selected;
         let fresh = !batch.incremental;
+        let emoji_mode = batch.emoji_mode;
         self.results = batch.results;
         let mut next = if batch.incremental { previous } else { 0 };
         if next >= self.results.len() {
@@ -491,6 +528,17 @@ impl LauncherWindow {
         }
         self.follow_selection_with_config(store);
         self.retarget_height(store);
+        if fresh {
+            let query = self.input.text().trim().to_string();
+            let executable = self.results.iter().any(|row| row_executes(&row.action));
+            if !self.visible || emoji_mode || query.is_empty() || !executable {
+                self.noninteractive_deadline_ms = None;
+            } else {
+                self.suppress_noninteractive_hide = false;
+                let settle = crate::config::calc_debounce_ms(store).max(1);
+                self.noninteractive_deadline_ms = Some(self.anim_clock_ms.saturating_add(settle));
+            }
+        }
     }
 
     pub fn emoji_row_index(&self) -> Option<usize> {
@@ -753,6 +801,20 @@ impl LauncherWindow {
         self.advance_height(now_ms);
         self.advance_scroll(now_ms);
         self.spinner.advance(self.busy, now_ms);
+        if let Some(deadline) = self.noninteractive_deadline_ms
+            && now_ms >= deadline
+        {
+            self.noninteractive_deadline_ms = None;
+            if self.visible && !self.busy {
+                let query = self.input.text().trim().to_string();
+                if !query.is_empty()
+                    && self.combiner.query().trim() == query
+                    && self.results.iter().any(|row| row_executes(&row.action))
+                {
+                    self.record_noninteractive_history(&query);
+                }
+            }
+        }
     }
 
     /// Earliest animation deadline in monotonic milliseconds.
@@ -791,6 +853,7 @@ impl LauncherWindow {
                 .map(|deadline| deadline.ceil().max(now_ms as f64) as u64),
         );
         merge(self.spinner.next_deadline_ms(now_ms, self.busy));
+        merge(self.noninteractive_deadline_ms);
         if self.focused && self.show_cursor && self.entry_selection().is_none() {
             let deadline = if now_ms < self.cursor_blink_origin_ms {
                 self.cursor_blink_origin_ms
@@ -1573,7 +1636,7 @@ impl LauncherWindow {
             }
             RowAction::Copy(_) => {
                 if let Some(query) = self.activation_query(&row, ctx) {
-                    self.record_history(&query);
+                    self.record_activation_history(&query);
                 }
                 self.hide();
                 Some(Activation {
@@ -1589,7 +1652,7 @@ impl LauncherWindow {
             | RowAction::Spawn(_)
             | RowAction::CreateOpen { .. } => {
                 if let Some(query) = self.activation_query(&row, ctx) {
-                    self.record_history(&query);
+                    self.record_activation_history(&query);
                 }
                 self.hide();
                 let activation = Activation {
@@ -1628,7 +1691,58 @@ impl LauncherWindow {
         (!current.is_empty()).then(|| current.to_string())
     }
 
-    fn record_history(&mut self, query: &str) {
+    /// Commit the final settled executable query of a visible non-interactive
+    /// chain, replacing an earlier provisional endpoint from the same chain.
+    pub fn commit_noninteractive_async(&mut self, query: &str) {
+        if !self.visible {
+            return;
+        }
+        let query = query.trim();
+        if query.is_empty() || self.input.text().trim() != query {
+            return;
+        }
+        if !self.results.iter().any(|row| row_executes(&row.action)) {
+            return;
+        }
+        self.noninteractive_deadline_ms = None;
+        self.record_noninteractive_history(query);
+    }
+
+    fn record_activation_history(&mut self, query: &str) {
+        let query = query.trim();
+        if query.is_empty() {
+            return;
+        }
+        self.noninteractive_deadline_ms = None;
+        self.suppress_noninteractive_hide = true;
+        if let Some(previous) = self.provisional_history.take()
+            && previous != query
+        {
+            self.history.retain(|entry| entry.trim() != previous);
+        }
+        self.record_history_entry(query);
+    }
+
+    fn record_noninteractive_history(&mut self, query: &str) {
+        let query = query.trim();
+        if query.is_empty() {
+            return;
+        }
+        if let Some(previous) = self.provisional_history.take() {
+            if previous == query {
+                self.provisional_history = Some(query.to_string());
+                return;
+            }
+            self.history.retain(|entry| entry.trim() != previous);
+        }
+        let existed = self.history.iter().any(|entry| entry.trim() == query);
+        self.record_history_entry(query);
+        if !existed {
+            self.provisional_history = Some(query.to_string());
+        }
+    }
+
+    fn record_history_entry(&mut self, query: &str) {
         let query = query.trim().to_string();
         if query.is_empty() {
             return;
@@ -1777,7 +1891,7 @@ impl LauncherWindow {
             RowAction::Launch { .. } | RowAction::Open(_) | RowAction::Spawn(_)
         ) {
             if let Some(query) = self.activation_query(&row, ctx) {
-                self.record_history(&query);
+                self.record_activation_history(&query);
             }
             self.hide();
         }

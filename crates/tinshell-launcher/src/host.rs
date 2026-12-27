@@ -1146,6 +1146,97 @@ mod integration_tests {
         assert_eq!(app.window.history, vec!["500 cad to cny"]);
     }
 
+    struct StubCalcRunner;
+
+    impl crate::async_job::AsyncTaskRunner for StubCalcRunner {
+        fn run(
+            &self,
+            task: crate::async_job::AsyncTask,
+            _cancelled: Arc<AtomicBool>,
+        ) -> crate::async_job::AsyncResult {
+            let mut result = crate::async_job::AsyncTaskResult::default();
+            if task.calc_query.is_some() {
+                result.calc = Some(Some(
+                    LauncherRow::new("calc:stub", "answer", RowCategory::Calc)
+                        .action(RowAction::Copy("answer".into())),
+                ));
+            }
+            crate::async_job::AsyncResult::Done(Box::new(result))
+        }
+    }
+
+    #[test]
+    fn noninteractive_edit_chain_keeps_only_settled_final_lookup() {
+        let fixture = Fixture::new("history-edit-chain");
+        let (app, _) = fixture.app("history-edit-chain");
+        let mut app = app.with_async_runner(Arc::new(StubCalcRunner));
+        app.show();
+        app.set_query("50 cad to usd");
+        app.settle_async();
+        assert!(
+            app.window
+                .results
+                .iter()
+                .any(|row| matches!(row.action, RowAction::Copy(_))),
+            "calculator conversion result is present"
+        );
+        assert_eq!(app.window.history, vec!["50 cad to usd"]);
+        app.set_query("500 cad to cny");
+        app.settle_async();
+        assert_eq!(app.window.history, vec!["500 cad to cny"]);
+        let path = app.env.paths.state_file("launcher", "state.json");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed["history"], serde_json::json!(["500 cad to cny"]));
+
+        app.hide();
+        app.show();
+        assert!(
+            app.window
+                .results
+                .iter()
+                .any(|row| row.title == "500 cad to cny")
+        );
+        app.set_query("1 cup to ml");
+        let copy = app
+            .window
+            .results
+            .iter()
+            .position(|row| matches!(row.action, RowAction::Copy(_)))
+            .unwrap();
+        app.window.selected = copy;
+        let activation = app.activate_selected();
+        assert!(activation.ran);
+        assert_eq!(
+            app.window.history,
+            vec!["1 cup to ml", "500 cad to cny"],
+            "Enter-executed lookup stays in front of the settled final chain"
+        );
+    }
+
+    #[test]
+    fn noninteractive_sync_edit_chain_settles_only_final_query() {
+        let fixture = Fixture::new("history-sync-chain");
+        let (mut app, _) = fixture.app("history-sync-chain");
+        app.show();
+        app.set_query("50 cup to ml");
+        app.tick(1_000);
+        assert_eq!(app.window.history, vec!["50 cup to ml"]);
+        app.set_query("500 cup to ml");
+        app.tick(1_175);
+        assert_eq!(app.window.history, vec!["500 cup to ml"]);
+        let history = app.window.history.clone();
+        app.hide();
+        app.show();
+        assert_eq!(app.window.history, history);
+        assert!(
+            app.window
+                .results
+                .iter()
+                .any(|row| row.title == "500 cup to ml")
+        );
+    }
+
     #[test]
     fn height_animation_steps_binding_and_deadline() {
         use tinshell_app::WindowApplication;
