@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use cairo::ImageSurface;
 use serde_json::json;
 use tinshell_config::ConfigStore;
 use tinshell_paths::Paths;
@@ -34,6 +35,7 @@ pub enum KeyCommand {
     Save,
     SaveAs,
     Copy,
+    Paste,
 }
 
 /// Action produced by a control click.
@@ -108,6 +110,7 @@ pub struct EditorWindow {
     pub dirty: bool,
     pub working_path: Option<PathBuf>,
     pub source_path: Option<PathBuf>,
+    pub in_memory: bool,
     title_base: String,
     pub error: Option<String>,
     pub flash: Option<String>,
@@ -165,6 +168,7 @@ impl EditorWindow {
             dirty: false,
             working_path: None,
             source_path: None,
+            in_memory: false,
             title_base: "annotate".to_string(),
             error: None,
             flash: None,
@@ -237,15 +241,23 @@ impl EditorWindow {
     /// Snapshot the editor's persisted fields for the window session.
     pub fn snapshot_payload(&self, config: &ConfigStore) -> AnnotateWindowPayload {
         let (width, height) = self.mapped_size(config);
-        let image_path = self.image.as_ref().map(|image| image.path.clone());
-        let source_path = self.source_path.clone().or_else(|| image_path.clone());
+        let (image_path, source_path, working_path) = if self.in_memory {
+            (None, None, None)
+        } else {
+            let image_path = self.image.as_ref().map(|image| image.path.clone());
+            let source_path = self.source_path.clone().or_else(|| image_path.clone());
+            (
+                image_path,
+                source_path,
+                self.working_path
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned()),
+            )
+        };
         AnnotateWindowPayload {
             source_path: source_path.map(|path| path.to_string_lossy().into_owned()),
             image_path: image_path.map(|path| path.to_string_lossy().into_owned()),
-            working_path: self
-                .working_path
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned()),
+            working_path,
             strokes: self.strokes.clone(),
             redo_stack: self.redo_stack.clone(),
             mode: self.mode.as_str().to_string(),
@@ -316,6 +328,7 @@ impl EditorWindow {
     /// Load a new source image, or clear the editor with `None`.
     pub fn load(&mut self, path: Option<&Path>) {
         self.error = None;
+        self.in_memory = false;
         self.working_path = None;
         let Some(path) = path else {
             self.image = None;
@@ -360,6 +373,23 @@ impl EditorWindow {
                 self.dirty = false;
             }
         }
+        self.sync_status();
+    }
+
+    /// Replace the document with an in-memory pasted image surface.
+    pub fn load_pasted_image(&mut self, surface: ImageSurface, name: &str) {
+        self.error = None;
+        self.working_path = None;
+        self.source_path = None;
+        self.image = Some(LoadedImage {
+            path: PathBuf::from(name),
+            surface,
+        });
+        self.title_base = name.to_string();
+        self.frame.set_title(name);
+        self.in_memory = true;
+        self.reset_history();
+        self.dirty = false;
         self.sync_status();
     }
 
@@ -1172,6 +1202,7 @@ impl EditorWindow {
                 ('s', true) => return KeyCommand::SaveAs,
                 ('s', false) => return KeyCommand::Save,
                 ('c', false) => return KeyCommand::Copy,
+                ('v', false) => return KeyCommand::Paste,
                 _ => {}
             }
             return KeyCommand::None;
@@ -1602,6 +1633,10 @@ mod tests {
             editor.key_down(Key::Character('c'), ctrl, &mut config),
             KeyCommand::Copy
         );
+        assert_eq!(
+            editor.key_down(Key::Character('v'), ctrl, &mut config),
+            KeyCommand::Paste
+        );
         editor.strokes.push(Stroke::Arrow {
             colour: "#fff".into(),
             width: 1.0,
@@ -1612,6 +1647,65 @@ mod tests {
         assert!(editor.strokes.is_empty());
         editor.key_down(Key::Character('Z'), ctrl_shift, &mut config);
         assert_eq!(editor.strokes.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pasted_image_surface_replaces_document_and_clears_history() {
+        let (dir, _paths, config, mut state) = set_up("paste-memory");
+        let image = fixture_png(&dir, "shot.png", 40.0, 20.0);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.load(Some(&image));
+        editor.strokes.push(Stroke::Arrow {
+            colour: "#fff".into(),
+            width: 1.0,
+            from: [0.0, 0.0],
+            to: [1.0, 1.0],
+        });
+        editor.dirty = true;
+        let surface = HeadlessSurface::render(RenderTarget::new(12.0, 8.0, 1.0), |canvas| {
+            canvas.fill_rect(
+                Rect::new(0.0, 0.0, 12.0, 8.0),
+                Paint::from_rgb8(20, 40, 60, 1.0),
+            );
+        })
+        .unwrap();
+        editor.load_pasted_image(surface, "pasted-image.png");
+        assert!(editor.in_memory);
+        assert_eq!(editor.title(), "pasted-image.png");
+        assert_eq!(editor.image.as_ref().unwrap().width(), 12.0);
+        assert_eq!(editor.image.as_ref().unwrap().height(), 8.0);
+        assert!(editor.source_path.is_none());
+        assert!(editor.working_path.is_none());
+        assert!(editor.strokes.is_empty());
+        assert!(editor.redo_stack.is_empty());
+        assert!(!editor.dirty);
+        let payload = editor.snapshot_payload(&config);
+        assert!(payload.source_path.is_none());
+        assert!(payload.image_path.is_none());
+        assert!(payload.working_path.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn text_popover_ctrl_v_stays_in_text_editing_not_image_paste() {
+        let (dir, _paths, mut config, mut state) = set_up("paste-popover");
+        let image = fixture_png(&dir, "shot.png", 40.0, 20.0);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.load(Some(&image));
+        editor.set_mode(ToolMode::Text);
+        editor.click_pressed();
+        editor.click_released(300.0, 200.0, 630.0, 450.0, &mut config);
+        assert!(editor.text_popover.is_some());
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            editor.key_down(Key::Character('v'), ctrl, &mut config),
+            KeyCommand::None
+        );
+        assert!(editor.text_popover.is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 

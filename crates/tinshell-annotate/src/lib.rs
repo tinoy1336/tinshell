@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod canvas;
+pub mod clipboard;
 pub mod commands;
 pub mod config;
 pub mod dialogs;
@@ -22,6 +23,7 @@ mod test_support;
 
 pub use app::AnnotateApp;
 pub use canvas::{FitTransform, LoadedImage, fit_transform, render_canvas, window_to_image};
+pub use clipboard::{ImageClipboard, PastedImage, SystemClipboard};
 pub use config::{AnnotateConfig, defaults, open, schema};
 pub use editor::{EditorAction, EditorWindow, KeyCommand, SaveResult};
 pub use effects::{SideEffects, SystemEffects};

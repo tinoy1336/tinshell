@@ -23,6 +23,7 @@ use tinshell_ui::scroll::ScrollSource;
 use tinshell_ui::{Key, Modifiers};
 use tinshell_window::WindowAppId;
 
+use crate::clipboard::{ImageClipboard, SystemClipboard};
 use crate::commands;
 use crate::config;
 use crate::dialogs::{ColourAction, ColourDialog, SaveAsAction, SaveAsDialog};
@@ -143,6 +144,7 @@ pub struct AnnotateApp {
     pub state: AnnotateState,
     pub logger: Logger,
     pub effects: Box<dyn SideEffects>,
+    pub clipboard: Box<dyn ImageClipboard>,
     pub hypr_source: Option<Box<dyn HyprSource>>,
     pub editors: Vec<EditorWindow>,
     pub save_dialogs: Vec<SaveAsDialog>,
@@ -183,12 +185,14 @@ impl AnnotateApp {
             Deployment::Production => Logger::new("[annotate]"),
         };
         let app_id = env.identity.app_id(WindowAppId::Annotate);
+        let clipboard = Box::new(SystemClipboard::new(env.paths.deployment));
         let mut app = Self {
             env,
             config,
             state,
             logger,
             effects: Box::new(SystemEffects),
+            clipboard,
             hypr_source: None,
             editors: Vec::new(),
             save_dialogs: Vec::new(),
@@ -882,6 +886,40 @@ impl AnnotateApp {
         Some(editor.copy_image(paths, effects))
     }
 
+    /// Paste a clipboard image into an editor as an in-memory document,
+    /// replacing its current image and clearing annotations and history.
+    pub fn paste_image_into(&mut self, editor_id: u64) {
+        let Some(index) = self
+            .editors
+            .iter()
+            .position(|editor| editor.id == editor_id)
+        else {
+            return;
+        };
+        let pasted = match self.clipboard.read_pasted_image() {
+            Ok(Some(pasted)) => pasted,
+            Ok(None) => {
+                self.editors[index].set_flash("nothing to paste");
+                return;
+            }
+            Err(error) => {
+                self.logger.log(&format!("paste refused — {error}"));
+                self.editors[index].set_flash("paste failed");
+                return;
+            }
+        };
+        let surface = match tinshell_ui::decode_still(&pasted.bytes) {
+            Ok(surface) => surface,
+            Err(error) => {
+                self.logger.log(&format!("paste refused — {error}"));
+                self.editors[index].set_flash("cannot paste image");
+                return;
+            }
+        };
+        self.editors[index].load_pasted_image(surface, &pasted.name);
+        self.mark_session_dirty();
+    }
+
     fn apply_editor_action(&mut self, editor_id: u64, action: EditorAction) {
         let Some(index) = self
             .editors
@@ -1371,6 +1409,9 @@ impl WindowApplication for AnnotateApp {
                     KeyCommand::SaveAs => {
                         self.open_save_as_dialog(id);
                     }
+                    KeyCommand::Paste => {
+                        self.paste_image_into(id);
+                    }
                 }
             }
             WindowEvent::Pointer { kind, x, y, .. } => {
@@ -1538,6 +1579,7 @@ impl ConfigApp for AnnotateApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clipboard::{FakeImageClipboard, PastedImage};
     use std::cell::RefCell;
     use std::sync::{Arc, Mutex};
 
@@ -2124,6 +2166,117 @@ mod tests {
                 ..tinshell_app::KeyModifiers::default()
             },
         }
+    }
+
+    fn pasted_png(width: f64, height: f64) -> Vec<u8> {
+        tinshell_ui::HeadlessSurface::render_png(
+            tinshell_ui::RenderTarget::new(width, height, 1.0),
+            |canvas| {
+                canvas.fill_rect(
+                    tinshell_draw::Rect::new(0.0, 0.0, width, height),
+                    tinshell_draw::Paint::from_rgb8(90, 120, 150, 1.0),
+                );
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn ctrl_v_pastes_in_memory_image_into_empty_and_open_documents() {
+        let dir = scratch("paste-in-memory");
+        let image = fixture(&dir, "shot.png");
+        let original_bytes = std::fs::read(&image).unwrap();
+        let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
+        let id = app.open_resolved(&image);
+        app.editor_mut(id)
+            .unwrap()
+            .strokes
+            .push(crate::tools::Stroke::Arrow {
+                colour: "#ffffff".into(),
+                width: 2.0,
+                from: [1.0, 1.0],
+                to: [4.0, 4.0],
+            });
+        app.editor_mut(id).unwrap().dirty = true;
+        app.clipboard = Box::new(FakeImageClipboard {
+            result: Some(Ok(Some(PastedImage {
+                bytes: pasted_png(18.0, 10.0),
+                name: "pasted-image.png".into(),
+            }))),
+        });
+        let key = format!("annotate-{id}");
+        app.window_event(&key, &ctrl_key("v"));
+        let editor = app.editor(id).unwrap();
+        assert!(editor.in_memory);
+        assert_eq!(editor.title(), "pasted-image.png");
+        assert_eq!(editor.image.as_ref().unwrap().width(), 18.0);
+        assert_eq!(editor.image.as_ref().unwrap().height(), 10.0);
+        assert!(editor.source_path.is_none());
+        assert!(editor.working_path.is_none());
+        assert!(editor.strokes.is_empty());
+        assert!(!editor.dirty);
+        assert_eq!(std::fs::read(&image).unwrap(), original_bytes);
+        let payload = editor.snapshot_payload(&app.config);
+        assert!(payload.source_path.is_none());
+        assert!(payload.image_path.is_none());
+        assert!(payload.working_path.is_none());
+        assert!(app.build_session().windows.is_empty());
+
+        let empty = app.open_empty();
+        assert!(app.editor(empty).unwrap().image.is_none());
+        app.clipboard = Box::new(FakeImageClipboard {
+            result: Some(Ok(Some(PastedImage {
+                bytes: pasted_png(9.0, 7.0),
+                name: "pasted-image.png".into(),
+            }))),
+        });
+        let empty_key = format!("annotate-{empty}");
+        app.window_event(&empty_key, &ctrl_key("v"));
+        let editor = app.editor(empty).unwrap();
+        assert!(editor.in_memory);
+        assert_eq!(editor.image.as_ref().unwrap().width(), 9.0);
+        assert_eq!(editor.image.as_ref().unwrap().height(), 7.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ctrl_v_keeps_document_on_missing_invalid_or_failed_clipboard() {
+        let dir = scratch("paste-failures");
+        let image = fixture(&dir, "shot.png");
+        let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
+        let id = app.open_resolved(&image);
+        let key = format!("annotate-{id}");
+
+        app.clipboard = Box::new(FakeImageClipboard {
+            result: Some(Ok(None)),
+        });
+        app.window_event(&key, &ctrl_key("v"));
+        let editor = app.editor(id).unwrap();
+        assert_eq!(editor.flash.as_deref(), Some("nothing to paste"));
+        assert!(editor.image.is_some());
+        assert!(!editor.in_memory);
+
+        app.clipboard = Box::new(FakeImageClipboard {
+            result: Some(Ok(Some(PastedImage {
+                bytes: b"not an image".to_vec(),
+                name: "bad.png".into(),
+            }))),
+        });
+        app.window_event(&key, &ctrl_key("v"));
+        let editor = app.editor(id).unwrap();
+        assert_eq!(editor.flash.as_deref(), Some("cannot paste image"));
+        assert!(editor.image.is_some());
+        assert!(!editor.in_memory);
+
+        app.clipboard = Box::new(FakeImageClipboard {
+            result: Some(Err("development-isolation".into())),
+        });
+        app.window_event(&key, &ctrl_key("v"));
+        let editor = app.editor(id).unwrap();
+        assert_eq!(editor.flash.as_deref(), Some("paste failed"));
+        assert!(editor.image.is_some());
+        assert!(!editor.in_memory);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

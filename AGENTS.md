@@ -1278,7 +1278,12 @@ Notes, files, annotate and media:
   to an existing working target as a clean image, clamps missing outputs to
   primary and missing workspaces to current, and gives unique titles and stable
   `annotate-<n>` keys. Explicit user close removes the record; lazy unmount,
-  restart and teardown preserve it.
+  restart and teardown preserve it. Ctrl+V with no text popover pastes
+  clipboard image data or the first still image in a file URI list as an
+  in-memory document, replacing the active editor's image and clearing strokes
+  and history without binding the source path; the text popover keeps text
+  paste, missing or undecodable clipboard images flash without changing the
+  document, and in-memory documents are skipped by session snapshots.
 
 Greeter:
 
