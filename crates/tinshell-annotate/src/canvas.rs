@@ -8,6 +8,7 @@ use tinshell_draw::{Canvas, Rect};
 use crate::tools::Stroke;
 
 /// A decoded source image bound to its file path.
+#[derive(Clone)]
 pub struct LoadedImage {
     pub path: PathBuf,
     pub surface: ImageSurface,

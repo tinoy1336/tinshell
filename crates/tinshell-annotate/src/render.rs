@@ -758,7 +758,7 @@ mod tests {
         let mut editor = EditorWindow::new(1, &config, &mut state);
         let fixture = write_fixture(&dir);
         editor.load(Some(&fixture));
-        editor.strokes.push(Stroke::Rect {
+        editor.push_stroke(Stroke::Rect {
             colour: "#ff0000".into(),
             width: 4.0,
             from: [0.0, 0.0],
@@ -894,7 +894,7 @@ mod tests {
         let mut state = crate::state::AnnotateState::for_paths(&paths);
         let mut editor = EditorWindow::new(1, &config, &mut state);
         let empty = editor.render(630.0, 450.0, 1.0, &config).unwrap();
-        editor.strokes.push(Stroke::Arrow {
+        editor.push_stroke(Stroke::Arrow {
             colour: "#ffffff".into(),
             width: 2.0,
             from: [0.0, 0.0],

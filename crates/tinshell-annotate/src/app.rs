@@ -12,9 +12,9 @@ use tinshell_app::session::{
     WindowGeometry, WindowRecord, WindowSession, path_exists, run_bounded,
 };
 use tinshell_app::{
-    AppEnv, AppError, AxisSource, CommandRegistry, ConfigApp, LazyAppSpec, OutputEvent, OutputInfo,
-    PointerKind, Service, ServiceError, ServiceHooks, WindowApplication, WindowBinding,
-    WindowEvent, register_config_commands,
+    AppEnv, AppError, AxisSource, CommandRegistry, ConfigApp, DragStartRequest, LazyAppSpec,
+    OutputEvent, OutputInfo, PointerKind, Service, ServiceError, ServiceHooks, WindowApplication,
+    WindowBinding, WindowEvent, register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_log::{Logger, Sink};
@@ -44,6 +44,18 @@ const SESSION_POLL_MS: u64 = 2000;
 struct PendingPlacement {
     editor_id: u64,
     slot: usize,
+}
+
+/// Pointer distance before a Ctrl+drag on the canvas becomes a Wayland drag.
+const IMAGE_DRAG_THRESHOLD_PX: f64 = 8.0;
+
+struct ImageDragSource {
+    editor_id: u64,
+    serial: u32,
+    start_x: f64,
+    start_y: f64,
+    path: String,
+    started: bool,
 }
 
 fn map_axis_source(source: AxisSource) -> ScrollSource {
@@ -167,6 +179,9 @@ pub struct AnnotateApp {
     last_session_hash: Option<u64>,
     active_key: Option<String>,
     restored_once: bool,
+    pending_drag_start: Option<DragStartRequest>,
+    image_drag: Option<ImageDragSource>,
+    canvas_ctrl_press: bool,
 }
 
 impl AnnotateApp {
@@ -217,6 +232,9 @@ impl AnnotateApp {
             last_session_hash: None,
             active_key: None,
             restored_once: false,
+            pending_drag_start: None,
+            image_drag: None,
+            canvas_ctrl_press: false,
         };
         if !args.is_empty() {
             let action = args[0].as_str();
@@ -714,6 +732,8 @@ impl AnnotateApp {
                 payload.working_path = Some(path_text);
                 payload.strokes.clear();
                 payload.redo_stack.clear();
+                payload.undo_steps.clear();
+                payload.redo_steps.clear();
                 payload.dirty = false;
             }
             let width = payload.width.unwrap_or(record.geometry.w).max(1.0);
@@ -1011,6 +1031,37 @@ impl AnnotateApp {
             self.load_frame_ms = None;
         }
         self.mark_session_dirty();
+    }
+
+    /// Replace one editor's image from dropped paths as an undoable step.
+    /// Non-image paths are refused without changing the document.
+    pub fn drop_image_into(&mut self, editor_id: u64, paths: &[String]) {
+        let Some(index) = self
+            .editors
+            .iter()
+            .position(|editor| editor.id == editor_id)
+        else {
+            return;
+        };
+        self.loads.remove(&editor_id);
+        match self.editors[index].replace_image_from_paths(paths) {
+            Ok(()) => {
+                self.assign_unique_title(index);
+                if !self.editors.iter().any(|editor| editor.loading) {
+                    self.load_frame_ms = None;
+                }
+                self.mark_session_dirty();
+            }
+            Err(error) => {
+                self.logger.log(&format!("drop refused — {error}"));
+                let flash = if error.starts_with("file not found") {
+                    "file not found"
+                } else {
+                    "not an image"
+                };
+                self.editors[index].set_flash(flash);
+            }
+        }
     }
 
     fn apply_editor_action(&mut self, editor_id: u64, action: EditorAction) {
@@ -1511,10 +1562,42 @@ impl WindowApplication for AnnotateApp {
                     }
                 }
             }
-            WindowEvent::Pointer { kind, x, y, .. } => {
+            WindowEvent::Pointer {
+                kind,
+                x,
+                y,
+                modifiers,
+                serial,
+                ..
+            } => {
                 let (width, height) = self.editors[index].mapped_size(&self.config);
                 match kind {
                     PointerKind::Motion | PointerKind::Enter => {
+                        if let Some(drag) =
+                            self.image_drag.as_ref().filter(|drag| drag.editor_id == id)
+                        {
+                            if !drag.started {
+                                let dx = *x - drag.start_x;
+                                let dy = *y - drag.start_y;
+                                if dx * dx + dy * dy
+                                    >= IMAGE_DRAG_THRESHOLD_PX * IMAGE_DRAG_THRESHOLD_PX
+                                    && let Ok(icon) = self.editors[index].drag_icon()
+                                {
+                                    let serial = drag.serial;
+                                    let path = drag.path.clone();
+                                    self.pending_drag_start = Some(DragStartRequest {
+                                        serial,
+                                        paths: vec![path],
+                                        text: None,
+                                        icon,
+                                    });
+                                    if let Some(drag) = &mut self.image_drag {
+                                        drag.started = true;
+                                    }
+                                }
+                            }
+                            return;
+                        }
                         self.editors[index].pointer_move(*x, *y, width, height);
                         self.editors[index].drag_to(*x, *y, width, height);
                         if self.editors[index].pressed == Some(ids::WIDTH_SLIDER) {
@@ -1528,19 +1611,36 @@ impl WindowApplication for AnnotateApp {
                     }
                     PointerKind::Leave => self.editors[index].pointer_leave(),
                     PointerKind::Press(button) if *button == 0x110 => {
+                        self.image_drag = None;
+                        self.pending_drag_start = None;
+                        self.canvas_ctrl_press = false;
                         self.editors[index].click_pressed();
                         if let Some(target) =
                             self.editors[index].pointer_down(*x, *y, width, height)
                         {
                             match target {
                                 ids::CANVAS => {
-                                    self.editors[index].drag_begin(
-                                        *x,
-                                        *y,
-                                        width,
-                                        height,
-                                        &self.config,
-                                    );
+                                    if modifiers.ctrl {
+                                        self.canvas_ctrl_press = true;
+                                        if let Some(path) = self.editors[index].drag_source_path() {
+                                            self.image_drag = Some(ImageDragSource {
+                                                editor_id: id,
+                                                serial: serial.unwrap_or(0),
+                                                start_x: *x,
+                                                start_y: *y,
+                                                path: path.to_string_lossy().into_owned(),
+                                                started: false,
+                                            });
+                                        }
+                                    } else {
+                                        self.editors[index].drag_begin(
+                                            *x,
+                                            *y,
+                                            width,
+                                            height,
+                                            &self.config,
+                                        );
+                                    }
                                 }
                                 ids::WIDTH_SLIDER => {
                                     self.editors[index].drag_width_slider(
@@ -1555,9 +1655,14 @@ impl WindowApplication for AnnotateApp {
                         }
                     }
                     PointerKind::Release(button) if *button == 0x110 => {
+                        let active_image_drag =
+                            self.image_drag.take().filter(|drag| drag.editor_id == id);
+                        let ctrl_canvas_press = std::mem::take(&mut self.canvas_ctrl_press);
                         let released = self.editors[index].pointer_up(*x, *y, width, height);
                         self.editors[index].drag_end();
-                        if released == Some(ids::CANVAS) {
+                        if active_image_drag.is_some() || ctrl_canvas_press {
+                            self.pending_drag_start = None;
+                        } else if released == Some(ids::CANVAS) {
                             self.editors[index].click_released(
                                 *x,
                                 *y,
@@ -1594,9 +1699,31 @@ impl WindowApplication for AnnotateApp {
                     PointerKind::Press(_) | PointerKind::Release(_) => {}
                 }
             }
+            WindowEvent::DndDrop { paths, .. } => {
+                self.pending_drag_start = None;
+                self.image_drag = None;
+                self.canvas_ctrl_press = false;
+                self.drop_image_into(id, paths);
+            }
+            WindowEvent::DragSourceFinished { .. } => {
+                self.pending_drag_start = None;
+                self.image_drag = None;
+            }
+            WindowEvent::DndEnter { .. }
+            | WindowEvent::DndMotion { .. }
+            | WindowEvent::DndLeave { .. } => {}
             WindowEvent::Touch { .. } | WindowEvent::Key { .. } => {}
-            _ => {}
         }
+    }
+
+    fn take_drag_start(&mut self) -> Option<DragStartRequest> {
+        self.pending_drag_start.take()
+    }
+
+    fn drag_start_failed(&mut self) {
+        self.pending_drag_start = None;
+        self.image_drag = None;
+        self.canvas_ctrl_press = false;
     }
 
     fn output_event(&mut self, event: &OutputEvent) {
@@ -3498,6 +3625,165 @@ mod tests {
             colour.pointer_cursor(1.0, 1.0),
             tinshell_ui::CursorRole::Default
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ctrl_drag_on_canvas_offers_file_backed_image_and_plain_drag_still_draws() {
+        let dir = scratch("drag-out");
+        let mut app = test_app(&dir);
+        let image = fixture(&dir, "shot.png");
+        let id = app.open_resolved(&image);
+        let key = format!("annotate-{id}");
+        let (width, height) = app.editor(id).unwrap().mapped_size(&app.config);
+        let body = app.editor(id).unwrap().layout(width, height).body;
+        let (cx, cy) = center(body);
+        let with_ctrl =
+            |kind: PointerKind, x: f64, y: f64, serial: Option<u32>| WindowEvent::Pointer {
+                window: tinshell_app::WindowId(1),
+                kind,
+                source: tinshell_app::InputSource::Pointer,
+                x,
+                y,
+                modifiers: tinshell_app::KeyModifiers {
+                    ctrl: true,
+                    ..tinshell_app::KeyModifiers::default()
+                },
+                serial,
+            };
+
+        // A plain drag stays a stroke drawing gesture.
+        app.window_event(&key, &pointer(PointerKind::Press(0x110), cx, cy));
+        app.window_event(&key, &pointer(PointerKind::Motion, cx + 20.0, cy + 10.0));
+        app.window_event(
+            &key,
+            &pointer(PointerKind::Release(0x110), cx + 20.0, cy + 10.0),
+        );
+        assert_eq!(app.editor(id).unwrap().strokes.len(), 1);
+        assert!(app.take_drag_start().is_none());
+
+        // Ctrl+drag on the canvas requests one file URI-list drag of the source
+        // image and draws nothing.
+        let id2 = app.open_resolved(&image);
+        let key2 = format!("annotate-{id2}");
+        app.window_event(
+            &key2,
+            &with_ctrl(PointerKind::Press(0x110), cx, cy, Some(55)),
+        );
+        app.window_event(
+            &key2,
+            &with_ctrl(
+                PointerKind::Motion,
+                cx + IMAGE_DRAG_THRESHOLD_PX + 4.0,
+                cy,
+                None,
+            ),
+        );
+        let request = app.take_drag_start().expect("image drag request");
+        assert_eq!(request.serial, 55);
+        assert_eq!(request.paths, vec![image.to_string_lossy().into_owned()]);
+        assert!(request.text.is_none());
+        assert_eq!((request.icon.width(), request.icon.height()), (42, 42));
+        assert!(app.editor(id2).unwrap().strokes.is_empty());
+        assert!(!app.editor(id2).unwrap().dirty);
+        app.window_event(
+            &key2,
+            &with_ctrl(PointerKind::Release(0x110), cx + 20.0, cy, None),
+        );
+        assert!(app.take_drag_start().is_none());
+        assert!(app.editor(id2).unwrap().strokes.is_empty());
+
+        // An in-memory document offers no file payload and draws no stray stroke.
+        let surface = tinshell_ui::HeadlessSurface::render(
+            tinshell_ui::RenderTarget::new(12.0, 8.0, 1.0),
+            |_| {},
+        )
+        .unwrap();
+        app.editor_mut(id2)
+            .unwrap()
+            .load_pasted_image(surface, "pasted.png");
+        app.window_event(
+            &key2,
+            &with_ctrl(PointerKind::Press(0x110), cx, cy, Some(61)),
+        );
+        app.window_event(
+            &key2,
+            &with_ctrl(
+                PointerKind::Motion,
+                cx + IMAGE_DRAG_THRESHOLD_PX + 4.0,
+                cy,
+                None,
+            ),
+        );
+        assert!(app.take_drag_start().is_none());
+        assert!(app.editor(id2).unwrap().strokes.is_empty());
+        app.window_event(
+            &key2,
+            &with_ctrl(PointerKind::Release(0x110), cx + 20.0, cy, None),
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dropping_an_image_replaces_the_target_editor_undoably_and_refuses_non_images() {
+        use crate::tools::Stroke;
+
+        let dir = scratch("drop-events");
+        let mut app = test_app(&dir);
+        let first = fixture(&dir, "first.png");
+        let second = fixture(&dir, "second.png");
+        let text = dir.join("note.txt");
+        std::fs::write(&text, b"not an image").unwrap();
+        let missing = dir.join("absent.png");
+        let id1 = app.open_resolved(&first);
+        let id2 = app.open_resolved(&first);
+        let key2 = format!("annotate-{id2}");
+        app.editor_mut(id2).unwrap().push_stroke(Stroke::Arrow {
+            colour: "#fff".into(),
+            width: 2.0,
+            from: [0.0, 0.0],
+            to: [4.0, 4.0],
+        });
+        assert!(app.editor(id2).unwrap().dirty);
+
+        let drop = |paths: Vec<String>| WindowEvent::DndDrop {
+            window: tinshell_app::WindowId(1),
+            x: 20.0,
+            y: 80.0,
+            paths,
+            action: tinshell_app::DragAction::Copy,
+        };
+        app.window_event(&key2, &drop(vec![second.to_string_lossy().into_owned()]));
+        let editor = app.editor(id2).unwrap();
+        assert_eq!(editor.image.as_ref().unwrap().path, second);
+        assert_eq!(editor.source_path.as_deref(), Some(second.as_path()));
+        assert!(editor.working_path.is_none());
+        assert!(!editor.in_memory);
+        assert!(!editor.dirty);
+        assert!(editor.strokes.is_empty());
+        assert_eq!(editor.title(), "second.png");
+        assert_eq!(app.editor(id1).unwrap().image.as_ref().unwrap().path, first);
+
+        app.editor_mut(id2).unwrap().undo();
+        let editor = app.editor(id2).unwrap();
+        assert_eq!(editor.image.as_ref().unwrap().path, first);
+        assert_eq!(editor.source_path.as_deref(), Some(first.as_path()));
+        assert_eq!(editor.strokes.len(), 1);
+        assert!(editor.dirty);
+        assert_eq!(editor.title(), "first.png");
+
+        app.window_event(&key2, &drop(vec![text.to_string_lossy().into_owned()]));
+        let editor = app.editor(id2).unwrap();
+        assert_eq!(editor.image.as_ref().unwrap().path, first);
+        assert_eq!(editor.strokes.len(), 1);
+        assert!(editor.dirty);
+        assert_eq!(editor.flash.as_deref(), Some("not an image"));
+
+        app.window_event(&key2, &drop(vec![missing.to_string_lossy().into_owned()]));
+        let editor = app.editor(id2).unwrap();
+        assert_eq!(editor.image.as_ref().unwrap().path, first);
+        assert_eq!(editor.strokes.len(), 1);
+        assert_eq!(editor.flash.as_deref(), Some("file not found"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use cairo::ImageSurface;
+use cairo::{Context, ImageSurface};
 use serde_json::json;
 use tinshell_config::ConfigStore;
 use tinshell_paths::Paths;
@@ -20,7 +20,9 @@ use crate::layout::{
     CARD_MIN_HEIGHT, CARD_MIN_WIDTH, POPOVER_BORDER, POPOVER_PAD, PopoverLayout, hit_map,
     layout as compute_layout, layout_popovers, slider_x_for_width, width_from_slider_x,
 };
-use crate::state::{AnnotateState, AnnotateWindowPayload};
+use crate::state::{
+    AnnotateDocumentSnapshot, AnnotateHistoryEntry, AnnotateState, AnnotateWindowPayload,
+};
 use crate::tools::{Stroke, ToolMode};
 
 /// How long a transient status flash stays visible.
@@ -98,13 +100,144 @@ impl TextPopover {
     }
 }
 
+/// One document state captured inside an image-replacement history step.
+#[derive(Clone)]
+struct DocumentSnapshot {
+    image: Option<LoadedImage>,
+    strokes: Vec<Stroke>,
+    working_path: Option<PathBuf>,
+    source_path: Option<PathBuf>,
+    in_memory: bool,
+    dirty: bool,
+    title_base: String,
+}
+
+/// One undoable editing step: a drawn stroke or an image replacement.
+#[derive(Clone)]
+enum HistoryEntry {
+    Stroke(Stroke),
+    Image {
+        before: Box<DocumentSnapshot>,
+        after: Box<DocumentSnapshot>,
+    },
+}
+
+fn snapshot_to_payload(snapshot: &DocumentSnapshot) -> AnnotateDocumentSnapshot {
+    let image_path = if snapshot.in_memory {
+        None
+    } else {
+        snapshot
+            .image
+            .as_ref()
+            .map(|image| image.path.to_string_lossy().into_owned())
+    };
+    AnnotateDocumentSnapshot {
+        image_path,
+        source_path: snapshot
+            .source_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+        working_path: snapshot
+            .working_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+        in_memory: snapshot.in_memory,
+        dirty: snapshot.dirty,
+        title_base: snapshot.title_base.clone(),
+        strokes: snapshot.strokes.clone(),
+    }
+}
+
+fn history_entry_to_payload(entry: &HistoryEntry) -> AnnotateHistoryEntry {
+    match entry {
+        HistoryEntry::Stroke(stroke) => AnnotateHistoryEntry::Stroke {
+            stroke: stroke.clone(),
+        },
+        HistoryEntry::Image { before, after } => AnnotateHistoryEntry::Image {
+            before: snapshot_to_payload(before),
+            after: snapshot_to_payload(after),
+        },
+    }
+}
+
+fn snapshot_from_payload(snapshot: &AnnotateDocumentSnapshot) -> Option<DocumentSnapshot> {
+    if snapshot.in_memory {
+        return None;
+    }
+    let path_text = snapshot
+        .image_path
+        .as_deref()
+        .or(snapshot.source_path.as_deref())?;
+    let path = PathBuf::from(path_text);
+    let surface = load_image(&path).ok()?;
+    let source_path = snapshot
+        .source_path
+        .as_ref()
+        .map(PathBuf::from)
+        .or_else(|| Some(path.clone()));
+    Some(DocumentSnapshot {
+        image: Some(LoadedImage { path, surface }),
+        strokes: snapshot.strokes.clone(),
+        working_path: snapshot.working_path.as_ref().map(PathBuf::from),
+        source_path,
+        in_memory: false,
+        dirty: snapshot.dirty,
+        title_base: snapshot.title_base.clone(),
+    })
+}
+
+fn history_entry_from_payload(entry: &AnnotateHistoryEntry) -> Option<HistoryEntry> {
+    match entry {
+        AnnotateHistoryEntry::Stroke { stroke } => Some(HistoryEntry::Stroke(stroke.clone())),
+        AnnotateHistoryEntry::Image { before, after } => Some(HistoryEntry::Image {
+            before: Box::new(snapshot_from_payload(before)?),
+            after: Box::new(snapshot_from_payload(after)?),
+        }),
+    }
+}
+
+fn history_from_payload(
+    payload: &AnnotateWindowPayload,
+) -> Option<(Vec<HistoryEntry>, Vec<HistoryEntry>)> {
+    let history = if payload.undo_steps.is_empty() {
+        payload
+            .strokes
+            .iter()
+            .cloned()
+            .map(HistoryEntry::Stroke)
+            .collect()
+    } else {
+        let mut entries = Vec::with_capacity(payload.undo_steps.len());
+        for step in &payload.undo_steps {
+            entries.push(history_entry_from_payload(step)?);
+        }
+        entries
+    };
+    let redo_stack = if payload.redo_steps.is_empty() {
+        payload
+            .redo_stack
+            .iter()
+            .cloned()
+            .map(HistoryEntry::Stroke)
+            .collect()
+    } else {
+        let mut entries = Vec::with_capacity(payload.redo_steps.len());
+        for step in &payload.redo_steps {
+            entries.push(history_entry_from_payload(step)?);
+        }
+        entries
+    };
+    Some((history, redo_stack))
+}
+
 /// One editor window.
 pub struct EditorWindow {
     pub id: u64,
     frame: CardFrame,
     pub image: Option<LoadedImage>,
     pub strokes: Vec<Stroke>,
-    redo_stack: Vec<Stroke>,
+    history: Vec<HistoryEntry>,
+    redo_stack: Vec<HistoryEntry>,
     pub mode: ToolMode,
     pub colour: String,
     pub dirty: bool,
@@ -164,6 +297,7 @@ impl EditorWindow {
             frame,
             image: None,
             strokes: Vec::new(),
+            history: Vec::new(),
             redo_stack: Vec::new(),
             mode: ToolMode::Freehand,
             colour,
@@ -258,12 +392,40 @@ impl EditorWindow {
                     .map(|path| path.to_string_lossy().into_owned()),
             )
         };
+        let has_image_step = |entries: &[HistoryEntry]| {
+            entries
+                .iter()
+                .any(|entry| matches!(entry, HistoryEntry::Image { .. }))
+        };
+        let undo_steps = if has_image_step(&self.history) {
+            self.history.iter().map(history_entry_to_payload).collect()
+        } else {
+            Vec::new()
+        };
+        let redo_steps = if has_image_step(&self.redo_stack) {
+            self.redo_stack
+                .iter()
+                .map(history_entry_to_payload)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let redo_stack = self
+            .redo_stack
+            .iter()
+            .filter_map(|entry| match entry {
+                HistoryEntry::Stroke(stroke) => Some(stroke.clone()),
+                HistoryEntry::Image { .. } => None,
+            })
+            .collect();
         AnnotateWindowPayload {
             source_path: source_path.map(|path| path.to_string_lossy().into_owned()),
             image_path: image_path.map(|path| path.to_string_lossy().into_owned()),
             working_path,
             strokes: self.strokes.clone(),
-            redo_stack: self.redo_stack.clone(),
+            redo_stack,
+            undo_steps,
+            redo_steps,
             mode: self.mode.as_str().to_string(),
             colour: self.colour.clone(),
             line_width: f64::from(self.width_live),
@@ -285,7 +447,24 @@ impl EditorWindow {
         self.width_live = line_width;
         self.width_saved = line_width;
         self.strokes = payload.strokes.clone();
-        self.redo_stack = payload.redo_stack.clone();
+        let (history, redo_stack) = history_from_payload(payload).unwrap_or_else(|| {
+            (
+                payload
+                    .strokes
+                    .iter()
+                    .cloned()
+                    .map(HistoryEntry::Stroke)
+                    .collect(),
+                payload
+                    .redo_stack
+                    .iter()
+                    .cloned()
+                    .map(HistoryEntry::Stroke)
+                    .collect(),
+            )
+        });
+        self.history = history;
+        self.redo_stack = redo_stack;
         self.working_path = payload.working_path.as_ref().map(PathBuf::from);
         let (_, max_scroll) = crate::layout::clamp_tools_scroll(0.0, width);
         self.tools_scroll = if payload.tools_scroll.is_finite() {
@@ -322,7 +501,7 @@ impl EditorWindow {
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.strokes.is_empty()
+        !self.history.is_empty()
     }
 
     pub fn can_redo(&self) -> bool {
@@ -420,6 +599,92 @@ impl EditorWindow {
         }
     }
 
+    /// The file-backed image path a drag-out offers, or `None` for an
+    /// in-memory, empty or still-loading document.
+    pub fn drag_source_path(&self) -> Option<PathBuf> {
+        if self.in_memory || self.loading {
+            return None;
+        }
+        if let Some(path) = &self.working_path {
+            return Some(path.clone());
+        }
+        if let Some(path) = &self.source_path {
+            return Some(path.clone());
+        }
+        self.image.as_ref().map(|image| image.path.clone())
+    }
+
+    /// 42x42 drag icon showing the current document image.
+    pub fn drag_icon(&self) -> Result<ImageSurface, String> {
+        const ICON_SIZE: i32 = 42;
+        let image = self.image.as_ref().ok_or_else(|| "no image".to_string())?;
+        let surface = ImageSurface::create(cairo::Format::ARgb32, ICON_SIZE, ICON_SIZE)
+            .map_err(|error| error.to_string())?;
+        {
+            let cr = Context::new(&surface).map_err(|error| error.to_string())?;
+            let scale =
+                (f64::from(ICON_SIZE) / image.width()).min(f64::from(ICON_SIZE) / image.height());
+            let scaled_w = image.width() * scale;
+            let scaled_h = image.height() * scale;
+            let offset_x = (f64::from(ICON_SIZE) - scaled_w) / 2.0;
+            let offset_y = (f64::from(ICON_SIZE) - scaled_h) / 2.0;
+            cr.translate(offset_x, offset_y);
+            cr.scale(scale, scale);
+            let _ = cr.set_source_surface(&image.surface, 0.0, 0.0);
+            let _ = cr.paint();
+        }
+        surface.flush();
+        Ok(surface)
+    }
+
+    /// Replace the document with the first decodable image among `paths` as
+    /// one undoable history step. Non-image or missing paths change nothing.
+    pub fn replace_image_from_paths(&mut self, paths: &[String]) -> Result<(), String> {
+        if paths.is_empty() {
+            return Err("not an image".to_string());
+        }
+        let mut last_error = String::from("not an image");
+        for raw in paths {
+            let path = Path::new(raw);
+            match self.replace_image_from_path(path) {
+                Ok(()) => return Ok(()),
+                Err(error) => last_error = error,
+            }
+        }
+        Err(last_error)
+    }
+
+    fn replace_image_from_path(&mut self, path: &Path) -> Result<(), String> {
+        if !path.is_file() {
+            return Err(format!("file not found: {}", path.display()));
+        }
+        let surface = load_image(path).map_err(|error| format!("not an image: {error}"))?;
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let before = self.document_snapshot();
+        let after = DocumentSnapshot {
+            image: Some(LoadedImage {
+                path: path.to_path_buf(),
+                surface,
+            }),
+            strokes: Vec::new(),
+            working_path: None,
+            source_path: Some(path.to_path_buf()),
+            in_memory: false,
+            dirty: false,
+            title_base: name,
+        };
+        self.redo_stack.clear();
+        self.restore_document_snapshot(&after);
+        self.history.push(HistoryEntry::Image {
+            before: Box::new(before),
+            after: Box::new(after),
+        });
+        Ok(())
+    }
+
     /// Replace the document with an in-memory pasted image surface.
     pub fn load_pasted_image(&mut self, surface: ImageSurface, name: &str) {
         self.error = None;
@@ -441,12 +706,40 @@ impl EditorWindow {
 
     fn reset_history(&mut self) {
         self.strokes.clear();
+        self.history.clear();
         self.redo_stack.clear();
     }
 
     fn mark_drawn(&mut self) {
         self.redo_stack.clear();
         self.dirty = true;
+        self.sync_status();
+    }
+
+    fn document_snapshot(&self) -> DocumentSnapshot {
+        DocumentSnapshot {
+            image: self.image.clone(),
+            strokes: self.strokes.clone(),
+            working_path: self.working_path.clone(),
+            source_path: self.source_path.clone(),
+            in_memory: self.in_memory,
+            dirty: self.dirty,
+            title_base: self.title_base.clone(),
+        }
+    }
+
+    fn restore_document_snapshot(&mut self, snapshot: &DocumentSnapshot) {
+        self.image = snapshot.image.clone();
+        self.strokes = snapshot.strokes.clone();
+        self.working_path = snapshot.working_path.clone();
+        self.source_path = snapshot.source_path.clone();
+        self.in_memory = snapshot.in_memory;
+        self.dirty = snapshot.dirty;
+        self.title_base = snapshot.title_base.clone();
+        self.frame.set_title(snapshot.title_base.clone());
+        self.error = None;
+        self.loading = false;
+        self.loading_frame = 0;
         self.sync_status();
     }
 
@@ -514,20 +807,50 @@ impl EditorWindow {
     }
 
     pub fn undo(&mut self) {
-        let Some(stroke) = self.strokes.pop() else {
+        let Some(entry) = self.history.pop() else {
             return;
         };
-        self.redo_stack.push(stroke);
-        self.dirty = !self.strokes.is_empty();
+        match entry {
+            HistoryEntry::Stroke(stroke) => {
+                self.strokes.pop();
+                self.redo_stack.push(HistoryEntry::Stroke(stroke));
+                self.dirty = !self.strokes.is_empty();
+            }
+            HistoryEntry::Image { before, after } => {
+                // Capture the live document so a save made while the step was
+                // present survives the redo round trip.
+                let current = self.document_snapshot();
+                let _ = after;
+                self.restore_document_snapshot(&before);
+                self.redo_stack.push(HistoryEntry::Image {
+                    before,
+                    after: Box::new(current),
+                });
+            }
+        }
         self.sync_status();
     }
 
     pub fn redo(&mut self) {
-        let Some(stroke) = self.redo_stack.pop() else {
+        let Some(entry) = self.redo_stack.pop() else {
             return;
         };
-        self.strokes.push(stroke);
-        self.dirty = true;
+        match entry {
+            HistoryEntry::Stroke(stroke) => {
+                self.strokes.push(stroke.clone());
+                self.history.push(HistoryEntry::Stroke(stroke));
+                self.dirty = true;
+            }
+            HistoryEntry::Image { before, after } => {
+                let current = self.document_snapshot();
+                let _ = before;
+                self.restore_document_snapshot(&after);
+                self.history.push(HistoryEntry::Image {
+                    before: Box::new(current),
+                    after,
+                });
+            }
+        }
         self.sync_status();
     }
 
@@ -999,7 +1322,8 @@ impl EditorWindow {
         self.text_popover.is_some()
     }
 
-    fn push_stroke(&mut self, stroke: Stroke) {
+    pub(crate) fn push_stroke(&mut self, stroke: Stroke) {
+        self.history.push(HistoryEntry::Stroke(stroke.clone()));
         self.strokes.push(stroke);
         self.mark_drawn();
     }
@@ -1688,7 +2012,7 @@ mod tests {
             editor.key_down(Key::Character('v'), ctrl, &mut config),
             KeyCommand::Paste
         );
-        editor.strokes.push(Stroke::Arrow {
+        editor.push_stroke(Stroke::Arrow {
             colour: "#fff".into(),
             width: 1.0,
             from: [0.0, 0.0],
@@ -1707,13 +2031,12 @@ mod tests {
         let image = fixture_png(&dir, "shot.png", 40.0, 20.0);
         let mut editor = EditorWindow::new(1, &config, &mut state);
         editor.load(Some(&image));
-        editor.strokes.push(Stroke::Arrow {
+        editor.push_stroke(Stroke::Arrow {
             colour: "#fff".into(),
             width: 1.0,
             from: [0.0, 0.0],
             to: [1.0, 1.0],
         });
-        editor.dirty = true;
         let surface = HeadlessSurface::render(RenderTarget::new(12.0, 8.0, 1.0), |canvas| {
             canvas.fill_rect(
                 Rect::new(0.0, 0.0, 12.0, 8.0),
@@ -1942,6 +2265,208 @@ mod tests {
             editor.text_popover.as_ref().unwrap().input.selection(),
             Some((1, 5))
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn arrow_stroke() -> Stroke {
+        Stroke::Arrow {
+            colour: "#ffffff".into(),
+            width: 2.0,
+            from: [0.0, 0.0],
+            to: [4.0, 4.0],
+        }
+    }
+
+    #[test]
+    fn image_replace_is_one_undoable_step_restoring_image_strokes_and_dirty() {
+        let (dir, _paths, config, mut state) = set_up("drop-history");
+        let first = fixture_png(&dir, "first.png", 40.0, 20.0);
+        let second = fixture_png(&dir, "second.png", 24.0, 16.0);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.load(Some(&first));
+        let saved = dir.join("first-annotated.png");
+        editor.working_path = Some(saved.clone());
+        editor.push_stroke(arrow_stroke());
+        assert!(editor.dirty);
+        assert_eq!(editor.strokes.len(), 1);
+        assert_eq!(editor.redo_depth(), 0);
+
+        editor
+            .replace_image_from_paths(&[second.to_string_lossy().into_owned()])
+            .unwrap();
+        assert_eq!(editor.source_path.as_deref(), Some(second.as_path()));
+        assert_eq!(editor.image.as_ref().unwrap().path, second);
+        assert_eq!(editor.image.as_ref().unwrap().width(), 24.0);
+        assert!(editor.working_path.is_none());
+        assert!(!editor.in_memory);
+        assert!(!editor.dirty);
+        assert!(editor.strokes.is_empty());
+        assert_eq!(editor.title(), "second.png");
+        assert!(editor.can_undo());
+        assert_eq!(editor.redo_depth(), 0);
+
+        editor.undo();
+        assert_eq!(editor.image.as_ref().unwrap().path, first);
+        assert_eq!(editor.source_path.as_deref(), Some(first.as_path()));
+        assert_eq!(editor.working_path.as_deref(), Some(saved.as_path()));
+        assert_eq!(editor.title(), "first.png");
+        assert_eq!(editor.strokes.len(), 1);
+        assert!(editor.dirty);
+        assert_eq!(editor.redo_depth(), 1);
+
+        editor.undo();
+        assert!(editor.strokes.is_empty());
+        assert!(!editor.dirty);
+        assert_eq!(editor.redo_depth(), 2);
+        assert!(!editor.can_undo());
+
+        editor.redo();
+        assert_eq!(editor.strokes.len(), 1);
+        assert!(editor.dirty);
+        assert_eq!(editor.image.as_ref().unwrap().path, first);
+        editor.redo();
+        assert_eq!(editor.image.as_ref().unwrap().path, second);
+        assert!(editor.working_path.is_none());
+        assert!(editor.strokes.is_empty());
+        assert!(!editor.dirty);
+        assert_eq!(editor.title(), "second.png");
+        assert_eq!(editor.redo_depth(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn image_replace_undo_restores_an_in_memory_pasted_document() {
+        let (dir, _paths, config, mut state) = set_up("drop-from-memory");
+        let image = fixture_png(&dir, "dropped.png", 24.0, 16.0);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        let surface = HeadlessSurface::render(RenderTarget::new(12.0, 8.0, 1.0), |canvas| {
+            canvas.fill_rect(
+                Rect::new(0.0, 0.0, 12.0, 8.0),
+                Paint::from_rgb8(20, 40, 60, 1.0),
+            );
+        })
+        .unwrap();
+        editor.load_pasted_image(surface, "pasted-image.png");
+        editor.push_stroke(arrow_stroke());
+        assert!(editor.in_memory);
+        assert!(editor.dirty);
+
+        editor
+            .replace_image_from_paths(&[image.to_string_lossy().into_owned()])
+            .unwrap();
+        assert!(!editor.in_memory);
+        assert_eq!(editor.source_path.as_deref(), Some(image.as_path()));
+        assert!(!editor.dirty);
+        assert!(editor.strokes.is_empty());
+
+        editor.undo();
+        assert!(editor.in_memory);
+        assert!(editor.source_path.is_none());
+        assert!(editor.working_path.is_none());
+        assert_eq!(editor.title(), "pasted-image.png");
+        assert_eq!(editor.strokes.len(), 1);
+        assert!(editor.dirty);
+        assert_eq!(editor.image.as_ref().unwrap().width(), 12.0);
+
+        editor.redo();
+        assert!(!editor.in_memory);
+        assert_eq!(editor.source_path.as_deref(), Some(image.as_path()));
+        assert!(!editor.dirty);
+        assert!(editor.strokes.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn non_image_and_missing_drops_are_refused_without_changing_the_document() {
+        let (dir, _paths, config, mut state) = set_up("drop-refused");
+        let image = fixture_png(&dir, "shot.png", 40.0, 20.0);
+        let text = dir.join("note.txt");
+        std::fs::write(&text, b"not an image").unwrap();
+        let missing = dir.join("absent.png");
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.load(Some(&image));
+        editor.push_stroke(arrow_stroke());
+        let before_strokes = editor.strokes.len();
+
+        let refused = editor
+            .replace_image_from_paths(&[text.to_string_lossy().into_owned()])
+            .unwrap_err();
+        assert!(refused.contains("not an image"), "{refused}");
+        let missing_error = editor
+            .replace_image_from_paths(&[missing.to_string_lossy().into_owned()])
+            .unwrap_err();
+        assert!(missing_error.contains("file not found"), "{missing_error}");
+        let empty_error = editor.replace_image_from_paths(&[]).unwrap_err();
+        assert!(empty_error.contains("not an image"), "{empty_error}");
+
+        assert_eq!(editor.image.as_ref().unwrap().path, image);
+        assert_eq!(editor.source_path.as_deref(), Some(image.as_path()));
+        assert_eq!(editor.strokes.len(), before_strokes);
+        assert!(editor.dirty);
+        assert_eq!(editor.redo_depth(), 0);
+        assert!(editor.can_undo());
+        assert_eq!(editor.title(), "shot.png");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn drag_source_path_is_offered_only_for_file_backed_documents() {
+        let (dir, _paths, config, mut state) = set_up("drag-source-path");
+        let image = fixture_png(&dir, "shot.png", 40.0, 20.0);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        assert!(editor.drag_source_path().is_none());
+        editor.load(Some(&image));
+        assert_eq!(editor.drag_source_path().as_deref(), Some(image.as_path()));
+        let working = dir.join("shot-annotated.png");
+        editor.working_path = Some(working.clone());
+        assert_eq!(
+            editor.drag_source_path().as_deref(),
+            Some(working.as_path())
+        );
+        let icon = editor.drag_icon().unwrap();
+        assert_eq!((icon.width(), icon.height()), (42, 42));
+        let surface = HeadlessSurface::render(RenderTarget::new(10.0, 6.0, 1.0), |_| {}).unwrap();
+        editor.load_pasted_image(surface, "pasted.png");
+        assert!(editor.drag_source_path().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn snapshot_payload_roundtrips_image_replacement_history() {
+        let (dir, _paths, config, mut state) = set_up("drop-payload");
+        let first = fixture_png(&dir, "first.png", 40.0, 20.0);
+        let second = fixture_png(&dir, "second.png", 24.0, 16.0);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.load(Some(&first));
+        editor.push_stroke(arrow_stroke());
+        editor
+            .replace_image_from_paths(&[second.to_string_lossy().into_owned()])
+            .unwrap();
+        let payload = editor.snapshot_payload(&config);
+        assert!(
+            payload
+                .undo_steps
+                .iter()
+                .any(|step| matches!(step, AnnotateHistoryEntry::Image { .. }))
+        );
+        let json = serde_json::to_value(payload.to_value()).unwrap();
+        let loaded: AnnotateWindowPayload = serde_json::from_value(json).unwrap();
+        assert!(loaded.is_valid());
+        let mut restored = EditorWindow::new(2, &config, &mut state);
+        restored.load(Some(&second));
+        restored.restore_snapshot(&loaded, 630.0);
+        assert_eq!(restored.strokes.len(), 0);
+        assert!(!restored.dirty);
+        assert!(restored.can_undo());
+        restored.undo();
+        assert_eq!(restored.image.as_ref().unwrap().path, first);
+        assert_eq!(restored.strokes.len(), 1);
+        assert!(restored.dirty);
+        restored.redo();
+        assert_eq!(restored.image.as_ref().unwrap().path, second);
+        assert!(restored.strokes.is_empty());
+        assert!(!restored.dirty);
+        assert_eq!(restored.redo_depth(), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

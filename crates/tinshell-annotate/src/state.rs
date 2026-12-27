@@ -31,6 +31,39 @@ fn default_line_width() -> f64 {
     DEFAULT_LINE_WIDTH
 }
 
+/// One document snapshot inside a persisted image-replacement history step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotateDocumentSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_path: Option<String>,
+    #[serde(default)]
+    pub in_memory: bool,
+    #[serde(default)]
+    pub dirty: bool,
+    #[serde(default)]
+    pub title_base: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strokes: Vec<Stroke>,
+}
+
+/// One undo/redo history step persisted alongside the current document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum AnnotateHistoryEntry {
+    Stroke {
+        stroke: Stroke,
+    },
+    Image {
+        before: AnnotateDocumentSnapshot,
+        after: AnnotateDocumentSnapshot,
+    },
+}
+
 /// Per-editor payload stored in one `windows` session record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,6 +78,10 @@ pub struct AnnotateWindowPayload {
     pub strokes: Vec<Stroke>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub redo_stack: Vec<Stroke>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undo_steps: Vec<AnnotateHistoryEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redo_steps: Vec<AnnotateHistoryEntry>,
     #[serde(default = "default_mode")]
     pub mode: String,
     #[serde(default = "default_colour")]
@@ -71,6 +108,8 @@ impl Default for AnnotateWindowPayload {
             working_path: None,
             strokes: Vec::new(),
             redo_stack: Vec::new(),
+            undo_steps: Vec::new(),
+            redo_steps: Vec::new(),
             mode: default_mode(),
             colour: default_colour(),
             line_width: default_line_width(),
@@ -101,6 +140,24 @@ fn valid_optional_dimension(value: Option<f64>) -> bool {
 
 fn valid_colour(colour: &str) -> bool {
     valid_string(colour, 64)
+}
+
+fn valid_document_snapshot(snapshot: &AnnotateDocumentSnapshot) -> bool {
+    valid_optional_path(&snapshot.image_path)
+        && valid_optional_path(&snapshot.source_path)
+        && valid_optional_path(&snapshot.working_path)
+        && snapshot.title_base.len() <= 512
+        && !snapshot.title_base.chars().any(char::is_control)
+        && snapshot.strokes.iter().all(valid_stroke)
+}
+
+fn valid_history_entry(entry: &AnnotateHistoryEntry) -> bool {
+    match entry {
+        AnnotateHistoryEntry::Stroke { stroke } => valid_stroke(stroke),
+        AnnotateHistoryEntry::Image { before, after } => {
+            valid_document_snapshot(before) && valid_document_snapshot(after)
+        }
+    }
 }
 
 fn valid_stroke(stroke: &Stroke) -> bool {
@@ -197,6 +254,14 @@ impl AnnotateWindowPayload {
         }
         if !self.redo_stack.iter().all(valid_stroke) {
             return Err("annotate redo stack is invalid".to_string());
+        }
+        for (name, steps) in [
+            ("undo steps", &self.undo_steps),
+            ("redo steps", &self.redo_steps),
+        ] {
+            if !steps.iter().all(valid_history_entry) {
+                return Err(format!("annotate {name} are invalid"));
+            }
         }
         Ok(())
     }
@@ -462,6 +527,8 @@ mod tests {
                 points: vec![[1.0, 1.0], [2.0, 2.0]],
                 highlighter: false,
             }],
+            undo_steps: Vec::new(),
+            redo_steps: Vec::new(),
             mode: "arrow".into(),
             colour: "#abcdef".into(),
             line_width: 12.0,
