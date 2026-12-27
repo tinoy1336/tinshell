@@ -215,7 +215,7 @@ pub struct SegmentPlacement {
 const TEXT_LAYOUT_CACHE_CAP: usize = 4096;
 const ROW_TEXT_CACHE_CAP: usize = 512;
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 struct TextLayoutKey {
     text: String,
     family: String,
@@ -226,14 +226,70 @@ struct TextLayoutKey {
     ellipsize: bool,
 }
 
+impl TextLayoutKey {
+    fn hash_value(&self) -> u64 {
+        text_layout_hash(
+            &self.family,
+            &self.text,
+            self.size_bits,
+            self.weight,
+            self.colour,
+            self.wrap_bits,
+            self.ellipsize,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        family: &str,
+        text: &str,
+        size_bits: u64,
+        weight: u8,
+        colour: [u64; 4],
+        wrap_bits: Option<u64>,
+        ellipsize: bool,
+    ) -> bool {
+        self.family == family
+            && self.text == text
+            && self.size_bits == size_bits
+            && self.weight == weight
+            && self.colour == colour
+            && self.wrap_bits == wrap_bits
+            && self.ellipsize == ellipsize
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn text_layout_hash(
+    family: &str,
+    text: &str,
+    size_bits: u64,
+    weight: u8,
+    colour: [u64; 4],
+    wrap_bits: Option<u64>,
+    ellipsize: bool,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    family.hash(&mut hasher);
+    text.hash(&mut hasher);
+    size_bits.hash(&mut hasher);
+    weight.hash(&mut hasher);
+    colour.hash(&mut hasher);
+    wrap_bits.hash(&mut hasher);
+    ellipsize.hash(&mut hasher);
+    hasher.finish()
+}
+
 struct CachedTextLayout {
     layout: Layout,
     metrics: LayoutMetrics,
 }
 
 struct TextLayoutCache {
-    entries: HashMap<TextLayoutKey, Rc<CachedTextLayout>>,
+    entries: HashMap<u64, Vec<(TextLayoutKey, Rc<CachedTextLayout>)>>,
     order: VecDeque<TextLayoutKey>,
+    len: usize,
 }
 
 impl TextLayoutCache {
@@ -241,21 +297,55 @@ impl TextLayoutCache {
         Self {
             entries: HashMap::new(),
             order: VecDeque::new(),
+            len: 0,
         }
     }
 
-    fn get(&self, key: &TextLayoutKey) -> Option<Rc<CachedTextLayout>> {
-        self.entries.get(key).cloned()
+    #[allow(clippy::too_many_arguments)]
+    fn get(
+        &self,
+        family: &str,
+        text: &str,
+        size_bits: u64,
+        weight: u8,
+        colour: [u64; 4],
+        wrap_bits: Option<u64>,
+        ellipsize: bool,
+    ) -> Option<Rc<CachedTextLayout>> {
+        let hash = text_layout_hash(
+            family, text, size_bits, weight, colour, wrap_bits, ellipsize,
+        );
+        self.entries.get(&hash).and_then(|bucket| {
+            bucket
+                .iter()
+                .find(|(key, _)| {
+                    key.matches(
+                        family, text, size_bits, weight, colour, wrap_bits, ellipsize,
+                    )
+                })
+                .map(|(_, value)| Rc::clone(value))
+        })
     }
 
     fn insert(&mut self, key: TextLayoutKey, value: Rc<CachedTextLayout>) {
-        if self.entries.len() >= TEXT_LAYOUT_CACHE_CAP
+        if self.len >= TEXT_LAYOUT_CACHE_CAP
             && let Some(oldest) = self.order.pop_front()
         {
-            self.entries.remove(&oldest);
+            let hash = oldest.hash_value();
+            if let Some(bucket) = self.entries.get_mut(&hash) {
+                if let Some(position) = bucket.iter().position(|(stored, _)| *stored == oldest) {
+                    bucket.remove(position);
+                }
+                if bucket.is_empty() {
+                    self.entries.remove(&hash);
+                }
+            }
+            self.len = self.len.saturating_sub(1);
         }
+        let hash = key.hash_value();
         self.order.push_back(key.clone());
-        self.entries.insert(key, value);
+        self.entries.entry(hash).or_default().push((key, value));
+        self.len += 1;
     }
 }
 
@@ -293,16 +383,15 @@ fn cached_text_layout(
     ellipsize: bool,
     build: impl FnOnce() -> (Layout, LayoutMetrics),
 ) -> Rc<CachedTextLayout> {
-    let key = TextLayoutKey {
-        text: text.to_string(),
-        family: family.to_string(),
-        size_bits: size.to_bits(),
-        weight: weight_bits(weight),
-        colour: paint_bits(colour),
-        wrap_bits: wrap_width.map(f64::to_bits),
-        ellipsize,
-    };
-    if let Some(hit) = TEXT_LAYOUT_CACHE.with(|cache| cache.borrow().get(&key)) {
+    let size_bits = size.to_bits();
+    let weight = weight_bits(weight);
+    let colour = paint_bits(colour);
+    let wrap_bits = wrap_width.map(f64::to_bits);
+    if let Some(hit) = TEXT_LAYOUT_CACHE.with(|cache| {
+        cache.borrow().get(
+            family, text, size_bits, weight, colour, wrap_bits, ellipsize,
+        )
+    }) {
         TEXT_LAYOUT_STATS.with(|stats| {
             let (hits, misses) = stats.get();
             stats.set((hits + 1, misses));
@@ -311,6 +400,15 @@ fn cached_text_layout(
     }
     let (layout, metrics) = build();
     let cached = Rc::new(CachedTextLayout { layout, metrics });
+    let key = TextLayoutKey {
+        text: text.to_string(),
+        family: family.to_string(),
+        size_bits,
+        weight,
+        colour,
+        wrap_bits,
+        ellipsize,
+    };
     TEXT_LAYOUT_CACHE.with(|cache| cache.borrow_mut().insert(key, Rc::clone(&cached)));
     TEXT_LAYOUT_STATS.with(|stats| {
         let (hits, misses) = stats.get();
@@ -339,6 +437,32 @@ struct RowTextIdentity {
     hidden: bool,
     size: u64,
     modified_ms: u64,
+}
+
+impl RowTextIdentity {
+    fn matches(&self, entry: &DirEntry, kind: u8) -> bool {
+        self.display_name == entry.display_name
+            && self.kind == kind
+            && self.is_dir == entry.is_dir
+            && self.is_symlink == entry.is_symlink
+            && self.is_executable == entry.is_executable
+            && self.hidden == entry.hidden
+            && self.size == entry.size
+            && self.modified_ms == entry.modified_ms
+    }
+
+    fn from_entry(entry: &DirEntry, kind: u8) -> Self {
+        Self {
+            display_name: entry.display_name.clone(),
+            kind,
+            is_dir: entry.is_dir,
+            is_symlink: entry.is_symlink,
+            is_executable: entry.is_executable,
+            hidden: entry.hidden,
+            size: entry.size,
+            modified_ms: entry.modified_ms,
+        }
+    }
 }
 
 struct RowTextEntry {
@@ -377,6 +501,7 @@ pub(crate) struct BrowserRenderCache {
     meta: Option<MetaWidthsCache>,
     path_segments: Option<PathSegmentsCache>,
     icon_cell: Option<(u64, f64, f64)>,
+    icon_bounds: Option<(u64, HashMap<String, IconInkBounds>)>,
     preview_frame: Option<PreviewFrameCache>,
     row_texts: HashMap<String, RowTextEntry>,
     row_clock: u64,
@@ -388,6 +513,8 @@ pub(crate) struct BrowserRenderCache {
     pub(crate) path_drawn_segments: u64,
     #[cfg(test)]
     pub(crate) row_text_builds: u64,
+    #[cfg(test)]
+    pub(crate) icon_bounds_builds: u64,
 }
 
 impl BrowserRenderCache {
@@ -398,54 +525,47 @@ impl BrowserRenderCache {
             crate::fs::EntryKind::Symlink => 2,
             crate::fs::EntryKind::Other => 3,
         };
-        let identity = RowTextIdentity {
-            display_name: entry.display_name.clone(),
-            kind,
-            is_dir: entry.is_dir,
-            is_symlink: entry.is_symlink,
-            is_executable: entry.is_executable,
-            hidden: entry.hidden,
-            size: entry.size,
-            modified_ms: entry.modified_ms,
-        };
         self.row_clock = self.row_clock.wrapping_add(1);
         let clock = self.row_clock;
-        let fresh = self
+        let path = entry.path.as_str();
+        if self
             .row_texts
-            .get(entry.path.as_str())
-            .is_some_and(|value| value.identity == identity);
-        if !fresh {
-            if !self.row_texts.contains_key(entry.path.as_str())
-                && self.row_texts.len() >= ROW_TEXT_CACHE_CAP
-                && let Some(oldest) = self
-                    .row_texts
-                    .iter()
-                    .min_by_key(|(_, value)| value.last_used)
-                    .map(|(key, _)| key.clone())
-            {
-                self.row_texts.remove(&oldest);
-            }
-            let size_text = listing_size_text(entry);
-            let modified_text = listing_modified_text(entry);
-            #[cfg(test)]
-            {
-                self.row_text_builds += 1;
-            }
-            self.row_texts.insert(
-                entry.path.clone(),
-                RowTextEntry {
-                    identity,
-                    size_text,
-                    modified_text,
-                    last_used: clock,
-                },
-            );
-        } else if let Some(value) = self.row_texts.get_mut(entry.path.as_str()) {
+            .get(path)
+            .is_some_and(|value| value.identity.matches(entry, kind))
+        {
+            let value = self
+                .row_texts
+                .get_mut(path)
+                .expect("row text entry checked");
             value.last_used = clock;
+            return value;
         }
-        self.row_texts
-            .get(entry.path.as_str())
-            .expect("row text entry inserted")
+        if !self.row_texts.contains_key(path)
+            && self.row_texts.len() >= ROW_TEXT_CACHE_CAP
+            && let Some(oldest) = self
+                .row_texts
+                .iter()
+                .min_by_key(|(_, value)| value.last_used)
+                .map(|(key, _)| key.clone())
+        {
+            self.row_texts.remove(&oldest);
+        }
+        let size_text = listing_size_text(entry);
+        let modified_text = listing_modified_text(entry);
+        #[cfg(test)]
+        {
+            self.row_text_builds += 1;
+        }
+        self.row_texts.insert(
+            entry.path.clone(),
+            RowTextEntry {
+                identity: RowTextIdentity::from_entry(entry, kind),
+                size_text,
+                modified_text,
+                last_used: clock,
+            },
+        );
+        self.row_texts.get(path).expect("row text entry inserted")
     }
 }
 
@@ -3201,6 +3321,37 @@ fn icon_ink_bounds(layout: &Layout) -> IconInkBounds {
     }
 }
 
+fn cached_icon_ink_bounds(
+    window: &BrowserWindow,
+    glyph: &'static str,
+    layout: &Layout,
+) -> IconInkBounds {
+    let key = window.style.icon_size.to_bits();
+    {
+        let cache = window.render_cache.borrow();
+        if let Some((bits, bounds)) = &cache.icon_bounds
+            && *bits == key
+            && let Some(bounds) = bounds.get(glyph)
+        {
+            return *bounds;
+        }
+    }
+    let bounds = icon_ink_bounds(layout);
+    let mut cache = window.render_cache.borrow_mut();
+    let entry = cache
+        .icon_bounds
+        .get_or_insert_with(|| (key, HashMap::new()));
+    if entry.0 != key {
+        *entry = (key, HashMap::new());
+    }
+    entry.1.insert(glyph.to_string(), bounds);
+    #[cfg(test)]
+    {
+        cache.icon_bounds_builds += 1;
+    }
+    bounds
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct RowIconPlacement {
     x: f64,
@@ -3234,7 +3385,7 @@ fn row_icon_cell_metrics(
             TextStyleWeight::Normal,
             glyph,
         );
-        let ink = icon_ink_bounds(&layout);
+        let ink = cached_icon_ink_bounds(window, glyph, &layout);
         width = width.max(ink.width);
         height = height.max(ink.height);
     }
@@ -3371,54 +3522,32 @@ impl RowHighlight {
 #[allow(clippy::too_many_arguments)]
 fn draw_row_glow(
     canvas: &Canvas,
-    ui_style: &UiStyle,
-    window: &BrowserWindow,
-    entry: &DirEntry,
     row: Rect,
     name_box: Rect,
-    name_width: f64,
     name_metrics: &LayoutMetrics,
-    size_glow: Option<(Rect, &str)>,
-    modified_glow: Option<(Rect, &str)>,
+    name_glow: (&Layout, &LayoutMetrics),
+    size_glow: Option<(Rect, &Layout, &LayoutMetrics)>,
+    modified_glow: Option<(Rect, &Layout, &LayoutMetrics)>,
     colour: Paint,
 ) {
     let cr = canvas.context();
     let _ = cr.save();
     cr.rectangle(row.x, row.y, row.width.max(0.0), row.height.max(0.0));
     cr.clip();
-    let (glow_layout, glow_metrics) = styled_layout(
-        canvas,
-        ui_style,
-        &entry.display_name,
-        LayoutSpec {
-            size: window.style.font_size,
-            colour,
-            weight: TextStyleWeight::Normal,
-            wrap_width: Some(name_width + 0.5),
-            ellipsize: true,
-        },
-    );
+    let (glow_layout, glow_metrics) = name_glow;
     let (x, y) = aligned_text_xy(name_box, name_metrics, 0.0, 0.5);
     draw_text_shadow(
         canvas,
-        &glow_layout,
+        glow_layout,
         x,
         y,
-        &glow_metrics,
+        glow_metrics,
         colour,
         HOVER_GLOW_BLUR,
     );
-    for (label, text) in [size_glow, modified_glow].into_iter().flatten() {
-        let (layout, metrics) = text_layout(
-            canvas,
-            ui_style,
-            window.style.meta_size,
-            colour,
-            TextStyleWeight::Normal,
-            text,
-        );
-        let (x, y) = aligned_text_xy(label, &metrics, 1.0, 0.5);
-        draw_text_shadow(canvas, &layout, x, y, &metrics, colour, HOVER_GLOW_BLUR);
+    for (label, layout, metrics) in [size_glow, modified_glow].into_iter().flatten() {
+        let (x, y) = aligned_text_xy(label, metrics, 1.0, 0.5);
+        draw_text_shadow(canvas, layout, x, y, metrics, colour, HOVER_GLOW_BLUR);
     }
     let _ = cr.restore();
 }
@@ -3439,10 +3568,6 @@ fn draw_row_content(
     let meta_colour = highlight.meta_colour(window);
     let icon_glyph = glyph_for(entry);
     let (icon_cell_width, icon_cell_height) = row_icon_cell_metrics(canvas, ui_style, window);
-    let mut render_cache = window.render_cache.borrow_mut();
-    let row_texts = render_cache.row_texts_mut(entry);
-    let size_text = row_texts.size_text.as_str();
-    let modified_text = row_texts.modified_text.as_str();
     let (icon_layout, _) = text_layout(
         canvas,
         ui_style,
@@ -3451,7 +3576,11 @@ fn draw_row_content(
         TextStyleWeight::Normal,
         icon_glyph,
     );
-    let icon_ink = icon_ink_bounds(&icon_layout);
+    let icon_ink = cached_icon_ink_bounds(window, icon_glyph, &icon_layout);
+    let mut render_cache = window.render_cache.borrow_mut();
+    let row_texts = render_cache.row_texts_mut(entry);
+    let size_text = row_texts.size_text.as_str();
+    let modified_text = row_texts.modified_text.as_str();
     let icon = row_icon_placement(row, icon_ink, icon_cell_width, icon_cell_height);
     let (name_x, name_width, name_layout, name_metrics) = row_name_layout(
         canvas,
@@ -3504,22 +3633,73 @@ fn draw_row_content(
         Some((modified_col, cell_x, label, layout, metrics))
     });
     if let Some(colour) = highlight.glow_colour(window) {
+        let name_glow_owned = (name_colour != colour).then(|| {
+            styled_layout(
+                canvas,
+                ui_style,
+                &entry.display_name,
+                LayoutSpec {
+                    size: window.style.font_size,
+                    colour,
+                    weight: TextStyleWeight::Normal,
+                    wrap_width: Some(name_width + 0.5),
+                    ellipsize: true,
+                },
+            )
+        });
+        let size_glow_owned = (meta_colour != colour).then(|| {
+            size_render.as_ref().map(|(_, _, _, _, _)| {
+                text_layout(
+                    canvas,
+                    ui_style,
+                    window.style.meta_size,
+                    colour,
+                    TextStyleWeight::Normal,
+                    size_text,
+                )
+            })
+        });
+        let modified_glow_owned = (meta_colour != colour).then(|| {
+            modified_render.as_ref().map(|(_, _, _, _, _)| {
+                text_layout(
+                    canvas,
+                    ui_style,
+                    window.style.meta_size,
+                    colour,
+                    TextStyleWeight::Normal,
+                    modified_text,
+                )
+            })
+        });
+        let (name_glow_layout, name_glow_metrics) = match &name_glow_owned {
+            Some((layout, metrics)) => (layout, metrics),
+            None => (&name_layout, &name_metrics),
+        };
+        let size_glow = size_render.as_ref().map(|(_, _, label, layout, metrics)| {
+            let (layout, metrics) = match &size_glow_owned {
+                Some(Some((glow_layout, glow_metrics))) => (glow_layout, glow_metrics),
+                _ => (layout, metrics),
+            };
+            (*label, layout, metrics)
+        });
+        let modified_glow = modified_render
+            .as_ref()
+            .map(|(_, _, label, layout, metrics)| {
+                let (layout, metrics) = match &modified_glow_owned {
+                    Some(Some((glow_layout, glow_metrics))) => (glow_layout, glow_metrics),
+                    _ => (layout, metrics),
+                };
+                (*label, layout, metrics)
+            });
         let draw_glow = |target: &Canvas| {
             draw_row_glow(
                 target,
-                ui_style,
-                window,
-                entry,
                 row,
                 name_box,
-                name_width,
                 &name_metrics,
-                size_render
-                    .as_ref()
-                    .map(|(_, _, label, _, _)| (*label, size_text)),
-                modified_render
-                    .as_ref()
-                    .map(|(_, _, label, _, _)| (*label, modified_text)),
+                (name_glow_layout, name_glow_metrics),
+                size_glow,
+                modified_glow,
                 colour,
             );
         };
@@ -3841,29 +4021,38 @@ fn premultiplied_preview_surface(width: u32, height: u32, rgba: &[u8]) -> Option
     }
     let stride = cairo::Format::ARgb32.stride_for_width(width).ok()?;
     let mut data = vec![0u8; stride as usize * height as usize];
-    for index in 0..(width * height) as usize {
-        let source = index * 4;
-        if source + 3 >= rgba.len() {
-            break;
+    let pixel_count = (width as usize).saturating_mul(height as usize);
+    let little = cfg!(target_endian = "little");
+    for (dst, source) in data
+        .chunks_exact_mut(4)
+        .take(pixel_count)
+        .zip(rgba.chunks_exact(4))
+    {
+        let alpha = source[3];
+        if alpha == 0 {
+            continue;
         }
-        let alpha = rgba[source + 3];
-        let premultiply = |channel: u8| ((u32::from(channel) * u32::from(alpha) + 127) / 255) as u8;
-        let (red, green, blue) = (
-            premultiply(rgba[source]),
-            premultiply(rgba[source + 1]),
-            premultiply(rgba[source + 2]),
-        );
-        let offset = index * 4;
-        if cfg!(target_endian = "little") {
-            data[offset] = blue;
-            data[offset + 1] = green;
-            data[offset + 2] = red;
-            data[offset + 3] = alpha;
+        let (red, green, blue) = if alpha == 255 {
+            (source[0], source[1], source[2])
         } else {
-            data[offset] = alpha;
-            data[offset + 1] = red;
-            data[offset + 2] = green;
-            data[offset + 3] = blue;
+            let premultiply =
+                |channel: u8| ((u32::from(channel) * u32::from(alpha) + 127) / 255) as u8;
+            (
+                premultiply(source[0]),
+                premultiply(source[1]),
+                premultiply(source[2]),
+            )
+        };
+        if little {
+            dst[0] = blue;
+            dst[1] = green;
+            dst[2] = red;
+            dst[3] = alpha;
+        } else {
+            dst[0] = alpha;
+            dst[1] = red;
+            dst[2] = green;
+            dst[3] = blue;
         }
     }
     ImageSurface::create_for_data(
@@ -9468,6 +9657,38 @@ mod tests {
     }
 
     #[test]
+    fn premultiplied_preview_surface_handles_opaque_translucent_and_transparent_pixels() {
+        let rgba = vec![255, 0, 0, 128, 10, 20, 30, 255, 99, 88, 77, 0];
+        let surface = premultiplied_preview_surface(3, 1, &rgba).unwrap();
+        let stride = surface.stride() as usize;
+        let mut bytes = Vec::new();
+        surface
+            .with_data(|data| bytes.extend_from_slice(&data[..stride]))
+            .unwrap();
+        let pixel = |x: usize| {
+            let offset = x * 4;
+            if cfg!(target_endian = "little") {
+                (
+                    bytes[offset + 2],
+                    bytes[offset + 1],
+                    bytes[offset],
+                    bytes[offset + 3],
+                )
+            } else {
+                (
+                    bytes[offset + 1],
+                    bytes[offset + 2],
+                    bytes[offset + 3],
+                    bytes[offset],
+                )
+            }
+        };
+        assert_eq!(pixel(0), (128, 0, 0, 128));
+        assert_eq!(pixel(1), (10, 20, 30, 255));
+        assert_eq!(pixel(2), (0, 0, 0, 0));
+    }
+
+    #[test]
     fn drag_icon_surface_renders_emoji_and_count_badge_at_logical_size() {
         let single = render_drag_icon("📄", 1).unwrap();
         assert_eq!((single.width(), single.height()), (42, 42));
@@ -9487,5 +9708,37 @@ mod tests {
             .unwrap();
         assert_eq!((multi.width(), multi.height()), (42, 42));
         assert_ne!(single_bytes, multi_bytes, "count badge changes the icon");
+    }
+
+    #[test]
+    fn idle_advance_flicks_skips_layout_and_text_work() {
+        let mut window = generated_large_window(3000);
+        reset_text_layout_cache_stats();
+        assert!(!window.advance_flicks(1_000));
+        assert_eq!(window.render_cache.borrow().meta_builds, 0);
+        assert_eq!(text_layout_cache_stats(), (0, 0));
+    }
+
+    #[test]
+    fn selected_and_hover_glow_frames_reuse_cached_layouts() {
+        let mut window = generated_large_window(120);
+        window.picked = window.rows[0..8]
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        window.selection = Some(0);
+        window.hover_row = Some(10);
+        let first = render_rgba(&window, 1.0);
+        let bounds_builds = window.render_cache.borrow().icon_bounds_builds;
+        reset_text_layout_cache_stats();
+        let second = render_rgba(&window, 1.0);
+        let (_, misses) = text_layout_cache_stats();
+        assert_eq!(misses, 0, "glow frames must reuse cached text layouts");
+        assert_eq!(
+            window.render_cache.borrow().icon_bounds_builds,
+            bounds_builds,
+            "visible rows reuse cached icon ink bounds"
+        );
+        assert_eq!(first.3, second.3, "reused layouts paint identical pixels");
     }
 }
