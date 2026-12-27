@@ -554,4 +554,48 @@ mod tests {
         }
         assert!(no_player, "no-player state was not published");
     }
+
+    struct BlockingMprisProvider {
+        started: std::sync::mpsc::Sender<()>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl MprisProvider for BlockingMprisProvider {
+        fn read_players(&mut self) -> Vec<PlayerEntry> {
+            let _ = self.started.send(());
+            let _ = self.release.lock().unwrap().recv();
+            Vec::new()
+        }
+        fn transport(&mut self, _command: &str) {}
+    }
+
+    #[test]
+    fn mpris_state_call_returns_without_waiting_for_a_blocked_probe() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut domain = MprisDomain::with_provider(Box::new(BlockingMprisProvider {
+            started: started_tx,
+            release: std::sync::Mutex::new(release_rx),
+        }));
+        let started = std::time::Instant::now();
+        let value = domain.call("mprisState", &[]).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "mprisState waited on the probe worker: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(value["event"][0]["noPlayer"], json!(true));
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("probe worker started");
+        let started = std::time::Instant::now();
+        let value = domain.call("mprisState", &[]).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "follow-up mprisState waited on the probe worker: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(value["event"][0]["noPlayer"], json!(true));
+        let _ = release_tx.send(());
+    }
 }
