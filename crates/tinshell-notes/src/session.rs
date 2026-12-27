@@ -83,6 +83,8 @@ pub fn workspace_focus_dispatch(workspace: f64) -> String {
 pub struct SessionTracker {
     placement: PlacementTracker,
     entries: BTreeMap<String, OpenNoteEntry>,
+    /// Resolved placement for a reopened note, consumed when its window tracks.
+    pending_placements: BTreeMap<String, shared::WindowGeometry>,
     entry_order: Vec<String>,
     active: Option<String>,
     context: PlacementContext,
@@ -201,6 +203,7 @@ impl SessionTracker {
     pub fn reset(&mut self) {
         self.placement.reset();
         self.entries.clear();
+        self.pending_placements.clear();
         self.entry_order.clear();
         self.active = None;
     }
@@ -236,6 +239,7 @@ impl SessionTracker {
                 )
             });
             entry.apply_geometry(&geometry);
+            fill_output_identity(&mut entry, &self.context);
             order.push(key.clone());
             entries.insert(key, entry);
         }
@@ -246,7 +250,9 @@ impl SessionTracker {
     /// Track a live note window and adopt any persisted entry for its path.
     pub fn track_window(&mut self, path: &str, title: String, state: &mut NotesState, now_ms: u64) {
         let saved = state.notes().into_iter().find(|entry| entry.path == path);
-        if let Some(saved) = saved {
+        if let Some(pending) = self.pending_placements.remove(path) {
+            self.placement.set_geometry(path.to_string(), pending);
+        } else if let Some(saved) = saved.as_ref() {
             if !self.entries.contains_key(path) {
                 self.entry_order.push(path.to_string());
                 self.entries.insert(path.to_string(), saved.clone());
@@ -257,11 +263,7 @@ impl SessionTracker {
         self.placement.track_window(
             path,
             title,
-            state
-                .notes()
-                .into_iter()
-                .find(|entry| entry.path == path)
-                .map(|entry| entry.to_geometry()),
+            saved.as_ref().map(|entry| entry.to_geometry()),
             now_ms,
         );
         if self.active.is_none() {
@@ -284,11 +286,13 @@ impl SessionTracker {
     ) -> Option<OpenNoteEntry> {
         let geometry = self.placement.untrack_window(path, hypr);
         let mut removed = self.entries.remove(path);
-        if let Some(entry) = removed.as_mut()
-            && let Some(geometry) = geometry.as_ref()
-        {
-            entry.apply_geometry(geometry);
+        if let Some(entry) = removed.as_mut() {
+            if let Some(geometry) = geometry.as_ref() {
+                entry.apply_geometry(geometry);
+            }
+            fill_output_identity(entry, &self.context);
         }
+        self.pending_placements.remove(path);
         self.entry_order.retain(|candidate| candidate != path);
         if self.active.as_deref() == Some(path) {
             self.active = None;
@@ -365,21 +369,24 @@ impl SessionTracker {
             if let Some(geometry) = entry.geometry()
                 && !self.is_tracked(&path)
             {
+                let geometry = geometry.to_window_geometry();
                 let mut context = self.context.clone();
                 context.populate_from_hypr(hypr);
-                let resolved = shared::resolve_placement(&geometry.to_window_geometry(), &context);
+                let context = Self::with_saved_workspaces(context, std::slice::from_ref(&geometry));
+                let resolved = shared::resolve_placement(&geometry, &context);
                 let seq = self.placement.next_rule_seq();
                 let config = self.placement.config().clone();
                 let workspace = resolved.geometry.workspace_id;
                 let window =
-                    PlacementWindow::new(path.clone(), map_title(&path), resolved.geometry);
+                    PlacementWindow::new(path.clone(), map_title(&path), resolved.geometry.clone());
                 let name = shared::unique_restore_rule_name(&config.rule_prefix, seq);
                 let code = shared::map_rule_code_named(&name, &window, &config);
-                if hypr.eval(&code).is_ok()
-                    && let Some(workspace) = workspace
-                {
+                let _ = hypr.eval(&code);
+                if let Some(workspace) = workspace {
                     let _ = hypr.dispatch(&workspace_focus_dispatch(workspace));
                 }
+                self.pending_placements
+                    .insert(path.clone(), resolved.geometry);
             }
             reopened = Some(path);
             break;
@@ -448,12 +455,15 @@ impl SessionTracker {
             return RestorePlan::default();
         }
         self.entries.clear();
+        self.pending_placements.clear();
         self.entry_order.clear();
         for entry in &existing {
             self.entries.insert(entry.path.clone(), entry.clone());
             self.entry_order.push(entry.path.clone());
         }
         self.active = state.active().filter(|key| self.entries.contains_key(key));
+        let geometries: Vec<shared::WindowGeometry> =
+            existing.iter().map(|entry| entry.to_geometry()).collect();
         let saved: Vec<PlacementWindow> = existing
             .iter()
             .map(|entry| {
@@ -464,10 +474,41 @@ impl SessionTracker {
                 )
             })
             .collect();
-        let _ = self
-            .placement
-            .restore_begin(saved, true, hypr, &self.context);
+        let mut context = self.context.clone();
+        context.populate_from_hypr(hypr);
+        let context = Self::with_saved_workspaces(context, &geometries);
+        let _ = self.placement.restore_begin(saved, true, hypr, &context);
         RestorePlan { entries: existing }
+    }
+
+    /// Declare saved workspaces missing from the compositor so each note keeps
+    /// its own workspace instead of clamping to the active one.
+    fn with_saved_workspaces(
+        mut context: PlacementContext,
+        geometries: &[shared::WindowGeometry],
+    ) -> PlacementContext {
+        for geometry in geometries {
+            let Some(id) = geometry.workspace_id.filter(|id| id.is_finite()) else {
+                continue;
+            };
+            let Some(name) = geometry
+                .workspace_name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+            else {
+                continue;
+            };
+            let known = context.workspaces.iter().any(|workspace| {
+                (workspace.id - id).abs() < f64::EPSILON || workspace.name.as_deref() == Some(name)
+            });
+            if !known {
+                context.workspaces.push(shared::PlacementWorkspace {
+                    id,
+                    name: Some(name.to_string()),
+                });
+            }
+        }
+        context
     }
 
     /// Arm the post-restore poll cadence and failsafe reveal deadline.
@@ -537,6 +578,29 @@ impl SessionTracker {
             })
             .collect();
         serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string())
+    }
+}
+
+fn fill_output_identity(entry: &mut OpenNoteEntry, context: &PlacementContext) {
+    let geometry = entry.to_geometry();
+    let output = context
+        .outputs
+        .iter()
+        .find(|output| output.center_inside(&geometry))
+        .or_else(|| {
+            context
+                .outputs
+                .iter()
+                .find(|output| output.contains(&geometry))
+        });
+    let Some(output) = output else {
+        return;
+    };
+    if output.name.is_some() {
+        entry.output_name = output.name.clone();
+    }
+    if output.description.is_some() {
+        entry.output_description = output.description.clone();
     }
 }
 
@@ -886,12 +950,37 @@ mod tests {
                 .contains("workspace = \"4 silent\", move = { 200, 100 }, size = { 300, 200 }")
         );
         assert_eq!(hypr.dispatches, vec!["hl.dsp.focus({ workspace = 4 })"]);
+        let mut client = client("0xc", "saved", true);
+        client.workspace = Some(HyprWorkspace {
+            id: Some(4.0),
+            name: Some("4".into()),
+        });
+        hypr.clients.push(client);
+        hypr.dispatches.clear();
+        tracker.track_window(&path, "saved".into(), &mut state, 0);
+        assert_eq!(
+            tracker.poll_once(&mut state, &mut hypr, 250, "notes"),
+            vec![path.clone()]
+        );
+        assert!(
+            hypr.dispatches.contains(
+                &"hl.dsp.window.move({ workspace = 4, follow = false, window = 'address:0xc' })"
+                    .to_string()
+            )
+        );
+        assert!(
+            !hypr
+                .dispatches
+                .iter()
+                .any(|statement| statement.contains("workspace = 1"))
+        );
+        assert_eq!(tracker.get(&path).unwrap().ws, 4.0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn reopen_closed_note_clamps_missing_output_and_workspace_then_focuses_fallback() {
-        let dir = scratch("reopen-clamp");
+    fn reopen_closed_note_keeps_missing_named_workspace_and_clamps_output() {
+        let dir = scratch("reopen-missing-named");
         let mut state = state_at(&dir);
         let note = dir.join("clamped.md");
         std::fs::write(&note, "x").unwrap();
@@ -920,9 +1009,125 @@ mod tests {
         assert_eq!(hypr.eval.len(), 1);
         assert!(
             hypr.eval[0]
-                .contains("workspace = \"1 silent\", move = { 700, 100 }, size = { 300, 200 }")
+                .contains("workspace = \"9 silent\", move = { 700, 100 }, size = { 300, 200 }")
         );
-        assert_eq!(hypr.dispatches, vec!["hl.dsp.focus({ workspace = 1 })"]);
+        assert!(
+            !hypr.eval[0].contains("workspace = \"1 silent\""),
+            "a missing named workspace must not move the note to the active workspace"
+        );
+        assert_eq!(hypr.dispatches, vec!["hl.dsp.focus({ workspace = 9 })"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reopen_keeps_existing_notes_on_their_own_workspaces() {
+        let dir = scratch("reopen-existing");
+        let mut state = state_at(&dir);
+        let a = dir.join("a.md");
+        let b = dir.join("b.md");
+        let c = dir.join("c.md");
+        for note in [&a, &b, &c] {
+            std::fs::write(note, "x").unwrap();
+        }
+        let a_path = a.to_string_lossy().into_owned();
+        let b_path = b.to_string_lossy().into_owned();
+        let c_path = c.to_string_lossy().into_owned();
+        let mut a_entry = OpenNoteEntry::new(a_path.clone(), 2.0, 40.0, 60.0, 300.0, 200.0);
+        a_entry.workspace_name = Some("2".into());
+        a_entry.output_name = Some("eDP-1".into());
+        let mut b_entry = OpenNoteEntry::new(b_path.clone(), 5.0, 400.0, 300.0, 300.0, 200.0);
+        b_entry.workspace_name = Some("5".into());
+        b_entry.output_name = Some("eDP-1".into());
+        state.set_notes(&[a_entry, b_entry]);
+        let mut tracker = SessionTracker::new();
+        let mut client_a = client("0xa", "a", true);
+        client_a.workspace = Some(HyprWorkspace {
+            id: Some(2.0),
+            name: Some("2".into()),
+        });
+        let mut client_b = client("0xb", "b", true);
+        client_b.workspace = Some(HyprWorkspace {
+            id: Some(5.0),
+            name: Some("5".into()),
+        });
+        let mut hypr = FakeHypr::new(vec![client_a, client_b]);
+        hypr.workspaces = vec![workspace(2.0, "2"), workspace(5.0, "5")];
+        hypr.active_workspace = Some(1.0);
+        hypr.monitors = vec![output("eDP-1", 0.0, 0.0, 1000.0, 800.0, true)];
+        tracker.track_window(&a_path, "a".into(), &mut state, 0);
+        tracker.track_window(&b_path, "b".into(), &mut state, 0);
+        assert_eq!(
+            tracker.poll_once(&mut state, &mut hypr, 250, "notes"),
+            vec![a_path.clone(), b_path.clone()]
+        );
+        hypr.dispatches.clear();
+        hypr.eval.clear();
+        let mut c_entry = OpenNoteEntry::new(c_path.clone(), 4.0, 40.0, 420.0, 300.0, 200.0);
+        c_entry.workspace_name = Some("4".into());
+        c_entry.output_name = Some("eDP-1".into());
+        assert!(tracker.record_closed(&c_path, Some(&c_entry), &mut state));
+        let mut client_c = client("0xc", "c", true);
+        client_c.workspace = Some(HyprWorkspace {
+            id: Some(4.0),
+            name: Some("4".into()),
+        });
+        hypr.clients.push(client_c);
+        assert_eq!(
+            tracker.reopen_last_closed(&mut state, &mut hypr).as_deref(),
+            Some(c_path.as_str())
+        );
+        assert_eq!(hypr.eval.len(), 1);
+        assert!(hypr.eval[0].contains("workspace = \"4 silent\""));
+        assert_eq!(hypr.dispatches, vec!["hl.dsp.focus({ workspace = 4 })"]);
+        hypr.dispatches.clear();
+        tracker.track_window(&c_path, "c".into(), &mut state, 0);
+        assert_eq!(
+            tracker.poll_once(&mut state, &mut hypr, 500, "notes"),
+            vec![c_path.clone()]
+        );
+        assert!(
+            hypr.dispatches.contains(
+                &"hl.dsp.window.move({ workspace = 4, follow = false, window = 'address:0xc' })"
+                    .to_string()
+            )
+        );
+        assert!(
+            !hypr.dispatches.iter().any(|statement| {
+                statement.contains("workspace = 1")
+                    || statement.contains("address:0xa")
+                    || statement.contains("address:0xb")
+            }),
+            "reopening must not move existing notes or clamp the reopened note to the active workspace"
+        );
+        assert_eq!(tracker.get(&a_path).unwrap().ws, 2.0);
+        assert_eq!(tracker.get(&b_path).unwrap().ws, 5.0);
+        assert_eq!(tracker.get(&c_path).unwrap().ws, 4.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn closed_note_records_sampled_output_identity() {
+        let dir = scratch("closed-output");
+        let mut state = state_at(&dir);
+        let note = dir.join("output.md");
+        std::fs::write(&note, "x").unwrap();
+        let path = note.to_string_lossy().into_owned();
+        let mut tracker = SessionTracker::new();
+        tracker.set_context(PlacementContext {
+            outputs: vec![output("eDP-1", 0.0, 0.0, 1000.0, 800.0, true)],
+            ..PlacementContext::default()
+        });
+        tracker.track_window(&path, "output".into(), &mut state, 0);
+        let mut hypr = FakeHypr::new(vec![client("0xd", "output", true)]);
+        assert_eq!(
+            tracker.poll_once(&mut state, &mut hypr, 250, "notes"),
+            vec![path.clone()]
+        );
+        let removed = tracker
+            .untrack_window(&path, &mut state, &mut hypr, 500)
+            .unwrap();
+        assert_eq!(removed.output_name.as_deref(), Some("eDP-1"));
+        assert_eq!(removed.output_description.as_deref(), Some("eDP-1"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1274,6 +1479,45 @@ mod tests {
         ));
         assert_eq!(tracker.get(&first_path).unwrap().cursor, Some(3));
         assert_eq!(tracker.get(&second_path).unwrap().scroll_offset, Some(24.0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_keeps_missing_named_workspaces_on_their_own_workspaces_without_focus() {
+        let dir = scratch("restore-missing-named");
+        let mut state = state_at(&dir);
+        let alpha = dir.join("alpha.md");
+        let beta = dir.join("beta.md");
+        std::fs::write(&alpha, "a").unwrap();
+        std::fs::write(&beta, "b").unwrap();
+        let alpha_path = alpha.to_string_lossy().into_owned();
+        let beta_path = beta.to_string_lossy().into_owned();
+        let mut entry_a = OpenNoteEntry::new(alpha_path.clone(), 7.0, 40.0, 60.0, 300.0, 200.0);
+        entry_a.workspace_name = Some("alpha".into());
+        let mut entry_b = OpenNoteEntry::new(beta_path.clone(), 8.0, 400.0, 300.0, 300.0, 200.0);
+        entry_b.workspace_name = Some("beta".into());
+        state.set_notes(&[entry_a, entry_b]);
+        let mut tracker = SessionTracker::new();
+        let mut hypr = FakeHypr::new(Vec::new());
+        hypr.workspaces = vec![workspace(1.0, "1")];
+        hypr.active_workspace = Some(1.0);
+        hypr.monitors = vec![output("eDP-1", 0.0, 0.0, 1000.0, 800.0, true)];
+        let plan = tracker.restore_begin(&mut state, &mut hypr, true);
+        assert_eq!(plan.entries.len(), 2);
+        assert_eq!(hypr.eval.len(), 2);
+        assert!(hypr.eval[0].contains("workspace = \"7 silent\""));
+        assert!(hypr.eval[1].contains("workspace = \"8 silent\""));
+        assert!(
+            !hypr
+                .eval
+                .iter()
+                .any(|code| code.contains("workspace = \"1 silent\"")),
+            "restored notes with missing named workspaces must not all clamp to the active workspace"
+        );
+        assert!(
+            hypr.dispatches.is_empty(),
+            "session restore must not switch workspace focus"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

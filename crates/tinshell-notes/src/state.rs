@@ -28,6 +28,17 @@ pub struct NoteGeometry {
     pub output_description: Option<String>,
 }
 
+fn numeric_workspace_name(ws: f64) -> Option<String> {
+    if !ws.is_finite() {
+        return None;
+    }
+    Some(if ws.fract() == 0.0 {
+        format!("{}", ws as i64)
+    } else {
+        format!("{ws}")
+    })
+}
+
 impl NoteGeometry {
     pub fn from_window_geometry(geometry: &WindowGeometry) -> Self {
         Self {
@@ -49,7 +60,10 @@ impl NoteGeometry {
             w: self.w,
             h: self.h,
             workspace_id: self.ws,
-            workspace_name: self.workspace_name.clone(),
+            workspace_name: self
+                .workspace_name
+                .clone()
+                .or_else(|| self.ws.and_then(numeric_workspace_name)),
             output_name: self.output_name.clone(),
             output_description: self.output_description.clone(),
         }
@@ -93,22 +107,16 @@ impl OpenNoteEntry {
     }
 
     pub fn to_geometry(&self) -> WindowGeometry {
-        let numeric_workspace_name = if self.ws.is_finite() {
-            Some(if self.ws.fract() == 0.0 {
-                format!("{}", self.ws as i64)
-            } else {
-                format!("{}", self.ws)
-            })
-        } else {
-            None
-        };
         WindowGeometry {
             x: self.x,
             y: self.y,
             w: self.w,
             h: self.h,
             workspace_id: Some(self.ws),
-            workspace_name: self.workspace_name.clone().or(numeric_workspace_name),
+            workspace_name: self
+                .workspace_name
+                .clone()
+                .or_else(|| numeric_workspace_name(self.ws)),
             output_name: self.output_name.clone(),
             output_description: self.output_description.clone(),
         }
