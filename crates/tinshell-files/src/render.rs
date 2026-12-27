@@ -22,11 +22,21 @@ use tinshell_ui::glow::{self, HOVER_GLOW_BLUR, HOVER_GLOW_COLOUR};
 use tinshell_ui::headless::{HeadlessSurface, RenderTarget, UiError};
 use tinshell_ui::image::{fit_rect, paint_image, try_paint_rgba_gpu};
 use tinshell_ui::pango::Layout;
-use tinshell_ui::popup_surface::{self, PopupFadePhase, PopupSurfaceSpec};
+use tinshell_ui::path_navigator::{
+    self, BreadcrumbBase, BreadcrumbSegment, PATH_FONT_SIZE, PathNavigatorPalette,
+    PathNavigatorState, PathScrollLayout,
+};
+#[cfg(test)]
+use tinshell_ui::path_navigator::{
+    PATH_INDICATOR_HEIGHT, PATH_INDICATOR_WIDTH, PATH_PAD_X, SEPARATOR_FONT_SIZE,
+};
+use tinshell_ui::popup_surface::{self, PopupFadePhase};
+use tinshell_ui::preview_divider::{self, DIVIDER_HIT_WIDTH, PANED_HANDLE_STRIP};
 use tinshell_ui::scroll::{
     SCROLLBAR_MIN_THUMB, SCROLLBAR_RIGHT_INSET, SCROLLBAR_THIN_ALPHA, SCROLLBAR_THIN_WIDTH,
     ScrollState, Scrollbar, ScrollbarOrientation, ScrollbarSpec, ScrollbarVisibility,
 };
+use tinshell_ui::tooltip;
 use tinshell_ui::{
     CursorRole, HitMap, HitRegion, LIVE_INHERITED_FONT_SIZE, UiStyle, WidgetId, draw_text_centered,
 };
@@ -49,14 +59,8 @@ use tinshell_ui::chrome::{
     layout_header as shared_header_layout, layout_status, status_bar_hit, status_bar_rect,
     status_name_hit,
 };
-const PATH_FONT_SIZE: f64 = 13.0;
-const PATH_PAD_X: f64 = 8.0;
-const PATH_PAD_Y: f64 = 3.0;
 const PATH_CONTENT_HEIGHT: f64 = 28.0;
 const PATH_EDIT_PAD: f64 = 4.0;
-const PATH_INDICATOR_WIDTH: f64 = 1.0;
-const PATH_INDICATOR_HEIGHT: f64 = 20.0;
-const SEPARATOR_FONT_SIZE: f64 = 13.0;
 const ENTRY_PAD_X: f64 = 8.0;
 const ENTRY_PAD_Y: f64 = 3.0;
 const HEADER_TITLE_FONT_SIZE: f64 = LIVE_INHERITED_FONT_SIZE * 0.9;
@@ -68,15 +72,7 @@ const META_CELL_EXTRA: f64 = META_CELL_PAD_LEFT + META_CELL_PAD_RIGHT;
 const CELL_PAD_X: f64 = 6.0;
 const CELL_PAD_Y: f64 = 8.0;
 const GRAB_RESERVE: f64 = 8.0;
-const PANED_HANDLE_STRIP: f64 = 9.0;
-const DIVIDER_HIT_WIDTH: f64 = 12.0;
 const COLUMN_SEPARATOR_HIT_WIDTH: f64 = 10.0;
-const TOOLTIP_FONT_SIZE: f64 = 11.0;
-const TOOLTIP_PAD_X: f64 = 6.0;
-const TOOLTIP_PAD_Y: f64 = 3.0;
-const TOOLTIP_GAP: f64 = 6.0;
-const TOOLTIP_FILL: Paint = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.94);
-const TOOLTIP_BORDER: Paint = Paint::new(1.0, 1.0, 1.0, 0.14);
 pub const BREADCRUMB_MENU_ROW_HEIGHT: f64 = 24.0;
 const BREADCRUMB_MENU_FONT_SIZE: f64 = 12.0;
 const BREADCRUMB_MENU_PAD_X: f64 = glow::HOVER_GLOW_EXTENT + 4.0;
@@ -91,25 +87,9 @@ pub const PATH_SEGMENT_HIT_BASE: u64 = 20_000;
 pub const PATH_SEGMENT_HIT_END: u64 = 29_999;
 pub const BREADCRUMB_MENU_HIT_ID: u64 = 14;
 pub const BREADCRUMB_ROW_HIT_BASE: u64 = 10_000;
-const BREADCRUMB_MENU_BLUR_RADIUS: f64 = 20.0;
+#[cfg(test)]
+const BREADCRUMB_MENU_BLUR_RADIUS: f64 = popup_surface::POPUP_MENU_BLUR_RADIUS;
 const BREADCRUMB_H_SCROLLBAR_BAND: f64 = 8.0;
-pub(crate) const PATH_BAR_SCROLLBAR_SPEC: ScrollbarSpec = ScrollbarSpec {
-    orientation: ScrollbarOrientation::Horizontal,
-    visibility: ScrollbarVisibility::OverflowOnly,
-    retractible: false,
-    interactive: false,
-    thin_width: SCROLLBAR_THIN_WIDTH,
-    hit_width: 0.0,
-    rest_radius: 1.0,
-    inset: 1.0,
-    margin: 4.0,
-    min_thumb_length: SCROLLBAR_MIN_THUMB,
-    colour: Paint::new(1.0, 1.0, 1.0, 1.0),
-    thin_alpha: SCROLLBAR_THIN_ALPHA,
-    transition_ms: 0.0,
-    proximity_px: 0.0,
-    retract_delay_ms: 0.0,
-};
 pub(crate) const BREADCRUMB_H_SCROLLBAR_SPEC: ScrollbarSpec = ScrollbarSpec {
     orientation: ScrollbarOrientation::Horizontal,
     visibility: ScrollbarVisibility::OverflowOnly,
@@ -185,7 +165,8 @@ const PREVIEW_GLYPH_HIDDEN_HIDE: &str = "\u{f179e}";
 const PREVIEW_GLYPH_EYE: &str = "\u{f0208}";
 const PREVIEW_GLYPH_EYE_OFF: &str = "\u{f0209}";
 const PREVIEW_GLYPH_RELOAD: &str = "\u{f0453}";
-const PREVIEW_GLYPH_CHEVRON: &str = "\u{f0142}";
+#[cfg(test)]
+const PREVIEW_GLYPH_CHEVRON: &str = tinshell_ui::path_navigator::PATH_CHEVRON;
 const PRIMARY_INK: Paint = Paint::new(26.0 / 255.0, 26.0 / 255.0, 26.0 / 255.0, 1.0);
 const HEADER_INK: Paint = Paint::new(1.0, 1.0, 1.0, 0.4);
 
@@ -197,13 +178,7 @@ pub struct ControlPlacement {
 }
 
 /// One placed path bar segment.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SegmentPlacement {
-    pub label: Rc<str>,
-    pub target: Rc<str>,
-    pub current: bool,
-    pub rect: Rect,
-}
+pub type SegmentPlacement = BreadcrumbSegment;
 
 const TEXT_LAYOUT_CACHE_CAP: usize = 4096;
 const ROW_TEXT_CACHE_CAP: usize = 512;
@@ -475,7 +450,7 @@ struct MetaWidthsCache {
 
 struct PathSegmentsCache {
     path: String,
-    segments: Vec<SegmentPlacement>,
+    bases: Vec<BreadcrumbBase>,
     content_width: f64,
 }
 
@@ -655,32 +630,6 @@ impl PreviewLayout {
     }
 }
 
-/// Horizontal scrolling geometry for the breadcrumb path strip.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PathScrollLayout {
-    pub offset: f64,
-    pub max_offset: f64,
-    pub content_width: f64,
-    pub viewport_width: f64,
-    pub left_indicator: Option<Rect>,
-    pub right_indicator: Option<Rect>,
-    pub horizontal_scrollbar: Option<Rect>,
-}
-
-impl PathScrollLayout {
-    fn none(path_area: Rect) -> Self {
-        Self {
-            offset: 0.0,
-            max_offset: 0.0,
-            content_width: 0.0,
-            viewport_width: path_area.width.max(0.0),
-            left_indicator: None,
-            right_indicator: None,
-            horizontal_scrollbar: None,
-        }
-    }
-}
-
 /// Geometry of one rendered browser frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BrowserLayout {
@@ -799,29 +748,16 @@ impl BrowserLayout {
                     .focusable(),
                 );
             }
-            let mut content_left = self.path_area.x;
-            let mut content_right = self.path_area.right();
-            if self.path_scroll.left_indicator.is_some() {
-                content_left += PATH_INDICATOR_WIDTH.min(self.path_area.width);
-            }
-            if self.path_scroll.right_indicator.is_some() {
-                content_right = (content_right - PATH_INDICATOR_WIDTH).max(content_left);
-            }
-            for (index, segment) in self.segments.iter().enumerate() {
-                if segment.rect.right() > content_left && segment.rect.x < content_right {
-                    let clipped = Rect::new(
-                        segment.rect.x.max(content_left),
-                        segment.rect.y,
-                        (segment.rect.right().min(content_right)
-                            - segment.rect.x.max(content_left))
-                        .max(0.0),
-                        segment.rect.height,
-                    );
-                    map.push(
-                        HitRegion::new(WidgetId(PATH_SEGMENT_HIT_BASE + index as u64), clipped)
-                            .focusable(),
-                    );
-                }
+            let nav = path_navigator::PathNavigatorLayout {
+                area: self.path_area,
+                segments: self.segments.clone(),
+                path_scroll: self.path_scroll,
+            };
+            for (clipped, index) in path_navigator::breadcrumb_hit_boxes(&nav) {
+                map.push(
+                    HitRegion::new(WidgetId(PATH_SEGMENT_HIT_BASE + index as u64), clipped)
+                        .focusable(),
+                );
             }
         } else {
             map.push(
@@ -1421,35 +1357,13 @@ pub fn compute_layout(window: &BrowserWindow) -> BrowserLayout {
             let stored = window.preview.width.max(0.0);
             let (name_min, size_width, modified_width) = meta_column_widths(window);
             let list_min = name_min + size_width + modified_width;
-            let min_position = list_min + PANED_HANDLE_STRIP;
-            // The divider position follows the live window width one to one so
-            // configure resizes and divider drags share one mapping.
-            let position = (width - stored - PANED_HANDLE_STRIP).max(min_position);
-            let position = position.clamp(1.0, (body.right() - 1.0).max(1.0));
-            let outer = Rect::new(
-                position,
-                body.y,
-                (body.right() - position).max(0.0),
-                body.height,
-            );
-            let pane = Rect::new(
-                outer.x + 1.0,
-                outer.y,
-                (outer.width - 1.0).max(0.0),
-                outer.height,
-            );
-            let list_rect = Rect::new(
-                body.x,
-                body.y,
-                (position - PANED_HANDLE_STRIP).max(0.0),
-                body.height,
-            );
-            divider_x = Some(position - 1.0);
-            preview_outer = Some(outer);
-            list = Some(list_rect);
+            let split = preview_divider::layout_preview_divider(body, stored, list_min);
+            divider_x = Some(split.divider_x);
+            preview_outer = Some(split.outer);
+            list = Some(split.list);
             preview = Some(compute_preview_layout(
                 &window.preview,
-                pane,
+                split.pane,
                 &style,
                 window.style.font_size,
                 window.style.icon_size,
@@ -1654,54 +1568,13 @@ fn ensure_path_segments_cache(window: &BrowserWindow, style: &UiStyle) {
         return;
     }
     let items = window.path_bar.items();
-    let mut entries: Vec<(Rc<str>, Rc<str>, bool, f64)> = Vec::new();
-    for item in items {
-        match item {
-            tinshell_ui::card::PathBarItem::Segment(segment) => {
-                let label = if segment.target == "/" {
-                    "/".to_string()
-                } else {
-                    segment.label
-                };
-                let width = text_width(style, PATH_FONT_SIZE, &label, TextStyleWeight::Normal)
-                    + 2.0 * PATH_PAD_X;
-                entries.push((
-                    Rc::from(label),
-                    Rc::from(segment.target),
-                    segment.current,
-                    width,
-                ));
-            }
-            tinshell_ui::card::PathBarItem::Separator => {
-                let width = text_width(
-                    style,
-                    SEPARATOR_FONT_SIZE,
-                    PREVIEW_GLYPH_CHEVRON,
-                    TextStyleWeight::Normal,
-                );
-                entries.push((Rc::from(PREVIEW_GLYPH_CHEVRON), Rc::from(""), false, width));
-            }
-        }
-    }
-    let mut x = 0.0;
-    let mut segments = Vec::with_capacity(entries.len());
-    for (index, (label, target, current, width)) in entries.into_iter().enumerate() {
-        if index > 0 {
-            x += 2.0;
-        }
-        segments.push(SegmentPlacement {
-            label,
-            target,
-            current,
-            rect: Rect::new(x, 0.0, width, HEADER_CONTENT_HEIGHT),
-        });
-        x += width;
-    }
+    let bases = path_navigator::breadcrumb_bases(style, &items);
+    let content_width = path_navigator::breadcrumb_content_width(&bases);
     let mut cache = window.render_cache.borrow_mut();
     cache.path_segments = Some(PathSegmentsCache {
         path: window.path_bar.path().to_string(),
-        segments,
-        content_width: x,
+        bases,
+        content_width,
     });
     #[cfg(test)]
     {
@@ -1717,59 +1590,8 @@ fn compute_segments(
     ensure_path_segments_cache(window, style);
     let cache = window.render_cache.borrow();
     let cached = cache.path_segments.as_ref().expect("path segment cache");
-    let content_width = cached.content_width;
-    let viewport_width = area.width.max(0.0);
-    let max_offset = (content_width - viewport_width).max(0.0);
-    let offset = window
-        .path_scroll
-        .unwrap_or(max_offset)
-        .clamp(0.0, max_offset);
-    let mut placements = Vec::with_capacity(cached.segments.len());
-    for base in &cached.segments {
-        let mut placement = base.clone();
-        placement.rect.x = area.x - offset + base.rect.x;
-        placement.rect.y = area.y;
-        placements.push(placement);
-    }
-    let indicator_width = PATH_INDICATOR_WIDTH.min(viewport_width);
-    let indicator_height = PATH_INDICATOR_HEIGHT.min(area.height).max(0.0);
-    let indicator_y = area.y + (area.height - indicator_height) / 2.0;
-    let left_indicator = (offset > 0.0 && indicator_width > 0.0)
-        .then(|| Rect::new(area.x, indicator_y, indicator_width, indicator_height));
-    let right_indicator = (offset < max_offset && indicator_width > 0.0).then(|| {
-        Rect::new(
-            area.right() - indicator_width,
-            indicator_y,
-            indicator_width,
-            indicator_height,
-        )
-    });
-    let horizontal_scrollbar = (max_offset > 0.0)
-        .then(|| {
-            Scrollbar::new(PATH_BAR_SCROLLBAR_SPEC)
-                .layout(
-                    area,
-                    &ScrollState {
-                        offset,
-                        content: content_width,
-                        viewport: viewport_width,
-                    },
-                )
-                .map(|layout| layout.thumb)
-        })
-        .flatten();
-    (
-        placements,
-        PathScrollLayout {
-            offset,
-            max_offset,
-            content_width,
-            viewport_width,
-            left_indicator,
-            right_indicator,
-            horizontal_scrollbar,
-        },
-    )
+    let layout = path_navigator::layout_path_navigator(area, window.path_scroll, &cached.bases);
+    (layout.segments, layout.path_scroll)
 }
 
 fn path_area_rect(width: f64) -> Rect {
@@ -2178,7 +2000,7 @@ pub fn draw_browser_with_corners(canvas: &Canvas, window: &BrowserWindow, square
 pub fn breadcrumb_menu_frost(style: &UiStyle) -> Frost {
     Frost {
         colour: style.panel,
-        radius: BREADCRUMB_MENU_BLUR_RADIUS,
+        radius: popup_surface::POPUP_MENU_BLUR_RADIUS,
         ignore_alpha: 0.2,
     }
 }
@@ -2400,14 +2222,7 @@ fn draw_breadcrumb_menu_pane(
     if opacity <= 0.0 {
         return;
     }
-    let (frost, _radii, border) = breadcrumb_menu_surface(ui_style);
-    let spec = PopupSurfaceSpec {
-        fill: frost.colour,
-        underlay: window.style.card,
-        border,
-        radius: ui_style.panel_radius,
-        blur: frost.radius,
-    };
+    let spec = popup_surface::frosted_menu_spec(ui_style, window.style.card);
     let (scale_x, scale_y) = canvas
         .context()
         .user_to_device_distance(1.0, 1.0)
@@ -2568,19 +2383,6 @@ fn draw_breadcrumb_menu(
     }
 }
 
-fn place_tooltip(anchor: Rect, surface: Rect, width: f64, height: f64) -> Rect {
-    let mut x = (anchor.x + (anchor.width - width) / 2.0).floor();
-    let mut y = (anchor.bottom() + TOOLTIP_GAP).round();
-    if y + height > surface.bottom() - 4.0 {
-        y = (anchor.y - TOOLTIP_GAP - height).round();
-    }
-    let max_x = (surface.right() - 4.0 - width).max(4.0);
-    let max_y = (surface.bottom() - 4.0 - height).max(4.0);
-    x = x.clamp(4.0, max_x);
-    y = y.clamp(4.0, max_y);
-    Rect::new(x, y, width, height)
-}
-
 fn tooltip_anchor_text(
     window: &BrowserWindow,
     layout: &BrowserLayout,
@@ -2597,18 +2399,13 @@ fn tooltip_anchor_text(
 pub fn header_tooltip_bounds(window: &BrowserWindow, layout: &BrowserLayout) -> Option<Rect> {
     let (anchor, text) = tooltip_anchor_text(window, layout)?;
     let ui_style = UiStyle::builtin();
-    let metrics = text_metrics(
-        &ui_style,
-        TOOLTIP_FONT_SIZE,
-        window.style.ink,
-        TextStyleWeight::Normal,
+    Some(tooltip::tooltip_rect(
+        &ui_style.font_family,
+        anchor,
+        layout.surface,
         text,
-    );
-    let (width, height) = (
-        natural_width(&metrics) + 2.0 * TOOLTIP_PAD_X,
-        natural_height(&metrics) + 2.0 * TOOLTIP_PAD_Y,
-    );
-    Some(place_tooltip(anchor, layout.surface, width, height))
+        window.style.ink,
+    ))
 }
 
 fn draw_tooltip(
@@ -2620,27 +2417,14 @@ fn draw_tooltip(
     let Some((anchor, text)) = tooltip_anchor_text(window, layout) else {
         return;
     };
-    let (text_layout, metrics) = text_layout(
+    let _ = tooltip::draw_tooltip(
         canvas,
-        ui_style,
-        TOOLTIP_FONT_SIZE,
-        window.style.ink,
-        TextStyleWeight::Normal,
+        &ui_style.font_family,
+        anchor,
+        layout.surface,
         text,
+        window.style.ink,
     );
-    let width = natural_width(&metrics) + 2.0 * TOOLTIP_PAD_X;
-    let height = natural_height(&metrics) + 2.0 * TOOLTIP_PAD_Y;
-    let rect = place_tooltip(anchor, layout.surface, width, height);
-    let radii = CornerRadii::uniform(6.0);
-    canvas.fill_rounded_rect_masked(rect, radii, TOOLTIP_FILL);
-    canvas.stroke_rounded_rect(rect, radii, TOOLTIP_BORDER, 1.0);
-    let label = Rect::new(
-        rect.x + TOOLTIP_PAD_X,
-        rect.y + TOOLTIP_PAD_Y,
-        (rect.width - 2.0 * TOOLTIP_PAD_X).max(0.0),
-        (rect.height - 2.0 * TOOLTIP_PAD_Y).max(0.0),
-    );
-    draw_aligned(canvas, label, &text_layout, &metrics, 0.5, 0.5);
 }
 
 fn draw_header(
@@ -2691,158 +2475,33 @@ fn draw_path_segments(
     layout: &BrowserLayout,
     ui_style: &UiStyle,
 ) {
-    let cr = canvas.context();
-    let _ = cr.save();
-    let mut clip_left = layout.path_area.x;
-    let mut clip_right = layout.path_area.right();
-    if layout.path_scroll.left_indicator.is_some() {
-        clip_left += PATH_INDICATOR_WIDTH.min(layout.path_area.width);
-    }
-    if layout.path_scroll.right_indicator.is_some() {
-        clip_right = (clip_right - PATH_INDICATOR_WIDTH).max(clip_left);
-    }
-    let strip = Rect::new(
-        clip_left,
-        layout.path_area.y,
-        (clip_right - clip_left).max(0.0),
-        layout.path_area.height,
-    );
-    let glow_clip = glow::glow_clip_rect(strip, HOVER_GLOW_BLUR);
-    cr.rectangle(
-        glow_clip.x,
-        glow_clip.y,
-        glow_clip.width.max(0.0),
-        glow_clip.height.max(0.0),
-    );
-    cr.clip();
     let drop_segment = match window.drop_target {
         Some(DropHoverTarget::BreadcrumbSegment(index)) => Some(index),
         _ => None,
     };
-    let drop_pulse = window.drop_pulse_alpha();
-    let draw_text = |label: Rect,
-                     layout: &Layout,
-                     metrics: &LayoutMetrics,
-                     hovered: bool,
-                     drop_hovered: bool| {
-        if hovered || drop_hovered {
-            let (x, y) = aligned_text_xy(label, metrics, 0.0, 0.5);
-            let glow_alpha = if drop_hovered { drop_pulse } else { 1.0 };
-            let draw_glow = |target: &Canvas| {
-                draw_text_shadow(
-                    target,
-                    layout,
-                    x,
-                    y,
-                    metrics,
-                    HOVER_GLOW_COLOUR,
-                    HOVER_GLOW_BLUR,
-                );
-            };
-            if glow_alpha < 1.0 {
-                canvas.paint_group(glow_alpha.clamp(0.0, 1.0), draw_glow);
-            } else {
-                draw_glow(canvas);
-            }
-        }
-        let inner = canvas.context();
-        let _ = inner.save();
-        inner.rectangle(
-            strip.x,
-            strip.y,
-            strip.width.max(0.0),
-            strip.height.max(0.0),
-        );
-        inner.clip();
-        draw_aligned(canvas, label, layout, metrics, 0.0, 0.5);
-        let _ = inner.restore();
-    };
-    for (index, segment) in layout.segments.iter().enumerate() {
-        if segment.rect.right() <= strip.x || segment.rect.x >= strip.right() {
-            continue;
-        }
-        #[cfg(test)]
-        {
-            window.render_cache.borrow_mut().path_drawn_segments += 1;
-        }
-        if segment.target.is_empty() {
-            let drop_hovered = drop_segment == Some(index);
-            let hovered = window.hover_segment == Some(index) || drop_hovered;
-            let colour = if hovered {
-                window.style.ink
-            } else {
-                window.style.dim
-            };
-            let weight = if hovered {
-                TextStyleWeight::Bold
-            } else {
-                TextStyleWeight::Normal
-            };
-            let (sep_layout, metrics) = text_layout(
-                canvas,
-                ui_style,
-                SEPARATOR_FONT_SIZE,
-                colour,
-                weight,
-                &segment.label,
-            );
-            let label = Rect::new(
-                segment.rect.x,
-                layout.path_area.y,
-                segment.rect.width,
-                HEADER_CONTENT_HEIGHT,
-            );
-            draw_text(label, &sep_layout, &metrics, hovered, drop_hovered);
-            continue;
-        }
-        let drop_hovered = drop_segment == Some(index);
-        let hovered = window.hover_segment == Some(index) || drop_hovered;
-        let colour = if segment.current {
-            window.style.accent
-        } else {
-            window.style.ink
-        };
-        let (seg_layout, metrics) = text_layout(
-            canvas,
-            ui_style,
-            PATH_FONT_SIZE,
-            colour,
-            TextStyleWeight::Bold,
-            &segment.label,
-        );
-        let label = Rect::new(
-            segment.rect.x + PATH_PAD_X,
-            segment.rect.y + PATH_PAD_Y,
-            (segment.rect.width - 2.0 * PATH_PAD_X).max(0.0),
-            PATH_CONTENT_HEIGHT,
-        );
-        draw_text(label, &seg_layout, &metrics, hovered, drop_hovered);
-    }
-    let _ = cr.restore();
-    draw_path_edge_indicators(canvas, window, layout);
-    if layout.path_scroll.max_offset > 0.0 {
-        let state = ScrollState {
-            offset: layout.path_scroll.offset,
-            content: layout.path_scroll.content_width,
-            viewport: layout.path_scroll.viewport_width,
-        };
-        let _ = Scrollbar::new(PATH_BAR_SCROLLBAR_SPEC).paint(canvas, layout.path_area, &state);
-    }
-}
-
-fn draw_path_edge_indicators(canvas: &Canvas, window: &BrowserWindow, layout: &BrowserLayout) {
-    for rect in [
-        layout.path_scroll.left_indicator,
-        layout.path_scroll.right_indicator,
-    ]
-    .into_iter()
-    .flatten()
+    let drawn = path_navigator::draw_path_navigator(
+        canvas,
+        ui_style,
+        &path_navigator::PathNavigatorLayout {
+            area: layout.path_area,
+            segments: layout.segments.clone(),
+            path_scroll: layout.path_scroll,
+        },
+        PathNavigatorPalette {
+            ink: window.style.ink,
+            dim: window.style.dim,
+            accent: window.style.accent,
+        },
+        PathNavigatorState {
+            hovered: window.hover_segment,
+            drop_target: drop_segment,
+            drop_pulse: window.drop_pulse_alpha(),
+        },
+    );
+    let _ = drawn;
+    #[cfg(test)]
     {
-        canvas.fill_rounded_rect_masked(
-            rect,
-            CornerRadii::uniform(rect.width / 2.0),
-            window.style.dim.with_alpha(0.32),
-        );
+        window.render_cache.borrow_mut().path_drawn_segments += drawn as u64;
     }
 }
 
@@ -3563,17 +3222,10 @@ fn draw_preview(
     preview_layout: &PreviewLayout,
     ui_style: &UiStyle,
 ) {
-    if window.preview.mode == PreviewMode::Pane {
-        if let Some(divider) = layout.divider_x {
-            canvas.fill_rect(
-                Rect::new(divider, outer.y, 1.0, outer.height),
-                Paint::new(1.0, 1.0, 1.0, 0.15),
-            );
-        }
-        canvas.fill_rect(
-            Rect::new(outer.x, outer.y, 1.0, outer.height),
-            window.style.hairline,
-        );
+    if window.preview.mode == PreviewMode::Pane
+        && let Some(divider) = layout.divider_x
+    {
+        preview_divider::draw_preview_divider_line(canvas, outer, divider, window.style.hairline);
     }
     let note_size = (window.style.font_size - 3.0).max(10.0);
     draw_preview_view(canvas, window, preview_layout, note_size, ui_style);

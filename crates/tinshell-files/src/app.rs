@@ -41,7 +41,7 @@ use crate::commands;
 use crate::config;
 use crate::fs::{SortKey, SortPolicy, absolute_path};
 use crate::listing::ListingHub;
-use crate::preview::{PREVIEW_SNAP_SHUT_WIDTH, PreviewMode, PreviewSettings, PreviewStore};
+use crate::preview::{PreviewMode, PreviewSettings, PreviewStore};
 use crate::session::{FILES_PLACEMENT_POLL_MS, FilesSession, FilesWindowPayload};
 use crate::state::{FilesState, migrate_legacy_view_keys};
 use crate::style::FilesStyle;
@@ -184,8 +184,7 @@ pub struct FilesApp {
     unload_requested: bool,
     pointer_pressed_control: Option<(u64, u64)>,
     divider_dragging: bool,
-    divider_drag_origin: Option<(u64, f64, f64)>,
-    divider_snapped: bool,
+    divider_drag: Option<(u64, tinshell_ui::preview_divider::PreviewDividerDrag)>,
     column_drag: Option<ColumnDrag>,
     scrollbar_drag: Option<ScrollbarDrag>,
     path_drag: Option<PathScrollDrag>,
@@ -287,8 +286,7 @@ impl FilesApp {
             unload_requested: false,
             pointer_pressed_control: None,
             divider_dragging: false,
-            divider_drag_origin: None,
-            divider_snapped: false,
+            divider_drag: None,
             column_drag: None,
             scrollbar_drag: None,
             path_drag: None,
@@ -508,8 +506,7 @@ impl FilesApp {
         self.preview_touch = None;
         self.column_drag = None;
         self.divider_dragging = false;
-        self.divider_drag_origin = None;
-        self.divider_snapped = false;
+        self.divider_drag = None;
         self.status_rename_drag = None;
         self.path_edit_drag = None;
     }
@@ -1463,12 +1460,14 @@ impl FilesApp {
             .max(0.0)
             .min(crate::render::preview_max_width(window));
         self.divider_dragging = true;
-        self.divider_drag_origin = Some((window_id, x, start_width));
-        self.divider_snapped = false;
+        self.divider_drag = Some((
+            window_id,
+            tinshell_ui::preview_divider::PreviewDividerDrag::begin(x, start_width),
+        ));
     }
 
     fn update_divider_drag(&mut self, window_id: u64, x: f64) {
-        let Some((owner, start_x, start_width)) = self.divider_drag_origin else {
+        let Some((owner, mut drag)) = self.divider_drag else {
             return;
         };
         if owner != window_id {
@@ -1479,8 +1478,8 @@ impl FilesApp {
             .get(window_id)
             .map(crate::render::preview_max_width)
             .unwrap_or(f64::INFINITY);
-        let asked = (start_width - (x - start_x)).clamp(0.0, limit.max(0.0));
-        let reenable = self.divider_snapped && asked >= PREVIEW_SNAP_SHUT_WIDTH;
+        let asked = drag.asked_width(x, limit);
+        let reenable = drag.reenable(asked);
         let preview_store = &mut self.preview_store;
         let Some(window) = self.registry.get_mut(window_id) else {
             return;
@@ -1498,7 +1497,8 @@ impl FilesApp {
         window.preview_settings = preview_store.settings();
         window.sync_preview_layout();
         window.follow_preview();
-        self.divider_snapped = outcome.folded;
+        drag.snapped = outcome.folded;
+        self.divider_drag = Some((owner, drag));
         // The width is shared state; every other open browser takes the new
         // side-slot size in the same step as the dragged one.
         self.refresh_all();
@@ -2242,8 +2242,7 @@ impl FilesApp {
                 if self.divider_dragging {
                     self.update_divider_drag(window_id, x);
                     self.divider_dragging = false;
-                    self.divider_drag_origin = None;
-                    self.divider_snapped = false;
+                    self.divider_drag = None;
                     return true;
                 }
                 if self.column_drag.is_some() {

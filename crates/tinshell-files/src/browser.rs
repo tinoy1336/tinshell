@@ -132,14 +132,14 @@ impl BrowserControl {
 
     pub fn tooltip(self) -> &'static str {
         match self {
-            BrowserControl::Back => "Back",
-            BrowserControl::Forward => "Forward",
-            BrowserControl::Up => "Up",
-            BrowserControl::NewFolder => "New folder",
-            BrowserControl::NewWindow => "New window",
-            BrowserControl::Hidden => "Hidden files",
-            BrowserControl::Preview => "Preview",
-            BrowserControl::Reload => "Reload",
+            BrowserControl::Back => "back",
+            BrowserControl::Forward => "forward",
+            BrowserControl::Up => "up",
+            BrowserControl::NewFolder => "new folder",
+            BrowserControl::NewWindow => "new window",
+            BrowserControl::Hidden => "hidden files",
+            BrowserControl::Preview => "preview",
+            BrowserControl::Reload => "reload",
         }
     }
 }
