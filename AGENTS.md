@@ -384,6 +384,16 @@ paths, names or machine state.
   without committing, and release commits only while that same popup still has
   the press armed. Pointer press, pointer leave, cancel, focus loss and popup
   close clear hover and armed press glow.
+- `file_browser` owns the shared file-browser presentation components used
+  directly by Files and the portal chooser: card window shadow/outline chrome,
+  column header cells with centered titles, hover glow and sort caret,
+  column separators, row highlight/selection-blue and hover-white text glow,
+  places-rail geometry and painting with hit rectangles, rounded action
+  buttons and single-line text fields. Files keeps its page and text-layout
+  caches around the shared painters; Portal uses the same components for its
+  chooser card, header buttons, places rail, column headers, row selection
+  glow, status line, save-name/path fields and Cancel/Confirm actions so it
+  reads as a sister app to Files.
 - `card` provides the shared floating card window framework: `CardFrameSpec`,
   `CardFrame` and `CardGeometry` split header, body, status line and action bar;
   header controls, status bar, action bar, key bindings, path bar state and
@@ -1094,7 +1104,12 @@ Portal:
   `SaveFiles` checks collisions before replying. Variant-wrapped options unpack
   deeply, preserving suggested name, folder, filters, directory, multiple and
   modal flags. Shared card listing, places rail, preview pane, multi-select,
-  save-name and overwrite guards apply.
+  save-name and overwrite guards apply. The chooser renders as a Files sister
+  app through `tinshell_ui::file_browser` and `tinshell_ui::chrome`: shared
+  rounded card chrome, glowing header controls, 30 px centred column headers
+  with sort caret, shared places rail, Files-style selected/hover row text glow
+  instead of rectangular selection fills, shared status line, save/path text
+  fields and rounded action buttons.
 - Chooser pointer input routes hover, row and place selection, double-click
   accept, navigation, path edit, name focus, modal buttons, listing scroll,
   preview divider drag, filter dropdown open and option select, and the

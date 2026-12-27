@@ -4,15 +4,17 @@ use std::time::{Duration, Instant};
 
 use tinshell_app::{AxisSource, PointerKind, TouchPhase, WindowEvent};
 use tinshell_draw::Rect;
+use tinshell_ui::file_browser::{
+    COLUMN_HEADER_HEIGHT, ROW_HEIGHT, place_row_rect, places_max_scroll,
+};
 use tinshell_ui::scroll::ScrollSource;
 use tinshell_ui::{CursorRole, Modifiers};
 
 use crate::fs::SortKey;
 use crate::render::{
-    COLUMN_HEADER_HEIGHT, ChooserHover, ChooserLayout, ROW_HEIGHT, breadcrumb_boxes,
-    filter_option_boxes, filter_popup_rect, modal_button_boxes, name_entry_drag_to_x,
-    name_entry_press_at_x, path_edit_drag_to_x, path_edit_press_at_x, place_row_rect,
-    places_max_scroll, preview_open_box,
+    ChooserHover, ChooserLayout, breadcrumb_boxes, filter_option_boxes, filter_popup_rect,
+    modal_button_boxes, name_entry_drag_to_x, name_entry_press_at_x, path_edit_drag_to_x,
+    path_edit_press_at_x, preview_open_box,
 };
 use crate::window::ChooserWindow;
 
@@ -120,7 +122,7 @@ pub fn hit_test(window: &ChooserWindow, filter_open: bool, x: f64, y: f64) -> Ch
         let max_scroll = places_max_scroll(window.places.len(), layout.places.height);
         let scroll = window.places_scroll.clamp(0.0, max_scroll);
         for index in 0..window.places.len() {
-            let row = place_row_rect(index, scroll);
+            let row = place_row_rect(layout.places, index, scroll);
             if inside(row, x, y) && y >= layout.places.y && y < layout.places.bottom() {
                 return ChooserHit::Place(index);
             }

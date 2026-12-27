@@ -780,8 +780,10 @@ impl ChooserWindow {
         let mut changed = false;
         if self.flick_listing.is_active() {
             let layout = crate::render::ChooserLayout::compute(self);
-            let viewport = (layout.listing.height - crate::render::COLUMN_HEADER_HEIGHT).max(0.0);
-            let content = self.visible_entries().len() as f64 * crate::render::ROW_HEIGHT;
+            let viewport =
+                (layout.listing.height - tinshell_ui::file_browser::COLUMN_HEADER_HEIGHT).max(0.0);
+            let content =
+                self.visible_entries().len() as f64 * tinshell_ui::file_browser::ROW_HEIGHT;
             let mut state = tinshell_ui::ScrollState {
                 offset: self.scroll_offset,
                 content,
@@ -798,7 +800,10 @@ impl ChooserWindow {
         }
         if self.flick_places.is_active() {
             let layout = crate::render::ChooserLayout::compute(self);
-            let max = crate::render::places_max_scroll(self.places.len(), layout.places.height);
+            let max = tinshell_ui::file_browser::places_max_scroll(
+                self.places.len(),
+                layout.places.height,
+            );
             let mut offset = self.places_scroll.clamp(0.0, max);
             let before = offset;
             let _ = self.flick_places.advance(now_ms as f64, |_dx, dy| {
@@ -830,8 +835,9 @@ impl ChooserWindow {
     /// Scroll the listing by `dy` pixels, clamped to the visible rows.
     pub fn scroll_by(&mut self, dy: f64) -> bool {
         let layout = crate::render::ChooserLayout::compute(self);
-        let viewport = (layout.listing.height - crate::render::COLUMN_HEADER_HEIGHT).max(0.0);
-        let content = self.visible_entries().len() as f64 * crate::render::ROW_HEIGHT;
+        let viewport =
+            (layout.listing.height - tinshell_ui::file_browser::COLUMN_HEADER_HEIGHT).max(0.0);
+        let content = self.visible_entries().len() as f64 * tinshell_ui::file_browser::ROW_HEIGHT;
         let max = (content - viewport).max(0.0);
         let next = (self.scroll_offset + dy).clamp(0.0, max);
         let changed = (next - self.scroll_offset).abs() > f64::EPSILON;
@@ -842,7 +848,8 @@ impl ChooserWindow {
     /// Scroll the places rail by `dy` pixels, clamped to its rows.
     pub fn scroll_places_by(&mut self, dy: f64) -> bool {
         let layout = crate::render::ChooserLayout::compute(self);
-        let max = crate::render::places_max_scroll(self.places.len(), layout.places.height);
+        let max =
+            tinshell_ui::file_browser::places_max_scroll(self.places.len(), layout.places.height);
         let current = self.places_scroll.clamp(0.0, max);
         let next = (current + dy).clamp(0.0, max);
         let changed = (next - current).abs() > f64::EPSILON;
