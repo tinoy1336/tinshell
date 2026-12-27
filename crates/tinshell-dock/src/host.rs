@@ -8155,14 +8155,53 @@ mod tests {
                     "{label}: workspaces hidden after reveal in tablet mode"
                 );
             }
+            let before_slots: Vec<(String, f64)> = app
+                .row
+                .entries()
+                .iter()
+                .map(|entry| (entry.name.clone(), entry.slot))
+                .collect();
+            let before_spec = app.layer_specs()[0].clone();
             app.models.tablet = false;
             app.sync_model_visibility();
             t = settle_row_animations(&mut app, t + 100);
-            for name in ["workspaces", "keyboard"] {
+            if expanded {
                 assert!(
-                    app.row.entry(name).is_some_and(|entry| entry.hidden),
-                    "{label}: {name} stayed visible in laptop mode"
+                    app.row.is_revealed(),
+                    "{label}: tablet deactivation collapsed the reveal immediately"
                 );
+                for name in ["workspaces", "keyboard"] {
+                    let entry = app.row.entry(name).expect(name);
+                    assert!(
+                        !entry.hidden,
+                        "{label}: {name} vanished before overflow collapse"
+                    );
+                }
+                assert_eq!(
+                    app.layer_specs()[0].wire_size(),
+                    before_spec.wire_size(),
+                    "{label}: tablet deactivation resized the pill in one frame"
+                );
+                assert_eq!(
+                    app.layer_specs()[0].margins,
+                    before_spec.margins,
+                    "{label}: tablet deactivation moved the pill in one frame"
+                );
+                for (name, slot) in &before_slots {
+                    if let Some(entry) = app.row.entry(name) {
+                        assert!(
+                            (entry.slot - *slot).abs() < 0.001,
+                            "{label}: {name} slot jumped on tablet deactivation"
+                        );
+                    }
+                }
+            } else {
+                for name in ["workspaces", "keyboard"] {
+                    assert!(
+                        app.row.entry(name).is_some_and(|entry| entry.hidden),
+                        "{label}: {name} stayed visible while collapsed in laptop mode"
+                    );
+                }
             }
             let overflow_slot = app.row.entry("overflow").unwrap().slot;
             let mut seen: Vec<(f64, String)> = Vec::new();
@@ -8172,22 +8211,70 @@ mod tests {
                 }
                 assert!(
                     (entry.slot - overflow_slot).abs() >= 0.5,
-                    "{label}: tablet->laptop {} stacked on overflow slot",
+                    "{label}: {} stacked on overflow slot",
                     entry.name
                 );
                 for (slot, other) in &seen {
                     assert!(
                         (entry.slot - *slot).abs() >= 0.5,
-                        "{label}: tablet->laptop {} stacked on {other} slot {slot}",
+                        "{label}: {} stacked on {other} slot {slot}",
                         entry.name
                     );
                 }
                 seen.push((entry.slot, entry.name.clone()));
             }
 
+            if expanded {
+                let leave_ms = t + 100;
+                pointer_leave(&mut app, leave_ms);
+                let mut now = leave_ms;
+                for _ in 0..3000 {
+                    if !app.row.is_revealed() && app.row.is_revealing() {
+                        break;
+                    }
+                    let Some(deadline) = app.next_deadline_ms() else {
+                        break;
+                    };
+                    now = deadline.max(now + 1);
+                    app.tick(now);
+                }
+                assert!(!app.row.is_revealed(), "{label}: overflow did not collapse");
+                assert!(app.row.is_revealing(), "{label}: collapse had no animation");
+                for name in ["workspaces", "keyboard"] {
+                    let entry = app.row.entry(name).expect(name);
+                    assert!(
+                        !entry.hidden,
+                        "{label}: {name} hidden before collapse animation"
+                    );
+                    assert!(entry.suppressed, "{label}: {name} not fading in collapse");
+                }
+                for _ in 0..400 {
+                    if !app.row.is_revealing() && !app.row.is_animating() {
+                        break;
+                    }
+                    let Some(deadline) = app.next_deadline_ms() else {
+                        break;
+                    };
+                    now = deadline.max(now + 1);
+                    app.tick(now);
+                }
+                for name in ["workspaces", "keyboard"] {
+                    assert!(
+                        app.row.entry(name).is_some_and(|entry| entry.hidden),
+                        "{label}: {name} stayed visible after collapse"
+                    );
+                }
+                t = now;
+            }
+
             app.models.tablet = true;
             app.sync_model_visibility();
             t = settle_row_animations(&mut app, t + 100);
+            if expanded {
+                pointer_enter(&mut app, "overflow", t + 100);
+                t = settle_row_animations(&mut app, t + 200);
+                assert!(app.row.is_revealed(), "{label}: reveal did not reopen");
+            }
             for name in ["workspaces", "keyboard"] {
                 let entry = app.row.entry(name).expect(name);
                 if expanded || !app.row.effective_hidden(name) {
@@ -8219,6 +8306,99 @@ mod tests {
             }
             let _ = t;
         }
+    }
+
+    #[test]
+    fn tablet_deactivation_animates_out_only_when_overflow_collapses() {
+        let mut app = overflow_dock_app("tablet-collapse-anim", "top-middle", OverflowMode::Hide);
+        app.models.tablet_seeded = true;
+        app.models.tablet = true;
+        app.sync_model_visibility();
+        let mut now = settle_row_animations(&mut app, 1_000);
+        pointer_enter(&mut app, "overflow", now + 100);
+        now = settle_row_animations(&mut app, now + 200);
+        assert!(app.row.is_revealed());
+        let start_slots: Vec<(String, f64)> = app
+            .row
+            .entries()
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.slot))
+            .collect();
+        let before_spec = app.layer_specs()[0].clone();
+        app.models.tablet = false;
+        app.sync_model_visibility();
+        now = settle_row_animations(&mut app, now + 100);
+        assert!(app.row.is_revealed());
+        assert_eq!(app.layer_specs()[0].wire_size(), before_spec.wire_size());
+        assert_eq!(app.layer_specs()[0].margins, before_spec.margins);
+        for name in ["workspaces", "keyboard"] {
+            let entry = app.row.entry(name).expect(name);
+            assert!(!entry.hidden, "{name}: vanished while overflow expanded");
+            assert_eq!(
+                entry.slot,
+                start_slots.iter().find(|(key, _)| key == name).unwrap().1,
+                "{name}: slot jumped while overflow expanded"
+            );
+        }
+
+        pointer_leave(&mut app, now + 100);
+        now += 100;
+        for _ in 0..3000 {
+            if !app.row.is_revealed() && app.row.is_revealing() {
+                break;
+            }
+            let Some(deadline) = app.next_deadline_ms() else {
+                break;
+            };
+            now = deadline.max(now + 1);
+            app.tick(now);
+        }
+        assert!(!app.row.is_revealed());
+        assert!(app.row.is_revealing(), "collapse animation did not start");
+        let start_slot = app.row.entry("workspaces").unwrap().slot;
+        let mut frames: Vec<(f64, f64)> = Vec::new();
+        for _ in 0..400 {
+            if !app.row.is_revealing() && !app.row.is_animating() {
+                break;
+            }
+            let Some(deadline) = app.next_deadline_ms() else {
+                break;
+            };
+            now = deadline.max(now + 1);
+            app.tick(now);
+            if let Some(entry) = app.row.entry("workspaces")
+                && !entry.hidden
+                && entry.appear > 0.001
+                && entry.appear < 0.999
+            {
+                frames.push((entry.appear, entry.slot));
+            }
+        }
+        assert!(
+            frames.len() >= 2,
+            "tablet applet reverse animation had only {} frames: {frames:?}",
+            frames.len()
+        );
+        assert!(
+            frames[0].0 > frames.last().unwrap().0,
+            "tablet applet fade did not progress: {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|(_, slot)| (slot - start_slot).abs() > 0.5),
+            "tablet applet did not glide out during collapse: {frames:?}"
+        );
+        assert!(
+            app.row
+                .entry("workspaces")
+                .is_some_and(|entry| entry.hidden),
+            "tablet applet did not finish hidden after collapse"
+        );
+        assert!(
+            app.row.entry("keyboard").is_some_and(|entry| entry.hidden),
+            "keyboard applet did not finish hidden after collapse"
+        );
     }
 
     fn overflow_dock_app(name: &str, position: &str, mode: OverflowMode) -> DockApp {

@@ -728,19 +728,11 @@ impl DockRow {
                 .iter()
                 .map(|entry| (entry.name.clone(), entry.slot))
                 .collect();
-            self.apply_offsets(true);
-            let deactivated_visible: Vec<String> = self
-                .entries
-                .iter()
-                .filter(|entry| {
-                    entry.name != "overflow"
-                        && !entry.hidden
-                        && self.deactivated.contains(&entry.name)
-                })
-                .map(|entry| entry.name.clone())
-                .collect();
-            for name in deactivated_visible {
-                self.park_in_place(&name);
+            let offsets = self.compute_offsets_for_with(&self.geometry, true, self.mode, true);
+            for entry in &mut self.entries {
+                if let Some(slot) = offsets.get(&entry.name) {
+                    entry.slot = *slot;
+                }
             }
             let restore: Vec<String> = self
                 .entries
@@ -754,7 +746,7 @@ impl DockRow {
                 .collect();
             self.pending_visible.clear();
             if !restore.is_empty() {
-                let offsets = self.compute_offsets_for(&self.geometry, true);
+                let offsets = self.compute_offsets_for_with(&self.geometry, true, self.mode, true);
                 let now_ms = self.last_now_ms;
                 let slot_dur = self.config.timing.pill_anim.max(0.0);
                 let appear_dur = self.config.timing.appear_anim.max(0.0);
@@ -980,16 +972,6 @@ impl DockRow {
         }
         if scheduled {
             self.settle_after_anim = true;
-        }
-    }
-
-    fn park_in_place(&mut self, name: &str) {
-        if let Some(entry) = self.entry_mut(name)
-            && !entry.hidden
-        {
-            entry.suppressed = true;
-            entry.appear = 0.0;
-            entry.hidden = true;
         }
     }
 
