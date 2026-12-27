@@ -1283,7 +1283,14 @@ Notes, files, annotate and media:
   in-memory document, replacing the active editor's image and clearing strokes
   and history without binding the source path; the text popover keeps text
   paste, missing or undecodable clipboard images flash without changing the
-  document, and in-memory documents are skipped by session snapshots.
+  document, and in-memory documents are skipped by session snapshots. Opening a
+  path from a command or cold-start argument maps the editor window immediately
+  with the shared `tinshell_ui::loading` three-dot placeholder centred in the
+  body viewport while the still image decodes off the UI thread; the host wakes
+  on the loading frame deadline, applies the decoded surface on a later tick,
+  refreshes the unique title, and surfaces decode failures as the editor error
+  without dropping the window. `open_resolved` stays synchronous for restore
+  and direct callers.
 
 Greeter:
 

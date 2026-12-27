@@ -17,6 +17,8 @@ use crate::layout::{
 };
 use crate::style::AnnotateStyle;
 
+const LOADING_DOTS_SIZE: f64 = 18.0;
+
 struct Palette {
     card: Paint,
     ink: Paint,
@@ -104,7 +106,23 @@ fn draw_editor(
 ) {
     canvas.fill_rect(layout.surface, palette.card);
     draw_header(canvas, editor, layout, palette, font_family);
-    render_canvas(canvas, layout.body, editor.image.as_ref(), &editor.strokes);
+    if editor.loading {
+        let dots = tinshell_ui::loading::layout(
+            font_family,
+            LOADING_DOTS_SIZE,
+            layout.body,
+            editor.loading_frame,
+        );
+        dots.paint(
+            canvas,
+            font_family,
+            LOADING_DOTS_SIZE,
+            palette.ink.with_alpha(0.45),
+            palette.ink,
+        );
+    } else {
+        render_canvas(canvas, layout.body, editor.image.as_ref(), &editor.strokes);
+    }
     draw_status(canvas, editor, layout, palette, font_family);
     draw_popovers(canvas, editor, layout, popovers, palette, font_family);
 }
@@ -653,6 +671,81 @@ mod tests {
         assert_ne!(pixel(&surface, 10, 10), pixel(&surface, 300, 46));
         let scaled = editor.render(630.0, 450.0, 2.0, &config).unwrap();
         assert_eq!((scaled.width(), scaled.height()), (1260, 900));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn loading_placeholder_is_centred_in_body_and_animates_glow() {
+        let dir = scratch("loading-placeholder");
+        let paths = env_paths(&dir);
+        let config = crate::config::open(&paths);
+        let mut state = crate::state::AnnotateState::for_paths(&paths);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.begin_loading(Path::new("/tmp/shot.png"));
+        assert_eq!(editor.status_text(), "loading");
+        let body = editor.layout(630.0, 450.0).body;
+        let font_family = tinshell_ui::UiStyle::builtin().font_family;
+        let dot_score = |surface: &ImageSurface, rect: Rect| -> u32 {
+            let mut best = 0u32;
+            for y in rect.y.floor() as i32..=rect.bottom().ceil() as i32 {
+                for x in rect.x.floor() as i32..=rect.right().ceil() as i32 {
+                    let (r, g, b, a) = pixel(surface, x, y);
+                    best = best.max(u32::from(r) + u32::from(g) + u32::from(b) + u32::from(a));
+                }
+            }
+            best
+        };
+        for frame in [0u8, 2] {
+            editor.loading_frame = frame;
+            let dots = tinshell_ui::loading::layout(&font_family, 18.0, body, frame);
+            let min_x = dots
+                .rects
+                .iter()
+                .map(|rect| rect.x)
+                .fold(f64::INFINITY, f64::min);
+            let max_x = dots
+                .rects
+                .iter()
+                .map(|rect| rect.right())
+                .fold(f64::NEG_INFINITY, f64::max);
+            let min_y = dots
+                .rects
+                .iter()
+                .map(|rect| rect.y)
+                .fold(f64::INFINITY, f64::min);
+            let max_y = dots
+                .rects
+                .iter()
+                .map(|rect| rect.bottom())
+                .fold(f64::NEG_INFINITY, f64::max);
+            assert!(((min_x + max_x) / 2.0 - (body.x + body.width / 2.0)).abs() <= 1.01);
+            assert!(
+                ((min_y + max_y) / 2.0 - (body.y + body.height / 2.0)).abs() <= 1.01,
+                "loading dots centred in the body viewport"
+            );
+            let surface = editor.render(630.0, 450.0, 1.0, &config).unwrap();
+            let scores: Vec<u32> = dots
+                .rects
+                .iter()
+                .map(|rect| dot_score(&surface, *rect))
+                .collect();
+            let (brightest, best) = scores
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, score)| **score)
+                .map(|(index, score)| (index, *score))
+                .unwrap();
+            let background = pixel(&surface, body.x as i32 + 2, body.y as i32 + 2);
+            let background_score = u32::from(background.0)
+                + u32::from(background.1)
+                + u32::from(background.2)
+                + u32::from(background.3);
+            assert!(
+                best > background_score + 30,
+                "placeholder draws bright dots"
+            );
+            assert_eq!(brightest, dots.glow_dot, "frame glow dot is brightest");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

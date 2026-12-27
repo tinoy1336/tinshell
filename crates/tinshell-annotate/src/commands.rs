@@ -167,6 +167,20 @@ mod tests {
         path
     }
 
+    fn settle_loads(app: &mut AnnotateApp) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut now = 0u64;
+        while app.editors.iter().any(|editor| editor.loading) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background image load did not finish"
+            );
+            app.tick(now);
+            now = now.saturating_add(20);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     fn invoke(
         app: &mut AnnotateApp,
         registry: &CommandRegistry<AnnotateApp>,
@@ -290,6 +304,10 @@ mod tests {
         );
         assert_eq!(reply, Reply::text("ok"));
         assert_eq!(app.editor_count(), 2);
+        assert!(app.editors.iter().all(|editor| editor.loading));
+        assert!(app.editors.iter().all(|editor| editor.image.is_none()));
+        settle_loads(&mut app);
+        assert!(app.editors.iter().all(|editor| editor.image.is_some()));
         let reply = invoke(&mut app, &registry, &["annotate", "save"]);
         let out = dir.join("shot one-annotated.png");
         assert_eq!(reply, Reply::text(format!("ok: {}", out.display())));
@@ -384,12 +402,15 @@ mod tests {
         let image = fixture(&dir, "shot.png");
         let base = app_at(&dir);
         let env = base.env.clone();
-        let opened = AnnotateApp::mount(
+        let mut opened = AnnotateApp::mount(
             env.clone(),
             &["open".to_string(), image.to_string_lossy().into_owned()],
         )
         .unwrap();
         assert_eq!(opened.editor_count(), 1);
+        assert!(opened.newest().unwrap().loading);
+        assert!(opened.newest().unwrap().image.is_none());
+        settle_loads(&mut opened);
         assert!(opened.newest().unwrap().image.is_some());
         let bare = AnnotateApp::mount(env, &["open".to_string()]).unwrap();
         assert_eq!(bare.editor_count(), 1);

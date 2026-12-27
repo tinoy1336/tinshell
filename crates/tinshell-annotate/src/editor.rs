@@ -111,6 +111,8 @@ pub struct EditorWindow {
     pub working_path: Option<PathBuf>,
     pub source_path: Option<PathBuf>,
     pub in_memory: bool,
+    pub loading: bool,
+    pub loading_frame: u8,
     title_base: String,
     pub error: Option<String>,
     pub flash: Option<String>,
@@ -169,6 +171,8 @@ impl EditorWindow {
             working_path: None,
             source_path: None,
             in_memory: false,
+            loading: false,
+            loading_frame: 0,
             title_base: "annotate".to_string(),
             error: None,
             flash: None,
@@ -329,6 +333,8 @@ impl EditorWindow {
     pub fn load(&mut self, path: Option<&Path>) {
         self.error = None;
         self.in_memory = false;
+        self.loading = false;
+        self.loading_frame = 0;
         self.working_path = None;
         let Some(path) = path else {
             self.image = None;
@@ -350,21 +356,7 @@ impl EditorWindow {
             return;
         }
         match load_image(path) {
-            Ok(surface) => {
-                let name = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
-                self.image = Some(LoadedImage {
-                    path: path.to_path_buf(),
-                    surface,
-                });
-                self.source_path = Some(path.to_path_buf());
-                self.title_base = name.clone();
-                self.frame.set_title(name);
-                self.reset_history();
-                self.dirty = false;
-            }
+            Ok(surface) => self.adopt_image(path, surface),
             Err(error) => {
                 self.error = Some(format!("cannot load image: {error}"));
                 self.image = None;
@@ -376,11 +368,65 @@ impl EditorWindow {
         self.sync_status();
     }
 
+    fn adopt_image(&mut self, path: &Path, surface: ImageSurface) {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        self.image = Some(LoadedImage {
+            path: path.to_path_buf(),
+            surface,
+        });
+        self.source_path = Some(path.to_path_buf());
+        self.title_base = name.clone();
+        self.frame.set_title(name);
+        self.in_memory = false;
+        self.loading = false;
+        self.loading_frame = 0;
+        self.reset_history();
+        self.dirty = false;
+        self.sync_status();
+    }
+
+    /// Begin lazy loading for `path`; the window maps with the shared loading
+    /// placeholder until the worker result is applied.
+    pub fn begin_loading(&mut self, path: &Path) {
+        self.error = None;
+        self.in_memory = false;
+        self.working_path = None;
+        self.source_path = Some(path.to_path_buf());
+        self.image = None;
+        self.loading = true;
+        self.loading_frame = 0;
+        self.reset_history();
+        self.dirty = false;
+        self.sync_status();
+    }
+
+    /// Apply a finished background load or surface its failure cleanly.
+    pub fn finish_loading(&mut self, path: &Path, result: Result<ImageSurface, String>) {
+        match result {
+            Ok(surface) => self.adopt_image(path, surface),
+            Err(error) => {
+                self.loading = false;
+                self.loading_frame = 0;
+                self.error = Some(format!("cannot load image: {error}"));
+                self.image = None;
+                self.source_path = None;
+                self.reset_history();
+                self.dirty = false;
+                self.sync_status();
+            }
+        }
+    }
+
     /// Replace the document with an in-memory pasted image surface.
     pub fn load_pasted_image(&mut self, surface: ImageSurface, name: &str) {
         self.error = None;
         self.working_path = None;
         self.source_path = None;
+        self.loading = false;
+        self.loading_frame = 0;
         self.image = Some(LoadedImage {
             path: PathBuf::from(name),
             surface,
@@ -406,6 +452,9 @@ impl EditorWindow {
 
     /// Status bar text for the current state.
     pub fn status_text(&self) -> String {
+        if self.loading {
+            return "loading".to_string();
+        }
         if let Some(error) = &self.error {
             return format!("error: {error}");
         }
@@ -1318,6 +1367,8 @@ impl EditorWindow {
         self.text_popover = None;
         self.image = None;
         self.source_path = None;
+        self.loading = false;
+        self.loading_frame = 0;
         self.reset_history();
         self.frame.destroy();
     }

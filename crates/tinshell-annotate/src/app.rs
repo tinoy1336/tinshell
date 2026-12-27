@@ -1,7 +1,7 @@
 //! Annotate app state, editor registry and placement queue.
 
-use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
@@ -34,6 +34,7 @@ use crate::hypr::{
     monotonic_micros,
 };
 use crate::layout::ids;
+use crate::load::PendingImageLoad;
 use crate::state::{AnnotateState, AnnotateWindowPayload};
 use crate::window::resolve_target;
 
@@ -149,6 +150,8 @@ pub struct AnnotateApp {
     pub editors: Vec<EditorWindow>,
     pub save_dialogs: Vec<SaveAsDialog>,
     pub colour_dialogs: Vec<ColourDialog>,
+    loads: HashMap<u64, PendingImageLoad>,
+    load_frame_ms: Option<u64>,
     pending: VecDeque<PendingPlacement>,
     now_ms: u64,
     next_id: u64,
@@ -197,6 +200,8 @@ impl AnnotateApp {
             editors: Vec::new(),
             save_dialogs: Vec::new(),
             colour_dialogs: Vec::new(),
+            loads: HashMap::new(),
+            load_frame_ms: None,
             pending: VecDeque::new(),
             now_ms: 0,
             next_id: 1,
@@ -236,18 +241,20 @@ impl AnnotateApp {
     /// does nothing when no editor waits for a cascade rule.
     pub fn attach_service_hooks(service: &mut Service<Self>) {
         service.set_hooks(
-            ServiceHooks::new().with_tick(|app: &mut Self, now_ms: u64| {
-                app.now_ms = now_ms;
-                if app.pending_placements() > 0 {
-                    let source: Box<dyn HyprSource> = app
-                        .hypr_source
-                        .take()
-                        .unwrap_or_else(|| Box::new(SystemHypr));
-                    app.place_pending(source.as_ref());
-                    app.hypr_source = Some(source);
-                }
-                app.tick(now_ms);
-            }),
+            ServiceHooks::new()
+                .with_deadline(|app: &Self| app.next_deadline_ms())
+                .with_tick(|app: &mut Self, now_ms: u64| {
+                    app.now_ms = now_ms;
+                    if app.pending_placements() > 0 {
+                        let source: Box<dyn HyprSource> = app
+                            .hypr_source
+                            .take()
+                            .unwrap_or_else(|| Box::new(SystemHypr));
+                        app.place_pending(source.as_ref());
+                        app.hypr_source = Some(source);
+                    }
+                    app.tick(now_ms);
+                }),
         );
     }
 
@@ -287,6 +294,10 @@ impl AnnotateApp {
                 next = Some(next.map_or(deadline, |current: u64| current.min(deadline)));
             }
         }
+        if self.editors.iter().any(|editor| editor.loading) {
+            let deadline = self.load_frame_ms.unwrap_or(0);
+            next = Some(next.map_or(deadline, |current: u64| current.min(deadline)));
+        }
         next
     }
 
@@ -304,6 +315,8 @@ impl AnnotateApp {
             (editor.mode as u8).hash(&mut hasher);
             editor.dirty.hash(&mut hasher);
             editor.error.hash(&mut hasher);
+            editor.loading.hash(&mut hasher);
+            editor.loading_frame.hash(&mut hasher);
             editor.colour_popover_open.hash(&mut hasher);
             editor.width_popover_open.hash(&mut hasher);
             editor.width_live.hash(&mut hasher);
@@ -380,6 +393,8 @@ impl AnnotateApp {
         for mut dialog in self.colour_dialogs.drain(..) {
             dialog.close();
         }
+        self.loads.clear();
+        self.load_frame_ms = None;
         self.unload_requested = false;
         self.cascade_slot = 0;
         self.pending.clear();
@@ -477,9 +492,54 @@ impl AnnotateApp {
         WindowSession { windows, active }
     }
 
+    /// Poll finished background image decodes and apply them to editors.
+    pub fn poll_loads(&mut self) {
+        let ids: Vec<u64> = self.loads.keys().copied().collect();
+        for id in ids {
+            let Some(result) = self.loads.get(&id).and_then(|job| job.poll()) else {
+                continue;
+            };
+            let path = self
+                .loads
+                .get(&id)
+                .map(|job| job.path().to_path_buf())
+                .unwrap_or_default();
+            self.loads.remove(&id);
+            let Some(index) = self.editors.iter().position(|editor| editor.id == id) else {
+                continue;
+            };
+            self.editors[index].finish_loading(&path, result);
+            if self.editors[index].image.is_some() {
+                self.assign_unique_title(index);
+            }
+            self.mark_session_dirty();
+        }
+        if !self.editors.iter().any(|editor| editor.loading) {
+            self.load_frame_ms = None;
+        }
+    }
+
+    fn advance_loading_frames(&mut self, now_ms: u64) {
+        if !self.editors.iter().any(|editor| editor.loading) {
+            self.load_frame_ms = None;
+            return;
+        }
+        if self.load_frame_ms.is_none_or(|next| now_ms >= next) {
+            for editor in &mut self.editors {
+                if editor.loading {
+                    editor.loading_frame =
+                        (editor.loading_frame + 1) % tinshell_ui::loading::FRAME_COUNT;
+                }
+            }
+            self.load_frame_ms = Some(now_ms.saturating_add(tinshell_ui::loading::FRAME_MS));
+        }
+    }
+
     /// Drive debounced snapshots and compositor geometry polling.
     pub fn tick(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
+        self.poll_loads();
+        self.advance_loading_frames(now_ms);
         for editor in &mut self.editors {
             let (width, _) = editor.mapped_size(&self.config);
             editor.advance_flick(now_ms, width);
@@ -698,7 +758,8 @@ impl AnnotateApp {
         LazyAppSpec::new("annotate", Self::mount_lazy, Self::unmount_lazy)
     }
 
-    /// Resolve and open a named target, or open an empty editor for `None`.
+    /// Resolve and open a named target through a lazy background decode, or
+    /// open an empty editor for `None`.
     pub fn open_editor(&mut self, target: Option<&str>, cwd: Option<&Path>) -> Result<u64, String> {
         match target {
             Some(target) => {
@@ -713,13 +774,13 @@ impl AnnotateApp {
                         return Err(reason);
                     }
                 };
-                Ok(self.open_resolved(&resolved))
+                Ok(self.create_loading_editor(resolved))
             }
             None => Ok(self.open_empty()),
         }
     }
 
-    /// Open an editor for an already resolved image path.
+    /// Open an editor for an already resolved image path, decoding synchronously.
     pub fn open_resolved(&mut self, path: &Path) -> u64 {
         self.create_editor(Some(path.to_path_buf()))
     }
@@ -734,6 +795,34 @@ impl AnnotateApp {
         self.next_id += 1;
         let mut editor = EditorWindow::new(id, &self.config, &mut self.state);
         editor.load(path.as_deref());
+        self.register_editor(editor)
+    }
+
+    fn create_loading_editor(&mut self, path: PathBuf) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut editor = EditorWindow::new(id, &self.config, &mut self.state);
+        editor.begin_loading(&path);
+        let id = self.register_editor(editor);
+        match PendingImageLoad::spawn(id, path.clone()) {
+            Ok(job) => {
+                self.loads.insert(id, job);
+                if self.load_frame_ms.is_none() {
+                    self.load_frame_ms =
+                        Some(self.now_ms.saturating_add(tinshell_ui::loading::FRAME_MS));
+                }
+            }
+            Err(error) => {
+                if let Some(index) = self.editors.iter().position(|editor| editor.id == id) {
+                    self.editors[index].finish_loading(&path, Err(error));
+                }
+            }
+        }
+        id
+    }
+
+    fn register_editor(&mut self, mut editor: EditorWindow) -> u64 {
+        let id = editor.id;
         let base = editor.base_title().to_string();
         let title = self.unique_title(&base, Some(id));
         editor.set_display_title(title.clone());
@@ -916,7 +1005,11 @@ impl AnnotateApp {
                 return;
             }
         };
+        self.loads.remove(&editor_id);
         self.editors[index].load_pasted_image(surface, &pasted.name);
+        if !self.editors.iter().any(|editor| editor.loading) {
+            self.load_frame_ms = None;
+        }
         self.mark_session_dirty();
     }
 
@@ -984,8 +1077,12 @@ impl AnnotateApp {
         let id = self.editors[index].id;
         let key = format!("annotate-{id}");
         self.close_dialogs_for(id);
+        self.loads.remove(&id);
         let mut editor = self.editors.remove(index);
         editor.teardown(&mut self.config);
+        if !self.editors.iter().any(|editor| editor.loading) {
+            self.load_frame_ms = None;
+        }
         self.untrack_placement(&key);
         if self.active_key.as_deref() == Some(&key) {
             self.active_key = self
@@ -2168,6 +2265,121 @@ mod tests {
         }
     }
 
+    fn settle_loading(app: &mut AnnotateApp) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut now = 0u64;
+        while app.editors.iter().any(|editor| editor.loading) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background image load did not finish"
+            );
+            app.tick(now);
+            now = now.saturating_add(20);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn path_open_maps_loading_window_keeps_events_live_and_polls_to_image() {
+        let dir = scratch("lazy-open");
+        let image = fixture(&dir, "shot.png");
+        let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
+        let id = app
+            .open_editor(Some(&image.to_string_lossy()), Some(&dir))
+            .unwrap();
+        assert_eq!(app.editor_count(), 1);
+        let key = format!("annotate-{id}");
+        assert!(
+            app.window_bindings()
+                .iter()
+                .any(|binding| binding.key == key)
+        );
+        let editor = app.editor(id).unwrap();
+        assert!(editor.loading);
+        assert!(editor.image.is_none());
+        assert_eq!(editor.status_text(), "loading");
+        let surface = app.render_window(&key, 630, 450, 1.0).unwrap();
+        assert_eq!((surface.width(), surface.height()), (630, 450));
+        app.window_event(&key, &key_event("h", Some(u32::from('h'))));
+        assert_eq!(
+            app.editor(id).unwrap().mode,
+            crate::tools::ToolMode::Highlight
+        );
+        assert!(app.editor(id).unwrap().loading);
+
+        settle_loading(&mut app);
+        let editor = app.editor(id).unwrap();
+        assert!(!editor.loading);
+        let loaded = editor.image.as_ref().expect("image loaded in background");
+        assert_eq!((loaded.width(), loaded.height()), (24.0, 12.0));
+        assert_eq!(editor.title(), "shot.png");
+        assert!(editor.status_text().contains("shot.png"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn background_decode_failure_surfaces_an_error_and_keeps_the_window() {
+        let dir = scratch("lazy-failure");
+        let bad = dir.join("bad.png");
+        std::fs::write(&bad, b"not a png").unwrap();
+        let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
+        let id = app
+            .open_editor(Some(&bad.to_string_lossy()), Some(&dir))
+            .unwrap();
+        assert!(app.editor(id).unwrap().loading);
+        settle_loading(&mut app);
+        let editor = app.editor(id).unwrap();
+        assert!(!editor.loading);
+        assert!(editor.image.is_none());
+        assert!(
+            editor
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("cannot load image:"))
+        );
+        assert!(
+            editor
+                .status_text()
+                .starts_with("error: cannot load image:")
+        );
+        let key = format!("annotate-{id}");
+        assert!(
+            app.window_bindings()
+                .iter()
+                .any(|binding| binding.key == key)
+        );
+        assert!(app.close_editor(id));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn loading_animation_advances_on_host_deadlines() {
+        let dir = scratch("lazy-animation");
+        let image = fixture(&dir, "shot.png");
+        let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
+        let id = app.open_empty();
+        app.pending.clear();
+        let editor = app.editor_mut(id).unwrap();
+        editor.begin_loading(&image);
+        assert_eq!(editor.loading_frame, 0);
+        app.load_frame_ms = Some(100);
+        assert_eq!(app.next_deadline_ms(), Some(100));
+        app.tick(99);
+        assert_eq!(app.editor(id).unwrap().loading_frame, 0);
+        app.tick(100);
+        assert_eq!(app.editor(id).unwrap().loading_frame, 1);
+        assert!(
+            app.next_deadline_ms()
+                .is_some_and(|deadline| deadline <= 240),
+            "loading animation deadline participates in host wakeups"
+        );
+        app.tick(239);
+        assert_eq!(app.editor(id).unwrap().loading_frame, 1);
+        app.tick(240);
+        assert_eq!(app.editor(id).unwrap().loading_frame, 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn pasted_png(width: f64, height: f64) -> Vec<u8> {
         tinshell_ui::HeadlessSurface::render_png(
             tinshell_ui::RenderTarget::new(width, height, 1.0),
@@ -2310,6 +2522,39 @@ mod tests {
         assert_eq!(service.state.pending_placements(), 0);
         assert!(service.state.next_deadline_ms().is_some());
         assert_ne!(service.state.render_fingerprint(), first_fingerprint);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn service_loop_drives_background_image_load_deadline() {
+        let dir = scratch("service-load");
+        let mut app = test_app(&dir);
+        app.set_hypr_source(Box::new(SharedHypr {
+            codes: Arc::new(Mutex::new(Vec::new())),
+        }));
+        let image = fixture(&dir, "shot.png");
+        let id = app
+            .open_editor(Some(&image.to_string_lossy()), Some(&dir))
+            .unwrap();
+        assert!(app.editor(id).unwrap().loading);
+        let mut service = app.service().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            let _ = service
+                .poll(Some(std::time::Duration::from_millis(5)))
+                .unwrap();
+            if service
+                .state
+                .editor(id)
+                .is_some_and(|editor| !editor.loading)
+            {
+                break;
+            }
+        }
+        let editor = service.state.editor(id).unwrap();
+        assert!(!editor.loading);
+        assert!(editor.image.is_some());
+        assert!(editor.is_presented());
         let _ = std::fs::remove_dir_all(dir);
     }
 

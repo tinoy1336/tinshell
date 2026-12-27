@@ -12,6 +12,7 @@ pub mod effects;
 pub mod export;
 pub mod hypr;
 pub mod layout;
+pub mod load;
 pub mod render;
 pub mod state;
 pub mod style;
