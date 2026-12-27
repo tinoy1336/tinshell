@@ -7,6 +7,8 @@
 //! request object path and the answer arrives later as a
 //! `org.freedesktop.portal.Request.Response` signal.
 
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -553,6 +555,7 @@ pub enum FileChooserPromptResult {
 pub struct FileChooserPrompt {
     receiver: Receiver<FileChooserPromptResult>,
     cancel: Arc<AtomicBool>,
+    title: String,
 }
 
 impl FileChooserPrompt {
@@ -571,6 +574,100 @@ impl FileChooserPrompt {
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// Focus/raise an already open portal chooser for this prompt instead of
+    /// opening a duplicate window. Returns true when a matching chooser window
+    /// was found and focused.
+    pub fn focus_existing(&self) -> bool {
+        focus_existing_file_chooser(&self.title, None)
+    }
+}
+
+/// Focus and raise an existing portal chooser window matching `title` (and
+/// optional compositor class), switching workspace when needed. Uses bounded
+/// `hyprctl` calls and returns false when no matching window exists.
+pub fn focus_existing_file_chooser(title: &str, class: Option<&str>) -> bool {
+    let Some(raw) = hyprctl_bounded(&["-j", "clients"]) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let Some(clients) = value.as_array() else {
+        return false;
+    };
+    for client in clients {
+        let client_title = client
+            .get("title")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        let client_class = client
+            .get("class")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        if client_title != title || class.is_some_and(|expected| expected != client_class) {
+            continue;
+        }
+        let workspace = client
+            .get("workspace")
+            .and_then(|value| value.get("id"))
+            .and_then(|value| value.as_f64());
+        if let Some(workspace) = workspace {
+            let id = if workspace.fract() == 0.0 {
+                format!("{}", workspace as i64)
+            } else {
+                format!("{workspace}")
+            };
+            let _ = hyprctl_bounded(&["dispatch", "workspace", &id]);
+        }
+        let address = client
+            .get("address")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        if address.is_empty() {
+            return workspace.is_some();
+        }
+        if hyprctl_bounded(&["dispatch", "focuswindow", &format!("address:{address}")]).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn hyprctl_bounded(args: &[&str]) -> Option<Vec<u8>> {
+    let mut child = Command::new("hyprctl")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut pipe = stdout;
+        let mut buffer = Vec::new();
+        let _ = pipe.read_to_end(&mut buffer);
+        buffer
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(_) => return None,
+        }
+    };
+    let output = reader.join().unwrap_or_default();
+    status.success().then_some(output)
 }
 
 /// Start one portal prompt worker and call `wake` when it finishes.
@@ -582,6 +679,10 @@ pub fn spawn_file_chooser_prompt(
     request: FileChooserPromptRequest,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> FileChooserPrompt {
+    let title = match &request {
+        FileChooserPromptRequest::Open(request) => request.title.clone(),
+        FileChooserPromptRequest::Save(request) => request.title.clone(),
+    };
     let (sender, receiver) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&cancel);
@@ -604,7 +705,11 @@ pub fn spawn_file_chooser_prompt(
                 wake();
             }
         });
-    FileChooserPrompt { receiver, cancel }
+    FileChooserPrompt {
+        receiver,
+        cancel,
+        title,
+    }
 }
 
 #[cfg(test)]
