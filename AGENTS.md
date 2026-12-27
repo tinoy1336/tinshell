@@ -1124,7 +1124,11 @@ Launcher:
   source instead of an empty card. Lookups are recorded only when an executable
   result is committed by Enter or activation, or when the final query of a
   non-interactive command chain is committed; typed states, debounced queries
-  and display-only settles never enter history.
+  and display-only settles never enter history. A non-interactive executable
+  query commits after `calc.debounceMs` or immediately when async work merges as
+  one provisional recent that the next settled query in the same edit chain
+  replaces; Enter/activation and hiding promote the current settled query
+  durably, and async work still pending on hide records nothing.
 - Debounced python, calculator and bang preview work runs on a worker thread
   and wakes the host loop through the runtime wake handle when finished.
   Dropping a job cancels its token between requests, stale sequences are
@@ -1230,8 +1234,10 @@ Notes, files, annotate and media:
   image parsing is suppressed inside fenced code. Backslash escapes and code
   spans suppress inner parsing. Completed delimiters hide when the
   caret/selection is outside the token; entering or overlapping reveals raw
-  markers, and unmatched markers stay visibly literal while applying valid
-  partial styling (`**foo*`). Delete/Backspace edit raw chars directly, so
+  markers, and unmatched markers stay visibly literal while valid inner pairs
+  still resolve; `**foo*` renders `*foo` with the leading star literal, `foo`
+  italic and the closing marker hidden, and `***foo*` resolves two literal
+  stars plus italic `foo`. Delete/Backspace edit raw chars directly, so
   removing a closing marker exposes incomplete syntax. Reveal state is
   view-only; cursor/selection changes update affected line projections without
   bumping `text_revision` or rebuilding the whole model, and per-line cache
@@ -1252,7 +1258,10 @@ Notes, files, annotate and media:
   selected text range in the note viewport starts a shared drag offering the
   note file's `file://` URI as `text/uri-list` and the selection as
   `text/plain;charset=utf-8` when non-empty; drags that leave the text viewport
-  fall back to text-selection autoscroll.
+  fall back to text-selection autoscroll. An exact image block selection
+  instead offers only the resolved safe image asset path as a `file://` URI in
+  `text/uri-list` with no plain-text markdown payload; mixed, text, missing or
+  escaping selections keep the note URI and raw markdown text.
 - Files: older async enumeration cannot overwrite a newer view; directory
   monitors are cancelled on destroy; reveal selects after listing. The monitor
   polls on a bounded interval, snapshots directory and child metadata to catch
@@ -1299,8 +1308,9 @@ Notes, files, annotate and media:
   cell measured from the file-type glyph metrics, so every row's Name text
   starts at the same x regardless of glyph width or type. While a drag hovers a
   valid drop target, folder rows, breadcrumb segments and breadcrumb popup rows
-  pulse a white hover glow on window frame deadlines and the listing background
-  shows a pulsing white edge glow; invalid, self and descendant targets stay
+  pulse a white hover glow on 16 ms window frame deadlines with a 1280 ms
+  period and the listing background shows a pulsing white edge glow; invalid,
+  self and descendant targets stay
   unlit, and the pulse clears on leave, drop, cancel, focus loss, navigation or
   teardown so idle rendering returns to no animation deadline. Drops move
   within a filesystem and fall back to copy plus delete across devices, or copy
@@ -1412,8 +1422,11 @@ Notes, files, annotate and media:
 - Media: `open` loads exactly the named file; `ring` is the only folder ring;
   refused targets build no window and add no queue entry. Window titles stay
   `media` or `media-N` matching the cascade rule; natural artwork size does not
-  resize the window. Video, album-art and animated frames try
-  `try_paint_rgba_gpu` before the CPU premultiply path; CPU fallback caches one
+  resize the window. A blank media window (`empty`) paints the shared bottom
+  card-chrome status bar with the muted label `no media`; loaded viewer and
+  transport footers, hit regions, cursor roles and window sizing are unchanged.
+  Video, album-art and animated frames try `try_paint_rgba_gpu` before the CPU
+  premultiply path; CPU fallback caches one
   premultiplied ARGB32 surface per slot (video, art, current animation frame)
   keyed by frame identity and cleared when frames are replaced.
 - Media stills use `paint_image_with_matrix` with the Gtk f32 scale/origin
