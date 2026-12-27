@@ -545,6 +545,20 @@ mod tests {
         );
         assert_eq!(config.appearance.step_colours.overflow.len(), 4);
         assert_eq!(
+            config.appearance.ring_colours.wifi_rate.get("down"),
+            Some(&ConfigColour {
+                rgb: [0.56, 0.84, 0.64],
+                alpha: 1.0,
+            })
+        );
+        assert_eq!(
+            config.appearance.ring_colours.wifi_rate.get("up"),
+            Some(&ConfigColour {
+                rgb: [0.96, 0.73, 0.55],
+                alpha: 1.0,
+            })
+        );
+        assert_eq!(
             config.appearance.ring_colours.bluetooth_rate.get("down"),
             Some(&ConfigColour {
                 rgb: [0.54, 0.71, 0.97],

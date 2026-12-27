@@ -139,8 +139,8 @@ impl Default for WifiConfig {
             glyph_colour: colour(0.94, 0.94, 0.94, 0.92),
             text_shadow: colour(0.0, 0.0, 0.0, 0.44),
             text_shadow_offset: 1.0,
-            ring_down: colour(0.2, 0.8, 0.2, 1.0),
-            ring_up: colour(1.0, 0.6, 0.15, 1.0),
+            ring_down: colour(0.56, 0.84, 0.64, 1.0),
+            ring_up: colour(0.96, 0.73, 0.55, 1.0),
             icons: WifiIcons::default(),
             step_colours: [
                 colour(0.85, 0.25, 0.25, 0.8),
@@ -1175,6 +1175,8 @@ mod tests {
         let config = WifiConfig::default();
         assert_eq!(config.layout_icon_size, 34.0);
         assert_eq!(config.ring_thickness, 2.5);
+        assert_eq!(config.ring_down, Paint::new(0.56, 0.84, 0.64, 1.0));
+        assert_eq!(config.ring_up, Paint::new(0.96, 0.73, 0.55, 1.0));
         assert_eq!(config.font_icon_size, 15.0);
         assert_eq!(config.wifi_floor, 100_000.0);
         assert_eq!(config.wifi_window, 30.0);
@@ -1220,7 +1222,7 @@ mod tests {
         assert_eq!(config.icons.wifi_disabled, "X");
         assert_eq!(config.icons.wifi_on, "\u{f05a9}");
         assert_eq!(config.ring_down, Paint::new(0.0, 1.0, 0.0, 0.5));
-        assert_eq!(config.ring_up, Paint::new(1.0, 0.6, 0.15, 1.0));
+        assert_eq!(config.ring_up, Paint::new(0.96, 0.73, 0.55, 1.0));
         assert_eq!(config.step_colours[2], Paint::new(0.0, 0.0, 1.0, 1.0));
         assert_eq!(config.wifi_floor, 5000.0);
         assert_eq!(config.wifi_window, 10.0);
