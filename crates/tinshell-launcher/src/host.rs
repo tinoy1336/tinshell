@@ -1371,6 +1371,52 @@ mod integration_tests {
     }
 
     #[test]
+    fn enter_on_non_executable_expression_is_a_noop() {
+        let fixture = Fixture::new("enter-noop");
+        let (mut app, calls) = fixture.app("enter-noop");
+        app.window.history = vec!["50 cad to usd".into()];
+        app.show();
+        app.set_query("50 cad to usd");
+        assert!(app.window.results.is_empty());
+        let selected = app.window.selected;
+        app.handle_window_event(&key_event(0xff0d, "\r", true));
+        assert!(
+            app.window.visible,
+            "non-executable Enter must keep launcher open"
+        );
+        assert_eq!(app.window.selected, selected);
+        assert_eq!(app.window.input.text(), "50 cad to usd");
+        assert!(calls.borrow().copies.is_empty());
+        assert!(calls.borrow().opens.is_empty());
+        assert!(calls.borrow().launches.is_empty());
+    }
+
+    #[test]
+    fn enter_on_recent_query_without_executable_result_is_a_noop() {
+        let fixture = Fixture::new("recent-enter-noop");
+        let (mut app, calls) = fixture.app("recent-enter-noop");
+        app.config
+            .set("sources.calc", serde_json::json!(false))
+            .unwrap();
+        app.window.history = vec!["50 cad to usd".into()];
+        app.show();
+        assert_eq!(app.window.results[0].title, "50 cad to usd");
+        assert_eq!(
+            app.window.results[0].action,
+            RowAction::CommitQuery("50 cad to usd".into())
+        );
+        app.handle_window_event(&key_event(0xff0d, "\r", true));
+        assert!(app.window.visible, "non-executable recent Enter stays open");
+        assert!(app.window.input.text().is_empty());
+        assert_eq!(app.window.selected, 0);
+        assert_eq!(app.window.results[0].title, "50 cad to usd");
+        assert_eq!(app.window.history, vec!["50 cad to usd"]);
+        assert!(calls.borrow().copies.is_empty());
+        assert!(calls.borrow().opens.is_empty());
+        assert!(calls.borrow().launches.is_empty());
+    }
+
+    #[test]
     fn enter_on_typed_conversion_records_it_immediately() {
         let fixture = Fixture::new("typed-conversion-enter");
         let (mut app, calls) = fixture.app("typed-conversion-enter");

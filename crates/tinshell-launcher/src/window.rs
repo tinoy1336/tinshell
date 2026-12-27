@@ -1702,6 +1702,26 @@ impl LauncherWindow {
     }
 
     fn commit_recent_query(&mut self, query: &str, ctx: &SourceContext<'_>) -> Option<Activation> {
+        let query = query.trim();
+        if query.is_empty() {
+            return None;
+        }
+        let mut probe = Combiner::new();
+        let batch = probe.query_did_change(query, ctx);
+        let executable = batch
+            .results
+            .first()
+            .is_some_and(|row| row_executes(&row.action));
+        let pending = probe.pending_work().is_some();
+        if !executable && !pending {
+            return Some(Activation {
+                action: RowAction::Refuse,
+                hide: false,
+                selected: self.selected,
+                count: self.results.len(),
+                ran: false,
+            });
+        }
         self.set_query(query, ctx);
         if self
             .results
@@ -3347,7 +3367,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_query_recent_conversion_commits_and_plain_lookup_keeps_query() {
+    fn empty_query_recent_conversion_commits_and_plain_lookup_is_noop() {
         let fixture = Fixture::new("window-empty-recents-commit");
         let history = vec!["1 cup to ml".to_string(), "plain lookup".to_string()];
         let ctx = fixture.context(&history);
@@ -3376,7 +3396,9 @@ mod tests {
         let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
         assert!(matches!(outcome, KeyOutcome::Handled));
         assert!(window.visible);
-        assert_eq!(window.input.text(), "plain lookup");
+        assert!(window.input.text().is_empty());
+        assert_eq!(window.selected, 1);
+        assert_eq!(window.results[1].title, "plain lookup");
     }
 
     #[test]
