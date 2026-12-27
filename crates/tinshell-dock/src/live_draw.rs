@@ -389,6 +389,7 @@ pub fn draw_step_icon(
             down_ring,
             up_ring,
         } => {
+            let connected = glyph.as_str() == "bluetoothConnected";
             if rf > 0.001 {
                 let down = config
                     .appearance
@@ -434,7 +435,20 @@ pub fn draw_step_icon(
                     -std::f64::consts::FRAC_PI_2,
                 );
             }
-            let gc = config.appearance.glyph_colour;
+            let gc = if connected {
+                config
+                    .appearance
+                    .ring_colours
+                    .volume_by_type
+                    .get("bluetooth")
+                    .copied()
+                    .unwrap_or(ConfigColour {
+                        rgb: [0.54, 0.71, 0.97],
+                        alpha: 1.0,
+                    })
+            } else {
+                config.appearance.glyph_colour
+            };
             draw_glyph_centered(
                 config,
                 canvas,
@@ -1963,73 +1977,136 @@ mod tests {
         }
     }
 
+    fn render_bluetooth_step(
+        glyph: &str,
+        down_ring: f64,
+        up_ring: f64,
+        config: &DockConfig,
+    ) -> Vec<u8> {
+        let (surface, cr) = Canvas::new_surface(34, 34).unwrap();
+        let canvas = Canvas::new(&cr);
+        canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+        draw_step_icon(
+            &canvas,
+            config,
+            "bluetooth",
+            &crate::live::StepIcon::Bluetooth {
+                glyph: glyph.to_string(),
+                down_ring,
+                up_ring,
+            },
+            17.0,
+            17.0,
+            34.0,
+            1.0,
+            1.0,
+            false,
+        );
+        surface.flush();
+        let mut bytes = Vec::new();
+        surface
+            .with_data(|data| bytes.extend_from_slice(data))
+            .unwrap();
+        bytes
+    }
+
+    fn count_bluetooth_pixels(
+        bytes: &[u8],
+        inner: bool,
+        channel_test: impl Fn(&[u8]) -> bool,
+    ) -> usize {
+        bytes
+            .chunks_exact(4)
+            .enumerate()
+            .filter(|(index, pixel)| {
+                let x = (*index % 34) as f64 + 0.5;
+                let y = (*index / 34) as f64 + 0.5;
+                let distance_sq = (x - 17.0).powi(2) + (y - 17.0).powi(2);
+                let radius_ok = if inner {
+                    distance_sq <= 12.0_f64.powi(2)
+                } else {
+                    distance_sq > 12.0_f64.powi(2)
+                };
+                radius_ok && pixel[3] > 0 && channel_test(pixel)
+            })
+            .count()
+    }
+
+    fn blue_dominant(pixel: &[u8]) -> bool {
+        u16::from(pixel[0]) > u16::from(pixel[2]) + 20
+            && u16::from(pixel[1]) > u16::from(pixel[2]) + 10
+    }
+
+    fn violet_dominant(pixel: &[u8]) -> bool {
+        u16::from(pixel[2]) > u16::from(pixel[1]) + 30
+            && u16::from(pixel[0]) > u16::from(pixel[1]) + 30
+    }
+
+    fn red_dominant(pixel: &[u8]) -> bool {
+        u16::from(pixel[2]) > u16::from(pixel[0]) + 20
+            && u16::from(pixel[2]) > u16::from(pixel[1]) + 20
+    }
+
     #[test]
     fn bluetooth_step_icon_draws_blue_down_and_violet_up_rings() {
         let config = DockConfig::default();
-        let render = |down_ring: f64, up_ring: f64, config: &DockConfig| -> Vec<u8> {
-            let (surface, cr) = Canvas::new_surface(34, 34).unwrap();
-            let canvas = Canvas::new(&cr);
-            canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
-            draw_step_icon(
-                &canvas,
-                config,
-                "bluetooth",
-                &crate::live::StepIcon::Bluetooth {
-                    glyph: "bluetoothConnected".to_string(),
-                    down_ring,
-                    up_ring,
-                },
-                17.0,
-                17.0,
-                34.0,
-                1.0,
-                1.0,
-                false,
-            );
-            surface.flush();
-            let mut bytes = Vec::new();
-            surface
-                .with_data(|data| bytes.extend_from_slice(data))
-                .unwrap();
-            bytes
-        };
-        let blue_dominant = |bytes: &[u8]| {
-            bytes
-                .chunks_exact(4)
-                .filter(|pixel| {
-                    pixel[3] > 0
-                        && u16::from(pixel[0]) > u16::from(pixel[2]) + 20
-                        && u16::from(pixel[1]) > u16::from(pixel[2]) + 10
-                })
-                .count()
-        };
-        let violet_dominant = |bytes: &[u8]| {
-            bytes
-                .chunks_exact(4)
-                .filter(|pixel| {
-                    pixel[3] > 0
-                        && u16::from(pixel[2]) > u16::from(pixel[1]) + 30
-                        && u16::from(pixel[0]) > u16::from(pixel[1]) + 30
-                })
-                .count()
-        };
-        let idle = render(0.0, 0.0, &config);
-        assert_eq!(blue_dominant(&idle), 0);
-        assert_eq!(violet_dominant(&idle), 0);
-        let down_only = render(80.0, 0.0, &config);
-        assert!(blue_dominant(&down_only) > 0, "blue download arc missing");
-        assert_eq!(violet_dominant(&down_only), 0);
-        let up_only = render(0.0, 80.0, &config);
-        assert_eq!(blue_dominant(&up_only), 0);
-        assert!(violet_dominant(&up_only) > 0, "violet upload arc missing");
+        let idle = render_bluetooth_step("bluetoothConnected", 0.0, 0.0, &config);
+        assert_eq!(count_bluetooth_pixels(&idle, false, blue_dominant), 0);
+        assert_eq!(count_bluetooth_pixels(&idle, false, violet_dominant), 0);
+        let down_only = render_bluetooth_step("bluetoothConnected", 80.0, 0.0, &config);
+        assert!(
+            count_bluetooth_pixels(&down_only, false, blue_dominant) > 0,
+            "blue download arc missing"
+        );
+        assert_eq!(
+            count_bluetooth_pixels(&down_only, false, violet_dominant),
+            0
+        );
+        let up_only = render_bluetooth_step("bluetoothConnected", 0.0, 80.0, &config);
+        assert_eq!(count_bluetooth_pixels(&up_only, false, blue_dominant), 0);
+        assert!(
+            count_bluetooth_pixels(&up_only, false, violet_dominant) > 0,
+            "violet upload arc missing"
+        );
         let custom = DockConfig::from_value(&serde_json::json!({
             "appearance": {"ringColours": {"bluetoothRate": {
                 "down": {"rgb": [0.0, 0.0, 1.0], "alpha": 1.0},
                 "up": {"rgb": [0.5, 0.0, 0.5], "alpha": 1.0}
             }}}
         }));
-        assert_eq!(render(80.0, 80.0, &config), render(80.0, 80.0, &config));
-        assert_ne!(render(80.0, 0.0, &custom), down_only);
+        assert_eq!(
+            render_bluetooth_step("bluetoothConnected", 80.0, 80.0, &config),
+            render_bluetooth_step("bluetoothConnected", 80.0, 80.0, &config)
+        );
+        assert_ne!(
+            render_bluetooth_step("bluetoothConnected", 80.0, 0.0, &custom),
+            down_only
+        );
+    }
+
+    #[test]
+    fn bluetooth_connected_glyph_uses_bluetooth_volume_colour() {
+        let config = DockConfig::default();
+        let connected = render_bluetooth_step("bluetoothConnected", 0.0, 0.0, &config);
+        assert!(
+            count_bluetooth_pixels(&connected, true, blue_dominant) > 0,
+            "connected bluetooth glyph must use the bluetooth volume ring colour"
+        );
+        for state in ["bluetoothIdle", "bluetoothDisabled"] {
+            let frame = render_bluetooth_step(state, 0.0, 0.0, &config);
+            assert_eq!(
+                count_bluetooth_pixels(&frame, true, blue_dominant),
+                0,
+                "{state} glyph must keep the default ink"
+            );
+        }
+        let overridden = DockConfig::from_value(&serde_json::json!({
+            "appearance": {"ringColours": {"volumeByType": {
+                "bluetooth": {"rgb": [1.0, 0.0, 0.0], "alpha": 1.0}
+            }}}
+        }));
+        let red_connected = render_bluetooth_step("bluetoothConnected", 0.0, 0.0, &overridden);
+        assert!(count_bluetooth_pixels(&red_connected, true, red_dominant) > 0);
     }
 
     #[test]

@@ -1564,8 +1564,10 @@ Dock and applets:
   baseline on reset, scales rates against a 100 kbps floor and 30 s windowed
   maximum, and returns zero rates when the ioctl is unavailable without logging.
   Counters cover aggregate controller traffic, not only audio payload. The closed
-  Bluetooth icon draws blue download and violet upload overlap rings from
-  `appearance.ringColours.bluetoothRate`; zero throughput paints no filled ring.
+  Bluetooth icon draws its connected glyph in
+  `appearance.ringColours.volumeByType.bluetooth`; disabled and idle states keep
+  the default glyph ink. The closed Bluetooth icon draws blue download and
+  violet upload overlap rings from `appearance.ringColours.bluetoothRate`.
 - Overflow mode changes end an active reveal session. Fan-out entries fade out
   in place and queue their appear at the new layout slot after staying entries
   and the overflow icon glide, so mode switches never cross painted applets or
