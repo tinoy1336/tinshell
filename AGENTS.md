@@ -90,8 +90,8 @@ Known gaps:
   metadata while keeping pre-existing directories and unrelated files. The
   host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM file
   supplied for the root install check.
-- Release artifacts and their source stamp are current over 442 source files
-  (`350e90c13428ae9844492a5b778b5acdca31d2ba55dd63bfc00c73811fde35e2`);
+- Release artifacts and their source stamp are current over 558 source files
+  (`ed63db7675596094fe5f5cf5d82182d762a0ee40222b212a77247a290d57cec9`);
   `scripts/check-builds.sh` exits 0 and `scripts/build-all.sh` must run after
   any crate source change. `scripts/check-palette.sh` exits 0 with carriers
   current at revision 2575377.
