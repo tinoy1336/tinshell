@@ -376,8 +376,10 @@ paths, names or machine state.
   their painted extent and clip padding so glow surfaces expand clips and
   popups without cutting hover glow. `tinshell_ui::loading` owns the shared
   animated `...` loading placeholder, its ping-pong glow phases, frame timing
-  and call-site size scaling; call sites lay it out centred in a viewport and
-  paint it with their own base and glow ink. The shared confirmation popup uses
+  and `call_site_size(viewport)` scaling
+  (`((min(width, height) * 0.14).round().clamp(24.0, 44.0))`); call sites lay
+  it out centred in a viewport and paint it with their own base and glow ink.
+  The shared confirmation popup uses
   the glass panel fill, promptd-style outset shadows and compact padding with
   content-sized wrapped text and glyph-only glowing cancel and confirm actions.
   It focuses Confirm by default; a held Enter arms the focused action glow
@@ -393,7 +395,25 @@ paths, names or machine state.
   caches around the shared painters; Portal uses the same components for its
   chooser card, header buttons, places rail, column headers, row selection
   glow, status line, save-name/path fields and Cancel/Confirm actions so it
-  reads as a sister app to Files.
+  reads as a sister app to Files. Places-rail row hover paints white text and
+  glyph glow with no rectangular fill. `tooltip` owns lowercase tooltip wording
+  (`tooltip_label`), the 350 ms `TooltipState` delay, placement and paint;
+  every app renders tooltips through it. `path_navigator` owns the shared
+  breadcrumb path strip used by Files and Portal: root and segment geometry,
+  edge overflow indicators, thin overflow scrollbar, hover/drop glow, clipped
+  hit boxes and tail box, with `breadcrumb_bases_for_path`, `layout_path_navigator`,
+  `draw_path_navigator` and `breadcrumb_hit_boxes`. `preview_divider` owns the
+  shared pane split geometry, drag arithmetic with snap-shut/reopen threshold,
+  cursor hit width and divider paint used by Files and Portal.
+  `file_picker_footer` owns the shared clickable bottom-left file-picker footer
+  used by Media, Annotate and the chooser status strip: `layout_file_picker_footer`,
+  `file_picker_footer_hit` (grab cursor), `file_picker_footer_clicked`,
+  `file_picker_footer_label` and `draw_file_picker_footer`.
+- `popup_surface` owns frosted popup and menu surfaces: `PopupSurfaceSpec`,
+  `FrostedPopup`, `frosted_menu_spec`, `frosted_popup_spec`,
+  `frosted_popup_cache_key`, `place_popup_panel`, `paint_frosted_popup`,
+  `paint_frosted_menu`, and `PopupFade`/`PopupFadePhase` open-close opacity with
+  deterministic deadlines; zero opacity skips painting.
 - `card` provides the shared floating card window framework: `CardFrameSpec`,
   `CardFrame` and `CardGeometry` split header, body, status line and action bar;
   header controls, status bar, action bar, key bindings, path bar state and
@@ -1109,11 +1129,15 @@ Portal:
   deeply, preserving suggested name, folder, filters, directory, multiple and
   modal flags. Shared card listing, places rail, preview pane, multi-select,
   save-name and overwrite guards apply. The chooser renders as a Files sister
-  app through `tinshell_ui::file_browser` and `tinshell_ui::chrome`: shared
-  rounded card chrome, glowing header controls, 30 px centred column headers
-  with sort caret, shared places rail, Files-style selected/hover row text glow
-  instead of rectangular selection fills, shared status line, save/path text
-  fields and rounded action buttons.
+  app through `tinshell_ui::file_browser`, `tinshell_ui::chrome`,
+  `tinshell_ui::path_navigator`, `tinshell_ui::preview_divider` and
+  `tinshell_ui::tooltip`: shared 45 px rounded card header with glowing glyph
+  controls and preview toggle, shared breadcrumb path navigator, shared 30 px
+  centred column headers with sort caret, shared places rail with glow hover
+  and no rectangular fill, Files-style selected/hover row text glow instead of
+  rectangular selection fills, shared status-bar typography in the thin footer
+  strip with glyph-only cancel/accept actions, save/path text fields and
+  lowercase tooltips.
 - Chooser pointer input routes hover, row and place selection, double-click
   accept, navigation, path edit, name focus, modal buttons, listing scroll,
   preview divider drag, filter dropdown open and option select, and the
@@ -1128,7 +1152,16 @@ Portal:
   Chooser windows adopt compositor Configure width and height in place for
   layout, rendering, pointer hit testing and cursor roles while the pinned map
   spec keeps defaultWidth and defaultHeight; the preview divider requests
-  ew-resize while hovered or dragging.
+  ew-resize while hovered or dragging. The chooser has no bottom action bar:
+  its thin 26 px footer status strip carries path/count/free-space text and
+  glyph-only x/checkmark cancel/accept actions at the right (accept is the
+  selection-colour active glyph). The preview toggle sits in the shared
+  header trailing controls, the breadcrumb strip uses the shared Files path
+  navigator with scroll, tail-to-edit and shared hit boxes, the preview divider
+  uses the shared Files divider width and held fold/reopen drag, and the places
+  rail uses shared glow hover with no rectangular fill. Header, places and
+  footer actions show lowercase tooltips through shared `tinshell_ui::tooltip`
+  state.
 
 Launcher:
 
@@ -1297,7 +1330,8 @@ Notes, files, annotate and media:
   hover and drag. The Up control is disabled and dimmed at the filesystem root,
   including root-equivalent empty or slash-only paths, keeps its hit region so
   it is never hidden, ignores hover and press, and the `/` breadcrumb segment
-  tooltip reads Root; the deterministic render test
+  tooltip reads lowercase `root`; header and breadcrumb tooltips render through
+  shared `tinshell_ui::tooltip` lowercase layout; the deterministic render test
   `tinshell-files/src/render.rs::root_up_control_paints_disabled_colour_matching_back_and_forward`
   proves its disabled colour matches Back and Forward. Ctrl+A and Shift+arrow
   collect multiple selected rows; Ctrl+C publishes selected files, directories
@@ -1428,10 +1462,14 @@ Notes, files, annotate and media:
   closing copy is dismissed at the fade deadline. Regression tests:
   `tinshell-files/src/browser.rs::breadcrumb_menu_close_fades_out_then_dismisses_and_releases_input`
   and `tinshell-files/src/browser.rs::confirmation_popup_cancel_and_confirm_fade_out_then_dismiss`.
-  The breadcrumb path bar scrolls horizontally on
-  overflow with edge chevrons, drag and wheel input and auto-scroll to the
-  current directory; breadcrumb popups toggle on release with symmetric glow
-  padding, and meta column values reserve dedicated left and right cell inset.
+  The breadcrumb path bar uses the shared `tinshell_ui::path_navigator`
+  geometry, paint and hit boxes (Files keeps its per-window segment-width cache)
+  and scrolls horizontally on overflow with edge chevrons, drag and wheel input
+  and auto-scroll to the current directory; breadcrumb popups toggle on release
+  with symmetric glow padding, use the shared `tinshell_ui::popup_surface`
+  frosted menu surface, and meta column values reserve dedicated left and right
+  cell inset. Files divider split/paint and drag state use the shared
+  `tinshell_ui::preview_divider` component.
   Files header controls and the bottom status bar render and hit-test through
   the shared `tinshell_ui::chrome` header and status primitives while keeping
   the exact current visuals and interactions.
