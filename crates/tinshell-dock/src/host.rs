@@ -8296,6 +8296,45 @@ mod tests {
     }
 
     #[test]
+    fn overflow_caret_display_touch_motion_does_not_park_clock_hover() {
+        for mode in [OverflowMode::Auto, OverflowMode::Show, OverflowMode::Hide] {
+            let label = format!("touch-motion {mode:?}");
+            let mut app = overflow_dock_app("overflow-caret-touch-motion", "top-middle", mode);
+            pointer_enter(&mut app, "overflow", 1_100);
+            app.tick(1_400);
+            pointer_leave(&mut app, 1_500);
+            let t = settle_overflow_caret(&mut app, 1_500, &label);
+            assert_eq!(app.clock.fade, 0.0, "{label}: temporary caret");
+
+            let (x, y) = point_for(&app, "overflow");
+            let touch_ms = t + 200;
+            send_touch(&mut app, TouchPhase::Down, x, y, touch_ms);
+            send_touch(&mut app, TouchPhase::Motion, x + 2.0, y, touch_ms + 5);
+            send_touch(&mut app, TouchPhase::Up, x + 2.0, y, touch_ms + 10);
+            assert!(app.row.is_overflow_panel_open(), "{label}: touch reopen");
+            assert!(
+                !app.clock.cursor_in_overflow,
+                "{label}: touch motion parked overflow clock hover"
+            );
+            assert!(
+                !app.row.cursor_inside().contains("overflow"),
+                "{label}: touch motion parked row cursor keeper"
+            );
+            let t = settle_overflow_caret(&mut app, touch_ms + 10, &label);
+            assert!(!app.row.is_overflow_panel_open(), "{label}: auto closed");
+            assert!(!app.row.is_revealed(), "{label}: collapsed");
+            assert!(
+                app.clock_timeline.reappear_pending(),
+                "{label}: clock reappear did not rearm after touch motion"
+            );
+            let later = advance_overflow_clock_reappear(&mut app, t);
+            assert_eq!(app.clock.fade, 1.0, "{label}: clock at {later}");
+            assert_eq!(overflow_clock_fade(&app), 1.0, "{label}: clock face");
+            assert!(app.clock_deadline_ms.is_some(), "{label}: clock tick");
+        }
+    }
+
+    #[test]
     fn touch_open_overflow_auto_closes_across_positions_and_overflow_modes() {
         for mode in [OverflowMode::Auto, OverflowMode::Show, OverflowMode::Hide] {
             for position in crate::layout::POSITIONS {

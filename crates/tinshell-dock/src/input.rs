@@ -724,10 +724,21 @@ impl SurfaceRouter {
         now_ms: f64,
     ) -> Vec<RouteEvent> {
         self.now_ms = now_ms;
-        if !self.in_bounds(row, config, x, y) {
-            return self.force_leave();
-        }
         let from_touch = source == InputSource::Touch;
+        if !self.in_bounds(row, config, x, y) {
+            return if from_touch {
+                Vec::new()
+            } else {
+                self.force_leave()
+            };
+        }
+        if from_touch {
+            return self
+                .hit(row, config, x, y)
+                .map(RouteEvent::Motion)
+                .into_iter()
+                .collect();
+        }
         let leave = self.last_leave.take().filter(|(_, _, at)| {
             !from_touch && now_ms - *at >= 0.0 && now_ms - *at <= SWEEP_GAP_MS
         });
@@ -783,14 +794,23 @@ impl SurfaceRouter {
         now_ms: f64,
     ) -> Vec<RouteEvent> {
         self.now_ms = now_ms;
-        if !self.in_bounds(row, config, x, y) {
-            return self.force_leave();
-        }
         let from_touch = source == InputSource::Touch;
-        let prev = self.last_pointer;
-        if !from_touch {
-            self.last_pointer = Some((x, y));
+        if !self.in_bounds(row, config, x, y) {
+            return if from_touch {
+                Vec::new()
+            } else {
+                self.force_leave()
+            };
         }
+        if from_touch {
+            return self
+                .hit(row, config, x, y)
+                .map(RouteEvent::Motion)
+                .into_iter()
+                .collect();
+        }
+        let prev = self.last_pointer;
+        self.last_pointer = Some((x, y));
         self.last_in_bounds_motion_ms = now_ms;
         let target = self.hit(row, config, x, y);
         self.last_leave = None;
@@ -2197,6 +2217,32 @@ mod tests {
         assert!(release.is_empty(), "touch release emitted {release:?}");
         assert!(router.last_pointer.is_none());
         assert!(router.hover_target.is_none());
+    }
+
+    #[test]
+    fn touch_motion_never_latches_hover_or_cursor() {
+        let (config, row, mut router) = row_fixture();
+        let icon_size = config.layout.icon_size;
+        let slot = row.entry("wifi").unwrap().slot - router.band_start;
+        let x = slot + icon_size / 2.0;
+        let y = config.layout.pill_height - icon_size / 2.0;
+        let press = router.route_press(&row, &config, x, y, InputSource::Touch, 20.0);
+        assert!(press.iter().any(|event| matches!(
+            event,
+            RouteEvent::PressOpen {
+                from_touch: true,
+                ..
+            }
+        )));
+        let motion = router.route_motion(&row, &config, x + 3.0, y, InputSource::Touch, 25.0);
+        assert!(
+            motion
+                .iter()
+                .all(|event| matches!(event, RouteEvent::Motion(_))),
+            "touch motion emitted hover events: {motion:?}"
+        );
+        assert!(router.hover_target.is_none());
+        assert!(router.last_pointer.is_none());
     }
 
     #[test]
