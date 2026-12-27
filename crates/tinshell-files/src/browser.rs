@@ -396,6 +396,7 @@ pub struct BrowserWindow {
     pub(crate) confirm_frost_cache: std::cell::RefCell<Option<PopupSurfaceCache>>,
     pub(crate) render_cache: std::cell::RefCell<crate::render::BrowserRenderCache>,
     pub(crate) rows_revision: u64,
+    pub(crate) selection_revision: u64,
     pub status: CardStatusBar,
     pub monitor: DirectoryMonitor,
     pub debounce: ReloadDebounce,
@@ -501,6 +502,7 @@ impl BrowserWindow {
             confirm_frost_cache: std::cell::RefCell::new(None),
             render_cache: std::cell::RefCell::new(crate::render::BrowserRenderCache::default()),
             rows_revision: 0,
+            selection_revision: 0,
             status: CardStatusBar::new(),
             monitor,
             debounce: ReloadDebounce::new(options.reload_debounce_ms),
@@ -1153,6 +1155,7 @@ impl BrowserWindow {
             self.picked.insert(entry.path.clone());
             self.selection_anchor = Some(entry.path.clone());
         }
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.hover_row = None;
         self.update_scroll_bounds();
         if consume_restore {
@@ -1286,6 +1289,7 @@ impl BrowserWindow {
         self.picked = self.rows.iter().map(|entry| entry.path.clone()).collect();
         self.selection = Some(primary);
         self.selection_anchor = Some(self.rows[primary].path.clone());
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.scroll.ensure_visible(primary, ROW_HEIGHT);
         self.follow_preview();
         self.update_status();
@@ -1308,6 +1312,7 @@ impl BrowserWindow {
             self.picked.insert(entry.path.clone());
             self.selection_anchor = Some(entry.path.clone());
         }
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         if let Some(index) = next {
             self.scroll.ensure_visible(index, ROW_HEIGHT);
         }
@@ -1340,6 +1345,7 @@ impl BrowserWindow {
             .map(|entry| entry.path.clone())
             .collect();
         self.selection = Some(target);
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.scroll.ensure_visible(target, ROW_HEIGHT);
         self.follow_preview();
         self.update_status();
@@ -1386,6 +1392,7 @@ impl BrowserWindow {
             self.selection_anchor = Some(path);
             self.scroll.ensure_visible(index, ROW_HEIGHT);
         }
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.follow_preview();
         self.update_status();
         true
@@ -1463,7 +1470,7 @@ impl BrowserWindow {
         self.update_status();
     }
 
-    fn selected_count(&self) -> usize {
+    pub(crate) fn selected_count(&self) -> usize {
         let Some(primary) = self.selected_path() else {
             return 0;
         };
@@ -2496,6 +2503,7 @@ impl BrowserWindow {
         self.items.clear();
         self.rows.clear();
         self.picked.clear();
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.selection_anchor = None;
         self.rows.shrink_to_fit();
         self.items.shrink_to_fit();

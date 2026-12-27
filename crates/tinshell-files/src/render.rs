@@ -2276,6 +2276,7 @@ fn popup_surface_cache_key(
     window.loading.hash(&mut hasher);
     window.error.hash(&mut hasher);
     window.rows.len().hash(&mut hasher);
+    window.rows_revision.hash(&mut hasher);
     for row in &window.rows {
         row.name.hash(&mut hasher);
         row.display_name.hash(&mut hasher);
@@ -2288,9 +2289,7 @@ fn popup_surface_cache_key(
         row.modified_ms.hash(&mut hasher);
     }
     window.selection.hash(&mut hasher);
-    for path in &window.picked {
-        path.hash(&mut hasher);
-    }
+    window.selection_revision.hash(&mut hasher);
     window.hover_row.hash(&mut hasher);
     window.hover_segment.hash(&mut hasher);
     window.drop_target.hash(&mut hasher);
@@ -9654,6 +9653,33 @@ mod tests {
         }
         glow::blur_argb32(&mut buffer, width, height, radius, 1);
         assert_eq!(buffer, reference);
+    }
+
+    #[test]
+    fn popup_surface_cache_key_tracks_selection_and_rows_revisions() {
+        let mut window = generated_large_window(120);
+        let style = UiStyle::builtin();
+        let rect = Rect::new(10.0, 10.0, 200.0, 160.0);
+        let key = |window: &BrowserWindow| {
+            let layout = compute_layout(window);
+            popup_surface_cache_key(window, &layout, rect, &style, 1.0, 1.0)
+        };
+        let base = key(&window);
+        assert!(window.select_all());
+        let selected = key(&window);
+        assert_ne!(selected, base, "selection revision invalidates popup cache");
+        assert!(window.toggle_row(1));
+        let toggled = key(&window);
+        assert_ne!(
+            toggled, selected,
+            "picked row change invalidates popup cache"
+        );
+        window.rerender();
+        assert_ne!(
+            key(&window),
+            toggled,
+            "rows revision invalidates popup cache"
+        );
     }
 
     #[test]

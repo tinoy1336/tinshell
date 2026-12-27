@@ -948,9 +948,7 @@ impl FilesApp {
             window.error.hash(&mut hasher);
             window.rows.len().hash(&mut hasher);
             window.selection.hash(&mut hasher);
-            for path in &window.picked {
-                path.hash(&mut hasher);
-            }
+            window.selection_revision.hash(&mut hasher);
             window.hover_row.hash(&mut hasher);
             window.hover_segment.hash(&mut hasher);
             window
@@ -7919,6 +7917,12 @@ mod tests {
             assert!(layout.visible_row_range(window).count() < 40);
             assert_eq!(window.render_cache.borrow().meta_builds, 1);
         }
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            assert!(window.select_all());
+            assert!(window.rows.len() > 2500);
+            assert_eq!(window.selected_count(), window.rows.len());
+        }
         crate::render::reset_text_layout_cache_stats();
         let stable = app.render_fingerprint();
         for _ in 0..100 {
@@ -7933,6 +7937,15 @@ mod tests {
         assert_eq!(
             misses, 0,
             "fingerprint does no row layout or formatting work"
+        );
+        let toggled = {
+            let window = app.registry.get_mut(id).unwrap();
+            assert!(window.toggle_row(1));
+            app.render_fingerprint()
+        };
+        assert_ne!(
+            toggled, stable,
+            "toggling one picked row invalidates the fingerprint"
         );
         let revision = app.window_bindings_revision().unwrap();
         let window = app.registry.get_mut(id).unwrap();
