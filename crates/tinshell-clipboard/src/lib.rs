@@ -14,6 +14,9 @@ pub mod style;
 pub mod thumbs;
 pub mod time;
 
+#[cfg(test)]
+mod test_support;
+
 pub use app::ClipboardApp;
 pub use capture::{
     CaptureBackend, CaptureClock, CaptureMachine, CaptureOutcome, CaptureSettings, LiveBackend,

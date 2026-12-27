@@ -300,23 +300,7 @@ pub fn draw_card(config: &SliceConfig, canvas: &Canvas, state: &CardState, theme
 mod tests {
     use super::*;
     use crate::config::SliceConfig;
-
-    fn surface_pixel(surface: &cairo::ImageSurface, x: i32, y: i32) -> (u8, u8, u8, u8) {
-        let stride = surface.stride();
-        let mut pixel = (0, 0, 0, 0);
-        surface
-            .with_data(|data| {
-                let offset = (y * stride + x * 4) as usize;
-                pixel = (
-                    data[offset + 2],
-                    data[offset + 1],
-                    data[offset],
-                    data[offset + 3],
-                );
-            })
-            .unwrap();
-        pixel
-    }
+    use crate::test_support::surface_pixel;
 
     fn render_card(config: &SliceConfig, state: &CardState) -> (cairo::ImageSurface, Vec<u8>) {
         let theme = Theme::builtin();

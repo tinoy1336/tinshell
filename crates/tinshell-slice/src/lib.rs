@@ -12,3 +12,6 @@ pub mod entry;
 pub mod host;
 pub mod menu;
 pub mod render;
+
+#[cfg(test)]
+mod test_support;

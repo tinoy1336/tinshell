@@ -959,18 +959,9 @@ pub(crate) use paint_card;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config;
     use crate::notifd::HintValue;
-    use tinshell_config::ConfigStore;
+    use crate::test_support::style;
     use tinshell_services::Urgency;
-
-    fn style() -> NotificationStyle {
-        NotificationStyle::from_config(&ConfigStore::new(
-            "/tmp/finn-card-test-never-written.json",
-            config::schema(),
-            config::defaults(),
-        ))
-    }
 
     fn entry() -> NotificationEntry {
         NotificationEntry {

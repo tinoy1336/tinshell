@@ -1,6 +1,10 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use tinshell_config::ConfigStore;
+
+use crate::style::NotificationStyle;
+
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct ShortTempDir {
@@ -27,6 +31,15 @@ impl Drop for ShortTempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+/// Style derived from the shipped defaults without touching the disk.
+pub(crate) fn style() -> NotificationStyle {
+    NotificationStyle::from_config(&ConfigStore::new(
+        "/tmp/tinshell-notifications-test-never-written.json",
+        crate::config::schema(),
+        crate::config::defaults(),
+    ))
 }
 
 #[cfg(test)]

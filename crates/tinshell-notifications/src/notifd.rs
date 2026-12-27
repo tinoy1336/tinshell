@@ -793,16 +793,7 @@ pub fn inhibited_ids(inhibitors: &[String]) -> BTreeSet<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config;
-    use tinshell_config::ConfigStore;
-
-    fn style() -> NotificationStyle {
-        NotificationStyle::from_config(&ConfigStore::new(
-            "/tmp/finn-notifd-test-never-written.json",
-            config::schema(),
-            config::defaults(),
-        ))
-    }
+    use crate::test_support::style;
 
     fn input(app: &str, summary: &str, urgency: Urgency) -> NotificationInput {
         let mut input = NotificationInput::new(app, summary, "body");

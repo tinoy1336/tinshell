@@ -322,24 +322,8 @@ pub fn draw_dock(config: &SliceConfig, canvas: &Canvas, state: &DockState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{differing_pixels, surface_pixel};
     use tinshell_draw::Canvas;
-
-    fn surface_pixel(surface: &cairo::ImageSurface, x: i32, y: i32) -> (u8, u8, u8, u8) {
-        let stride = surface.stride();
-        let mut pixel = (0, 0, 0, 0);
-        surface
-            .with_data(|data| {
-                let offset = (y * stride + x * 4) as usize;
-                pixel = (
-                    data[offset + 2],
-                    data[offset + 1],
-                    data[offset],
-                    data[offset + 3],
-                );
-            })
-            .unwrap();
-        pixel
-    }
 
     fn render_dock(config: &SliceConfig, state: &DockState) -> (cairo::ImageSurface, Vec<u8>) {
         let geometry = DockGeometry::for_count(config, state.applets.len());
@@ -354,13 +338,6 @@ mod tests {
             .with_data(|data| bytes.extend_from_slice(data))
             .unwrap();
         (surface, bytes)
-    }
-
-    fn differing_pixels(a: &[u8], b: &[u8]) -> usize {
-        a.chunks_exact(4)
-            .zip(b.chunks_exact(4))
-            .filter(|(left, right)| left != right)
-            .count()
     }
 
     #[test]

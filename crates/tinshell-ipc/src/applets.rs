@@ -4,7 +4,7 @@
 //! request/reply correlation per frame. A client sends one `Hello` frame per
 //! connection, then any number of `Request` frames, each carrying a client id
 //! that the server echoes. Replies use the structured envelope with the same
-//! error kinds as the previous protocol: `unknown-path`, `bad-arg`,
+//! error kinds: `unknown-path`, `bad-arg`,
 //! `call-failed`, `no-sample` and `denied`.
 
 use serde::de::{self, Deserializer};

@@ -293,21 +293,12 @@ fn write_fixture_png(path: &Path, width: i32, height: i32, colour: tinshell_draw
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::scratch;
     use tinshell_draw::Paint;
-
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "tinshell-clipboard-thumbs-{}-{name}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
     fn build_thumbnail_scales_long_edge_to_96_and_keeps_aspect() {
-        let dir = scratch("scale");
+        let dir = scratch("thumbs", "scale");
         let src = dir.join("src.png");
         let out = dir.join("thumbs/abc.png");
         write_fixture_png(&src, 200, 100, Paint::from_rgb8(10, 20, 30, 1.0));
@@ -322,7 +313,7 @@ mod tests {
 
     #[test]
     fn wide_and_tall_sources_keep_aspect_ratios() {
-        let dir = scratch("aspects");
+        let dir = scratch("thumbs", "aspects");
         for (name, width, height, expected) in
             [("wide", 978, 92, (96, 9)), ("tall", 462, 1010, (44, 96))]
         {
@@ -339,7 +330,7 @@ mod tests {
 
     #[test]
     fn gif_still_builds_thumbnail_through_shared_decoder() {
-        let dir = scratch("gif");
+        let dir = scratch("thumbs", "gif");
         let store = ClipboardStore::new(&dir);
         const GIF_1X1: &[u8] = &[
             0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00,
@@ -356,7 +347,7 @@ mod tests {
 
     #[test]
     fn small_image_scales_up_to_the_thumbnail_box() {
-        let dir = scratch("small");
+        let dir = scratch("thumbs", "small");
         let src = dir.join("small.png");
         let out = dir.join("small-thumb.png");
         write_fixture_png(&src, 40, 20, Paint::from_rgb8(200, 100, 50, 1.0));
@@ -367,7 +358,7 @@ mod tests {
 
     #[test]
     fn ensure_thumb_is_cached_and_failed_attempt_is_remembered() {
-        let dir = scratch("cache");
+        let dir = scratch("thumbs", "cache");
         let store = ClipboardStore::new(&dir);
         assert!(store.save_image("id1", b"not a png", ImageExt::Png));
         let mut thumbs = ThumbnailStore::new(store);
@@ -436,7 +427,7 @@ mod tests {
 
     #[test]
     fn large_screenshot_downscale_averages_fine_lines_without_stripes() {
-        let dir = scratch("stripes");
+        let dir = scratch("thumbs", "stripes");
         let src = dir.join("src.png");
         let out = dir.join("thumb.png");
         write_stripe_fixture_png(&src, 2400, 1180);
@@ -460,7 +451,7 @@ mod tests {
 
     #[test]
     fn transparent_source_keeps_see_through_area_and_premultiplied_edge() {
-        let dir = scratch("alpha");
+        let dir = scratch("thumbs", "alpha");
         let src = dir.join("src.png");
         let out = dir.join("thumb.png");
         write_split_alpha_fixture_png(&src, 400, 200);
@@ -495,7 +486,7 @@ mod tests {
 
     #[test]
     fn stale_cache_version_invalidates_thumbs_and_rebuilds_from_blob() {
-        let dir = scratch("cache-version");
+        let dir = scratch("thumbs", "cache-version");
         let store = ClipboardStore::new(&dir);
         let src = dir.join("src.png");
         write_fixture_png(&src, 200, 100, Paint::from_rgb8(10, 20, 30, 1.0));
@@ -544,7 +535,7 @@ mod tests {
 
     #[test]
     fn backfill_reports_missing_image_entries_and_prune_bounds_textures() {
-        let dir = scratch("backfill");
+        let dir = scratch("thumbs", "backfill");
         let store = ClipboardStore::new(&dir);
         let entries = vec![
             ClipboardEntry::image("a", 1, ImageExt::Png, None),

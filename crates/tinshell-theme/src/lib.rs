@@ -4,7 +4,7 @@
 //! every colour and geometry token from a palette document, and
 //! `Theme::builtin` holds the current token values. Carrier records carry the
 //! template, palette and output digests so the palette gate can report drift,
-//! a pin mismatch or a failed render with the same exit codes as before.
+//! a pin mismatch or a failed render with exit codes 1 and 2.
 
 use std::collections::BTreeMap;
 
