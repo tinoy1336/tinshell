@@ -805,6 +805,16 @@ impl EditorWindow {
     pub fn begin_loading(&mut self, path: &Path) {
         self.touch_session();
         self.reset_animation();
+        self.clear_tooltip();
+        self.hovered = None;
+        self.pressed = None;
+        self.focused = None;
+        self.drag = None;
+        self.dragged_this_press = false;
+        self.text_popover = None;
+        self.colour_popover_open = false;
+        self.width_popover_open = false;
+        self.flick.cancel();
         self.error = None;
         self.in_memory = false;
         self.working_path = None;
@@ -840,6 +850,40 @@ impl EditorWindow {
         }
     }
 
+    /// Enter the loading placeholder while keeping the current document and
+    /// history intact for rollback on failure (paste and drop loads).
+    pub fn begin_transient_loading(&mut self) {
+        if self.loading {
+            return;
+        }
+        self.loading = true;
+        self.loading_frame = 0;
+        self.error = None;
+        self.clear_tooltip();
+        self.hovered = None;
+        self.pressed = None;
+        self.focused = None;
+        self.drag = None;
+        self.dragged_this_press = false;
+        self.text_popover = None;
+        self.colour_popover_open = false;
+        self.width_popover_open = false;
+        self.flick.cancel();
+        self.sync_status();
+    }
+
+    /// Leave a transient loading placeholder without replacing the document.
+    pub fn finish_transient_loading(&mut self) {
+        self.loading = false;
+        self.loading_frame = 0;
+        self.sync_status();
+    }
+
+    /// True while a deferred content load blocks window interaction.
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
     /// The file-backed image path a drag-out offers, or `None` for an
     /// in-memory, empty or still-loading document.
     pub fn drag_source_path(&self) -> Option<PathBuf> {
@@ -858,6 +902,9 @@ impl EditorWindow {
     /// 42x42 drag icon showing the current document image.
     pub fn drag_icon(&self) -> Result<ImageSurface, String> {
         const ICON_SIZE: i32 = 42;
+        if self.loading {
+            return Err("image is loading".to_string());
+        }
         let image = self.image.as_ref().ok_or_else(|| "no image".to_string())?;
         let surface = ImageSurface::create(cairo::Format::ARgb32, ICON_SIZE, ICON_SIZE)
             .map_err(|error| error.to_string())?;
@@ -881,6 +928,9 @@ impl EditorWindow {
     /// Replace the document with the first decodable image among `paths` as
     /// one undoable history step. Non-image or missing paths change nothing.
     pub fn replace_image_from_paths(&mut self, paths: &[String]) -> Result<(), String> {
+        if self.loading {
+            return Err("image is loading".to_string());
+        }
         if paths.is_empty() {
             return Err("not an image".to_string());
         }
@@ -901,6 +951,17 @@ impl EditorWindow {
         }
         let (surface, animation) =
             decode_document_file(path).map_err(|error| format!("not an image: {error}"))?;
+        self.finish_replace_image_from_path(path, surface, animation);
+        Ok(())
+    }
+
+    /// Apply a completed dropped-image decode as one undoable replacement.
+    pub fn finish_replace_image_from_path(
+        &mut self,
+        path: &Path,
+        surface: ImageSurface,
+        animation: Option<Animation>,
+    ) {
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -926,7 +987,6 @@ impl EditorWindow {
             after: Box::new(after),
         });
         self.touch_session();
-        Ok(())
     }
 
     /// Replace the document with an in-memory pasted image surface.
@@ -1123,6 +1183,9 @@ impl EditorWindow {
     }
 
     pub fn set_mode(&mut self, mode: ToolMode) {
+        if self.loading {
+            return;
+        }
         self.mode = mode;
         self.touch_session();
     }
@@ -1138,6 +1201,9 @@ impl EditorWindow {
     }
 
     pub fn set_colour(&mut self, colour: impl Into<String>) {
+        if self.loading {
+            return;
+        }
         self.colour = colour.into();
         self.touch_session();
     }
@@ -1147,6 +1213,9 @@ impl EditorWindow {
     }
 
     pub fn undo(&mut self) {
+        if self.loading {
+            return;
+        }
         let Some(entry) = self.history.pop() else {
             return;
         };
@@ -1173,6 +1242,9 @@ impl EditorWindow {
     }
 
     pub fn redo(&mut self) {
+        if self.loading {
+            return;
+        }
         let Some(entry) = self.redo_stack.pop() else {
             return;
         };
@@ -1197,7 +1269,7 @@ impl EditorWindow {
     }
 
     pub fn clear_all(&mut self) {
-        if self.strokes.is_empty() {
+        if self.loading || self.strokes.is_empty() {
             return;
         }
         self.reset_history();
@@ -1291,6 +1363,11 @@ impl EditorWindow {
 
     /// Update hover state from a pointer position.
     pub fn pointer_move(&mut self, x: f64, y: f64, width: f64, height: f64) {
+        if self.loading {
+            self.hovered = None;
+            self.clear_tooltip();
+            return;
+        }
         if self.pressed == Some(crate::layout::ids::TEXT_ENTRY) {
             self.text_pointer_drag(x, width, height);
         }
@@ -1425,6 +1502,9 @@ impl EditorWindow {
 
     /// Pan the leading tool row by a raw wheel delta in logical pixels.
     pub fn scroll_tools(&mut self, delta_y: f64, window_width: f64) {
+        if self.loading {
+            return;
+        }
         let (_, max) = crate::layout::clamp_tools_scroll(self.tools_scroll, window_width);
         let next = (self.tools_scroll + delta_y).clamp(0.0, max);
         if next != self.tools_scroll {
@@ -1444,6 +1524,9 @@ impl EditorWindow {
         timestamp_ms: u64,
         window_width: f64,
     ) -> bool {
+        if self.loading {
+            return false;
+        }
         self.flick.input(dx, dy, source, stop, timestamp_ms);
         if dy != 0.0 {
             self.scroll_tools(dy, window_width);
@@ -1489,6 +1572,9 @@ impl EditorWindow {
 
     /// Press at a window-local point.
     pub fn pointer_down(&mut self, x: f64, y: f64, width: f64, height: f64) -> Option<WidgetId> {
+        if self.loading {
+            return None;
+        }
         self.clear_tooltip();
         let map = self.hit_map(width, height);
         let point = tinshell_draw::Point::new(x, y);
@@ -1503,6 +1589,10 @@ impl EditorWindow {
 
     /// Release at a window-local point; returns the clicked control.
     pub fn pointer_up(&mut self, x: f64, y: f64, width: f64, height: f64) -> Option<WidgetId> {
+        if self.loading {
+            self.pressed = None;
+            return None;
+        }
         let map = self.hit_map(width, height);
         let target = map.hit(tinshell_draw::Point::new(x, y));
         let pressed = self.pressed.take();
@@ -1526,6 +1616,12 @@ impl EditorWindow {
 
     /// Close every popover, committing a pending slider width.
     pub fn close_popovers(&mut self, config: &mut ConfigStore) {
+        if self.loading {
+            self.colour_popover_open = false;
+            self.width_popover_open = false;
+            self.text_popover = None;
+            return;
+        }
         if self.width_popover_open {
             self.width_popover_open = false;
             let _ = self.commit_width(config);
@@ -1547,6 +1643,9 @@ impl EditorWindow {
 
     /// Change the live width while the slider is dragged.
     pub fn set_width_live(&mut self, width: i32, config: &mut ConfigStore) {
+        if self.loading {
+            return;
+        }
         let value = width.clamp(1, 24);
         if value == self.width_live {
             return;
@@ -1564,6 +1663,9 @@ impl EditorWindow {
         window_height: f64,
         config: &mut ConfigStore,
     ) {
+        if self.loading {
+            return;
+        }
         let popovers = self.popover_layout(window_width, window_height);
         let Some(width_box) = popovers.width else {
             return;
@@ -1595,6 +1697,9 @@ impl EditorWindow {
         state: &mut AnnotateState,
     ) -> EditorAction {
         use crate::layout::ids;
+        if self.loading {
+            return EditorAction::None;
+        }
         if self.popover_open() && !Self::is_popover_widget(id) && id != ids::CANVAS {
             self.close_popovers(config);
             return EditorAction::None;
@@ -1724,6 +1829,9 @@ impl EditorWindow {
         config: &mut ConfigStore,
         state: &mut AnnotateState,
     ) {
+        if self.loading {
+            return;
+        }
         let colour = colour.into();
         self.set_colour(colour.clone());
         state.remember_colour(config, &colour);
@@ -1736,6 +1844,9 @@ impl EditorWindow {
     }
 
     pub(crate) fn push_stroke(&mut self, stroke: Stroke) {
+        if self.loading {
+            return;
+        }
         self.history.push(HistoryEntry::Stroke(stroke.clone()));
         self.strokes.push(stroke);
         self.mark_drawn();
@@ -1751,7 +1862,10 @@ impl EditorWindow {
         height: f64,
         config: &ConfigStore,
     ) {
-        if self.image.is_none() || matches!(self.mode, ToolMode::Text | ToolMode::Cursor) {
+        if self.loading
+            || self.image.is_none()
+            || matches!(self.mode, ToolMode::Text | ToolMode::Cursor)
+        {
             return;
         }
         let body = self.layout(width, height).body;
@@ -1794,6 +1908,9 @@ impl EditorWindow {
 
     /// Update the active drag stroke to a window-local pointer point.
     pub fn drag_to(&mut self, window_x: f64, window_y: f64, width: f64, height: f64) {
+        if self.loading {
+            return;
+        }
         let Some(drag) = self.drag else {
             return;
         };
@@ -1807,7 +1924,10 @@ impl EditorWindow {
 
     /// Update the active drag stroke from the press origin plus offset.
     pub fn drag_update(&mut self, dx: f64, dy: f64, width: f64, height: f64) {
-        if self.image.is_none() || matches!(self.mode, ToolMode::Text | ToolMode::Cursor) {
+        if self.loading
+            || self.image.is_none()
+            || matches!(self.mode, ToolMode::Text | ToolMode::Cursor)
+        {
             return;
         }
         let Some(drag) = self.drag else {
@@ -1854,6 +1974,9 @@ impl EditorWindow {
     }
 
     pub fn click_pressed(&mut self) {
+        if self.loading {
+            return;
+        }
         self.dragged_this_press = false;
     }
 
@@ -1866,7 +1989,7 @@ impl EditorWindow {
         height: f64,
         config: &mut ConfigStore,
     ) {
-        if self.image.is_none() {
+        if self.loading || self.image.is_none() {
             return;
         }
         if self.colour_popover_open || self.width_popover_open {
@@ -1904,6 +2027,9 @@ impl EditorWindow {
 
     /// Push one character into the open text entry.
     pub fn text_push_char(&mut self, ch: char) {
+        if self.loading {
+            return;
+        }
         if let Some(popover) = &mut self.text_popover {
             popover.input.insert_char(ch);
         }
@@ -1911,6 +2037,9 @@ impl EditorWindow {
 
     /// Push committed multi-character text into the open text entry.
     pub fn text_push_str(&mut self, text: &str) {
+        if self.loading {
+            return;
+        }
         if let Some(popover) = &mut self.text_popover {
             popover.input.insert_text(text);
         }
@@ -1918,6 +2047,9 @@ impl EditorWindow {
 
     /// Remove the last character from the open text entry.
     pub fn text_backspace(&mut self) {
+        if self.loading {
+            return;
+        }
         if let Some(popover) = &mut self.text_popover {
             popover.input.backspace();
         }
@@ -1925,6 +2057,9 @@ impl EditorWindow {
 
     /// Commit the text entry as a text stroke when non-empty.
     pub fn commit_text(&mut self, config: &ConfigStore) {
+        if self.loading {
+            return;
+        }
         let Some(popover) = self.text_popover.take() else {
             return;
         };
@@ -1954,6 +2089,9 @@ impl EditorWindow {
         modifiers: Modifiers,
         config: &mut ConfigStore,
     ) -> KeyCommand {
+        if self.loading {
+            return KeyCommand::None;
+        }
         self.clear_tooltip();
         if self.text_popover.is_some() {
             match key {
@@ -2026,6 +2164,9 @@ impl EditorWindow {
 
     /// Save the newest image and strokes to the working path or derived path.
     pub fn save(&mut self, config: &ConfigStore, effects: &dyn SideEffects) -> SaveResult {
+        if self.loading {
+            return SaveResult::error("image is loading");
+        }
         let Some(image) = &self.image else {
             return SaveResult::error("no image loaded");
         };
@@ -2044,6 +2185,9 @@ impl EditorWindow {
         config: &ConfigStore,
         effects: &dyn SideEffects,
     ) -> SaveResult {
+        if self.loading {
+            return SaveResult::error("image is loading");
+        }
         let result = self.write_composite(&path, config, effects);
         if result.ok {
             let title = path
@@ -2100,6 +2244,9 @@ impl EditorWindow {
     /// its natural format: animated GIF when the document carries frames,
     /// otherwise PNG.
     pub fn copy_image(&mut self, paths: &Paths, effects: &dyn SideEffects) -> SaveResult {
+        if self.loading {
+            return SaveResult::error("image is loading");
+        }
         let Some(image) = &self.image else {
             return SaveResult::error("no image loaded");
         };

@@ -62,6 +62,41 @@ struct ImageDragSource {
     started: bool,
 }
 
+enum PendingLoadKind {
+    Open {
+        path: PathBuf,
+    },
+    Paste {
+        name: String,
+    },
+    Drop,
+    Restore {
+        payload: Box<AnnotateWindowPayload>,
+        base: String,
+        title: String,
+        width: f64,
+        reopen: bool,
+    },
+}
+
+struct PendingLoad {
+    job: PendingImageLoad,
+    kind: PendingLoadKind,
+}
+
+fn drop_error_flash(error: &str) -> &'static str {
+    if error.starts_with("file not found") {
+        "file not found"
+    } else if error.contains("frame limit")
+        || error.contains("edge limit")
+        || error.contains("pixel limit")
+    {
+        "animation refused"
+    } else {
+        "not an image"
+    }
+}
+
 /// Focus the workspace a reopened editor was placed on.
 fn workspace_focus_dispatch(workspace: f64) -> String {
     let number = if workspace.is_finite() && workspace.fract() == 0.0 {
@@ -208,7 +243,7 @@ pub struct AnnotateApp {
     pub editors: Vec<EditorWindow>,
     pub save_dialogs: Vec<SaveAsDialog>,
     pub colour_dialogs: Vec<ColourDialog>,
-    loads: HashMap<u64, PendingImageLoad>,
+    loads: HashMap<u64, PendingLoad>,
     load_frame_ms: Option<u64>,
     pending: VecDeque<PendingPlacement>,
     now_ms: u64,
@@ -573,7 +608,10 @@ impl AnnotateApp {
             if editor.is_torn_down() {
                 continue;
             }
-            let payload = editor.snapshot_payload(&self.config);
+            let payload = self
+                .pending_restore_payload(editor.id)
+                .cloned()
+                .unwrap_or_else(|| editor.snapshot_payload(&self.config));
             if payload.source_path.is_none()
                 && payload.image_path.is_none()
                 && payload.working_path.is_none()
@@ -601,27 +639,110 @@ impl AnnotateApp {
         WindowSession { windows, active }
     }
 
+    fn pending_restore_payload(&self, editor_id: u64) -> Option<&AnnotateWindowPayload> {
+        self.loads
+            .get(&editor_id)
+            .and_then(|pending| match &pending.kind {
+                PendingLoadKind::Restore { payload, .. } => Some(payload.as_ref()),
+                _ => None,
+            })
+    }
+
+    fn arm_loading_clock(&mut self) {
+        if self.editors.iter().any(|editor| editor.loading) && self.load_frame_ms.is_none() {
+            self.load_frame_ms = Some(self.now_ms.saturating_add(tinshell_ui::loading::FRAME_MS));
+        }
+    }
+
+    fn prepare_loading_interaction_ui(&mut self, editor_id: u64) {
+        if self
+            .image_drag
+            .as_ref()
+            .is_some_and(|drag| drag.editor_id == editor_id)
+        {
+            self.image_drag = None;
+        }
+        self.pending_drag_start = None;
+        self.canvas_drag_press = false;
+        self.close_dialogs_for(editor_id);
+        self.arm_loading_clock();
+    }
+
     /// Poll finished background image decodes and apply them to editors.
     pub fn poll_loads(&mut self) {
         let ids: Vec<u64> = self.loads.keys().copied().collect();
         for id in ids {
-            let Some(result) = self.loads.get(&id).and_then(|job| job.poll()) else {
+            let Some(result) = self.loads.get(&id).and_then(|pending| pending.job.poll()) else {
                 continue;
             };
-            let path = self
-                .loads
-                .get(&id)
-                .map(|job| job.path().to_path_buf())
-                .unwrap_or_default();
-            self.loads.remove(&id);
+            let Some(pending) = self.loads.remove(&id) else {
+                continue;
+            };
             let Some(index) = self.editors.iter().position(|editor| editor.id == id) else {
                 continue;
             };
-            self.editors[index].finish_loading(&path, result);
-            if self.editors[index].image.is_some() {
-                self.assign_unique_title(index);
+            match pending.kind {
+                PendingLoadKind::Open { path } => {
+                    let result = result.map(|(_, surface, animation)| (surface, animation));
+                    self.editors[index].finish_loading(&path, result);
+                    if self.editors[index].image.is_some() {
+                        self.assign_unique_title(index);
+                    }
+                    self.mark_session_dirty();
+                }
+                PendingLoadKind::Paste { name } => match result {
+                    Ok((_, surface, animation)) => {
+                        self.editors[index].load_pasted_animation(surface, animation, &name);
+                        self.mark_session_dirty();
+                    }
+                    Err(error) => {
+                        self.logger.log(&format!("paste refused — {error}"));
+                        self.editors[index].finish_transient_loading();
+                        self.editors[index].set_flash("cannot paste image");
+                        self.mark_session_dirty();
+                    }
+                },
+                PendingLoadKind::Drop => match result {
+                    Ok((path, surface, animation)) => {
+                        self.editors[index]
+                            .finish_replace_image_from_path(&path, surface, animation);
+                        self.assign_unique_title(index);
+                        self.mark_session_dirty();
+                    }
+                    Err(error) => {
+                        self.logger.log(&format!("drop refused — {error}"));
+                        self.editors[index].finish_transient_loading();
+                        self.editors[index].set_flash(drop_error_flash(&error));
+                        self.mark_session_dirty();
+                    }
+                },
+                PendingLoadKind::Restore {
+                    payload,
+                    base,
+                    title,
+                    width,
+                    reopen,
+                } => match result {
+                    Ok((path, surface, animation)) => {
+                        self.editors[index].finish_loading(&path, Ok((surface, animation)));
+                        self.editors[index].set_title_base(base);
+                        self.editors[index].set_display_title(title);
+                        self.editors[index].restore_snapshot(payload.as_ref(), width);
+                        self.mark_session_dirty();
+                    }
+                    Err(error) => {
+                        self.logger.log(&format!("restore load refused — {error}"));
+                        let _ = self.remove_editor_at(index);
+                        if reopen {
+                            if !self.reopen_last_closed() {
+                                self.open_empty();
+                            }
+                        } else {
+                            self.write_session_now();
+                        }
+                    }
+                },
             }
-            self.mark_session_dirty();
         }
         if !self.editors.iter().any(|editor| editor.loading) {
             self.load_frame_ms = None;
@@ -817,12 +938,6 @@ impl AnnotateApp {
                 continue;
             };
             let id = self.allocate_restore_id(&record.key);
-            let mut editor = EditorWindow::new(id, &self.config, &mut self.state);
-            editor.load(Some(&load_path));
-            if editor.image.is_none() {
-                pruned = true;
-                continue;
-            }
             let mut payload = payload;
             if from_working {
                 let path_text = load_path.to_string_lossy().into_owned();
@@ -835,16 +950,26 @@ impl AnnotateApp {
                 payload.redo_steps.clear();
                 payload.dirty = false;
             }
+            let job = match PendingImageLoad::spawn_path(id, load_path.clone()) {
+                Ok(job) => job,
+                Err(error) => {
+                    self.logger.log(&format!("restore load refused — {error}"));
+                    pruned = true;
+                    continue;
+                }
+            };
             let width = payload.width.unwrap_or(record.geometry.w).max(1.0);
             let height = payload.height.unwrap_or(record.geometry.h).max(1.0);
+            let mut editor = EditorWindow::new(id, &self.config, &mut self.state);
+            editor.begin_loading(&load_path);
             editor.configure(width.round() as u32, height.round() as u32);
-            editor.set_title_base(base);
+            editor.set_title_base(base.clone());
             editor.set_display_title(title.clone());
-            editor.restore_snapshot(&payload, width);
             editor.present();
             let key = format!("annotate-{id}");
             self.editors.push(editor);
-            self.placement.track_window(&key, title, None, now_ms);
+            self.placement
+                .track_window(&key, title.clone(), None, now_ms);
             if let Some(mut geometry) = self.placement.geometry(&key).cloned() {
                 geometry.w = width;
                 geometry.h = height;
@@ -855,6 +980,21 @@ impl AnnotateApp {
                     WindowGeometry::new(record.geometry.x, record.geometry.y, width, height),
                 );
             }
+            self.prepare_loading_interaction_ui(id);
+            self.loads.insert(
+                id,
+                PendingLoad {
+                    job,
+                    kind: PendingLoadKind::Restore {
+                        payload: Box::new(payload),
+                        base,
+                        title,
+                        width,
+                        reopen: false,
+                    },
+                },
+            );
+            self.arm_loading_clock();
         }
         self.active_key = active.filter(|key| {
             self.editors
@@ -943,11 +1083,6 @@ impl AnnotateApp {
                 payload.dirty = false;
             }
             let id = self.allocate_restore_id(entry.key.as_deref().unwrap_or("annotate-0"));
-            let mut editor = EditorWindow::new(id, &self.config, &mut self.state);
-            editor.load(Some(&load_path));
-            if editor.image.is_none() {
-                continue;
-            }
             let geometry = entry.geometry.unwrap_or_else(|| {
                 let width = payload.width.unwrap_or(630.0);
                 let height = payload.height.unwrap_or(450.0);
@@ -966,10 +1101,18 @@ impl AnnotateApp {
                         .unwrap_or_else(|| "annotate".to_string())
                 });
             let title = self.unique_title(&base, Some(id));
+            let job = match PendingImageLoad::spawn_path(id, load_path.clone()) {
+                Ok(job) => job,
+                Err(error) => {
+                    self.logger.log(&format!("restore load refused — {error}"));
+                    continue;
+                }
+            };
+            let mut editor = EditorWindow::new(id, &self.config, &mut self.state);
+            editor.begin_loading(&load_path);
             editor.configure(width.round() as u32, height.round() as u32);
-            editor.set_title_base(base);
+            editor.set_title_base(base.clone());
             editor.set_display_title(title.clone());
-            editor.restore_snapshot(&payload, width);
 
             let key = format!("annotate-{id}");
             self.placement
@@ -994,11 +1137,27 @@ impl AnnotateApp {
             }
             editor.present();
             self.editors.push(editor);
-            self.placement.track_window(&key, title, None, self.now_ms);
+            self.placement
+                .track_window(&key, title.clone(), None, self.now_ms);
             let mut placed = resolved.geometry;
             placed.w = width;
             placed.h = height;
             self.placement.set_geometry(key.clone(), placed);
+            self.prepare_loading_interaction_ui(id);
+            self.loads.insert(
+                id,
+                PendingLoad {
+                    job,
+                    kind: PendingLoadKind::Restore {
+                        payload: Box::new(payload),
+                        base,
+                        title,
+                        width,
+                        reopen: true,
+                    },
+                },
+            );
+            self.arm_loading_clock();
             self.active_key = Some(key);
             self.mark_session_dirty();
             return true;
@@ -1020,17 +1179,24 @@ impl AnnotateApp {
         let mut editor = EditorWindow::new(id, &self.config, &mut self.state);
         editor.begin_loading(&path);
         let id = self.register_editor(editor);
-        match PendingImageLoad::spawn(id, path.clone()) {
+        self.prepare_loading_interaction_ui(id);
+        match PendingImageLoad::spawn_path(id, path.clone()) {
             Ok(job) => {
-                self.loads.insert(id, job);
-                if self.load_frame_ms.is_none() {
-                    self.load_frame_ms =
-                        Some(self.now_ms.saturating_add(tinshell_ui::loading::FRAME_MS));
-                }
+                self.loads.insert(
+                    id,
+                    PendingLoad {
+                        job,
+                        kind: PendingLoadKind::Open { path },
+                    },
+                );
+                self.arm_loading_clock();
             }
             Err(error) => {
                 if let Some(index) = self.editors.iter().position(|editor| editor.id == id) {
                     self.editors[index].finish_loading(&path, Err(error));
+                }
+                if !self.editors.iter().any(|editor| editor.loading) {
+                    self.load_frame_ms = None;
                 }
             }
         }
@@ -1096,6 +1262,9 @@ impl AnnotateApp {
             .editors
             .iter()
             .position(|editor| editor.id == editor_id)?;
+        if self.editors[index].loading {
+            return None;
+        }
         let mut editor = self.editors.remove(index);
         let action = editor.click_control(control, &mut self.config, &mut self.state);
         self.editors.insert(index, editor);
@@ -1108,6 +1277,9 @@ impl AnnotateApp {
         let Some(editor) = self.editors.iter().find(|editor| editor.id == editor_id) else {
             return false;
         };
+        if editor.loading {
+            return false;
+        }
         let Some(dialog) = SaveAsDialog::new(
             editor,
             &self.config,
@@ -1126,6 +1298,9 @@ impl AnnotateApp {
         let Some(editor) = self.editors.iter().find(|editor| editor.id == editor_id) else {
             return false;
         };
+        if editor.loading {
+            return false;
+        }
         let dialog = ColourDialog::new(editor);
         self.remove_colour_dialog(editor_id);
         self.colour_dialogs.push(dialog);
@@ -1168,6 +1343,9 @@ impl AnnotateApp {
         else {
             return false;
         };
+        if self.editors[index].loading {
+            return false;
+        }
         let mut editor = self.editors.remove(index);
         editor.apply_custom_colour(colour, &mut self.config, &mut self.state);
         self.editors.insert(index, editor);
@@ -1201,6 +1379,9 @@ impl AnnotateApp {
         else {
             return;
         };
+        if self.editors[index].loading {
+            return;
+        }
         let pasted = match self.clipboard.read_pasted_image() {
             Ok(Some(pasted)) => pasted,
             Ok(None) => {
@@ -1213,28 +1394,32 @@ impl AnnotateApp {
                 return;
             }
         };
-        let decoded = if crate::animation::is_gif_bytes(&pasted.bytes) {
-            crate::animation::decode_gif_document(&pasted.bytes)
-                .map(|(surface, animation)| (surface, Some(animation)))
-        } else {
-            tinshell_ui::decode_still(&pasted.bytes)
-                .map(|surface| (surface, None))
-                .map_err(|error| error.to_string())
-        };
-        let (surface, animation) = match decoded {
-            Ok(decoded) => decoded,
+        let name = pasted.name;
+        self.editors[index].begin_transient_loading();
+        self.prepare_loading_interaction_ui(editor_id);
+        match PendingImageLoad::spawn_bytes(editor_id, name.clone(), pasted.bytes) {
+            Ok(job) => {
+                self.loads.remove(&editor_id);
+                self.loads.insert(
+                    editor_id,
+                    PendingLoad {
+                        job,
+                        kind: PendingLoadKind::Paste { name },
+                    },
+                );
+                self.arm_loading_clock();
+            }
             Err(error) => {
                 self.logger.log(&format!("paste refused — {error}"));
-                self.editors[index].set_flash("cannot paste image");
-                return;
+                if let Some(index) = self.editors.iter().position(|e| e.id == editor_id) {
+                    self.editors[index].finish_transient_loading();
+                    self.editors[index].set_flash("cannot paste image");
+                }
+                if !self.editors.iter().any(|editor| editor.loading) {
+                    self.load_frame_ms = None;
+                }
             }
-        };
-        self.loads.remove(&editor_id);
-        self.editors[index].load_pasted_animation(surface, animation, &pasted.name);
-        if !self.editors.iter().any(|editor| editor.loading) {
-            self.load_frame_ms = None;
         }
-        self.mark_session_dirty();
     }
 
     /// Replace one editor's image from dropped paths as an undoable step.
@@ -1247,28 +1432,39 @@ impl AnnotateApp {
         else {
             return;
         };
-        self.loads.remove(&editor_id);
-        match self.editors[index].replace_image_from_paths(paths) {
-            Ok(()) => {
-                self.assign_unique_title(index);
-                if !self.editors.iter().any(|editor| editor.loading) {
-                    self.load_frame_ms = None;
-                }
-                self.mark_session_dirty();
+        if self.editors[index].loading {
+            return;
+        }
+        if paths.is_empty() {
+            let error = "not an image";
+            self.logger.log(&format!("drop refused — {error}"));
+            self.editors[index].set_flash(drop_error_flash(error));
+            return;
+        }
+        let paths = paths.to_vec();
+        self.editors[index].begin_transient_loading();
+        self.prepare_loading_interaction_ui(editor_id);
+        match PendingImageLoad::spawn_paths(editor_id, paths) {
+            Ok(job) => {
+                self.loads.remove(&editor_id);
+                self.loads.insert(
+                    editor_id,
+                    PendingLoad {
+                        job,
+                        kind: PendingLoadKind::Drop,
+                    },
+                );
+                self.arm_loading_clock();
             }
             Err(error) => {
                 self.logger.log(&format!("drop refused — {error}"));
-                let flash = if error.starts_with("file not found") {
-                    "file not found"
-                } else if error.contains("frame limit")
-                    || error.contains("edge limit")
-                    || error.contains("pixel limit")
-                {
-                    "animation refused"
-                } else {
-                    "not an image"
-                };
-                self.editors[index].set_flash(flash);
+                if let Some(index) = self.editors.iter().position(|e| e.id == editor_id) {
+                    self.editors[index].finish_transient_loading();
+                    self.editors[index].set_flash(drop_error_flash(&error));
+                }
+                if !self.editors.iter().any(|editor| editor.loading) {
+                    self.load_frame_ms = None;
+                }
             }
         }
     }
@@ -1281,6 +1477,9 @@ impl AnnotateApp {
         else {
             return;
         };
+        if self.editors[index].loading {
+            return;
+        }
         match action {
             EditorAction::Save => {
                 let _ = self.editors[index].save(&self.config, self.effects.as_ref());
@@ -1708,6 +1907,9 @@ impl WindowApplication for AnnotateApp {
         let Some(editor) = self.editors.iter().find(|editor| editor.id == id) else {
             return default;
         };
+        if editor.loading {
+            return tinshell_ui::CursorRole::Default;
+        }
         let (width, height) = editor.mapped_size(&self.config);
         let point = tinshell_draw::Point::new(x, y);
         let hit_map = editor.hit_map(width, height);
@@ -1753,6 +1955,39 @@ impl WindowApplication for AnnotateApp {
         let Some(index) = self.editors.iter().position(|editor| editor.id == id) else {
             return;
         };
+        if self.editors[index].loading {
+            match event {
+                WindowEvent::Close(_) => {
+                    self.close_editor(id);
+                }
+                WindowEvent::Configure { width, height, .. } => {
+                    self.editors[index].configure(*width, *height);
+                    self.mark_session_dirty();
+                }
+                WindowEvent::Focus { focused, .. } => {
+                    if *focused {
+                        self.active_key = Some(format!("annotate-{id}"));
+                        for (other, editor) in self.editors.iter_mut().enumerate() {
+                            if other != index {
+                                editor.set_window_focused(false, self.now_ms);
+                                editor.clear_tooltip();
+                            }
+                        }
+                    } else {
+                        self.editors[index].clear_tooltip();
+                    }
+                    self.editors[index].set_window_focused(*focused, self.now_ms);
+                }
+                WindowEvent::Pointer {
+                    kind: PointerKind::Leave,
+                    ..
+                } => {
+                    self.editors[index].pointer_leave();
+                }
+                _ => {}
+            }
+            return;
+        }
         self.mark_session_dirty();
         if matches!(
             event,
@@ -2326,6 +2561,7 @@ mod tests {
         assert!(hypr.codes.borrow()[0].contains("annotate-cascade-0-"));
         assert!(app.editor(second).is_some());
         app.mount_lazy().unwrap();
+        settle_loading(&mut app);
         app.unmount_lazy();
         assert_eq!(app.editor_count(), 0);
         assert_eq!(app.pending_placements(), 0);
@@ -2819,7 +3055,7 @@ mod tests {
     }
 
     #[test]
-    fn path_open_maps_loading_window_keeps_events_live_and_polls_to_image() {
+    fn path_open_maps_loading_window_blocks_events_until_ready() {
         let dir = scratch("lazy-open");
         let image = fixture(&dir, "shot.png");
         let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
@@ -2842,7 +3078,8 @@ mod tests {
         app.window_event(&key, &key_event("h", Some(u32::from('h'))));
         assert_eq!(
             app.editor(id).unwrap().mode,
-            crate::tools::ToolMode::Highlight
+            crate::tools::ToolMode::Freehand,
+            "loading ignores tool shortcuts"
         );
         assert!(app.editor(id).unwrap().loading);
 
@@ -2853,6 +3090,141 @@ mod tests {
         assert_eq!((loaded.width(), loaded.height()), (24.0, 12.0));
         assert_eq!(editor.title(), "shot.png");
         assert!(editor.status_text().contains("shot.png"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn loading_state_ignores_all_interaction_until_content_is_ready() {
+        let dir = scratch("loading-block");
+        let image = fixture(&dir, "shot.png");
+        let mut app = test_app(&dir);
+        let id = app
+            .open_editor(Some(&image.to_string_lossy()), Some(&dir))
+            .unwrap();
+        let key = format!("annotate-{id}");
+        let (width, height) = app.editor(id).unwrap().mapped_size(&app.config);
+        let body = app.editor(id).unwrap().layout(width, height).body;
+        let (bx, by) = center(body);
+        let save = header_rect(&app, id, ids::SAVE);
+        let (sx, sy) = center(save);
+        assert!(app.editor(id).unwrap().loading);
+        assert!(app.editor(id).unwrap().image.is_none());
+        assert!(app.load_frame_ms.is_some());
+
+        app.window_event(&key, &pointer(PointerKind::Motion, bx, by));
+        app.window_event(&key, &pointer(PointerKind::Press(0x110), bx, by));
+        app.window_event(&key, &pointer(PointerKind::Motion, bx + 20.0, by + 10.0));
+        app.window_event(
+            &key,
+            &pointer(PointerKind::Release(0x110), bx + 20.0, by + 10.0),
+        );
+        app.window_event(
+            &key,
+            &pointer(PointerKind::Axis { dx: 0.0, dy: 15.0 }, bx, by),
+        );
+        app.window_event(&key, &key_event("h", Some(u32::from('h'))));
+        app.window_event(&key, &ctrl_key("z"));
+        app.window_event(&key, &ctrl_key("s"));
+        app.window_event(&key, &ctrl_key("c"));
+        app.window_event(&key, &ctrl_key("v"));
+        app.window_event(&key, &pointer(PointerKind::Press(0x110), sx, sy));
+        app.window_event(&key, &pointer(PointerKind::Release(0x110), sx, sy));
+        app.window_event(
+            &key,
+            &WindowEvent::DndDrop {
+                window: tinshell_app::WindowId(1),
+                x: bx,
+                y: by,
+                paths: vec![image.to_string_lossy().into_owned()],
+                action: tinshell_app::DragAction::Copy,
+            },
+        );
+        {
+            let editor = app.editor(id).unwrap();
+            assert!(editor.loading);
+            assert_eq!(editor.mode, ToolMode::Freehand);
+            assert!(editor.image.is_none());
+            assert!(editor.strokes.is_empty());
+            assert!(editor.hovered.is_none());
+            assert!(editor.pressed.is_none());
+            assert!(editor.tooltip.is_none());
+            assert_eq!(editor.tools_scroll, 0.0);
+            assert!(editor.working_path.is_none());
+            assert!(app.render_fingerprint() > 0);
+        }
+
+        settle_loading(&mut app);
+        {
+            let editor = app.editor(id).unwrap();
+            assert!(!editor.loading);
+            assert_eq!(editor.title(), "shot.png");
+            assert_eq!(editor.image.as_ref().unwrap().path, image);
+            assert_eq!(editor.loading_frame, 0);
+            assert!(app.load_frame_ms.is_none());
+        }
+        app.window_event(&key, &key_event("h", Some(u32::from('h'))));
+        assert_eq!(app.editor(id).unwrap().mode, ToolMode::Highlight);
+        app.window_event(&key, &pointer(PointerKind::Press(0x110), bx, by));
+        app.window_event(&key, &pointer(PointerKind::Motion, bx + 20.0, by + 10.0));
+        app.window_event(
+            &key,
+            &pointer(PointerKind::Release(0x110), bx + 20.0, by + 10.0),
+        );
+        assert_eq!(app.editor(id).unwrap().strokes.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_placeholders_block_interaction_until_content_and_history_apply() {
+        let dir = scratch("restore-loading");
+        let image = fixture(&dir, "shot.png");
+        let mut app = test_app(&dir);
+        let id = app.open_resolved(&image);
+        let key = format!("annotate-{id}");
+        draw_stroke(&mut app, &key, 630.0, 450.0);
+        app.editor_mut(id).unwrap().set_mode(ToolMode::Arrow);
+        app.tick(300);
+        app.unmount_lazy();
+
+        let mut restored = test_app(&dir);
+        restored.mount_lazy().unwrap();
+        let restored_id = restored.editors[0].id;
+        let restored_key = format!("annotate-{restored_id}");
+        assert!(restored.editor(restored_id).unwrap().loading);
+        assert!(restored.load_frame_ms.is_some());
+        let body = restored
+            .editor(restored_id)
+            .unwrap()
+            .layout(630.0, 450.0)
+            .body;
+        let (bx, by) = center(body);
+        restored.window_event(&restored_key, &key_event("h", Some(u32::from('h'))));
+        restored.window_event(&restored_key, &pointer(PointerKind::Press(0x110), bx, by));
+        restored.window_event(&restored_key, &pointer(PointerKind::Release(0x110), bx, by));
+        {
+            let editor = restored.editor(restored_id).unwrap();
+            assert!(editor.loading);
+            assert_eq!(editor.mode, ToolMode::Freehand);
+            assert!(editor.image.is_none());
+            assert!(editor.strokes.is_empty());
+        }
+        settle_loading(&mut restored);
+        {
+            let editor = restored.editor(restored_id).unwrap();
+            assert!(!editor.loading);
+            assert_eq!(editor.image.as_ref().unwrap().path, image);
+            assert_eq!(editor.strokes.len(), 1);
+            assert_eq!(editor.mode, ToolMode::Arrow);
+            assert!(editor.can_undo());
+            assert!(editor.dirty);
+            assert_eq!(editor.loading_frame, 0);
+            assert!(restored.load_frame_ms.is_none());
+        }
+        restored.window_event(&restored_key, &key_event("h", Some(u32::from('h'))));
+        assert_eq!(
+            restored.editor(restored_id).unwrap().mode,
+            ToolMode::Highlight
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3001,6 +3373,8 @@ mod tests {
         });
         let key = format!("annotate-{id}");
         app.window_event(&key, &ctrl_key("v"));
+        assert!(app.editor(id).unwrap().loading);
+        settle_loading(&mut app);
         let editor = app.editor(id).unwrap();
         assert!(editor.in_memory);
         assert_eq!(editor.title(), "pasted-image.png");
@@ -3027,6 +3401,7 @@ mod tests {
         });
         let empty_key = format!("annotate-{empty}");
         app.window_event(&empty_key, &ctrl_key("v"));
+        settle_loading(&mut app);
         let editor = app.editor(empty).unwrap();
         assert!(editor.in_memory);
         assert_eq!(editor.image.as_ref().unwrap().width(), 9.0);
@@ -3058,10 +3433,15 @@ mod tests {
             }))),
         });
         app.window_event(&key, &ctrl_key("v"));
+        assert!(app.editor(id).unwrap().loading);
+        settle_loading(&mut app);
         let editor = app.editor(id).unwrap();
         assert_eq!(editor.flash.as_deref(), Some("cannot paste image"));
         assert!(editor.image.is_some());
         assert!(!editor.in_memory);
+        assert!(!editor.loading);
+        app.window_event(&key, &key_event("h", Some(u32::from('h'))));
+        assert_eq!(app.editor(id).unwrap().mode, ToolMode::Highlight);
 
         app.clipboard = Box::new(FakeImageClipboard {
             result: Some(Err("development-isolation".into())),
@@ -3727,6 +4107,7 @@ mod tests {
 
         let mut restored = test_app(&dir);
         restored.mount_lazy().unwrap();
+        settle_loading(&mut restored);
         assert_eq!(restored.editor_count(), 2);
         let restored1 = restored.editor(id1).unwrap();
         assert_eq!(restored1.strokes.len(), 1);
@@ -3812,6 +4193,7 @@ mod tests {
 
         let mut restored = test_app(&dir);
         restored.mount_lazy().unwrap();
+        settle_loading(&mut restored);
         assert_eq!(restored.editor_count(), 1);
         let restored_id = restored.editors[0].id;
         assert!(restored.close_editor_with_mode(restored_id, CloseMode::Unmount));
@@ -3900,6 +4282,7 @@ mod tests {
         }
 
         app.reopen_or_blank();
+        settle_loading(&mut app);
         assert_eq!(app.editor_count(), 1);
         let restored_id = app.editors[0].id;
         let editor = app.editor(restored_id).unwrap();
@@ -3972,6 +4355,7 @@ mod tests {
 
         let mut fresh = test_app(&dir);
         fresh.reopen_or_blank();
+        settle_loading(&mut fresh);
         assert_eq!(fresh.editor_count(), 1);
         let restored = fresh.newest().unwrap();
         assert_eq!(restored.strokes.len(), 1);
@@ -4031,6 +4415,7 @@ mod tests {
 
         let mut fresh = test_app(&dir);
         fresh.reopen_or_blank();
+        settle_loading(&mut fresh);
         let restored = fresh.newest().unwrap();
         assert_eq!(restored.working_path.as_deref(), Some(working.as_path()));
         assert!(restored.dirty);
@@ -4053,6 +4438,7 @@ mod tests {
         assert_eq!(app.state.closed().len(), 2);
         std::fs::remove_file(&second).unwrap();
         app.reopen_or_blank();
+        settle_loading(&mut app);
         assert_eq!(app.editor_count(), 1);
         assert_eq!(
             app.editor(app.editors[0].id)
@@ -4069,6 +4455,7 @@ mod tests {
         assert!(app.close_editor(rid));
         std::fs::remove_file(&first).unwrap();
         app.reopen_or_blank();
+        settle_loading(&mut app);
         assert_eq!(app.editor_count(), 1);
         assert!(app.editor(app.editors[0].id).unwrap().image.is_none());
         assert!(app.state.closed().is_empty());
@@ -4125,6 +4512,7 @@ mod tests {
             captured.dispatch.clear();
         }
         app.reopen_or_blank();
+        settle_loading(&mut app);
         assert_eq!(app.editor_count(), 1);
         {
             let captured = log.lock().unwrap();
@@ -4191,6 +4579,7 @@ mod tests {
             captured.dispatch.clear();
         }
         app2.reopen_or_blank();
+        settle_loading(&mut app2);
         assert_eq!(app2.editor_count(), 1);
         {
             let captured = log2.lock().unwrap();
@@ -4230,6 +4619,7 @@ mod tests {
 
         let mut empty = test_app(&dir);
         empty.mount_lazy().unwrap();
+        settle_loading(&mut empty);
         assert_eq!(empty.editor_count(), 0);
 
         let id = app.open_resolved(&image);
@@ -4241,6 +4631,7 @@ mod tests {
 
         let mut restored = test_app(&dir);
         restored.mount_lazy().unwrap();
+        settle_loading(&mut restored);
         assert_eq!(restored.editor_count(), 1);
         let restored_id = restored.editors[0].id;
         assert_eq!(restored_id, id);
@@ -4316,6 +4707,7 @@ mod tests {
 
         let mut fallback = test_app(&dir);
         fallback.mount_lazy().unwrap();
+        settle_loading(&mut fallback);
         assert_eq!(fallback.editor_count(), 1);
         let editor = fallback.editor(saved_id).unwrap();
         assert!(editor.strokes.is_empty());
@@ -4388,6 +4780,7 @@ mod tests {
             change: tinshell_app::event::OutputChange::Added,
         });
         app.mount_lazy().unwrap();
+        settle_loading(&mut app);
         assert_eq!(app.editor_count(), 2);
         let codes = log.lock().unwrap().eval.clone();
         assert_eq!(codes.len(), 2);
@@ -4628,6 +5021,8 @@ mod tests {
             action: tinshell_app::DragAction::Copy,
         };
         app.window_event(&key2, &drop(vec![second.to_string_lossy().into_owned()]));
+        assert!(app.editor(id2).unwrap().loading);
+        settle_loading(&mut app);
         let editor = app.editor(id2).unwrap();
         assert_eq!(editor.image.as_ref().unwrap().path, second);
         assert_eq!(editor.source_path.as_deref(), Some(second.as_path()));
@@ -4647,6 +5042,8 @@ mod tests {
         assert_eq!(editor.title(), "first.png");
 
         app.window_event(&key2, &drop(vec![text.to_string_lossy().into_owned()]));
+        assert!(app.editor(id2).unwrap().loading);
+        settle_loading(&mut app);
         let editor = app.editor(id2).unwrap();
         assert_eq!(editor.image.as_ref().unwrap().path, first);
         assert_eq!(editor.strokes.len(), 1);
@@ -4654,10 +5051,14 @@ mod tests {
         assert_eq!(editor.flash.as_deref(), Some("not an image"));
 
         app.window_event(&key2, &drop(vec![missing.to_string_lossy().into_owned()]));
+        settle_loading(&mut app);
         let editor = app.editor(id2).unwrap();
         assert_eq!(editor.image.as_ref().unwrap().path, first);
         assert_eq!(editor.strokes.len(), 1);
         assert_eq!(editor.flash.as_deref(), Some("file not found"));
+        assert!(!editor.loading);
+        app.window_event(&key2, &key_event("h", Some(u32::from('h'))));
+        assert_eq!(app.editor(id2).unwrap().mode, ToolMode::Highlight);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4881,6 +5282,7 @@ mod tests {
         });
         let key = format!("annotate-{id}");
         app.window_event(&key, &ctrl_key("v"));
+        settle_loading(&mut app);
         let editor = app.editor(id).unwrap();
         assert!(editor.in_memory);
         assert_eq!(editor.title(), "pasted-image.gif");
@@ -4925,6 +5327,7 @@ mod tests {
             action: tinshell_app::DragAction::Copy,
         };
         app.window_event(&key, &drop(vec![gif.to_string_lossy().into_owned()]));
+        settle_loading(&mut app);
         let editor = app.editor(id).unwrap();
         assert_eq!(editor.image.as_ref().unwrap().path, gif);
         let animation = editor.image.as_ref().unwrap().animation.as_ref().unwrap();
@@ -4938,6 +5341,7 @@ mod tests {
         assert_eq!(editor.strokes.len(), 1);
         assert!(editor.dirty);
         app.window_event(&key, &drop(vec![big.to_string_lossy().into_owned()]));
+        settle_loading(&mut app);
         let editor = app.editor(id).unwrap();
         assert_eq!(editor.flash.as_deref(), Some("animation refused"));
         assert_eq!(editor.image.as_ref().unwrap().path, png);

@@ -46,13 +46,12 @@ impl DecodedImage {
         })
     }
 
-    /// Decode a document file into transferable pixel data. GIF first frames
+    /// Decode document bytes into transferable pixel data. GIF first frames
     /// premultiply straight into the transfer buffer without an intermediate
     /// surface copy.
-    fn from_file(path: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|error| format!("image io failed: {error}"))?;
-        if is_gif_bytes(&bytes) {
-            let animation = decode_gif_animation(&bytes)?;
+    fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if is_gif_bytes(bytes) {
+            let animation = decode_gif_animation(bytes)?;
             let first = animation
                 .frames
                 .first()
@@ -67,8 +66,13 @@ impl DecodedImage {
                 animation: Some(animation),
             });
         }
-        let surface = tinshell_ui::decode_still(&bytes).map_err(|error| error.to_string())?;
+        let surface = tinshell_ui::decode_still(bytes).map_err(|error| error.to_string())?;
         Self::from_surface(surface)
+    }
+
+    fn from_file(path: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|error| format!("image io failed: {error}"))?;
+        Self::from_bytes(&bytes)
     }
 
     fn into_parts(self) -> Result<(ImageSurface, Option<Animation>), String> {
@@ -84,24 +88,28 @@ impl DecodedImage {
     }
 }
 
+/// Path, decoded surface and optional GIF animation delivered by a load job.
+pub type LoadedDocument = (PathBuf, ImageSurface, Option<Animation>);
+
 /// One in-flight background image decode for an editor window.
 pub struct PendingImageLoad {
     editor_id: u64,
-    path: PathBuf,
     cancel: Arc<AtomicBool>,
-    receiver: Receiver<Result<DecodedImage, String>>,
+    receiver: Receiver<Result<(PathBuf, DecodedImage), String>>,
 }
 
 impl PendingImageLoad {
-    pub fn spawn(editor_id: u64, path: PathBuf) -> Result<Self, String> {
+    fn spawn_job(
+        editor_id: u64,
+        work: impl FnOnce() -> Result<(PathBuf, DecodedImage), String> + Send + 'static,
+    ) -> Result<Self, String> {
         let (sender, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
-        let worker_path = path.clone();
         thread::Builder::new()
             .name("tinshell-annotate-load".to_string())
             .spawn(move || {
-                let result = DecodedImage::from_file(&worker_path);
+                let result = work();
                 if !worker_cancel.load(Ordering::Relaxed) {
                     let _ = sender.send(result);
                 }
@@ -109,9 +117,40 @@ impl PendingImageLoad {
             .map_err(|error| error.to_string())?;
         Ok(Self {
             editor_id,
-            path,
             cancel,
             receiver,
+        })
+    }
+
+    pub fn spawn_path(editor_id: u64, path: PathBuf) -> Result<Self, String> {
+        Self::spawn_job(editor_id, move || {
+            DecodedImage::from_file(&path).map(|decoded| (path.clone(), decoded))
+        })
+    }
+
+    pub fn spawn_bytes(editor_id: u64, name: String, bytes: Vec<u8>) -> Result<Self, String> {
+        Self::spawn_job(editor_id, move || {
+            DecodedImage::from_bytes(&bytes).map(|decoded| (PathBuf::from(name.clone()), decoded))
+        })
+    }
+
+    /// Decode the first decodable path in order, matching the synchronous drop
+    /// path's error wording when every candidate fails.
+    pub fn spawn_paths(editor_id: u64, paths: Vec<String>) -> Result<Self, String> {
+        Self::spawn_job(editor_id, move || {
+            let mut last_error = String::from("not an image");
+            for raw in paths {
+                let path = PathBuf::from(raw);
+                if !path.is_file() {
+                    last_error = format!("file not found: {}", path.display());
+                    continue;
+                }
+                match DecodedImage::from_file(&path) {
+                    Ok(decoded) => return Ok((path, decoded)),
+                    Err(error) => last_error = format!("not an image: {error}"),
+                }
+            }
+            Err(last_error)
         })
     }
 
@@ -119,18 +158,15 @@ impl PendingImageLoad {
         self.editor_id
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     /// Non-blocking poll: `None` while the worker runs, `Some` once finished.
-    pub fn poll(&self) -> Option<Result<(ImageSurface, Option<Animation>), String>> {
+    pub fn poll(&self) -> Option<Result<LoadedDocument, String>> {
         match self.receiver.try_recv() {
-            Ok(result) => Some(
-                result
-                    .and_then(DecodedImage::into_parts)
-                    .map_err(|error| error.to_string()),
-            ),
+            Ok(result) => Some(result.and_then(|(path, decoded)| {
+                decoded
+                    .into_parts()
+                    .map(|(surface, animation)| (path, surface, animation))
+                    .map_err(|error| error.to_string())
+            })),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => Some(Err("image loader stopped".to_string())),
         }

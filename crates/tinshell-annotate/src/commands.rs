@@ -364,6 +364,8 @@ mod tests {
             invoke(&mut app, &registry, &["annotate", "reopen-last"]),
             Reply::text("ok")
         );
+        assert!(app.newest().unwrap().loading);
+        settle_loads(&mut app);
         assert_eq!(app.editor_count(), 1);
         assert_eq!(app.newest().unwrap().image.as_ref().unwrap().path, image);
         assert_eq!(
