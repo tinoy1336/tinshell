@@ -3,15 +3,16 @@
 
 use cairo::{Format, ImageSurface};
 use tinshell_draw::{Canvas, CornerRadii, GskShadow, Paint, Rect, TextStyle, TextStyleWeight};
-use tinshell_ui::chrome::{
-    StatusBarLayout, StatusBarState, StatusSpan, draw_status_bar, layout_status,
-    measure_status_text, status_bar_rect, status_name_hit,
+use tinshell_ui::chrome::measure_status_text;
+use tinshell_ui::file_picker_footer::{
+    EMPTY_FOOTER_LABEL, FilePickerFooterLayout, draw_file_picker_footer, file_picker_footer_hit,
+    layout_file_picker_footer,
 };
 use tinshell_ui::loading;
 use tinshell_ui::text::style_text;
 use tinshell_ui::{
-    CursorRole, HeadlessSurface, HitMap, HitRegion, LayoutMetrics, RenderTarget, TextAlign,
-    UiError, UiStyle, WidgetId, fit_rect, paint_image, paint_image_with_matrix, try_paint_rgba_gpu,
+    HeadlessSurface, HitMap, HitRegion, LayoutMetrics, RenderTarget, TextAlign, UiError, UiStyle,
+    WidgetId, fit_rect, paint_image, paint_image_with_matrix, try_paint_rgba_gpu,
 };
 
 use crate::animated::AnimationFrame;
@@ -107,7 +108,7 @@ pub fn media_layout_for_state(
 pub fn media_hit_map(layout: &MediaLayout) -> HitMap {
     let mut hits = HitMap::new();
     if let Some(rect) = layout.name {
-        hits.push(status_name_hit(NAME_BUTTON, rect).cursor(CursorRole::Grab));
+        hits.push(file_picker_footer_hit(NAME_BUTTON, rect));
     }
     if let Some(rect) = layout.zoom {
         hits.push(HitRegion::new(ZOOM_BUTTON, rect).focusable());
@@ -120,8 +121,6 @@ pub fn media_hit_map(layout: &MediaLayout) -> HitMap {
 
 /// Window corner radius from the GTK CSD theme.
 pub const WINDOW_RADIUS: f64 = 12.0;
-/// Centred loading dots size in logical pixels.
-const LOADING_DOTS_SIZE: f64 = 18.0;
 /// Hover text-shadow blur from `.media-name:hover label`.
 const HOVER_GLOW_BLUR: f64 = 10.0;
 /// Hover text-shadow colour from `.media-name:hover label`.
@@ -220,9 +219,6 @@ fn draw_logical_text_with_glow(
     canvas.draw_layout(x, y, &layout);
     metrics
 }
-
-/// Empty-window footer label shown when no media is loaded.
-pub const EMPTY_FOOTER_LABEL: &str = "no media";
 
 fn empty_footer_label(state: &MediaWindowState) -> Option<&'static str> {
     state.empty.then_some(EMPTY_FOOTER_LABEL)
@@ -409,35 +405,32 @@ pub fn draw_media_window(canvas: &Canvas, input: &MediaRenderInput<'_>) -> Media
 
     let state = input.state;
     if state.loading {
-        let dots = loading::layout(
-            &input.ui.font_family,
-            LOADING_DOTS_SIZE,
-            surface,
-            state.loading_frame,
-        );
+        let size = loading::call_site_size(surface);
+        let dots = loading::layout(&input.ui.font_family, size, surface, state.loading_frame);
         dots.paint(
             canvas,
             &input.ui.font_family,
-            LOADING_DOTS_SIZE,
+            size,
             input.style.text.with_alpha(0.45),
             input.style.text,
         );
     } else if let Some(label) = empty_footer_label(state) {
-        if let Some(footer) = layout.footer {
-            let muted = input.style.text.with_alpha(0.5);
-            let width = measure_status_text(canvas, &input.ui.font_family, label);
-            let status = layout_status(footer, Some((label.to_string(), width)), 0.0, &[]);
-            draw_status_bar(
-                canvas,
-                &input.ui.font_family,
-                &status,
-                muted,
-                input.ui.ink_emphasis,
-                StatusBarState {
-                    name_hovered: input.hover.name,
-                },
-            );
-        }
+        let footer = media_footer_layout(
+            canvas,
+            &input.ui.font_family,
+            input.width,
+            input.height,
+            label,
+            &[],
+        );
+        draw_file_picker_footer(
+            canvas,
+            &input.ui.font_family,
+            &footer,
+            input.style.text.with_alpha(0.5),
+            input.ui.ink_emphasis,
+            input.hover.name,
+        );
     } else {
         match state.mode {
             MediaWindowMode::Viewer => draw_viewer(canvas, input, &mut layout),
@@ -467,39 +460,38 @@ pub fn compute_media_layout(canvas: &Canvas, input: &MediaRenderInput<'_>) -> Me
         return layout;
     }
     if state.empty {
-        let footer = status_bar_rect(input.width, input.height);
-        layout.footer = Some(footer);
-        layout.name = Some(footer);
+        let footer = media_footer_layout(
+            canvas,
+            &input.ui.font_family,
+            input.width,
+            input.height,
+            EMPTY_FOOTER_LABEL,
+            &[],
+        );
+        layout.footer = Some(footer.bar);
+        layout.name = Some(footer.name);
         return layout;
     }
     let muted = input.style.text.with_alpha(0.5);
     let body = style_text(input.ui, input.ui.body_size, muted, TextStyleWeight::Normal);
-    let button_body = style_text(input.ui, input.ui.body_size, muted, TextStyleWeight::Bold);
     match state.mode {
         MediaWindowMode::Viewer => {
             if !state.footer_visible() {
                 return layout;
             }
-            let line = logical_metrics(canvas, "Ag", &button_body)
-                .logical_height
-                .ceil()
-                .max(1.0);
-            let button_h = line + 2.0;
-            let footer_h = button_h + 6.0;
-            let footer = Rect::new(0.0, input.height - footer_h, input.width, footer_h);
-            layout.footer = Some(footer);
-            let zoom_text = state.zoom_label();
-            let zoom_w = logical_metrics(canvas, &zoom_text, &button_body)
-                .logical_width
-                .ceil()
-                + 12.0;
-            let zoom_rect = Rect::new(input.width - 6.0 - zoom_w, footer.y + 3.0, zoom_w, button_h);
-            layout.zoom = Some(zoom_rect);
-            let dims = state.dims_label();
-            let dims_w = logical_metrics(canvas, &dims, &body).logical_width.ceil();
-            let dims_x = zoom_rect.x - 6.0 - dims_w;
-            let name_rect = Rect::new(6.0, footer.y + 3.0, (dims_x - 6.0 - 6.0).max(0.0), button_h);
-            layout.name = Some(name_rect);
+            let label = footer_label_text(state).unwrap_or_default();
+            let details = [state.dims_label(), state.zoom_label()];
+            let footer = media_footer_layout(
+                canvas,
+                &input.ui.font_family,
+                input.width,
+                input.height,
+                &label,
+                &details,
+            );
+            layout.footer = Some(footer.bar);
+            layout.name = Some(footer.name);
+            layout.zoom = footer.details.last().map(|span| span.rect);
         }
         MediaWindowMode::Transport => {
             // GtkScale: 16px minimum content height inside 12px vertical
@@ -582,55 +574,61 @@ fn draw_viewer(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut Media
     canvas.fill_rect(footer, Paint::new(0.0, 0.0, 0.0, 0.35));
     let muted = input.style.text.with_alpha(0.5);
     let emphasis = input.ui.ink_emphasis;
-    let body = style_text(input.ui, input.ui.body_size, muted, TextStyleWeight::Normal);
-
-    if let Some(name_rect) = layout.name {
-        let status = StatusBarLayout {
-            rect: footer,
-            name: Some(StatusSpan {
-                rect: name_rect,
-                text: footer_label_text(state).unwrap_or_default(),
-            }),
-            separators: Vec::new(),
-            details: Vec::new(),
-        };
-        let _ = canvas.context().save();
-        canvas
-            .context()
-            .rectangle(0.0, -10_000.0, name_rect.right(), 20_000.0);
-        canvas.context().clip();
-        draw_status_bar(
-            canvas,
-            &input.ui.font_family,
-            &status,
-            muted,
+    let label = footer_label_text(state).unwrap_or_default();
+    let details = [state.dims_label(), state.zoom_label()];
+    let footer_layout = media_footer_layout(
+        canvas,
+        &input.ui.font_family,
+        input.width,
+        input.height,
+        &label,
+        &details,
+    );
+    draw_file_picker_footer(
+        canvas,
+        &input.ui.font_family,
+        &footer_layout,
+        muted,
+        emphasis,
+        input.hover.name,
+    );
+    if input.hover.zoom
+        && let Some(zoom) = footer_layout.details.last()
+    {
+        let style = style_text(
+            input.ui,
+            input.ui.body_size,
             emphasis,
-            StatusBarState {
-                name_hovered: input.hover.name,
-            },
+            TextStyleWeight::Bold,
         );
-        let _ = canvas.context().restore();
-    }
-    let dims = state.dims_label();
-    let dims_w = logical_metrics(canvas, &dims, &body).logical_width.ceil();
-    if let Some(zoom_rect) = layout.zoom {
-        let dims_x = zoom_rect.x - 6.0 - dims_w;
-        let dims_rect = Rect::new(dims_x, footer.y + 3.0, dims_w, footer.height - 6.0);
-        draw_logical_text(canvas, dims_rect, &dims, &body, TextAlign::Right);
-    }
-    if let Some(zoom_rect) = layout.zoom {
-        let colour = if input.hover.zoom { emphasis } else { muted };
-        let style = style_text(input.ui, input.ui.body_size, colour, TextStyleWeight::Bold);
-        let inner = Rect::new(
-            zoom_rect.x + 6.0,
-            zoom_rect.y,
-            (zoom_rect.width - 12.0).max(0.0),
-            zoom_rect.height,
+        draw_logical_text_with_glow(
+            canvas,
+            zoom.rect,
+            &zoom.text,
+            &style,
+            TextAlign::Left,
+            Some(HOVER_GLOW_COLOUR),
         );
-        let label = state.zoom_label();
-        let glow = input.hover.zoom.then_some(HOVER_GLOW_COLOUR);
-        draw_logical_text_with_glow(canvas, inner, &label, &style, TextAlign::Center, glow);
     }
+}
+
+/// Lay out the shared file-picker footer with measured detail spans.
+fn media_footer_layout(
+    canvas: &Canvas,
+    font_family: &str,
+    width: f64,
+    height: f64,
+    label: &str,
+    details: &[String],
+) -> FilePickerFooterLayout {
+    let details: Vec<(String, f64)> = details
+        .iter()
+        .map(|text| {
+            let width = measure_status_text(canvas, font_family, text);
+            (text.clone(), width)
+        })
+        .collect();
+    layout_file_picker_footer(width, height, font_family, label, &details)
 }
 
 fn draw_transport(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut MediaLayout) {
@@ -948,10 +946,12 @@ mod tests {
             MediaWindowState::new(MediaWindowSpec::new(0, 670.0, 380.0), PathBuf::from("/tmp"));
         let (layout, surface) = render(&state, MediaHover::default());
         let footer = layout.footer.expect("empty footer status bar");
-        assert_eq!(footer, status_bar_rect(670.0, 380.0));
+        assert_eq!(footer, tinshell_ui::chrome::status_bar_rect(670.0, 380.0));
         assert_eq!(footer.height, tinshell_ui::chrome::STATUS_HEIGHT);
         assert_eq!(layout.controls, None);
-        assert_eq!(layout.name, Some(footer));
+        let name = layout.name.unwrap();
+        assert_eq!(name.x, 10.0);
+        assert_eq!(name.height, 16.0);
         assert_eq!(layout.zoom, None);
         assert_eq!(layout.seek, None);
         assert_eq!(layout.picture, None);
@@ -959,14 +959,14 @@ mod tests {
         assert_eq!(hits.regions().len(), 1);
         assert_eq!(
             hits.hit(tinshell_draw::Point::new(
-                footer.x + footer.width / 2.0,
-                footer.y + footer.height / 2.0
+                name.x + name.width / 2.0,
+                name.y + name.height / 2.0
             )),
             Some(NAME_BUTTON)
         );
         assert_eq!(
-            hits.cursor_at(tinshell_draw::Point::new(10.0, footer.y + 10.0)),
-            CursorRole::Grab
+            hits.cursor_at(tinshell_draw::Point::new(name.x + 2.0, name.y + 2.0)),
+            tinshell_ui::CursorRole::Grab
         );
         let card = pixel(&surface, 300, 300);
         let (r, g, b, a) = card;
@@ -1005,7 +1005,7 @@ mod tests {
         );
         assert_eq!(
             hits.cursor_at(tinshell_draw::Point::new(name.x + 2.0, name.y + 2.0)),
-            CursorRole::Grab
+            tinshell_ui::CursorRole::Grab
         );
         let (_, hovered) = render(
             &state,
@@ -1032,12 +1032,9 @@ mod tests {
         assert_eq!(layout.picture, None);
         assert!(media_hit_map(&layout).regions().is_empty());
         let card = pixel(&surface, 300, 300);
-        let dots = loading::layout(
-            &UiStyle::builtin().font_family,
-            LOADING_DOTS_SIZE,
-            layout.surface,
-            2,
-        );
+        let size = loading::call_site_size(layout.surface);
+        assert!((24.0..=44.0).contains(&size));
+        let dots = loading::layout(&UiStyle::builtin().font_family, size, layout.surface, 2);
         let mut painted = 0usize;
         for rect in dots.rects {
             for y in rect.y.floor() as i32..=rect.bottom().ceil() as i32 {
@@ -1064,8 +1061,8 @@ mod tests {
         assert_eq!(empty_footer_label(&viewer), None);
         let (layout, _) = render(&viewer, MediaHover::default());
         let footer = layout.footer.expect("viewer footer");
-        assert_eq!(footer.height, 24.0);
-        assert_ne!(footer, status_bar_rect(670.0, 380.0));
+        assert_eq!(footer.height, tinshell_ui::chrome::STATUS_HEIGHT);
+        assert_eq!(footer, tinshell_ui::chrome::status_bar_rect(670.0, 380.0));
 
         let mut transport =
             MediaWindowState::new(MediaWindowSpec::new(0, 670.0, 380.0), PathBuf::from("/tmp"));
@@ -1199,14 +1196,17 @@ mod tests {
         state.path = "/tmp/user/still.png".into();
         state.view_w = 0.0;
         let (layout, _) = render(&state, MediaHover::default());
-        assert_eq!(layout.footer, Some(Rect::new(0.0, 356.0, 670.0, 24.0)));
+        assert_eq!(
+            layout.footer,
+            Some(tinshell_ui::chrome::status_bar_rect(670.0, 380.0))
+        );
         let zoom = layout.zoom.unwrap();
-        assert_eq!(zoom.y, 359.0);
-        assert_eq!(zoom.height, 18.0);
-        assert_eq!(zoom.right(), 664.0);
+        assert_eq!(zoom.y, 358.0);
+        assert_eq!(zoom.height, 16.0);
+        assert!(zoom.right() < 670.0);
         let name = layout.name.unwrap();
-        assert_eq!(name.x, 6.0);
-        assert_eq!(name.bottom(), 377.0);
+        assert_eq!(name.x, 10.0);
+        assert_eq!(name.bottom(), 374.0);
     }
 
     #[test]

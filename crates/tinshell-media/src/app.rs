@@ -7,9 +7,8 @@ use std::collections::{BTreeSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::rc::Rc;
+#[cfg(test)]
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{Receiver, TryRecvError};
 
 use cairo::ImageSurface;
 use tinshell_app::session::{
@@ -57,6 +56,9 @@ use crate::render::{
     draw_media_window, media_hit_map, media_layout_for_state,
 };
 use crate::style::MediaStyle;
+use tinshell_services::portal::{
+    FileChooserPrompt, FileChooserPromptRequest, FileChooserPromptResult, spawn_file_chooser_prompt,
+};
 
 /// Factory for one window's playback backend. A window owns its backend from
 /// creation until close.
@@ -173,8 +175,7 @@ pub struct MediaWindow {
 
 struct PickerTask {
     window_id: usize,
-    receiver: Receiver<Option<String>>,
-    cancel: Arc<AtomicBool>,
+    prompt: FileChooserPrompt,
 }
 
 struct RestoredWindowPlan {
@@ -1044,8 +1045,7 @@ impl MediaApp {
         self.unload_requested = false;
         self.stop_mpris();
         for task in self.pickers.drain(..) {
-            task.cancel
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            task.prompt.cancel();
         }
         self.loads.clear();
         self.load_frame_ms = None;
@@ -2138,19 +2138,22 @@ impl MediaApp {
         if self.pickers.iter().any(|task| task.window_id == id) {
             return;
         }
-        let wake = self.control.as_ref().map(|control| control.wake_handle());
-        let (receiver, cancel) = picker::spawn_picker(self.picker_bus_address.clone(), wake);
+        let wake = self.control.as_ref().map(|control| control.notifier());
+        let prompt = spawn_file_chooser_prompt(
+            self.picker_bus_address.clone(),
+            FileChooserPromptRequest::Open(picker::media_open_request()),
+            wake,
+        );
         self.pickers.push(PickerTask {
             window_id: id,
-            receiver,
-            cancel,
+            prompt,
         });
     }
 
     fn cancel_picker(&mut self, id: usize) {
         if let Some(index) = self.pickers.iter().position(|task| task.window_id == id) {
             let task = self.pickers.remove(index);
-            picker::cancel_picker(&task.cancel);
+            task.prompt.cancel();
         }
     }
 
@@ -2161,10 +2164,15 @@ impl MediaApp {
         let mut remaining = Vec::new();
         let mut picked = Vec::new();
         for task in self.pickers.drain(..) {
-            match task.receiver.try_recv() {
-                Ok(Some(path)) => picked.push((task.window_id, path)),
-                Ok(None) | Err(TryRecvError::Disconnected) => {}
-                Err(TryRecvError::Empty) => remaining.push(task),
+            match task.prompt.poll() {
+                Some(FileChooserPromptResult::Selected(path)) => {
+                    picked.push((task.window_id, path));
+                }
+                Some(FileChooserPromptResult::Cancelled) => {}
+                Some(FileChooserPromptResult::Failed(error)) => {
+                    eprintln!("media: file prompt failed: {error}");
+                }
+                None => remaining.push(task),
             }
         }
         self.pickers = remaining;
@@ -4596,7 +4604,10 @@ mod tests {
         assert_eq!(state_now.mode, MediaWindowMode::Viewer);
         assert!(state_now.animation.is_some());
         assert!(state_now.img_w > 0 && state_now.img_h > 0);
-        assert_eq!(state.layout_for(id).unwrap().footer.unwrap().height, 24.0);
+        assert_eq!(
+            state.layout_for(id).unwrap().footer.unwrap().height,
+            tinshell_ui::chrome::STATUS_HEIGHT
+        );
         assert!(state_now.animation_frames() > 0);
         let _ = std::fs::remove_dir_all(dir);
     }
