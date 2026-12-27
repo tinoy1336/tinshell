@@ -79,6 +79,7 @@ pub struct LauncherRow {
     pub action: RowAction,
     pub run_prime: Option<Box<RowAction>>,
     pub run_stack: Option<Box<RowAction>>,
+    pub recent_rank: Option<usize>,
 }
 
 impl LauncherRow {
@@ -94,6 +95,7 @@ impl LauncherRow {
             action: RowAction::Refuse,
             run_prime: None,
             run_stack: None,
+            recent_rank: None,
         }
     }
 

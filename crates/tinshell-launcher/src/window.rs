@@ -286,6 +286,18 @@ fn rows_settle_history(rows: &[LauncherRow]) -> bool {
         .any(|row| row_auto_commits(row) && row_executes(&row.action))
 }
 
+struct RecentCommitSnapshot {
+    query: String,
+    input_text: String,
+    cursor: usize,
+    selection: Option<(usize, usize)>,
+    selection_start: Option<usize>,
+    selection_end: Option<usize>,
+    results: Vec<LauncherRow>,
+    selected: usize,
+    noninteractive_deadline_ms: Option<u64>,
+}
+
 /// Launcher window state.
 pub struct LauncherWindow {
     pub visible: bool,
@@ -308,6 +320,7 @@ pub struct LauncherWindow {
     pub emoji_selected: usize,
     pub emoji_scroll_row: usize,
     pub pending_glyphs: Vec<String>,
+    recent_commit_snapshot: Option<RecentCommitSnapshot>,
     pub history: Vec<String>,
     pub target_before: Option<TargetInfo>,
     pub busy: bool,
@@ -366,6 +379,7 @@ impl LauncherWindow {
             emoji_selected: 0,
             emoji_scroll_row: 0,
             pending_glyphs: Vec::new(),
+            recent_commit_snapshot: None,
             history: Vec::new(),
             target_before: None,
             busy: false,
@@ -447,6 +461,7 @@ impl LauncherWindow {
         self.emoji_selected = 0;
         self.emoji_scroll_row = 0;
         self.pending_glyphs.clear();
+        self.recent_commit_snapshot = None;
         self.pending_insertion = None;
         self.pending_records.clear();
         self.selection_start = None;
@@ -481,6 +496,7 @@ impl LauncherWindow {
             }
         }
         self.provisional_history = None;
+        self.recent_commit_snapshot = None;
         self.noninteractive_deadline_ms = None;
         self.suppress_noninteractive_hide = false;
         self.visible = false;
@@ -1722,26 +1738,75 @@ impl LauncherWindow {
                 ran: false,
             });
         }
+        if pending {
+            self.recent_commit_snapshot = Some(RecentCommitSnapshot {
+                query: query.to_string(),
+                input_text: self.input.text().to_string(),
+                cursor: self.input.cursor(),
+                selection: self.input.selection(),
+                selection_start: self.selection_start,
+                selection_end: self.selection_end,
+                results: self.results.clone(),
+                selected: self.selected,
+                noninteractive_deadline_ms: self.noninteractive_deadline_ms,
+            });
+        }
         self.set_query(query, ctx);
         if self
             .results
             .first()
             .is_some_and(|row| row_executes(&row.action))
         {
+            self.recent_commit_snapshot = None;
             return self.activate_index(0, ctx);
         }
-        let action = if self.combiner.pending_work().is_some() {
-            RowAction::CommitQuery(query.to_string())
-        } else {
-            RowAction::SetQuery(query.to_string())
-        };
+        if self.combiner.pending_work().is_none() {
+            self.restore_recent_commit_snapshot(ctx);
+            return Some(Activation {
+                action: RowAction::Refuse,
+                hide: false,
+                selected: self.selected,
+                count: self.results.len(),
+                ran: false,
+            });
+        }
         Some(Activation {
-            action,
+            action: RowAction::CommitQuery(query.to_string()),
             hide: false,
             selected: self.selected,
             count: self.results.len(),
             ran: true,
         })
+    }
+
+    pub fn clear_recent_commit_snapshot(&mut self) {
+        self.recent_commit_snapshot = None;
+    }
+
+    pub fn restore_recent_commit_snapshot(&mut self, ctx: &SourceContext<'_>) {
+        let Some(snapshot) = self.recent_commit_snapshot.take() else {
+            return;
+        };
+        if self.input.text().trim() != snapshot.query {
+            return;
+        }
+        self.set_query(&snapshot.input_text, ctx);
+        self.results = snapshot.results;
+        self.selected = if self.results.is_empty() {
+            0
+        } else {
+            snapshot.selected.min(self.results.len() - 1)
+        };
+        let max_cursor = snapshot.input_text.chars().count();
+        self.input.set_cursor(snapshot.cursor.min(max_cursor));
+        if let Some((start, end)) = snapshot.selection {
+            self.input.set_selection(start, end);
+        } else {
+            self.input.clear_selection();
+        }
+        self.selection_start = snapshot.selection_start;
+        self.selection_end = snapshot.selection_end;
+        self.noninteractive_deadline_ms = snapshot.noninteractive_deadline_ms;
     }
 
     fn recent_query_for_row(&self, row: &LauncherRow, ctx: &SourceContext<'_>) -> Option<String> {
@@ -2117,6 +2182,13 @@ impl LauncherWindow {
                         let activation = self.activate_selected_with(false, ctx);
                         KeyOutcome::Activate(activation)
                     }
+                } else if self.results.is_empty()
+                    || matches!(
+                        self.results.get(self.selected).map(|row| &row.action),
+                        Some(RowAction::Refuse | RowAction::SetQuery(_))
+                    )
+                {
+                    KeyOutcome::Handled
                 } else {
                     let activation = self.activate_selected(ctx);
                     if activation.hide || matches!(activation.action, RowAction::CommitQuery(_)) {

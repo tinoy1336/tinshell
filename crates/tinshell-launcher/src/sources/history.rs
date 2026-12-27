@@ -31,7 +31,7 @@ pub fn history_rows(query: &str, history: &[String], apps: &AppIndex) -> Vec<Lau
         if !q.is_empty() && (trimmed.eq_ignore_ascii_case(q) || fuzzy_score(q, trimmed) <= 0.0) {
             continue;
         }
-        let row = if let Some(row) = apps.search(trimmed).into_iter().next() {
+        let mut row = if let Some(row) = apps.search(trimmed).into_iter().next() {
             row
         } else {
             LauncherRow::new(
@@ -46,6 +46,7 @@ pub fn history_rows(query: &str, history: &[String], apps: &AppIndex) -> Vec<Lau
         if rows.iter().any(|existing| existing.id == row.id) {
             continue;
         }
+        row.recent_rank = Some(rows.len());
         rows.push(row);
         if rows.len() == limit {
             break;

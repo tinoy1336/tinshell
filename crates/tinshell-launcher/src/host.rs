@@ -1263,6 +1263,22 @@ mod integration_tests {
         assert_eq!(app.window.history, vec!["500 cad to cny"]);
     }
 
+    struct StubNoneCalcRunner;
+
+    impl crate::async_job::AsyncTaskRunner for StubNoneCalcRunner {
+        fn run(
+            &self,
+            task: crate::async_job::AsyncTask,
+            _cancelled: Arc<AtomicBool>,
+        ) -> crate::async_job::AsyncResult {
+            let mut result = crate::async_job::AsyncTaskResult::default();
+            if task.calc_query.is_some() {
+                result.calc = Some(None);
+            }
+            crate::async_job::AsyncResult::Done(Box::new(result))
+        }
+    }
+
     struct StubCalcRunner;
 
     impl crate::async_job::AsyncTaskRunner for StubCalcRunner {
@@ -1389,6 +1405,181 @@ mod integration_tests {
         assert!(calls.borrow().copies.is_empty());
         assert!(calls.borrow().opens.is_empty());
         assert!(calls.borrow().launches.is_empty());
+    }
+
+    #[test]
+    fn enter_after_typing_non_executable_expression_stays_open() {
+        let fixture = Fixture::new("enter-noop-typed");
+        let (mut app, calls) = fixture.app("enter-noop-typed");
+        app.show();
+        for ch in "50 cad to usd".chars() {
+            app.handle_window_event(&key_event(0, &ch.to_string(), true));
+        }
+        let before_titles: Vec<String> = app
+            .window
+            .results
+            .iter()
+            .map(|row| row.title.clone())
+            .collect();
+        let selected = app.window.selected;
+        app.handle_window_event(&key_event(0xff0d, "\r", true));
+        assert!(app.window.visible, "Enter must not close launcher");
+        assert_eq!(app.window.input.text(), "50 cad to usd");
+        assert_eq!(app.window.selected, selected);
+        let after_titles: Vec<String> = app
+            .window
+            .results
+            .iter()
+            .map(|row| row.title.clone())
+            .collect();
+        assert_eq!(after_titles, before_titles);
+        assert!(calls.borrow().copies.is_empty());
+        assert!(calls.borrow().opens.is_empty());
+        assert!(calls.borrow().launches.is_empty());
+    }
+
+    #[test]
+    fn enter_on_pending_or_empty_async_conversion_is_noop() {
+        let started = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let fixture = Fixture::new("async-enter-noop");
+        let (app, calls) = fixture.app("async-enter-noop");
+        let mut app = app.with_async_runner(Arc::new(SlowAsyncRunner::new(
+            Arc::clone(&started),
+            Arc::clone(&cancelled),
+            80,
+            "preview",
+        )));
+        app.show();
+        app.set_query("50 cad to usd");
+        let titles_before: Vec<String> =
+            app.window.results.iter().map(|r| r.title.clone()).collect();
+        app.tick(0);
+        app.tick(175);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !started.load(Ordering::SeqCst) && Instant::now() < deadline {
+            app.tick(1);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            started.load(Ordering::SeqCst),
+            "conversion job did not start"
+        );
+        let selected = app.window.selected;
+        app.handle_window_event(&key_event(0xff0d, "\r", true));
+        assert!(
+            app.window.visible,
+            "Enter while conversion pending stays open"
+        );
+        assert_eq!(app.window.input.text(), "50 cad to usd");
+        assert_eq!(app.window.selected, selected);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.window.busy && Instant::now() < deadline {
+            app.tick(200);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.window.busy);
+        app.handle_window_event(&key_event(0xff0d, "\r", true));
+        assert!(app.window.visible, "Enter after empty settle stays open");
+        assert_eq!(app.window.input.text(), "50 cad to usd");
+        assert_eq!(
+            app.window
+                .results
+                .iter()
+                .map(|r| r.title.clone())
+                .collect::<Vec<_>>(),
+            titles_before
+        );
+        assert!(calls.borrow().copies.is_empty());
+        assert!(calls.borrow().opens.is_empty());
+        assert!(calls.borrow().launches.is_empty());
+    }
+
+    #[test]
+    fn enter_on_none_calc_settled_query_is_noop() {
+        let fixture = Fixture::new("none-calc-noop");
+        let (app, calls) = fixture.app("none-calc-noop");
+        let mut app = app.with_async_runner(Arc::new(StubNoneCalcRunner));
+        app.show();
+        app.set_query("50 cad to usd");
+        app.settle_async();
+        assert!(app.window.results.is_empty());
+        let selected = app.window.selected;
+        app.handle_window_event(&key_event(0xff0d, "\r", true));
+        assert!(app.window.visible);
+        assert_eq!(app.window.input.text(), "50 cad to usd");
+        assert_eq!(app.window.selected, selected);
+        assert!(app.window.results.is_empty());
+        assert!(calls.borrow().copies.is_empty());
+        assert!(calls.borrow().opens.is_empty());
+        assert!(calls.borrow().launches.is_empty());
+    }
+
+    #[test]
+    fn enter_on_recent_none_calc_query_is_noop() {
+        let fixture = Fixture::new("recent-none-calc-noop");
+        let (app, calls) = fixture.app("recent-none-calc-noop");
+        let mut app = app.with_async_runner(Arc::new(StubNoneCalcRunner));
+        app.window.history = vec!["50 cad to usd".into()];
+        app.show();
+        assert_eq!(
+            app.window.results[0].action,
+            RowAction::CommitQuery("50 cad to usd".into())
+        );
+        let selected = app.window.selected;
+        app.handle_window_event(&key_event(0xff0d, "\r", true));
+        for _ in 0..50 {
+            app.tick(0);
+            std::thread::sleep(Duration::from_millis(2));
+            if !app.window.busy {
+                break;
+            }
+        }
+        assert!(app.window.visible);
+        assert!(app.window.input.text().is_empty());
+        assert_eq!(app.window.selected, selected);
+        assert_eq!(app.window.results[0].title, "50 cad to usd");
+        assert_eq!(app.window.history, vec!["50 cad to usd"]);
+        assert!(calls.borrow().copies.is_empty());
+        assert!(calls.borrow().opens.is_empty());
+        assert!(calls.borrow().launches.is_empty());
+    }
+
+    #[test]
+    fn recently_launched_app_moves_above_other_empty_query_recents() {
+        let fixture = Fixture::new("recent-order");
+        let apps_dir = fixture.dir.join("apps");
+        std::fs::create_dir_all(&apps_dir).unwrap();
+        std::fs::write(
+            apps_dir.join("annotate.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Annotate\nIcon=annotate\nExec=annotate\n",
+        )
+        .unwrap();
+        let (mut app, calls) = fixture.app_with_apps("recent-order", AppIndex::from_dir(&apps_dir));
+        app.window.history = vec!["one".into(), "two".into(), "annotate".into()];
+        app.show();
+        let titles: Vec<String> = app.window.results.iter().map(|r| r.title.clone()).collect();
+        assert_eq!(
+            titles,
+            vec!["one", "two", "Annotate"],
+            "apps keep recency order"
+        );
+        app.set_query("annotate");
+        let app_index = app
+            .window
+            .results
+            .iter()
+            .position(|row| row.id == "app:annotate.desktop")
+            .unwrap();
+        app.window.selected = app_index;
+        app.handle_window_event(&key_event(0xff0d, "\r", true));
+        assert_eq!(calls.borrow().launches.len(), 1);
+        assert!(!app.window.visible);
+        assert_eq!(app.window.history[0], "annotate");
+        app.show();
+        let titles: Vec<String> = app.window.results.iter().map(|r| r.title.clone()).collect();
+        assert_eq!(titles, vec!["Annotate", "one", "two"]);
+        assert_eq!(app.window.results[0].recent_rank, Some(0));
     }
 
     #[test]

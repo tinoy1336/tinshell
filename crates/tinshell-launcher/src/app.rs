@@ -583,16 +583,23 @@ impl LauncherApp {
         self.window.busy = false;
         let Some(work) = self.window.combiner.take_pending_work() else {
             self.pending_query_commit = None;
+            self.rollback_recent_commit();
             return;
         };
         if !self.start_async_work(&work) {
             self.pending_query_commit = None;
+            self.rollback_recent_commit();
         }
+    }
+
+    fn rollback_recent_commit(&mut self) {
+        self.window_context(|window, ctx| window.restore_recent_commit_snapshot(ctx));
     }
 
     fn discard_pending_query_commit(&mut self, query: &str) {
         if self.pending_query_commit.as_deref() == Some(query) {
             self.pending_query_commit = None;
+            self.rollback_recent_commit();
         }
     }
 
@@ -603,12 +610,15 @@ impl LauncherApp {
         self.pending_query_commit = None;
         self.window.busy = false;
         if !self.window.visible || self.window.combiner.query().trim() != query.trim() {
+            self.window_context(|window, _| window.clear_recent_commit_snapshot());
             return;
         }
         let activation = self.window_context(|window, ctx| window.activate_selected(ctx));
         if !activation.ran || matches!(activation.action, RowAction::CommitQuery(_)) {
+            self.rollback_recent_commit();
             return;
         }
+        self.window_context(|window, _| window.clear_recent_commit_snapshot());
         self.execute_activation(&activation);
     }
 
@@ -925,6 +935,7 @@ impl LauncherApp {
 
     pub fn set_query(&mut self, text: &str) {
         self.pending_query_commit = None;
+        self.window.clear_recent_commit_snapshot();
         self.window_context(|window, ctx| window.set_query(text, ctx));
         self.cancel_stale_async();
     }
@@ -1096,6 +1107,7 @@ impl LauncherApp {
         self.flush_pending_effects();
         if !matches!(activation.action, RowAction::CommitQuery(_)) {
             self.pending_query_commit = None;
+            self.window.clear_recent_commit_snapshot();
         }
         match &activation.action {
             RowAction::Copy(text) => {
@@ -1169,6 +1181,7 @@ impl LauncherApp {
                 || self.window.input.text() != text_before)
         {
             self.pending_query_commit = None;
+            self.window.clear_recent_commit_snapshot();
         }
         if matches!(outcome, crate::window::KeyOutcome::Hide) {
             self.flush_records();

@@ -149,7 +149,13 @@ impl Combiner {
         }
         all.extend(self.pending.apps.clone());
         all.extend(self.pending.emoji.clone());
-        all.sort_by_key(|row| row.category.priority());
+        all.sort_by_key(|row| {
+            if let Some(rank) = row.recent_rank {
+                (1u8, rank)
+            } else {
+                (row.category.priority(), usize::MAX)
+            }
+        });
         all
     }
 
