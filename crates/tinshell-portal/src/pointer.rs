@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use tinshell_app::{AxisSource, PointerKind, TouchPhase, WindowEvent};
 use tinshell_draw::{Point, Rect};
 use tinshell_ui::file_browser::{
-    COLUMN_HEADER_HEIGHT, ROW_HEIGHT, place_row_rect, places_max_scroll,
+    COLUMN_HEADER_HEIGHT, ColumnResize, ColumnResizeBoundary, ROW_HEIGHT, column_min_widths,
+    column_separator_hits, place_row_rect, places_max_scroll,
 };
 use tinshell_ui::path_navigator::{
     breadcrumb_hit_boxes, breadcrumb_popup_contains, breadcrumb_popup_row_at,
@@ -41,6 +42,7 @@ pub enum ChooserHit {
     PathEntry,
     Place(usize),
     Column(SortKey),
+    ColumnSeparator(ColumnResizeBoundary),
     Row(usize),
     ListingEmpty,
     PreviewDivider,
@@ -70,6 +72,7 @@ pub struct PortalPointerState {
     preview_drag: Option<PreviewDividerDrag>,
     breadcrumb_scroll_drag: Option<f64>,
     text_drag: Option<(TextDragField, usize)>,
+    pub column_resize: Option<ColumnResize>,
     last_row_click: Option<(usize, Instant)>,
     epoch: Option<Instant>,
 }
@@ -160,6 +163,17 @@ pub fn hit_test(window: &ChooserWindow, _filter_open: bool, x: f64, y: f64) -> C
         y,
     ) {
         if y < layout.listing.y + COLUMN_HEADER_HEIGHT {
+            for (_, boundary, rect) in column_separator_hits(
+                layout.columns.header,
+                layout.columns.name_column.height,
+                (layout.columns.size_column.width > 0.0).then_some(layout.columns.size_column.x),
+                (layout.columns.modified_column.width > 0.0)
+                    .then_some(layout.columns.modified_column.x),
+            ) {
+                if inside(rect, x, y) {
+                    return ChooserHit::ColumnSeparator(boundary);
+                }
+            }
             for key in [SortKey::Name, SortKey::Size, SortKey::Modified] {
                 if inside(layout.columns.header_cell(key), x, y) {
                     return ChooserHit::Column(key);
@@ -333,7 +347,13 @@ pub fn cursor_role(
         }
     }
     let hit = hit_test(window, false, x, y);
-    if state.preview_drag.is_some() || matches!(hit, ChooserHit::PreviewDivider) {
+    if state.preview_drag.is_some()
+        || state.column_resize.is_some()
+        || matches!(
+            hit,
+            ChooserHit::PreviewDivider | ChooserHit::ColumnSeparator(_)
+        )
+    {
         CursorRole::EwResize
     } else if matches!(hit, ChooserHit::PathEntry | ChooserHit::NameEntry) {
         tinshell_ui::text_input_cursor()
@@ -371,6 +391,10 @@ pub fn handle_pointer(
                 drag_preview(window, state, *x);
                 return true;
             }
+            if state.column_resize.is_some() {
+                drag_column_resize(window, state, *x);
+                return true;
+            }
             if let Some((field, anchor)) = state.text_drag {
                 let layout = ChooserLayout::compute(window);
                 match field {
@@ -391,6 +415,7 @@ pub fn handle_pointer(
             state.hover = ChooserHover::default();
             state.preview_drag = None;
             state.breadcrumb_scroll_drag = None;
+            state.column_resize = None;
             state.text_drag = None;
             window.hover_segment = None;
             window.hover_breadcrumb_row = None;
@@ -407,8 +432,12 @@ pub fn handle_pointer(
             if state.preview_drag.is_some() {
                 drag_preview(window, state, *x);
             }
+            if state.column_resize.is_some() {
+                drag_column_resize(window, state, *x);
+            }
             state.preview_drag = None;
             state.breadcrumb_scroll_drag = None;
+            state.column_resize = None;
             state.text_drag = None;
             false
         }
@@ -505,6 +534,8 @@ pub fn handle_touch(
                 drag_breadcrumb_scrollbar(window, state, *x, *y)
             } else if state.preview_drag.is_some() {
                 drag_preview(window, state, *x)
+            } else if state.column_resize.is_some() {
+                drag_column_resize(window, state, *x)
             } else if let Some((field, anchor)) = state.text_drag {
                 let layout = ChooserLayout::compute(window);
                 match field {
@@ -524,8 +555,12 @@ pub fn handle_touch(
             if state.preview_drag.is_some() {
                 drag_preview(window, state, *x);
             }
+            if state.column_resize.is_some() {
+                drag_column_resize(window, state, *x);
+            }
             state.preview_drag = None;
             state.breadcrumb_scroll_drag = None;
+            state.column_resize = None;
             state.text_drag = None;
             false
         }
@@ -533,6 +568,7 @@ pub fn handle_touch(
             state.hover = ChooserHover::default();
             state.preview_drag = None;
             state.breadcrumb_scroll_drag = None;
+            state.column_resize = None;
             state.text_drag = None;
             window.hover_segment = None;
             window.hover_breadcrumb_row = None;
@@ -540,6 +576,13 @@ pub fn handle_touch(
             true
         }
     }
+}
+
+fn drag_column_resize(window: &mut ChooserWindow, state: &mut PortalPointerState, x: f64) -> bool {
+    let Some(resize) = state.column_resize else {
+        return false;
+    };
+    resize.update(x, &mut window.column_widths)
 }
 
 fn drag_preview(window: &mut ChooserWindow, state: &mut PortalPointerState, x: f64) -> bool {
@@ -714,6 +757,20 @@ fn press(
         }
         ChooserHit::Column(key) => {
             window.set_sort(key);
+            state.last_row_click = None;
+            true
+        }
+        ChooserHit::ColumnSeparator(boundary) => {
+            let layout = ChooserLayout::compute(window);
+            let mins = column_min_widths(true, true);
+            state.column_resize = ColumnResize::begin(
+                boundary,
+                x,
+                layout.columns.name_column.width,
+                layout.columns.size_column.width,
+                layout.columns.modified_column.width,
+                mins,
+            );
             state.last_row_click = None;
             true
         }

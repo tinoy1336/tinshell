@@ -10,6 +10,7 @@ pub mod pointer;
 pub mod preview;
 pub mod render;
 pub mod request;
+pub mod state;
 pub mod window;
 
 #[cfg(test)]

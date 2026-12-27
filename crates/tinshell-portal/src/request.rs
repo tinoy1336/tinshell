@@ -9,6 +9,7 @@ use tinshell_services::ServiceNames;
 use crate::chooser::{ChooserMode, ChooserOptions};
 use crate::config::PortalSettings;
 use crate::dbus::DbusValue;
+use crate::state::PortalState;
 use crate::window::ChooserWindow;
 
 /// Backend error reported through the connection layer.
@@ -51,11 +52,13 @@ pub struct PortalBackend {
     replies: Vec<QueuedReply>,
     preview_wake: Arc<Mutex<Option<WakeNotifier>>>,
     focus_hook: Option<FocusHook>,
+    state: PortalState,
 }
 
 impl PortalBackend {
     /// Create a backend for one resolved environment.
     pub fn new(names: ServiceNames, paths: Paths) -> Self {
+        let state = PortalState::for_paths(&paths);
         Self {
             names,
             paths,
@@ -63,6 +66,7 @@ impl PortalBackend {
             replies: Vec::new(),
             preview_wake: Arc::new(Mutex::new(None)),
             focus_hook: None,
+            state,
         }
     }
 
@@ -147,12 +151,11 @@ impl PortalBackend {
             });
             return Ok(());
         }
-        if let Some(existing) = self.active.values().find(|request| {
-            request.mode == mode
-                && request.app_id == app_id
-                && request.parent_window == parent_window
-                && request.window.title() == title.as_str()
-        }) {
+        if let Some(existing) = self
+            .active
+            .values()
+            .find(|request| request.app_id == app_id && request.parent_window == parent_window)
+        {
             if let Some(hook) = &self.focus_hook {
                 hook(existing.window.title());
             }
@@ -168,7 +171,8 @@ impl PortalBackend {
         if !title.is_empty() {
             parsed.title = title;
         }
-        let window = ChooserWindow::new(mode, parsed, self.settings(), &self.paths);
+        let mut window = ChooserWindow::new(mode, parsed, self.settings(), &self.paths);
+        window.column_widths = self.state.column_widths();
         self.subscribe_preview_wake(&window);
         self.active.insert(
             handle.clone(),
@@ -223,6 +227,14 @@ impl PortalBackend {
         };
         self.active.remove(handle);
         self.replies.push(reply);
+    }
+
+    /// Persist the window's current listing column widths.
+    pub fn persist_column_widths(&mut self, handle: &str) -> bool {
+        let Some(widths) = self.window(handle).map(|window| window.column_widths) else {
+            return false;
+        };
+        self.state.set_column_widths(widths)
     }
 
     /// Destroy a dialog through the teardown backstop.
@@ -498,6 +510,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
     #[test]
+    fn request_close_closes_an_open_overwrite_modal_and_persists_column_widths() {
+        let (mut backend, dir) = backend("modal-close");
+        let home = backend.paths().home.to_string_lossy().into_owned();
+        std::fs::write(backend.paths().home.join("exists.txt"), b"old").unwrap();
+        let handle = "/org/freedesktop/portal/desktop/request/1_2/modal";
+        let mut opts = options(&home);
+        opts.insert(
+            "current_name".to_string(),
+            DbusValue::String("exists.txt".to_string()),
+        );
+        backend
+            .start_request(
+                ChooserMode::SaveFile,
+                handle.to_string(),
+                "app".to_string(),
+                String::new(),
+                "Save File".to_string(),
+                &opts,
+                ":1.9".to_string(),
+                41,
+            )
+            .unwrap();
+        assert!(backend.window_mut(handle).unwrap().try_accept());
+        assert!(backend.window(handle).unwrap().modal.is_some());
+        assert!(backend.close_handle(handle));
+        let replies = backend.take_replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].code, 1);
+        assert!(backend.active_handles().is_empty());
+
+        backend
+            .start_request(
+                ChooserMode::OpenFile,
+                "/org/freedesktop/portal/desktop/request/1_2/columns".to_string(),
+                "app".to_string(),
+                String::new(),
+                "Open File".to_string(),
+                &options(&home),
+                ":1.9".to_string(),
+                42,
+            )
+            .unwrap();
+        let opened = "/org/freedesktop/portal/desktop/request/1_2/columns";
+        if let Some(window) = backend.window_mut(opened) {
+            window.column_widths.size = Some(140.0);
+            window.column_widths.modified = Some(120.0);
+        }
+        assert!(backend.persist_column_widths(opened));
+        backend.close_handle(opened);
+        let _ = backend.take_replies();
+        backend
+            .start_request(
+                ChooserMode::OpenFile,
+                "/org/freedesktop/portal/desktop/request/1_2/columns2".to_string(),
+                "app".to_string(),
+                String::new(),
+                "Open File".to_string(),
+                &options(&home),
+                ":1.9".to_string(),
+                43,
+            )
+            .unwrap();
+        let reopened = backend
+            .window("/org/freedesktop/portal/desktop/request/1_2/columns2")
+            .unwrap();
+        assert_eq!(reopened.column_widths.size, Some(140.0));
+        assert_eq!(reopened.column_widths.modified, Some(120.0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn duplicate_request_focuses_existing_chooser_without_opening_another() {
         let (mut backend, dir) = backend("duplicate-focus");
         let home = backend.paths().home.to_string_lossy().into_owned();
@@ -535,6 +618,27 @@ mod tests {
         let replies = backend.take_replies();
         assert_eq!(replies.len(), 1);
         assert_eq!(replies[0].reply_serial, 42);
+        assert_eq!(replies[0].code, 2);
+        backend
+            .start_request(
+                ChooserMode::SaveFile,
+                "/org/freedesktop/portal/desktop/request/1_2/token3".to_string(),
+                "app".to_string(),
+                String::new(),
+                "Save File".to_string(),
+                &options(&home),
+                ":1.9".to_string(),
+                43,
+            )
+            .unwrap();
+        assert_eq!(backend.active_handles(), vec![HANDLE.to_string()]);
+        assert_eq!(
+            *focused.lock().unwrap(),
+            vec!["Open media".to_string(), "Open media".to_string()]
+        );
+        let replies = backend.take_replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].reply_serial, 43);
         assert_eq!(replies[0].code, 2);
         let _ = std::fs::remove_dir_all(dir);
     }

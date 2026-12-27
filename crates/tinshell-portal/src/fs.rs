@@ -131,9 +131,9 @@ pub fn list_dir(dir: &str) -> Result<Vec<DirEntry>, String> {
 /// Friendly status-bar text for an operation failure.
 pub fn friendly_error(error: &std::io::Error) -> String {
     let text = match error.kind() {
-        std::io::ErrorKind::NotFound => "No such file or directory".to_string(),
-        std::io::ErrorKind::PermissionDenied => "Permission denied".to_string(),
-        std::io::ErrorKind::AlreadyExists => "File exists".to_string(),
+        std::io::ErrorKind::NotFound => "no such file or directory".to_string(),
+        std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
+        std::io::ErrorKind::AlreadyExists => "file exists".to_string(),
         _ => error.to_string(),
     };
     let trimmed = text.trim();
@@ -141,7 +141,7 @@ pub fn friendly_error(error: &std::io::Error) -> String {
     if short.is_empty() {
         "operation failed".to_string()
     } else {
-        short
+        tinshell_ui::footer_flash::house_message(short)
     }
 }
 
@@ -603,7 +603,8 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Places rail rows: existing home and XDG directories, then bookmarks.
+/// Places rail rows: the home directory at the top, then existing XDG
+/// directories and bookmarks, labelled with their real directory names.
 pub fn build_places(paths: &Paths) -> Vec<Place> {
     let mut out = Vec::new();
     let mut seen = Vec::new();
@@ -619,12 +620,16 @@ pub fn build_places(paths: &Paths) -> Vec<Place> {
         }
         seen.push(path.clone());
         out.push(Place {
-            label,
+            label: label.to_lowercase(),
             path,
             glyph: glyph.to_string(),
         });
     };
     let home = paths.home.to_string_lossy().into_owned();
+    let home_label = basename(&home);
+    if !home_label.is_empty() {
+        add(home_label, Some(home.clone()), PLACE_GLYPH_HOME);
+    }
     let user_dirs = user_dirs(paths, &home);
     for (_label, key, glyph, fallback) in [
         ("Desktop", "XDG_DESKTOP_DIR", PLACE_GLYPH_DESKTOP, "Desktop"),
@@ -667,7 +672,7 @@ pub fn build_places(paths: &Paths) -> Vec<Place> {
             .unwrap_or_else(|| join(&home, fallback));
         let label = basename(&path);
         if !label.is_empty() {
-            add(label, Some(path), glyph);
+            add(label.to_lowercase(), Some(path), glyph);
         }
     }
     let bookmarks = paths.config_home.join("gtk-3.0").join("bookmarks");
@@ -689,7 +694,7 @@ pub fn build_places(paths: &Paths) -> Vec<Place> {
             let path = percent_decode(rest);
             let label = basename(&path);
             if !label.is_empty() {
-                add(label, Some(path), PLACE_GLYPH_BOOKMARK);
+                add(label.to_lowercase(), Some(path), PLACE_GLYPH_BOOKMARK);
             }
         }
     }
@@ -903,11 +908,16 @@ mod tests {
         // The /tmp bookmark targets do not exist as created fixtures here.
         let places = build_places(&paths);
         let labels: Vec<&str> = places.iter().map(|place| place.label.as_str()).collect();
-        assert!(!labels.contains(&"Home"));
-        assert!(!labels.contains(&"home"));
-        assert!(labels.contains(&"Documents"));
-        assert!(labels.contains(&"Downloads"));
-        assert!(!labels.contains(&"Music"));
+        assert_eq!(labels.first(), Some(&"home"));
+        assert_eq!(places.first().unwrap().path, home.to_string_lossy());
+        assert!(labels.contains(&"documents"));
+        assert!(labels.contains(&"downloads"));
+        assert!(!labels.contains(&"music"));
+        assert!(
+            !labels
+                .iter()
+                .any(|label| *label == "Home" || *label == "Documents")
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -977,12 +987,9 @@ mod tests {
         .unwrap();
         let places = build_places(&paths);
         let labels: Vec<&str> = places.iter().map(|place| place.label.as_str()).collect();
-        assert_eq!(labels, vec!["desktop", "documents"]);
-        assert!(
-            !labels
-                .iter()
-                .any(|label| label.eq_ignore_ascii_case("home"))
-        );
+        assert_eq!(labels, vec!["home", "desktop", "documents"]);
+        assert_eq!(places[0].path, paths.home.to_string_lossy());
+        assert_eq!(places[0].glyph, PLACE_GLYPH_HOME);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

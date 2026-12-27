@@ -14,8 +14,9 @@ use tinshell_ui::confirm_popup::{ConfirmAction, ConfirmPopup, ConfirmPopupLayout
 use tinshell_ui::file_browser::draw_places_rail_active;
 use tinshell_ui::file_browser::{
     COLUMN_HEADER_HEIGHT, ColumnHeaderCell, ColumnHeaderState, ColumnKey, PlaceRow, PlacesPalette,
-    ROW_HEIGHT, RowHighlight, draw_card_window_chrome, draw_card_window_outline,
-    draw_column_headers, draw_column_separators, draw_row_glow, file_row_rect,
+    ROW_HEIGHT, RowHighlight, column_min_widths, draw_card_window_chrome, draw_card_window_outline,
+    draw_column_headers, draw_column_separators, draw_row_glow,
+    draw_text_field as draw_shared_text_field, file_row_rect, resolve_column_widths,
 };
 use tinshell_ui::glow::{self, HOVER_GLOW_BLUR, HOVER_GLOW_COLOUR};
 use tinshell_ui::image::{fit_rect, paint_image};
@@ -28,7 +29,6 @@ use tinshell_ui::popup_surface::{PopupFadePhase, frosted_popup_cache_key};
 use tinshell_ui::preview_divider;
 use tinshell_ui::scroll::draw_overlay_scrollbar;
 use tinshell_ui::text::{TextAlign, style_text};
-use tinshell_ui::text_input::{TextFieldPaint, draw_text_input};
 use tinshell_ui::tooltip;
 use tinshell_ui::{LIVE_INHERITED_FONT_SIZE, UiStyle};
 
@@ -48,7 +48,6 @@ pub const STATUS_HEIGHT: f64 = tinshell_ui::chrome::STATUS_HEIGHT;
 /// Places rail width.
 pub const PLACES_WIDTH: f64 = 150.0;
 const COLUMN_TITLE_PAD_X: f64 = 6.0;
-const HEADER_BUTTON_EXTRA: f64 = 34.0;
 const META_CELL_EXTRA: f64 = 13.0;
 const ENTRY_FONT_SIZE: f64 = 16.0;
 /// Save-name entry width is double the earlier 168 px slot so longer names
@@ -247,18 +246,7 @@ impl ColumnLayout {
 
 fn meta_column_widths(rows: &[crate::fs::DirEntry], meta_size: f64) -> (f64, f64, f64) {
     let style = preview_style();
-    let header = |title: &str| {
-        measure_text_width(
-            title,
-            &style_text(
-                &style,
-                HEADER_FONT_SIZE,
-                Paint::new(1.0, 1.0, 1.0, 1.0),
-                TextStyleWeight::Bold,
-            ),
-        ) + HEADER_BUTTON_EXTRA
-    };
-    let name = header("name");
+    let mins = column_min_widths(true, true);
     let meta_style = style_text(
         &style,
         meta_size,
@@ -278,9 +266,7 @@ fn meta_column_widths(rows: &[crate::fs::DirEntry], meta_size: f64) -> (f64, f64
                 modified_cell.max(measure_text_width(&date_text, &meta_style) + META_CELL_EXTRA);
         }
     }
-    let size = header("size").max(size_cell);
-    let modified = header("modified").max(modified_cell);
-    (name, size, modified)
+    (mins.0, mins.1.max(size_cell), mins.2.max(modified_cell))
 }
 
 impl ChooserLayout {
@@ -348,7 +334,13 @@ impl ChooserLayout {
                 None,
             )
         };
-        let columns = compute_columns(listing, (name_min, size_width, modified_width));
+        let (resolved_name, resolved_size, resolved_modified) = resolve_column_widths(
+            listing.width,
+            (name_min, size_width, modified_width),
+            column_min_widths(true, true),
+            window.column_widths,
+        );
+        let columns = compute_columns(listing, (resolved_name, resolved_size, resolved_modified));
         let accept_button = Rect::new(
             width - FOOTER_ACTION_PAD - FOOTER_ACTION_WIDTH,
             status.y,
@@ -571,6 +563,7 @@ fn measure_text_width(text: &str, style: &tinshell_draw::TextStyle) -> f64 {
 }
 
 const DEFAULT_FONT_SIZE: f64 = LIVE_INHERITED_FONT_SIZE;
+#[cfg(test)]
 const HEADER_FONT_SIZE: f64 = LIVE_INHERITED_FONT_SIZE * 0.9;
 const PATH_FONT_SIZE: f64 = 13.0;
 
@@ -957,25 +950,19 @@ fn draw_path_bar(
     style: &mut UiStyle,
     palette: ChooserPalette,
 ) {
-    let area = layout.path_area;
     if window.path_editing {
-        canvas.fill_gsk_border(area, CornerRadii::uniform(8.0), 1.0, palette.dim);
         let inner = path_edit_inner_rect(layout);
         let text_style = entry_text_style(PATH_FONT_SIZE, palette.ink);
-        let _ = draw_text_input(
+        let _ = draw_shared_text_field(
             canvas,
+            inner,
             &window.path_input,
-            &TextFieldPaint {
-                text_style: &text_style,
-                inner,
-                placeholder: None,
-                placeholder_colour: palette.ink.with_alpha(0.55),
-                focused: window.focus == crate::window::Focus::Path,
-                caret_visible: true,
-                caret_opacity: window.caret_pulse.opacity(window.now_ms),
-                caret_colour: palette.accent,
-                selection_colour: palette.selection,
-            },
+            &text_style,
+            None,
+            window.focus == crate::window::Focus::Path,
+            window.caret_pulse.opacity(window.now_ms),
+            palette.accent,
+            palette.selection,
         );
         return;
     }
@@ -1457,20 +1444,16 @@ fn draw_name_entry(
         palette.ink,
         TextStyleWeight::Normal,
     );
-    let _ = draw_text_input(
+    let _ = draw_shared_text_field(
         canvas,
+        inner,
         &window.name_input,
-        &TextFieldPaint {
-            text_style: &text_style,
-            inner,
-            placeholder: Some("file name"),
-            placeholder_colour: palette.ink.with_alpha(0.55),
-            focused: window.focus == crate::window::Focus::Name,
-            caret_visible: true,
-            caret_opacity: window.caret_pulse.opacity(window.now_ms),
-            caret_colour: palette.accent,
-            selection_colour: palette.selection,
-        },
+        &text_style,
+        Some("file name"),
+        window.focus == crate::window::Focus::Name,
+        window.caret_pulse.opacity(window.now_ms),
+        palette.accent,
+        palette.selection,
     );
 }
 
@@ -2184,11 +2167,11 @@ mod tests {
         assert_eq!(layout.cancel_button.y, layout.status.y);
         assert_eq!(layout.accept_button.y, layout.status.y);
         assert!(layout.preview.is_none());
-        assert_eq!(layout.columns.name_column.width, 317.0);
-        assert_eq!(layout.columns.size_column.width, 63.0);
-        assert_eq!(layout.columns.modified_column.width, 92.0);
-        assert_eq!(layout.columns.size_header.width, 51.0);
-        assert_eq!(layout.columns.modified_header.width, 80.0);
+        assert_eq!(layout.columns.name_column.width, 315.0);
+        assert_eq!(layout.columns.size_column.width, 64.0);
+        assert_eq!(layout.columns.modified_column.width, 93.0);
+        assert_eq!(layout.columns.size_header.width, 52.0);
+        assert_eq!(layout.columns.modified_header.width, 81.0);
         let row = layout.row_rect(0, 0.0);
         assert_eq!(row.y, layout.listing.y + COLUMN_HEADER_HEIGHT);
         let _ = std::fs::remove_dir_all(dir);
@@ -2200,11 +2183,11 @@ mod tests {
         let mut window = window_for(&paths, &home);
         window.settings.window.default_width = 900.0;
         let layout = ChooserLayout::compute(&window);
-        assert_eq!(layout.columns.size_column.width, 63.0);
-        assert_eq!(layout.columns.modified_column.width, 92.0);
+        assert_eq!(layout.columns.size_column.width, 64.0);
+        assert_eq!(layout.columns.modified_column.width, 93.0);
         assert_eq!(
             layout.columns.name_column.width,
-            900.0 - 8.0 - 150.0 - 63.0 - 92.0
+            900.0 - 8.0 - 150.0 - 64.0 - 93.0
         );
         assert_eq!(
             layout.columns.size_column.x,
@@ -2212,7 +2195,7 @@ mod tests {
         );
         assert_eq!(
             layout.columns.modified_column.x,
-            layout.columns.size_column.x + 63.0
+            layout.columns.size_column.x + 64.0
         );
         let base = render_pixels(&window, &ChooserHover::default(), 900.0, 420.0);
         let header = layout.columns.header_cell(SortKey::Modified);
@@ -2304,8 +2287,8 @@ mod tests {
         );
         let layout = ChooserLayout::compute(&open);
         let pane = layout.preview.expect("preview pane visible");
-        assert_eq!(pane, Rect::new(378.0, 46.0, 252.0, 348.0));
-        assert_eq!(layout.listing.width, 218.0);
+        assert_eq!(pane, Rect::new(380.0, 46.0, 250.0, 348.0));
+        assert_eq!(layout.listing.width, 220.0);
         assert_eq!(layout.listing.right(), pane.x - (PANED_HANDLE_STRIP + 1.0));
         assert_eq!(
             preview_detail_label_width(&preview_style(), 13.0, &open.preview.details),
@@ -2711,7 +2694,7 @@ mod tests {
         window.toggle_preview();
         let layout = ChooserLayout::compute(&window);
         let pane = layout.preview.unwrap();
-        assert_eq!(pane.width, 252.0);
+        assert_eq!(pane.width, 250.0);
         assert!(layout.listing.width < 630.0 - 150.0);
         let _ = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
 
@@ -2850,7 +2833,7 @@ mod tests {
         let long_name = format!("{}.txt", "very-long-file-name-".repeat(8));
         let confirm = Modal::ConfirmOverwrite {
             target: format!("/tmp/{long_name}"),
-            detail: "Do you want to replace it?".to_string(),
+            detail: "do you want to replace it".to_string(),
             pending: PendingAccept::Save,
         };
         let long_detail = Modal::ConfirmOverwrite {
@@ -3022,15 +3005,15 @@ mod tests {
         )
         .unwrap();
         let open = window_for(&paths, &home);
-        assert_eq!(open.places.len(), 9);
+        assert_eq!(open.places.len(), 10);
         let layout = ChooserLayout::compute(&open);
         assert_eq!(layout.body.y, 45.0);
         assert_eq!(layout.body.height, 349.0);
         assert_eq!(layout.status.height, 26.0);
         assert_eq!(layout.places.height, 348.0);
-        assert_eq!(places_content_height(9), 252.0);
-        assert_eq!(places_max_scroll(9, layout.places.height), 0.0);
-        let last_place = place_row_rect(layout.places, 8, 0.0);
+        assert_eq!(places_content_height(10), 280.0);
+        assert_eq!(places_max_scroll(10, layout.places.height), 0.0);
+        let last_place = place_row_rect(layout.places, 9, 0.0);
         assert!(last_place.bottom() <= layout.places.bottom());
         assert_eq!(PLACE_ROW_STRIDE, 28.0);
         assert_eq!(PLACE_ROW_HEIGHT, 26.0);
@@ -3238,7 +3221,7 @@ mod tests {
         let hover_index = window
             .places
             .iter()
-            .position(|place| place.label == "Downloads")
+            .position(|place| place.label == "downloads")
             .expect("downloads place");
         let active_row = place_row_rect(layout.places, active_index, 0.0);
         let hover_row = place_row_rect(layout.places, hover_index, 0.0);
@@ -3773,7 +3756,7 @@ mod tests {
         assert!(!window.try_accept());
         assert!(window.modal.is_none());
         assert!(window.footer_flash.message(window.now_ms).is_some());
-        assert!(window.status_text().contains("Please select a file."));
+        assert!(window.status_text().contains("please select a file"));
         let layout = ChooserLayout::compute(&window);
         assert!(layout.modal_popup.is_none());
         let shown = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
@@ -3802,6 +3785,7 @@ mod tests {
         assert!(window.try_accept());
         window.advance_flicks(140);
         assert!(window.modal.is_some());
+        assert_eq!(window.flick_deadline_ms(140), Some(240));
         std::fs::remove_file(&target).unwrap();
         window.advance_flicks(141);
         assert!(
@@ -3844,17 +3828,128 @@ mod tests {
         let inside = pixel(&focused, entry.x as usize + 1, entry.y as usize + 1);
         let outside = pixel(&focused, entry.x as usize - 2, entry.y as usize + 1);
         assert_eq!(inside.3, outside.3, "save name has no boxed outline");
+        window.now_ms = 1050;
+        let pulse_half = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        assert_ne!(focused.1, pulse_half.1, "shared caret fades at midpoint");
         window.now_ms = 1200;
         let pulse_off = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
         assert_ne!(focused.1, pulse_off.1, "shared caret pulses to zero");
+        window.now_ms = 1800;
+        let pulse_back = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        assert_eq!(
+            focused.1, pulse_back.1,
+            "caret returns after the blink cycle"
+        );
         window.focus = Focus::List;
         let unfocused = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
         assert_eq!(pulse_off.1, unfocused.1, "zero pulse hides the caret");
         let mut pulse = TextCaretPulse::default();
         pulse.touch(0);
         assert_eq!(pulse.opacity(0), 1.0);
+        assert_eq!(pulse.opacity(1050), 0.5);
         assert_eq!(pulse.opacity(1200), 0.0);
+        assert_eq!(pulse.opacity(1800), 1.0);
         assert_eq!(pulse.next_deadline_ms(0), Some(900));
+        assert_eq!(pulse.next_deadline_ms(900), Some(916));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn portal_column_separators_drag_with_ew_cursor_and_shared_minimums() {
+        use tinshell_app::{InputSource, PointerKind, WindowEvent, WindowId};
+        use tinshell_ui::CursorRole;
+        use tinshell_ui::file_browser::{column_min_widths, column_separator_hits};
+        let (paths, dir, home) = fixture("column-resize");
+        std::fs::write(home.join("alpha.txt"), b"a").unwrap();
+        let mut window = window_for(&paths, &home);
+        let layout = ChooserLayout::compute(&window);
+        let size_x = layout.columns.size_column.x;
+        let y = layout.columns.header.y + 12.0;
+        let mut pointer = crate::pointer::PortalPointerState::default();
+        assert_eq!(
+            crate::pointer::cursor_role(&window, &pointer, size_x, y),
+            CursorRole::EwResize
+        );
+        assert_eq!(
+            crate::pointer::hit_test(&window, false, size_x, y),
+            crate::pointer::ChooserHit::ColumnSeparator(
+                tinshell_ui::file_browser::ColumnResizeBoundary::NameSize
+            )
+        );
+        let event = |kind, x: f64| WindowEvent::Pointer {
+            window: WindowId(0),
+            kind,
+            source: InputSource::Pointer,
+            x,
+            y,
+            modifiers: Default::default(),
+            serial: None,
+        };
+        assert!(crate::pointer::handle_pointer(
+            &mut window,
+            &mut pointer,
+            &event(PointerKind::Press(0x110), size_x)
+        ));
+        assert!(crate::pointer::handle_pointer(
+            &mut window,
+            &mut pointer,
+            &event(PointerKind::Motion, size_x - 40.0)
+        ));
+        let resized = window.column_widths.size.expect("size width saved");
+        assert!((resized - (layout.columns.size_column.width + 40.0)).abs() < 0.01);
+        crate::pointer::handle_pointer(
+            &mut window,
+            &mut pointer,
+            &event(PointerKind::Release(0x110), size_x - 40.0),
+        );
+        assert!(pointer.column_resize.is_none());
+        let moved = ChooserLayout::compute(&window);
+        assert_eq!(moved.columns.size_column.width, resized);
+        let hits = column_separator_hits(
+            moved.columns.header,
+            moved.columns.name_column.height,
+            Some(moved.columns.size_column.x),
+            Some(moved.columns.modified_column.x),
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].0, 500);
+
+        let layout = ChooserLayout::compute(&window);
+        let size_x = layout.columns.size_column.x;
+        assert!(crate::pointer::handle_pointer(
+            &mut window,
+            &mut pointer,
+            &event(PointerKind::Press(0x110), size_x)
+        ));
+        crate::pointer::handle_pointer(
+            &mut window,
+            &mut pointer,
+            &event(PointerKind::Motion, size_x + 2000.0),
+        );
+        crate::pointer::handle_pointer(
+            &mut window,
+            &mut pointer,
+            &event(PointerKind::Release(0x110), size_x + 2000.0),
+        );
+        let min_size = column_min_widths(true, true).1;
+        assert!(window.column_widths.size.unwrap() >= min_size - 0.01);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn portal_path_editor_is_borderless_like_the_save_name_entry() {
+        let (paths, dir, home) = fixture("path-borderless");
+        let mut window = window_for(&paths, &home);
+        window.begin_path_edit();
+        let layout = ChooserLayout::compute(&window);
+        let area = layout.path_area;
+        let image = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        let inside_top = pixel(&image, (area.x + 20.0) as usize, (area.y + 1.0) as usize);
+        let outside_top = pixel(&image, (area.x + 20.0) as usize, (area.y - 2.0) as usize);
+        assert_eq!(
+            inside_top.3, outside_top.3,
+            "path edit has no boxed outline"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

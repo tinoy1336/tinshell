@@ -259,6 +259,21 @@ impl PortalApp {
                     }
                     window.footer_flash.hash(&mut hasher);
                     window.caret_pulse.hash(&mut hasher);
+                    window
+                        .caret_pulse
+                        .opacity(window.now_ms)
+                        .to_bits()
+                        .hash(&mut hasher);
+                    window
+                        .column_widths
+                        .size
+                        .map(f64::to_bits)
+                        .hash(&mut hasher);
+                    window
+                        .column_widths
+                        .modified
+                        .map(f64::to_bits)
+                        .hash(&mut hasher);
                     window.modal.is_some().hash(&mut hasher);
                     if let Some(fade) = &window.modal_fade {
                         ((fade.opacity(window.now_ms) * 1000.0).round() as u64).hash(&mut hasher);
@@ -448,6 +463,8 @@ impl WindowApplication for PortalApp {
                 if window.was_destroyed() {
                     pointers.remove(&handle);
                     backend.sync_handle(&handle);
+                } else {
+                    backend.persist_column_widths(&handle);
                 }
             }
             _ => {}
@@ -1402,6 +1419,35 @@ mod tests {
             )
             .unwrap();
         assert_eq!(app.pointer_cursor(&handle, 2.0, 2.0), CursorRole::Default);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_fingerprint_tracks_caret_pulse_and_column_widths() {
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-portal-app-caret-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut app, handle) = mount_mode_request(
+            &dir,
+            "caret_fingerprint",
+            ChooserMode::SaveFile,
+            &BTreeMap::new(),
+        );
+        app.backend
+            .window_mut(&handle)
+            .unwrap()
+            .caret_pulse
+            .touch(0);
+        app.backend.window_mut(&handle).unwrap().now_ms = 0;
+        let full = app.host_fingerprint();
+        app.backend.window_mut(&handle).unwrap().now_ms = 1050;
+        let half = app.host_fingerprint();
+        assert_ne!(full, half, "caret fade changes the host fingerprint");
+        app.backend.window_mut(&handle).unwrap().now_ms = 1800;
+        let back = app.host_fingerprint();
+        assert_eq!(full, back, "caret returns after the blink cycle");
+        app.backend.window_mut(&handle).unwrap().column_widths.size = Some(140.0);
+        assert_ne!(app.host_fingerprint(), back);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

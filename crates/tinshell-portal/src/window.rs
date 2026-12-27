@@ -6,6 +6,7 @@ use std::path::Path;
 
 use tinshell_paths::Paths;
 use tinshell_ui::confirm_popup::ConfirmPopupLayout;
+use tinshell_ui::file_browser::ColumnWidths;
 use tinshell_ui::footer_flash::FooterFlash;
 use tinshell_ui::path_navigator::{
     BreadcrumbPopupLayout, BreadcrumbPopupMenu, ClosingBreadcrumbPopup,
@@ -104,6 +105,7 @@ pub struct ChooserWindow {
     pub path_editing: bool,
     pub focus: Focus,
     pub active_filter: Option<usize>,
+    pub column_widths: ColumnWidths,
     pub modal: Option<Modal>,
     pub modal_fade: Option<PopupFade>,
     pub closing_modal: Option<ClosingPortalModal>,
@@ -233,6 +235,7 @@ impl ChooserWindow {
                 Focus::List
             },
             active_filter,
+            column_widths: ColumnWidths::default(),
             modal: None,
             modal_fade: None,
             closing_modal: None,
@@ -423,7 +426,7 @@ impl ChooserWindow {
             }
             Err(message) => {
                 self.entries.clear();
-                let text = format!("Error opening directory '{}': {message}", self.path);
+                let text = format!("error opening directory '{}': {message}", self.path);
                 self.error = Some(text.clone());
                 self.footer_flash.set_error(text);
             }
@@ -729,9 +732,9 @@ impl ChooserWindow {
             let selected = self.picked_entries();
             if selected.is_empty() {
                 let message = if self.multi_select() {
-                    "Please select at least one file."
+                    "please select at least one file"
                 } else {
-                    "Please select a file."
+                    "please select a file"
                 };
                 self.set_footer_flash(message);
                 return false;
@@ -751,10 +754,10 @@ impl ChooserWindow {
                 .collect();
             if !clashes.is_empty() {
                 let detail = if clashes.len() == 1 {
-                    "Do you want to replace it?".to_string()
+                    "do you want to replace it".to_string()
                 } else {
                     format!(
-                        "{} of the {} files already exist. Replace them?",
+                        "{} of the {} files already exist, replace them",
                         clashes.len(),
                         self.options.input_files.len()
                     )
@@ -773,11 +776,11 @@ impl ChooserWindow {
         }
         let name = self.name_input.text().trim().to_string();
         if name.is_empty() {
-            self.set_footer_flash("Please enter a file name.");
+            self.set_footer_flash("please enter a file name");
             return false;
         }
         if name.contains('/') {
-            self.set_footer_flash("A file name cannot contain a slash.");
+            self.set_footer_flash("a file name cannot contain a slash");
             return false;
         }
         let target = join(&self.path, &name);
@@ -788,7 +791,7 @@ impl ChooserWindow {
             }
             self.set_modal(Modal::ConfirmOverwrite {
                 target,
-                detail: "Do you want to replace it?".to_string(),
+                detail: "do you want to replace it".to_string(),
                 pending: PendingAccept::Save,
             });
             return true;
@@ -956,7 +959,13 @@ impl ChooserWindow {
         changed
     }
 
-    /// Next kinetic frame, popup fade or gesture-release deadline.
+    /// True when one of the editable text fields owns the caret.
+    pub fn caret_focused(&self) -> bool {
+        (self.is_save() && self.focus == Focus::Name)
+            || (self.path_editing && self.focus == Focus::Path)
+    }
+
+    /// Next kinetic frame, modal cause poll, popup fade or gesture deadline.
     pub fn flick_deadline_ms(&self, now_ms: u64) -> Option<u64> {
         [
             self.flick_listing.next_deadline_ms(now_ms as f64, 60.0),
@@ -978,7 +987,12 @@ impl ChooserWindow {
                     .as_ref()
                     .and_then(|closing| closing.fade.next_deadline_ms(now_ms)),
                 self.footer_flash.next_deadline_ms(now_ms),
-                self.caret_pulse.next_deadline_ms(now_ms),
+                self.modal
+                    .as_ref()
+                    .map(|_| now_ms.saturating_add(MODAL_CAUSE_POLL_MS)),
+                self.caret_focused()
+                    .then(|| self.caret_pulse.next_deadline_ms(now_ms))
+                    .flatten(),
             ]
             .into_iter()
             .flatten(),
@@ -1413,12 +1427,14 @@ impl ChooserWindow {
     }
 }
 
+const MODAL_CAUSE_POLL_MS: u64 = 100;
+
 impl Modal {
     /// Main prompt text shown for this modal.
     pub fn message(&self) -> String {
         match self {
             Modal::ConfirmOverwrite { target, .. } => {
-                format!("A file named \"{}\" already exists.", basename(target))
+                format!("a file named \"{}\" already exists", basename(target))
             }
         }
     }
@@ -1571,12 +1587,12 @@ mod tests {
         assert!(plain.modal.is_none(), "validation uses footer, not a modal");
         assert_eq!(
             plain.footer_flash.message(plain.now_ms),
-            Some("Please select a file.")
+            Some("please select a file")
         );
-        assert!(plain.status_text().contains("Please select a file."));
+        assert!(plain.status_text().contains("please select a file"));
         assert!(plain.response().is_none());
         plain.clear_footer_flash();
-        assert!(!plain.status_text().contains("Please select a file."));
+        assert!(!plain.status_text().contains("please select a file"));
         let index = plain
             .visible_entries()
             .iter()
@@ -1652,7 +1668,7 @@ mod tests {
         assert!(win.modal.is_none());
         assert_eq!(
             win.footer_flash.message(win.now_ms),
-            Some("Please enter a file name.")
+            Some("please enter a file name")
         );
         win.clear_footer_flash();
 
@@ -1661,7 +1677,7 @@ mod tests {
         assert!(win.modal.is_none());
         assert_eq!(
             win.footer_flash.message(win.now_ms),
-            Some("A file name cannot contain a slash.")
+            Some("a file name cannot contain a slash")
         );
         win.clear_footer_flash();
 
@@ -1685,7 +1701,7 @@ mod tests {
         let modal = second.modal.as_ref().unwrap();
         let message = modal.message();
         assert!(message.contains("exists.txt"));
-        assert_eq!(modal.detail(), Some("Do you want to replace it?"));
+        assert_eq!(modal.detail(), Some("do you want to replace it"));
         second.modal_cancel();
         assert!(second.response().is_none());
         second.try_accept();
@@ -1711,7 +1727,7 @@ mod tests {
         let modal = win.modal.as_ref().unwrap();
         let message = modal.message();
         assert!(message.contains("one.txt"));
-        assert_eq!(modal.detail(), Some("Do you want to replace it?"));
+        assert_eq!(modal.detail(), Some("do you want to replace it"));
         win.modal_ok();
         let response = win.response().unwrap();
         assert_eq!(response.code, 0);
