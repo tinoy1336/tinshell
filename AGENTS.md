@@ -1043,7 +1043,11 @@ Clipboard:
   Exact content hash match promotes the existing row and drops the new blob
   without trimming or normalization. A capture within 500 ms of the previous
   selection is dropped. Capture probes `wl-paste` with timeout, chooses flavour
-  order GIF before PNG, and stores images and 96 px thumbnails. Development
+  order GIF before PNG, and stores images and 96 px thumbnails. Thumbnails
+  downsample through the Cairo good filter on premultiplied ARGB32 preserving
+  transparent areas; a `thumbs/.version` marker invalidates older thumbnails
+  and regenerates them from stored blobs on mount, and picker transparent
+  thumbnail areas show the row background. Development
   deployments disable live capture and selection writes before any tool
   spawn. Watcher lines wake the host through the wake notifier; idle capture
   keeps a 2 s store revalidation deadline and a 1 s watcher respawn deadline.
@@ -1233,8 +1237,9 @@ Launcher:
 - Query history is deduplicated and recent-query rows suppress entries echoing
   the current query. A history query that resolves to an app renders that
   app's normal row (icon, display name, launch action) and is dropped when the
-  app result is already present; non-app history rows commit directly on Enter,
-  and Right on a selected recent row fills its query into the entry without
+  app result is already present; non-app history rows commit directly on Enter
+  when re-evaluation has a settled executable result, and Right on a selected
+  recent row fills its query into the entry without
   executing it. An empty query shows the five most recent lookups from the
   history source instead of an empty card. Recent rows, app-resolved or not,
   sort together by persisted store recency rank so launching an app moves it to
@@ -1248,10 +1253,11 @@ Launcher:
   or when async work merges as one provisional recent that the next settled
   query in the same edit chain replaces; typed intermediate states never enter
   history, and Enter/activation promote the query durably. Enter on a query
-  or recent row with no executable or pending result is a no-op that keeps the
-  launcher open with entry, results and selection unchanged; when a recent
-  query's async evaluation settles with no executable result, the captured
-  entry, results and selection are restored.
+  or recent row with no settled executable result is a no-op that keeps the
+  launcher open with entry, results, selection and history unchanged; a
+  pending recent evaluation neither starts background work nor mutates the
+  entry, while a settled executable result row or app launch executes and
+  hides.
 - Debounced python, calculator and bang preview work runs on a worker thread
   and wakes the host loop through the runtime wake handle when finished.
   Dropping a job cancels its token between requests, stale sequences are
@@ -1294,7 +1300,7 @@ Notes, files, annotate and media:
   The text viewport keeps symmetric padding on all four sides and centres the
   retractable thin scrollbar strip inside the right padding gutter without
   overlapping the text edge or changing wrapping. Window movement stays with
-  the compositor move binding. Pointer cursor shows the hand/grab role only
+  the compositor move binding. Pointer cursor shows the pointer arrow only
   over checkbox and link interiors; edges that place a caret or reveal raw
   markdown keep the text cursor. Fresh notes pick unique timestamped paths
   against open and on-disk notes so repeated `notes fresh` opens new windows
@@ -1864,10 +1870,10 @@ Dock and applets:
   toggle) synchronously clears move and parked overflow state, switches the
   overflow applet to the clock face immediately, rearms the clock tick deadline
   and repaints without waiting for a clock tick, reappear delay or fade timer.
-  Closing an overflow panel clears the router hover target and
-  `cursor_in_overflow` together so the temporary overflow clock display
-  re-arms the clock reappear deadline even while the pointer stays over
-  overflow.
+  Closing an overflow panel clears the router hover target, `cursor_in_overflow`
+  and every row cursor keeper, and hover-target replacement emits leave, so
+  the temporary overflow clock display re-arms the clock reappear deadline even
+  while the pointer stays over overflow.
 - Media applet progress ticks only while playing and visible: closed applets
   quantize the progress ring to 0.5% steps on a 1 s cadence, open panels keep
   the 50 ms smooth cadence with exact progress, and applets hidden in overflow
@@ -1965,7 +1971,9 @@ Dock and applets:
   hit geometry as clicks; hovered non-active rows paint muted status labels in
   the menu text colour, active rows keep their active paint, and inline entry
   rows brighten only their right-aligned value. Inline entry labels such as
-  Save folder paint at the menu font size. A wifi, bluetooth or capture panel
+  Save folder paint at the menu font size; the `~/Pictures/ScreenCaptures`
+  capture directory expands a leading `~/` against the app env home. A wifi,
+  bluetooth or capture panel
   pinned by its open menu ignores hover switching to another applet until that
   menu closes; hover routing still updates the hovered applet and closing the
   menu clears the stale hover target and pointer sample so the next motion
