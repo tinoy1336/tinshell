@@ -1195,7 +1195,7 @@ fn live_strip_span(scene: &DockScene<'_>) -> (f64, f64) {
     let mut start = f64::INFINITY;
     let mut end = f64::NEG_INFINITY;
     for entry in &scene.entries {
-        if entry.hidden {
+        if entry.hidden || (entry.suppressed && entry.appear <= 0.001) {
             continue;
         }
         start = start.min(entry.slot);

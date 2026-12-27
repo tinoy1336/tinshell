@@ -1151,6 +1151,7 @@ impl DockRow {
                     }
                 }
                 self.overflow_rot = self.caret_angles.0;
+                self.apply_offsets(false);
                 self.apply_pending_visible();
             }
             return;
@@ -1167,6 +1168,7 @@ impl DockRow {
                 }
             }
             self.overflow_rot = self.caret_angles.0;
+            self.apply_offsets(false);
             self.apply_pending_visible();
         }
         self.refresh_session(now_ms);

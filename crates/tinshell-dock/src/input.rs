@@ -463,7 +463,7 @@ impl SurfaceRouter {
         let mut start = f64::INFINITY;
         let mut end = f64::NEG_INFINITY;
         for entry in row.entries() {
-            if entry.hidden {
+            if entry.hidden || (entry.suppressed && entry.appear <= 0.001) {
                 continue;
             }
             let local = entry.slot - self.band_start;

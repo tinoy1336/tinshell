@@ -8491,6 +8491,156 @@ mod tests {
         );
     }
 
+    fn painted_alpha_span(app: &mut DockApp) -> (u32, u32, u32, u32) {
+        let (width, height) = app.layer_specs()[0].wire_size();
+        let surface = app.render_window("pill", width, height, 1.0).unwrap();
+        let stride = surface.stride() as usize;
+        let surface_width = surface.width() as usize;
+        let surface_height = surface.height() as usize;
+        let mut min_x = u32::MAX;
+        let mut max_x = 0u32;
+        let mut min_y = u32::MAX;
+        let mut max_y = 0u32;
+        surface
+            .with_data(|data| {
+                for y in 0..surface_height {
+                    for x in 0..surface_width {
+                        if data[y * stride + x * 4 + 3] > 0 {
+                            min_x = min_x.min(x as u32);
+                            max_x = max_x.max(x as u32);
+                            min_y = min_y.min(y as u32);
+                            max_y = max_y.max(y as u32);
+                        }
+                    }
+                }
+            })
+            .unwrap();
+        (min_x, max_x, min_y, max_y)
+    }
+
+    fn expected_visible_span(app: &DockApp) -> (f64, f64) {
+        let icon = app.typed_config.layout.icon_size;
+        let mut start = f64::INFINITY;
+        let mut end = f64::NEG_INFINITY;
+        for entry in app.row.entries() {
+            if entry.hidden || (entry.suppressed && entry.appear <= 0.001) {
+                continue;
+            }
+            let local = entry.slot - app.router.band_start;
+            start = start.min(local);
+            end = end.max(local + icon);
+        }
+        (start, end)
+    }
+
+    #[test]
+    fn tablet_applet_collapse_settles_compact_pill_backdrop_and_input_region() {
+        let mut app = overflow_dock_app("tablet-pill-shrink", "top-middle", OverflowMode::Auto);
+        app.models.tablet_seeded = true;
+        app.models.tablet = true;
+        app.sync_model_visibility();
+        let mut t = settle_row_animations(&mut app, 1_000);
+        app.router.note_geometry_commit(-1_000.0);
+        pointer_enter(&mut app, "overflow", t + 100);
+        t = settle_row_animations(&mut app, t + 200);
+        assert!(app.row.is_revealed());
+
+        app.models.tablet = false;
+        app.sync_model_visibility();
+        t = settle_row_animations(&mut app, t + 100);
+        assert!(app.row.is_revealed(), "tablet change collapsed reveal");
+        pointer_leave(&mut app, t + 100);
+        let mut now = t + 100;
+        for _ in 0..3000 {
+            if !app.row.is_revealed() && app.row.is_revealing() {
+                break;
+            }
+            let Some(deadline) = app.next_deadline_ms() else {
+                break;
+            };
+            now = deadline.max(now + 1);
+            app.tick(now);
+        }
+        assert!(!app.row.is_revealed());
+        for _ in 0..400 {
+            if !app.row.is_revealing() && !app.row.is_animating() {
+                break;
+            }
+            let Some(deadline) = app.next_deadline_ms() else {
+                break;
+            };
+            now = deadline.max(now + 1);
+            app.tick(now);
+        }
+        assert!(!app.row.is_revealing() && !app.row.is_animating());
+        for name in ["workspaces", "keyboard"] {
+            assert!(
+                app.row.entry(name).is_some_and(|entry| entry.hidden),
+                "{name} still visible after collapse"
+            );
+        }
+
+        let offsets = app.row.compute_offsets_for(app.row.geometry(), false);
+        for entry in app.row.entries() {
+            if entry.name != "overflow" && entry.hidden {
+                continue;
+            }
+            let target = offsets.get(&entry.name).copied().unwrap_or(entry.slot);
+            assert!(
+                (entry.slot - target).abs() < 0.001,
+                "{} settled at {} instead of compact slot {target}",
+                entry.name,
+                entry.slot
+            );
+        }
+
+        let layer_width = app.layer_specs()[0].wire_size().0;
+        let (start, end) = expected_visible_span(&app);
+        let expected_width = end - start;
+        assert!(
+            expected_width
+                + (app.typed_config.layout.icon_size + app.typed_config.layout.spacing) * 2.0
+                < f64::from(layer_width),
+            "allocation band must keep the preallocated reveal envelope"
+        );
+        let (min_x, max_x, _, _) = painted_alpha_span(&mut app);
+        assert!(
+            (min_x as f64 - start).abs() <= 2.0,
+            "painted pill starts at {min_x}, expected {start}"
+        );
+        assert!(
+            (max_x as f64 + 1.0 - end).abs() <= 2.0,
+            "painted pill ends at {max_x}, expected {end}"
+        );
+        let painted_width = f64::from(max_x + 1 - min_x);
+        assert!(
+            (painted_width - expected_width).abs() <= 2.0,
+            "painted pill kept stale tablet gap: width {painted_width}, expected {expected_width}"
+        );
+
+        let region = app.router.input_region(&app.row, &app.typed_config);
+        let min_region = region
+            .rects()
+            .iter()
+            .map(|rect| rect.x)
+            .min()
+            .expect("input region rects");
+        let max_region = region
+            .rects()
+            .iter()
+            .map(|rect| rect.x + rect.width)
+            .max()
+            .expect("input region rects");
+        assert!(
+            (min_region as f64 - start).abs() <= 2.0,
+            "input region starts at {min_region}, expected {start}"
+        );
+        assert!(
+            (max_region as f64 - end).abs() <= 2.0,
+            "input region ends at {max_region}, expected {end}"
+        );
+    }
+
     #[test]
     fn laptop_to_tablet_keeps_original_deferred_reveal_behaviour() {
         for expanded in [false, true] {
