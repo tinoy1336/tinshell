@@ -283,8 +283,15 @@ paths, names or machine state.
   `PlacementContext` fills workspace, monitor, output-name and current-workspace
   data through the shared `HyprlandBridge` queries and Wayland output names, and
   the tracker exposes the resolved clamped placement and untrack-without-
-  sampling. Persistent card apps are notes, files, annotate and media; they
-  restore per-window state after Wayland output discovery. Launcher, clipboard
+  sampling. On each client poll the tracker also records whether each matched
+  window is the sole tiled window in its workspace (`is_sole_tiled`, counting
+  non-floating clients with the same workspace id or name). Files, Notes and
+  Media paint square card corners with zero radius (no rounded content clip or
+  outset shadow) while that flag is set, and return to the style radius when
+  another tiled window exists or the window is floating; Annotate already
+  paints a square card in every state. Persistent card apps are notes, files,
+  annotate and media; they restore per-window state after Wayland output
+  discovery. Launcher, clipboard
   picker, notification centre and popups, keyboard visibility, dock menus and
   panels, and promptd, polkit and portal dialogs restore no windows.
 - `tinshell_app::clipboard` encodes selected paths as percent-encoded `file://`
