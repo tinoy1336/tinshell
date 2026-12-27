@@ -124,33 +124,8 @@ fn dotted<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::paths_at;
     use serde_json::json;
-    use tinshell_paths::{MapEnv, Paths};
-
-    fn test_paths(dir: &std::path::Path) -> Paths {
-        Paths::resolve(
-            &MapEnv::new()
-                .with("HOME", dir.join("home").to_string_lossy())
-                .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
-                .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
-                .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
-                .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
-                .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
-                .with("TINSHELL_DEV", "1")
-                .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
-                .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
-                .with(
-                    "TINSHELL_GREETER_DIR",
-                    dir.join("greeter").to_string_lossy(),
-                )
-                .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
-                .with(
-                    "TINSHELL_CRASH_LOG",
-                    dir.join("crash.log").to_string_lossy(),
-                ),
-        )
-        .unwrap()
-    }
 
     #[test]
     fn shipped_defaults_and_settings_match_the_config_contract() {
@@ -176,7 +151,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let paths = test_paths(&dir);
+        let paths = paths_at(&dir);
         let mut store = open(&paths);
         assert_eq!(store.get("window.defaultWidth"), Some(&json!(630)));
         assert!(store.set("window.defaultWidth", json!(500)).is_err());
@@ -197,7 +172,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let paths = test_paths(&dir);
+        let paths = paths_at(&dir);
         let file = paths.config_file(APP);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(

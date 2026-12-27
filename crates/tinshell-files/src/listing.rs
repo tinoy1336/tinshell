@@ -138,11 +138,9 @@ struct DirSnapshot {
     children: BTreeMap<String, ChildIdentity>,
 }
 
-/// Poll-based directory watcher. The host calls [`DirectoryMonitor::changed`]
-/// at its timer; scans are gated by [`MONITOR_SCAN_INTERVAL_MS`] so idle host
-/// ticks do not stat the tree, and child metadata catches in-place writes that
-/// leave the directory mtime unchanged. Replace with an inotify watch if the
-/// workspace gains a safe crate for it.
+/// Poll-based directory watcher. Scans run on the host timer and are gated by
+/// [`MONITOR_SCAN_INTERVAL_MS`], and child metadata catches in-place writes
+/// that leave the directory mtime unchanged.
 #[derive(Debug, Clone)]
 pub struct DirectoryMonitor {
     path: Option<String>,

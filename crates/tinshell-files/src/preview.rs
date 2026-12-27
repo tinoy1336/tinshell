@@ -147,11 +147,11 @@ struct CoverPayload {
     data: Vec<u8>,
 }
 
-pub const PREVIEW_GLYPH_FILE: &str = "\u{f0214}";
-pub const PREVIEW_GLYPH_IMAGE: &str = "\u{f021f}";
-pub const PREVIEW_GLYPH_VIDEO: &str = "\u{f022b}";
-pub const PREVIEW_GLYPH_AUDIO: &str = "\u{f0223}";
-pub const PREVIEW_GLYPH_FOLDER: &str = "\u{f024b}";
+pub const PREVIEW_GLYPH_FILE: &str = crate::fs::GLYPH_FILE;
+pub const PREVIEW_GLYPH_IMAGE: &str = crate::fs::GLYPH_IMAGE;
+pub const PREVIEW_GLYPH_VIDEO: &str = crate::fs::GLYPH_VIDEO;
+pub const PREVIEW_GLYPH_AUDIO: &str = crate::fs::GLYPH_AUDIO;
+pub const PREVIEW_GLYPH_FOLDER: &str = crate::fs::GLYPH_FOLDER;
 
 /// One window's preview pane content and layout state.
 pub struct PreviewView {
@@ -488,9 +488,8 @@ impl PreviewView {
     }
 
     /// Follow the selected entry. A selection-preserving reload with the same
-    /// path, size and modification time keeps the decoded item. New selections
-    /// clear the old preview and show the loading placeholder until the
-    /// background worker completes.
+    /// path, size and modification time keeps the decoded item; new selections
+    /// clear the preview and show the loading placeholder until the worker completes.
     pub fn follow(&mut self, entry: Option<&DirEntry>) {
         if !self.enabled {
             self.clear();
@@ -991,7 +990,7 @@ pub fn preview_glyph_for(entry: &DirEntry) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tinshell_paths::{MapEnv, Paths};
+    use crate::test_support::paths_at;
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1016,31 +1015,6 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-    }
-
-    fn paths_at(dir: &std::path::Path) -> Paths {
-        Paths::resolve(
-            &MapEnv::new()
-                .with("HOME", dir.join("home").to_string_lossy())
-                .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
-                .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
-                .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
-                .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
-                .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
-                .with("TINSHELL_DEV", "1")
-                .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
-                .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
-                .with(
-                    "TINSHELL_GREETER_DIR",
-                    dir.join("greeter").to_string_lossy(),
-                )
-                .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
-                .with(
-                    "TINSHELL_CRASH_LOG",
-                    dir.join("crash.log").to_string_lossy(),
-                ),
-        )
-        .unwrap()
     }
 
     #[test]

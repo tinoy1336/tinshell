@@ -340,10 +340,9 @@ impl PortalApp {
     }
 }
 
-/// Attach the portal D-Bus endpoint to the shared service loop.
-///
-/// Hooks are installed before the startup attempt so a failed connection is
-/// retried on the loop deadline.
+/// Attach the portal D-Bus endpoint to the shared service loop. Hooks are
+/// installed before the startup attempt so a failed connection is retried on
+/// the loop deadline.
 pub fn attach_service(service: &mut Service<PortalApp>) -> Result<(), DbusError> {
     let now_ms = service.runtime.now_ms();
     service.state.clock_ms = now_ms;
