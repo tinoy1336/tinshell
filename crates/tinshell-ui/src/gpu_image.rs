@@ -1482,6 +1482,14 @@ mod tests {
                 1.0,
             ),
             (
+                "straight-convolve-noninteger",
+                640,
+                480,
+                Rect::new(0.0, 0.0, 400.0, 300.0),
+                1.0,
+                1.0,
+            ),
+            (
                 "straight-alpha",
                 320,
                 240,

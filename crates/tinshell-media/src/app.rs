@@ -60,6 +60,8 @@ use crate::style::MediaStyle;
 pub type BackendFactory = Box<dyn FnMut() -> Box<dyn PlaybackBackend>>;
 
 const MEDIA_DRAG_THRESHOLD_PX: f64 = 8.0;
+/// Frame-pump cadence while a transport window plays video.
+const VIDEO_FRAME_DEADLINE_MS: u64 = 16;
 
 #[derive(Debug, Clone)]
 struct MediaDrag {
@@ -686,8 +688,15 @@ impl MediaApp {
             return None;
         }
         let mut next = Some(self.next_poll_ms.max(0.0) as u64);
+        let now_u64 = self.now_ms.max(0.0) as u64;
         for window in &self.windows {
             if let Some(deadline) = window.state.next_tick_deadline_ms(self.now_ms) {
+                next = Some(next.map_or(deadline, |current| current.min(deadline)));
+            }
+            if window.pipeline.is_playing()
+                && (window.state.video_frame.is_some() || window.state.controls.visible)
+            {
+                let deadline = now_u64.saturating_add(VIDEO_FRAME_DEADLINE_MS);
                 next = Some(next.map_or(deadline, |current| current.min(deadline)));
             }
         }
@@ -2772,6 +2781,26 @@ mod tests {
         );
         state.window_event(&key, &window_key("q", Some(u32::from('q'))));
         assert_eq!(state.window_state(id).unwrap().edit_text, "q");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn playing_video_schedules_frame_pump_deadline() {
+        let dir = scratch("video-deadline");
+        let track = audio(&dir, "a.mp3");
+        let mut state = app(&dir);
+        state.open_path(Some(&track)).unwrap();
+        let id = state.active_window_id().unwrap();
+        state.window_state_mut(id).unwrap().hide_controls();
+        state.now_ms = 100.0;
+        assert!(state.next_deadline_ms().unwrap() > 116);
+        state
+            .window_state_mut(id)
+            .unwrap()
+            .apply_video_frame(Some(crate::pipeline::Frame::solid(2, 2, [1, 2, 3, 255])));
+        assert_eq!(state.next_deadline_ms(), Some(116));
+        state.transport_pause();
+        assert!(state.next_deadline_ms().unwrap() > 116);
         let _ = std::fs::remove_dir_all(dir);
     }
 

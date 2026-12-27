@@ -140,7 +140,7 @@ fn convolve(@builtin(global_invocation_id) id: vec3<u32>) {
                 continue;
             }
             let sx = clamp_index(x1 + j, width);
-            let pixel = source[u32(sy * width + sx)];
+            let pixel = load_pixel(sx, sy, width, height);
             let f = ((u32(fx) * u32(fy)) + 0x8000u) >> 16u;
             s_b += (pixel & 0xffu) * f;
             s_g += ((pixel >> 8u) & 0xffu) * f;
