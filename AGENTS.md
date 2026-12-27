@@ -402,7 +402,14 @@ paths, names or machine state.
   breadcrumb path strip used by Files and Portal: root and segment geometry,
   edge overflow indicators, thin overflow scrollbar, hover/drop glow, clipped
   hit boxes and tail box, with `breadcrumb_bases_for_path`, `layout_path_navigator`,
-  `draw_path_navigator` and `breadcrumb_hit_boxes`. `preview_divider` owns the
+  `draw_path_navigator` and `breadcrumb_hit_boxes`. It also owns the shared
+  sibling-directory popup for breadcrumb separator arrows: sorted directory
+  discovery (`open_breadcrumb_popup`), frosted popup layout and paint with
+  active/hover/drop glow and overflow scrollbar (`layout_breadcrumb_popup`,
+  `draw_breadcrumb_popup`), hit rows and containment, vertical/horizontal wheel
+  and scrollbar drag clamping, `PopupFade` open/close ticks with deadlines, and
+  keyboard routing (Escape closes, Up/Down move the hovered row, Enter
+  activates). Files and Portal both call these helpers directly. `preview_divider` owns the
   shared pane split geometry, drag arithmetic with snap-shut/reopen threshold,
   cursor hit width and divider paint used by Files and Portal.
   `file_picker_footer` owns the shared clickable bottom-left file-picker footer
@@ -1159,9 +1166,12 @@ Portal:
   header trailing controls, the breadcrumb strip uses the shared Files path
   navigator with scroll, tail-to-edit and shared hit boxes, the preview divider
   uses the shared Files divider width and held fold/reopen drag, and the places
-  rail uses shared glow hover with no rectangular fill. Header, places and
-  footer actions show lowercase tooltips through shared `tinshell_ui::tooltip`
-  state.
+  rail uses shared glow hover with no rectangular fill. Breadcrumb separator
+  chevrons open the shared sibling-directory popup with Files parity: row hover
+  glow, shared frosted surface and fade, wheel/horizontal scrollbar scrolling,
+  selection navigation, and closing on click, Escape, outside press, chevron
+  toggle/switch or navigation. Header, places and footer actions show lowercase
+  tooltips through shared `tinshell_ui::tooltip` state.
 
 Launcher:
 
@@ -1465,11 +1475,12 @@ Notes, files, annotate and media:
   The breadcrumb path bar uses the shared `tinshell_ui::path_navigator`
   geometry, paint and hit boxes (Files keeps its per-window segment-width cache)
   and scrolls horizontally on overflow with edge chevrons, drag and wheel input
-  and auto-scroll to the current directory; breadcrumb popups toggle on release
-  with symmetric glow padding, use the shared `tinshell_ui::popup_surface`
-  frosted menu surface, and meta column values reserve dedicated left and right
-  cell inset. Files divider split/paint and drag state use the shared
-  `tinshell_ui::preview_divider` component.
+  and auto-scroll to the current directory; breadcrumb sibling popups use the
+  shared `path_navigator` popup layout, frosted paint, hit rows, scroll, fade
+  deadlines and keyboard routing, toggle on release with symmetric glow padding,
+  and meta column values reserve dedicated left and right cell inset. Files
+  divider split/paint and drag state use the shared `tinshell_ui::preview_divider`
+  component.
   Files header controls and the bottom status bar render and hit-test through
   the shared `tinshell_ui::chrome` header and status primitives while keeping
   the exact current visuals and interactions.
