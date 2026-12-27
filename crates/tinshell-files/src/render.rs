@@ -7173,6 +7173,77 @@ mod tests {
     }
 
     #[test]
+    fn root_up_control_paints_disabled_colour_matching_back_and_forward() {
+        let peak = |image: &(i32, i32, usize, Vec<u8>), rect: Rect| {
+            let mut peak = 0u8;
+            for y in rect.y as i32..rect.bottom() as i32 {
+                for x in rect.x as i32..rect.right() as i32 {
+                    let (r, g, b, _) = pixel(image, x, y);
+                    peak = peak.max(r).max(g).max(b);
+                }
+            }
+            peak
+        };
+        for root in ["/", "//", ""] {
+            let mut window = sample_window(false, 620.0, 390.0);
+            window.path = root.into();
+            window.path_bar.set_path(root);
+            let layout = compute_layout(&window);
+            assert!(!control_enabled(&window, BrowserControl::Back));
+            assert!(!control_enabled(&window, BrowserControl::Forward));
+            assert!(!control_enabled(&window, BrowserControl::Up));
+            let hits = layout.hit_map(&window);
+            let up_rect = layout.control_rect(BrowserControl::Up).unwrap();
+            assert_eq!(
+                hits.hit(point(
+                    up_rect.x + up_rect.width / 2.0,
+                    up_rect.y + up_rect.height / 2.0
+                )),
+                Some(WidgetId(BrowserControl::Up.id())),
+                "disabled Up stays hittable and visible"
+            );
+            let image = render_rgba(&window, 1.0);
+            let back = peak(&image, layout.control_rect(BrowserControl::Back).unwrap());
+            let forward = peak(
+                &image,
+                layout.control_rect(BrowserControl::Forward).unwrap(),
+            );
+            let up = peak(&image, up_rect);
+            assert_eq!(up, back, "{root:?} up={up} back={back} forward={forward}");
+            assert_eq!(up, forward, "{root:?} up={up} forward={forward}");
+            let mut hovered = sample_window(false, 620.0, 390.0);
+            hovered.path = root.into();
+            hovered.path_bar.set_path(root);
+            hovered.hover_control = Some(BrowserControl::Up);
+            hovered.pressed_control = Some(BrowserControl::Up);
+            let pressed = render_rgba(&hovered, 1.0);
+            assert_eq!(
+                peak(&pressed, up_rect),
+                up,
+                "{root:?} disabled Up ignores hover and press"
+            );
+        }
+        let enabled = sample_window(false, 620.0, 390.0);
+        let layout = compute_layout(&enabled);
+        let image = render_rgba(&enabled, 1.0);
+        let up = peak(&image, layout.control_rect(BrowserControl::Up).unwrap());
+        let disabled = {
+            let mut window = sample_window(false, 620.0, 390.0);
+            window.path = "/".into();
+            window.path_bar.set_path("/");
+            let layout = compute_layout(&window);
+            peak(
+                &render_rgba(&window, 1.0),
+                layout.control_rect(BrowserControl::Up).unwrap(),
+            )
+        };
+        assert!(
+            up > disabled,
+            "enabled Up {up} brighter than disabled {disabled}"
+        );
+    }
+
+    #[test]
     fn header_button_hover_glows_without_rectangular_fill() {
         let make_window = || {
             let mut window = sample_window(false, 620.0, 390.0);

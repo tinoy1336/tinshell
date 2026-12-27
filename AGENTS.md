@@ -1142,8 +1142,12 @@ Notes, files, annotate and media:
   `tinshell-files/src/app.rs::configure_resize_updates_geometry_without_recreating_window`.
   Wheel scrolling routes through the listing's scrollable hit region so rows
   never swallow the wheel, and the preview divider requests ew-resize during
-  hover and drag. The Up control is disabled and dimmed at the filesystem root
-  and the `/` breadcrumb segment tooltip reads Root. Two-finger touchpad
+  hover and drag. The Up control is disabled and dimmed at the filesystem root,
+  including root-equivalent empty or slash-only paths, keeps its hit region so
+  it is never hidden, ignores hover and press, and the `/` breadcrumb segment
+  tooltip reads Root; the deterministic render test
+  `tinshell-files/src/render.rs::root_up_control_paints_disabled_colour_matching_back_and_forward`
+  proves its disabled colour matches Back and Forward. Two-finger touchpad
   horizontal swipes on the body navigate history on the axis stop frame:
   rightward negative dx goes back, leftward positive dx goes forward, with a
   96 px threshold, horizontal dominance lock, and cancellation by press, key,

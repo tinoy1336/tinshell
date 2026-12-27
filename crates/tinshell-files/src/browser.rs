@@ -16,8 +16,8 @@ use tinshell_ui::text_input::TextInput;
 use crate::actions::{PromptRequest, RowAction, row_action};
 use crate::fs::{
     DirEntry, FreeSpace, SortKey, SortOrder, SortPolicy, absolute_path, check_dir, clean_name,
-    delete_path, dirname, free_space, mkdir_path, rename_path, rename_path_overwrite,
-    rename_target_conflict, trash_path,
+    delete_path, dirname, free_space, is_filesystem_root, mkdir_path, rename_path,
+    rename_path_overwrite, rename_target_conflict, trash_path,
 };
 use crate::listing::{DirectoryMonitor, ListingHub, ListingMessage, ReloadDebounce};
 use crate::preview::{PreviewSession, PreviewSettings, PreviewStore, PreviewView};
@@ -618,10 +618,10 @@ impl BrowserWindow {
     }
 
     pub fn up(&mut self, hub: &ListingHub) {
-        let parent = dirname(&self.path);
-        if parent == self.path {
+        if !self.can_go_up() {
             return;
         }
+        let parent = dirname(&self.path);
         self.navigate(&parent, hub);
     }
 
@@ -634,7 +634,7 @@ impl BrowserWindow {
     }
 
     pub fn can_go_up(&self) -> bool {
-        dirname(&self.path) != self.path
+        !is_filesystem_root(&self.path) && dirname(&self.path) != self.path
     }
 
     /// Navigate from a typed path after resolving and checking it.
@@ -2042,10 +2042,13 @@ mod tests {
     #[test]
     fn up_is_unavailable_at_filesystem_root() {
         let hub = ListingHub::new();
+        for root in ["/", "//", ""] {
+            let mut window = BrowserWindow::new(1, root, options());
+            assert!(!window.can_go_up(), "{root:?} is root");
+            window.up(&hub);
+            assert_eq!(window.path, root);
+        }
         let mut window = BrowserWindow::new(1, "/", options());
-        assert!(!window.can_go_up());
-        window.up(&hub);
-        assert_eq!(window.path, "/");
         window.set_path("/tmp/demo", &hub);
         assert!(window.can_go_up());
         window.up(&hub);

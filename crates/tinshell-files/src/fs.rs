@@ -848,9 +848,14 @@ pub fn join(dir: &str, name: &str) -> String {
     }
 }
 
+/// True for root-equivalent paths: empty or made only of slashes.
+pub fn is_filesystem_root(path: &str) -> bool {
+    path.is_empty() || path.bytes().all(|byte| byte == b'/')
+}
+
 /// Parent directory path; the root is its own parent.
 pub fn dirname(path: &str) -> String {
-    if path == "/" {
+    if is_filesystem_root(path) {
         return "/".to_string();
     }
     let trimmed = path.trim_end_matches('/');
@@ -1363,7 +1368,13 @@ mod tests {
             "/tmp/t/My File.txt"
         );
         assert_eq!(dirname("/"), "/");
+        assert_eq!(dirname("//"), "/");
+        assert_eq!(dirname(""), "/");
         assert_eq!(dirname("/tmp/t"), "/tmp");
+        assert!(is_filesystem_root("/"));
+        assert!(is_filesystem_root("//"));
+        assert!(is_filesystem_root(""));
+        assert!(!is_filesystem_root("/tmp"));
         assert_eq!(dirname("/tmp/t/"), "/tmp");
         assert_eq!(basename("/tmp/t/notes.txt"), "notes.txt");
         assert_eq!(basename("/"), "/");
