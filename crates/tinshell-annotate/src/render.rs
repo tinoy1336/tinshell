@@ -671,8 +671,22 @@ mod tests {
         // The shared header hairline sits at HEADER_HEIGHT - 1 and separates
         // the header from the body.
         assert!(pixel(&surface, 300, 44).3 > pixel(&surface, 300, 45).3);
-        // Active freehand tool carries the selection tint over the card fill.
-        assert_ne!(pixel(&surface, 10, 10), pixel(&surface, 300, 46));
+        // The active freehand tool paints a blue glyph and glow with no
+        // rectangular highlight fill over the card.
+        assert_eq!(pixel(&surface, 10, 10), pixel(&surface, 300, 46));
+        let mut blue_pixels = 0;
+        for y in 6..40 {
+            for x in 6..38 {
+                let (r, g, b, a) = pixel(&surface, x, y);
+                if a > 0 && b > r.saturating_add(20) && b > g {
+                    blue_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            blue_pixels > 20,
+            "selected tool should paint a blue glyph and glow: {blue_pixels}"
+        );
         let scaled = editor.render(630.0, 450.0, 2.0, &config).unwrap();
         assert_eq!((scaled.width(), scaled.height()), (1260, 900));
         let _ = std::fs::remove_dir_all(dir);

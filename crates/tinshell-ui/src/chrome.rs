@@ -191,14 +191,16 @@ pub fn draw_header_hairline(canvas: &Canvas, width: f64, hairline: Paint) {
     canvas.fill_rect(Rect::new(0.0, HEADER_HEIGHT - 1.0, width, 1.0), hairline);
 }
 
-/// Paint the rounded selection background of a pressed or active control.
+/// Paint the rounded selection background of a pressed, non-active control.
+/// Active controls paint their glyph in the selection colour with a glow
+/// instead of a rectangular fill.
 pub fn draw_header_button_background(
     canvas: &Canvas,
     rect: Rect,
     selection: Paint,
     state: HeaderButtonState,
 ) {
-    if state.enabled && (state.pressed || state.active) {
+    if state.enabled && state.pressed && !state.active {
         canvas.fill_rounded_rect_masked(rect, CornerRadii::uniform(CONTROL_RADIUS), selection);
     }
 }
@@ -213,6 +215,24 @@ pub fn draw_header_glyph(
     colour: Paint,
     glow: bool,
 ) {
+    draw_header_glyph_coloured(
+        canvas,
+        font_family,
+        rect,
+        glyph,
+        colour,
+        glow.then_some(HOVER_GLOW_COLOUR),
+    );
+}
+
+fn draw_header_glyph_coloured(
+    canvas: &Canvas,
+    font_family: &str,
+    rect: Rect,
+    glyph: &str,
+    colour: Paint,
+    glow: Option<Paint>,
+) {
     let mut text_style = TextStyle::new(CONTROL_GLYPH_SIZE, colour);
     text_style.family = font_family.to_string();
     text_style.weight = TextStyleWeight::Bold;
@@ -226,8 +246,8 @@ pub fn draw_header_glyph(
         (CONTROL_CONTENT_WIDTH - margin_end).max(0.0),
         CONTROL_CONTENT_HEIGHT,
     );
-    if glow {
-        draw_aligned_with_glow(
+    if let Some(glow_colour) = glow {
+        draw_aligned_with_glow_colour(
             canvas,
             label,
             &layout,
@@ -235,14 +255,16 @@ pub fn draw_header_glyph(
             0.5,
             0.5,
             Some((&layout, &metrics)),
+            glow_colour,
         );
     } else {
         draw_aligned(canvas, label, &layout, &metrics, 0.5, 0.5);
     }
 }
 
-/// Paint one complete header glyph button: pressed/active selection fill,
-/// hover glyph glow, disabled group dimming and glyph alignment.
+/// Paint one complete header glyph button: pressed selection fill, active
+/// selection-colour glyph and glow, hover glyph glow, disabled group dimming
+/// and glyph alignment.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_header_button(
     canvas: &Canvas,
@@ -254,16 +276,24 @@ pub fn draw_header_button(
     selection: Paint,
     state: HeaderButtonState,
 ) {
-    draw_header_button_background(canvas, rect, selection, state);
+    let active = state.enabled && state.active;
+    if !active {
+        draw_header_button_background(canvas, rect, selection, state);
+    }
     if state.enabled {
-        draw_header_glyph(
-            canvas,
-            font_family,
-            rect,
-            glyph,
-            ink,
-            state.hovered || state.focused,
-        );
+        if active {
+            let selected = Paint::new(selection.r, selection.g, selection.b, 1.0);
+            draw_header_glyph_coloured(canvas, font_family, rect, glyph, selected, Some(selected));
+        } else {
+            draw_header_glyph_coloured(
+                canvas,
+                font_family,
+                rect,
+                glyph,
+                ink,
+                (state.hovered || state.focused).then_some(HOVER_GLOW_COLOUR),
+            );
+        }
     } else {
         canvas.paint_group(0.5, |group| {
             draw_header_glyph(group, font_family, rect, glyph, dim, false);
@@ -312,6 +342,29 @@ fn draw_aligned_with_glow(
     yalign: f64,
     glow: Option<(&Layout, &LayoutMetrics)>,
 ) {
+    draw_aligned_with_glow_colour(
+        canvas,
+        rect,
+        layout,
+        metrics,
+        xalign,
+        yalign,
+        glow,
+        HOVER_GLOW_COLOUR,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_aligned_with_glow_colour(
+    canvas: &Canvas,
+    rect: Rect,
+    layout: &Layout,
+    metrics: &LayoutMetrics,
+    xalign: f64,
+    yalign: f64,
+    glow: Option<(&Layout, &LayoutMetrics)>,
+    glow_colour: Paint,
+) {
     let (x, y) = aligned_text_xy(rect, metrics, xalign, yalign);
     if let Some((glow_layout, glow_metrics)) = glow {
         glow::draw_text_glow(
@@ -320,7 +373,7 @@ fn draw_aligned_with_glow(
             x,
             y,
             glow_metrics,
-            HOVER_GLOW_COLOUR,
+            glow_colour,
             HOVER_GLOW_BLUR,
         );
     }
@@ -630,6 +683,86 @@ mod tests {
         assert!(none.name.is_none());
         assert!(status_name_at(&annotate, 12.0, 370.0));
         assert!(!status_name_at(&annotate, 12.0, 360.0));
+    }
+
+    #[test]
+    fn active_header_control_paints_blue_glyph_and_glow_without_a_fill() {
+        let rect = Rect::new(8.0, 7.0, CONTROL_WIDTH, CONTROL_HEIGHT);
+        let selection = Paint::new(138.0 / 255.0, 181.0 / 255.0, 247.0 / 255.0, 0.35);
+        let selected_ink = Paint::new(selection.r, selection.g, selection.b, 1.0);
+        let target = RenderTarget::new(48.0, 48.0, 1.0);
+        let active = HeadlessSurface::render(target, |canvas| {
+            draw_header_button(
+                canvas,
+                "Sans",
+                rect,
+                "A",
+                Paint::new(1.0, 1.0, 1.0, 1.0),
+                Paint::new(1.0, 1.0, 1.0, 0.4),
+                selection,
+                HeaderButtonState {
+                    enabled: true,
+                    active: true,
+                    ..HeaderButtonState::default()
+                },
+            );
+        })
+        .unwrap();
+        let glyph_only = HeadlessSurface::render(target, |canvas| {
+            draw_header_glyph(canvas, "Sans", rect, "A", selected_ink, false);
+        })
+        .unwrap();
+        let read = |surface: &cairo::ImageSurface, x: i32, y: i32| {
+            let stride = surface.stride() as usize;
+            let mut out = [0u8; 4];
+            let _ = surface.with_data(|data| {
+                let offset = y as usize * stride + x as usize * 4;
+                out.copy_from_slice(&data[offset..offset + 4]);
+            });
+            out
+        };
+        // Far corner has no pressed/active rectangular selection fill.
+        assert_eq!(read(&active, 10, 9)[3], 0);
+        let mut glow_pixels = 0;
+        let mut blue_glyph = 0;
+        for y in 0..48 {
+            for x in 0..48 {
+                let a = read(&active, x, y);
+                let g = read(&glyph_only, x, y);
+                if a[3] > 0 && g[3] == 0 && a[0] > a[2] && a[0] > a[1] {
+                    // BGRA little-endian: byte 0 is blue, byte 2 is red.
+                    glow_pixels += 1;
+                }
+                if g[3] > 200 && a[0] > a[2] + 20 {
+                    blue_glyph += 1;
+                }
+            }
+        }
+        assert!(glow_pixels > 0, "active control needs a blue glow halo");
+        assert!(blue_glyph > 0, "active glyph uses the selection blue");
+
+        let pressed = HeadlessSurface::render(target, |canvas| {
+            draw_header_button(
+                canvas,
+                "Sans",
+                rect,
+                "A",
+                Paint::new(1.0, 1.0, 1.0, 1.0),
+                Paint::new(1.0, 1.0, 1.0, 0.4),
+                selection,
+                HeaderButtonState {
+                    enabled: true,
+                    pressed: true,
+                    ..HeaderButtonState::default()
+                },
+            );
+        })
+        .unwrap();
+        assert_ne!(
+            read(&pressed, 10, 9)[3],
+            0,
+            "pressed non-active controls keep the selection fill"
+        );
     }
 
     #[test]
