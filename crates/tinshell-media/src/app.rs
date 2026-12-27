@@ -355,7 +355,7 @@ pub struct MediaApp {
     load_frame_ms: Option<u64>,
     pickers: Vec<PickerTask>,
     picker_bus_address: Option<String>,
-    picker_focus: fn(&FileChooserPrompt) -> bool,
+    picker_focus: Box<dyn FnMut(&FileChooserPrompt) -> bool>,
     pending_drag_start: Option<DragStartRequest>,
     media_drag: Option<MediaDrag>,
     poll_interval_ms: f64,
@@ -401,6 +401,7 @@ impl MediaApp {
         let poll = PipelineConfig::from_store(&config).poll_interval_ms;
         let preview = PreviewStore::for_paths(&env.paths);
         let app_id = env.identity.app_id(WindowAppId::Media);
+        let portal_class = env.identity.app_id(WindowAppId::Portal);
         let state = MediaState::for_paths(&env.paths);
         let placement = PlacementTracker::new(PlacementConfig::new(app_id, "media-restore"));
         let render_style = MediaStyle::from_store(&config);
@@ -427,7 +428,9 @@ impl MediaApp {
             load_frame_ms: None,
             pickers: Vec::new(),
             picker_bus_address: None,
-            picker_focus: |prompt| prompt.focus_existing(),
+            picker_focus: Box::new(move |prompt| {
+                prompt.focus_existing() || prompt.focus_existing_in_class(&portal_class)
+            }),
             pending_drag_start: None,
             media_drag: None,
             poll_interval_ms: poll,
@@ -2225,8 +2228,7 @@ impl MediaApp {
             .find(|task| task.window_id == id)
             .or_else(|| self.pickers.first());
         if let Some(task) = existing {
-            let focus = self.picker_focus;
-            let _ = focus(&task.prompt);
+            let _ = (self.picker_focus)(&task.prompt);
             return;
         }
         let wake = self.control.as_ref().map(|control| control.notifier());
@@ -3628,6 +3630,83 @@ mod tests {
         ready_rx
     }
 
+    fn start_fake_portal_until_close(
+        address: String,
+        opened: mpsc::Sender<String>,
+        closed: mpsc::Sender<String>,
+    ) -> mpsc::Receiver<()> {
+        use tinshell_services::dbus::{
+            DbusValue, HEADER_DESTINATION, HEADER_MEMBER, HEADER_PATH, HEADER_SENDER, Message,
+            SessionBus, TYPE_METHOD_CALL,
+        };
+        let (ready, ready_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bus = SessionBus::connect_address(&address).unwrap();
+            bus.request_name(tinshell_services::portal::PORTAL_BUS)
+                .unwrap();
+            let _ = ready.send(());
+            loop {
+                let message = match bus.read_message() {
+                    Ok(Some(message)) => message,
+                    Ok(None) => continue,
+                    Err(_) => break,
+                };
+                if message.msg_type != TYPE_METHOD_CALL {
+                    continue;
+                }
+                let member = message
+                    .header_string(HEADER_MEMBER)
+                    .unwrap_or_default()
+                    .to_string();
+                if member == "OpenFile" {
+                    let sender = message
+                        .header_string(HEADER_SENDER)
+                        .unwrap_or_default()
+                        .to_string();
+                    let values = message.body_values().unwrap();
+                    let token = match values.get(2) {
+                        Some(DbusValue::Dict(entries)) => entries
+                            .iter()
+                            .find_map(|(key, value)| match (key, value) {
+                                (DbusValue::String(key), DbusValue::Variant(_, inner))
+                                    if key == "handle_token" =>
+                                {
+                                    match inner.as_ref() {
+                                        DbusValue::String(token) => Some(token.clone()),
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_default(),
+                        _ => String::new(),
+                    };
+                    let request_path = tinshell_services::portal::request_path(&sender, &token);
+                    let reply = Message::method_return(
+                        bus.allocate_serial(),
+                        message.serial,
+                        "o",
+                        &[DbusValue::ObjectPath(request_path.clone())],
+                    )
+                    .unwrap()
+                    .set_header(HEADER_DESTINATION, DbusValue::String(sender));
+                    bus.write_message(&reply).unwrap();
+                    let _ = opened.send(request_path);
+                    continue;
+                }
+                if member == "Close" {
+                    let path = message
+                        .header_string(HEADER_PATH)
+                        .unwrap_or_default()
+                        .to_string();
+                    let _ = closed.send(path);
+                    break;
+                }
+            }
+        });
+        ready_rx
+    }
+
     fn wait_for_picker_load(
         state: &mut MediaApp,
         id: usize,
@@ -3718,11 +3797,11 @@ mod tests {
         FOCUSED.store(0, std::sync::atomic::Ordering::Relaxed);
         let mut state = app(&dir);
         state.set_picker_bus_address(Some(daemon.address.clone()));
-        state.picker_focus = |prompt| {
+        state.picker_focus = Box::new(|prompt| {
             assert_eq!(prompt.title(), "Open media");
             FOCUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             true
-        };
+        });
         state.open_path(Some(&first)).unwrap();
         let id = state.active_window_id().unwrap();
         assert_eq!(state.window_state(id).unwrap().path, first);
@@ -3826,11 +3905,12 @@ mod tests {
         let first = photo(&dir);
         let daemon = start_dbus_fixture("picker-focus-second");
         let (release, release_rx) = mpsc::channel();
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ready = start_fake_portal_response(
             daemon.address.clone(),
             FakePortalResponse::Selected(format!("file://{first}")),
             Some(release_rx),
-            None,
+            Some(Arc::clone(&opens)),
         );
         ready
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -3839,11 +3919,11 @@ mod tests {
         FOCUSED.store(0, std::sync::atomic::Ordering::Relaxed);
         let mut state = app(&dir);
         state.set_picker_bus_address(Some(daemon.address.clone()));
-        state.picker_focus = |prompt| {
+        state.picker_focus = Box::new(|prompt| {
             assert_eq!(prompt.title(), "Open media");
             FOCUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             true
-        };
+        });
         state.open_path(None).unwrap();
         let first_id = state.active_window_id().unwrap();
         state.new_surface_deferred(None).unwrap();
@@ -3862,12 +3942,54 @@ mod tests {
             1,
             "the existing chooser is focused instead of duplicated"
         );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while opens.load(std::sync::atomic::Ordering::Relaxed) == 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            opens.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "second trigger sends no duplicate chooser request"
+        );
         release.send(()).unwrap();
         wait_for_picker_load(&mut state, first_id, |window| {
             window.path == first && !window.loading
         });
         assert_eq!(state.window_state(first_id).unwrap().path, first);
         assert!(state.window_state(second_id).unwrap().empty);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn closing_media_window_closes_the_portal_chooser_request() {
+        let dir = scratch("portal-close-parent");
+        let daemon = start_dbus_fixture("picker-close-parent");
+        let (opened_tx, opened_rx) = mpsc::channel();
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let ready = start_fake_portal_until_close(daemon.address.clone(), opened_tx, closed_tx);
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let mut state = app(&dir);
+        state.set_picker_bus_address(Some(daemon.address.clone()));
+        state.open_path(None).unwrap();
+        let id = state.active_window_id().unwrap();
+        click_footer(&mut state, id);
+        let request_path = opened_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("portal chooser request opened");
+        assert_eq!(state.pickers.len(), 1);
+        state.window_event(
+            &format!("media-{id}"),
+            &WindowEvent::Close(tinshell_app::WindowId(1)),
+        );
+        let closed_path = closed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("closing the media window sends portal Request.Close");
+        assert_eq!(closed_path, request_path);
         drop(daemon);
         let _ = std::fs::remove_dir_all(dir);
     }
