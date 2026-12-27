@@ -13,6 +13,27 @@ pub trait SideEffects {
         self.copy_image_file(path);
     }
     fn copy_text(&self, text: &str);
+    /// True for stubs that never launch external processes.
+    fn is_noop(&self) -> bool {
+        false
+    }
+}
+
+/// Effects used by tests and development deployments; never spawns external
+/// tools or touches live notification or clipboard services.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct NoopEffects;
+
+impl SideEffects for NoopEffects {
+    fn notify_saved(&self, _path: &Path) {}
+
+    fn copy_image_file(&self, _path: &Path) {}
+
+    fn copy_text(&self, _text: &str) {}
+
+    fn is_noop(&self) -> bool {
+        true
+    }
 }
 
 /// System tools backing the default effects.

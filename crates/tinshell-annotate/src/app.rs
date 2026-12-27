@@ -34,7 +34,7 @@ use crate::config;
 use crate::config::AnnotateConfig;
 use crate::dialogs::{ColourAction, ColourDialog};
 use crate::editor::{EditorAction, EditorWindow, KeyCommand, SaveResult};
-use crate::effects::{SideEffects, SystemEffects};
+use crate::effects::{NoopEffects, SideEffects};
 use crate::export::export_path_for;
 use crate::hypr::{
     HyprSource, SystemHypr, cascade_rule_code, cascade_target, monitor_box_from_json,
@@ -282,6 +282,21 @@ fn hash_geometry(hasher: &mut impl Hasher, geometry: &WindowGeometry) {
     geometry.output_description.hash(hasher);
 }
 
+/// Effects for one deployment: development instances and unit tests use a
+/// no-op stub so saves never spawn notify-send or wl-copy.
+#[cfg(test)]
+fn default_effects(_deployment: Deployment) -> Box<dyn SideEffects> {
+    Box::new(NoopEffects)
+}
+
+#[cfg(not(test))]
+fn default_effects(deployment: Deployment) -> Box<dyn SideEffects> {
+    match deployment {
+        Deployment::Development => Box::new(NoopEffects),
+        Deployment::Production => Box::new(crate::effects::SystemEffects),
+    }
+}
+
 /// One annotate instance: config, colour history, editors and side effects.
 pub struct AnnotateApp {
     pub env: AppEnv,
@@ -339,13 +354,14 @@ impl AnnotateApp {
             Deployment::Production => Logger::new("[annotate]"),
         };
         let app_id = env.identity.app_id(WindowAppId::Annotate);
-        let clipboard = Box::new(SystemClipboard::new(env.paths.deployment));
+        let deployment = env.paths.deployment;
+        let clipboard = Box::new(SystemClipboard::new(deployment));
         let mut app = Self {
             env,
             config,
             state,
             logger,
-            effects: Box::new(SystemEffects),
+            effects: default_effects(deployment),
             clipboard,
             hypr_source: None,
             editors: Vec::new(),
@@ -5645,6 +5661,8 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
         let mut app = test_app(&dir);
+        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        app.effects = Box::new(FakeEffects(Arc::clone(&recorded)));
         app.set_picker_bus_address(Some(bus.address.clone()));
         let id = app.open_resolved(&source);
         assert_eq!(
@@ -5663,5 +5681,26 @@ mod tests {
             Some(target.as_path())
         );
         assert_eq!(app.editor(id).unwrap().title(), "chosen.png");
+        assert_eq!(recorded.lock().unwrap().notified, vec![target.clone()]);
+        assert!(!app.effects.is_noop());
+    }
+
+    #[test]
+    fn test_harness_effects_are_noop_and_save_copy_keys_never_spawn_external_tools() {
+        let dir = scratch("noop-effects");
+        let mut app = test_app(&dir);
+        assert!(
+            app.effects.is_noop(),
+            "test harness must default to no-op side effects"
+        );
+        let image = fixture(&dir, "shot.png");
+        let id = app.open_resolved(&image);
+        let key = format!("annotate-{id}");
+        app.window_event(&key, &ctrl_key("s"));
+        let saved = dir.join("shot-annotated.png");
+        assert!(saved.is_file(), "save key must still write the composite");
+        app.window_event(&key, &ctrl_key("c"));
+        assert!(app.effects.is_noop());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
