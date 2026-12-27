@@ -1959,4 +1959,153 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn laptop_to_tablet_frames_stay_disjoint_and_snap_to_fresh_layout() {
+        let config = DockConfig::default();
+        let samples = sample_map();
+        let clock = ClockState::resting(DialTime::fixed(12, 0, 0));
+        let icon = config.layout.icon_size;
+        let pill_height = config.layout.pill_height.round() as usize;
+        for position in crate::layout::POSITIONS {
+            let mut row = DockRow::with_applets(
+                config.clone(),
+                config.applets.clone(),
+                position,
+                OverflowMode::Auto,
+                1440.0,
+                900.0,
+            );
+            row.initial_layout();
+            row.set_applet_deactivated("workspaces", true);
+            row.set_applet_deactivated("keyboard", true);
+            row.set_applet_hidden("lockSession", true);
+            row.set_applet_hidden("power", true);
+            row.settle_animations();
+            row.tick(1000.0);
+            let overflow_start = row.entry("overflow").unwrap().slot;
+            row.set_applet_deactivated("workspaces", false);
+            row.set_applet_deactivated("keyboard", false);
+            assert!(row.is_animating(), "{position}: restore did not animate");
+            let mut t = 1000.0;
+            let mut mid_appear = 0usize;
+            let mut saw_glide = false;
+            for frame in 0..200 {
+                row.tick(t);
+                let mut painted: Vec<&crate::row::RowEntry> = row
+                    .entries()
+                    .iter()
+                    .filter(|entry| !entry.hidden && entry.appear > 0.001)
+                    .collect();
+                painted.sort_by(|a, b| a.slot.total_cmp(&b.slot));
+                for pair in painted.windows(2) {
+                    assert!(
+                        pair[1].slot >= pair[0].slot + icon - 0.5,
+                        "{position} frame {frame} t={t}: {} at {} overlaps {} at {}",
+                        pair[0].name,
+                        pair[0].slot,
+                        pair[1].name,
+                        pair[1].slot
+                    );
+                }
+                let workspaces_appear = row.entry("workspaces").unwrap().appear;
+                if workspaces_appear > 0.001 && workspaces_appear < 0.999 {
+                    mid_appear += 1;
+                }
+                if (row.entry("overflow").unwrap().slot - overflow_start).abs() > 0.5
+                    && workspaces_appear <= 0.001
+                {
+                    saw_glide = true;
+                }
+                let scene = DockScene::from_row(&config, &row, &clock, &samples);
+                let mut surface = render_scene_surface(&scene, 1.0).unwrap();
+                let stride = surface.stride() as usize;
+                let width = surface.width() as usize;
+                let height = surface.height() as usize;
+                let data = surface.data().unwrap();
+                let flush = if row.geometry().grow_dir < 0 {
+                    pill_height.saturating_sub(icon.round() as usize)
+                } else {
+                    0
+                };
+                for entry in painted {
+                    let scene_entry = scene
+                        .entries
+                        .iter()
+                        .find(|candidate| candidate.name == entry.name)
+                        .unwrap();
+                    let along = scene_entry.slot.round().max(0.0) as usize;
+                    let along_end = (along + icon.round() as usize).min(width.max(height));
+                    let flush_end = (flush + icon.round() as usize).min(width.max(height));
+                    let (bx0, bx1, by0, by1) = match row.geometry().grow_axis {
+                        crate::layout::Axis::Y => (
+                            along.min(width),
+                            along_end.min(width),
+                            flush.min(height),
+                            flush_end.min(height),
+                        ),
+                        crate::layout::Axis::X => (
+                            flush.min(width),
+                            flush_end.min(width),
+                            along.min(height),
+                            along_end.min(height),
+                        ),
+                    };
+                    assert!(
+                        bx1 > bx0 && by1 > by0,
+                        "{position}: {} clips outside band",
+                        entry.name
+                    );
+                    let mut painted_pixels = 0u32;
+                    for y in by0..by1 {
+                        for x in bx0..bx1 {
+                            if data[y * stride + x * 4 + 3] > 0 {
+                                painted_pixels += 1;
+                            }
+                        }
+                    }
+                    assert!(
+                        painted_pixels > 0,
+                        "{position} frame {frame} t={t}: {} has no pixels",
+                        entry.name
+                    );
+                }
+                if !row.is_animating() {
+                    break;
+                }
+                t = row.next_deadline_ms(t).expect("restore deadline");
+                assert!(t < 5000.0, "{position}: restore did not settle");
+            }
+            assert!(!row.is_animating(), "{position}: restore stuck animating");
+            assert!(mid_appear >= 2, "{position}: appear frames {mid_appear}");
+            assert!(saw_glide, "{position}: new applets appeared before glide");
+            for name in ["workspaces", "keyboard"] {
+                let entry = row.entry(name).unwrap();
+                assert!(
+                    !entry.hidden && !entry.suppressed,
+                    "{position}: {name} hidden"
+                );
+                assert_eq!(entry.appear, 1.0, "{position}: {name} appear");
+            }
+            let mut fresh = DockRow::with_applets(
+                config.clone(),
+                config.applets.clone(),
+                position,
+                OverflowMode::Auto,
+                1440.0,
+                900.0,
+            );
+            fresh.initial_layout();
+            fresh.set_applet_hidden("lockSession", true);
+            fresh.set_applet_hidden("power", true);
+            fresh.settle_animations();
+            assert_eq!(
+                render_scene_png(&DockScene::from_row(&config, &row, &clock, &samples), 1.0)
+                    .unwrap(),
+                render_scene_png(&DockScene::from_row(&config, &fresh, &clock, &samples), 1.0)
+                    .unwrap(),
+                "{position}: settled restore differs from fresh tablet layout"
+            );
+        }
+    }
 }

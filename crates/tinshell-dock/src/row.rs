@@ -783,7 +783,7 @@ impl DockRow {
             });
         let fade_ms = if fade_any { out_dur } else { 0.0 };
         let stay_glides = snapshot.iter().any(|(name, slot, _, hidden, suppressed)| {
-            if *hidden || *suppressed || name == "overflow" {
+            if *hidden || *suppressed {
                 return false;
             }
             if hide_targets.contains(name) || unhide_targets.contains(name) {
