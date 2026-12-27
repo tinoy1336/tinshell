@@ -101,7 +101,7 @@ struct PathScrollDrag {
 /// Positive touchpad dx scrolls right, so it maps to forward and negative dx
 /// to back; the gesture commits on the axis stop frame.
 const SWIPE_AXIS_LOCK_PX: f64 = 24.0;
-const SWIPE_NAV_THRESHOLD_PX: f64 = 112.0;
+const SWIPE_NAV_THRESHOLD_PX: f64 = 100.0;
 const SWIPE_AXIS_DOMINANCE: f64 = 1.5;
 const SWIPE_TIMEOUT_MS: u64 = 500;
 
@@ -4314,8 +4314,8 @@ mod tests {
         };
         let (x, y) = (300.0, 200.0);
 
-        assert!(app.handle_pointer(id, touchpad(-55.0, 0.0, false, 100), x, y));
-        assert!(app.handle_pointer(id, touchpad(-55.0, 0.0, false, 116), x, y));
+        assert!(app.handle_pointer(id, touchpad(-45.0, 0.0, false, 100), x, y));
+        assert!(app.handle_pointer(id, touchpad(-45.0, 0.0, false, 116), x, y));
         assert_eq!(app.registry.get(id).unwrap().path, sub_path);
         assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 132), x, y));
         assert_eq!(

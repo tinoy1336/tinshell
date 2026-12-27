@@ -1182,12 +1182,12 @@ Notes, files, annotate and media:
   first pasted entry. Two-finger touchpad
   horizontal swipes on the body navigate history on the axis stop frame:
   rightward negative dx goes back, leftward positive dx goes forward, with a
-  112 px threshold, horizontal dominance lock, and cancellation by press, key,
+  100 px threshold, horizontal dominance lock, and cancellation by press, key,
   wheel, leave, reversal or vertical scroll; header controls and popups keep
   their own horizontal scrolling. Touchpad horizontal swipes on the body glow
   the matching Back or Forward header arrow only when releasing immediately
   would navigate that direction: the gesture is horizontal, in that active
-  direction, at or above the 112 px threshold, and that history move is
+  direction, at or above the 100 px threshold, and that history move is
   available. Below-threshold dead-zone travel, reversed travel back inside
   the dead zone and unavailable history directions keep the arrows unlit;
   reversal discards the aborted direction's travel, stop commits the same
