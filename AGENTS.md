@@ -1179,12 +1179,12 @@ Notes, files, annotate and media:
   first pasted entry. Two-finger touchpad
   horizontal swipes on the body navigate history on the axis stop frame:
   rightward negative dx goes back, leftward positive dx goes forward, with a
-  96 px threshold, horizontal dominance lock, and cancellation by press, key,
+  160 px threshold, horizontal dominance lock, and cancellation by press, key,
   wheel, leave, reversal or vertical scroll; header controls and popups keep
   their own horizontal scrolling. Touchpad horizontal swipes on the body glow
   the matching Back or Forward header arrow while that direction can navigate,
   switch or clear the glow when the active direction reverses before lift,
-  discard the aborted direction's travel, keep the 96 px threshold and
+  discard the aborted direction's travel, keep the 160 px threshold and
   stop-frame commit unchanged, and clear glow on stop, cancel, press, key,
   leave, focus loss or non-touchpad scroll. Regression tests:
   `tinshell-files/src/app.rs::touchpad_swipe_glow_tracks_direction_reversal_and_clears_on_stop`,

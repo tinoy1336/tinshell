@@ -101,7 +101,7 @@ struct PathScrollDrag {
 /// Positive touchpad dx scrolls right, so it maps to forward and negative dx
 /// to back; the gesture commits on the axis stop frame.
 const SWIPE_AXIS_LOCK_PX: f64 = 24.0;
-const SWIPE_NAV_THRESHOLD_PX: f64 = 96.0;
+const SWIPE_NAV_THRESHOLD_PX: f64 = 160.0;
 const SWIPE_AXIS_DOMINANCE: f64 = 1.5;
 const SWIPE_TIMEOUT_MS: u64 = 500;
 
@@ -4309,14 +4309,14 @@ mod tests {
         };
         let (x, y) = (300.0, 200.0);
 
-        assert!(app.handle_pointer(id, touchpad(-40.0, 0.0, false, 100), x, y));
-        assert!(app.handle_pointer(id, touchpad(-40.0, 0.0, false, 116), x, y));
+        assert!(app.handle_pointer(id, touchpad(-60.0, 0.0, false, 100), x, y));
+        assert!(app.handle_pointer(id, touchpad(-60.0, 0.0, false, 116), x, y));
         assert_eq!(app.registry.get(id).unwrap().path, sub_path);
         assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 132), x, y));
         assert_eq!(
             app.registry.get(id).unwrap().path,
             sub_path,
-            "swipe below threshold must not navigate"
+            "mid-range swipe below threshold must cancel without navigating"
         );
 
         assert!(app.handle_pointer(
@@ -4340,8 +4340,18 @@ mod tests {
         assert!(app.wait_for_listings(Duration::from_secs(2)));
         assert_eq!(app.registry.get(id).unwrap().path, work.to_string_lossy());
 
-        assert!(app.handle_pointer(id, touchpad(48.0, 0.0, false, 300), x, y));
-        assert!(app.handle_pointer(id, touchpad(48.0, 0.0, false, 316), x, y));
+        assert!(app.handle_pointer(
+            id,
+            touchpad(SWIPE_NAV_THRESHOLD_PX / 2.0, 0.0, false, 300),
+            x,
+            y
+        ));
+        assert!(app.handle_pointer(
+            id,
+            touchpad(SWIPE_NAV_THRESHOLD_PX / 2.0, 0.0, false, 316),
+            x,
+            y
+        ));
         assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 332), x, y));
         assert!(app.wait_for_listings(Duration::from_secs(2)));
         assert_eq!(app.registry.get(id).unwrap().path, sub_path);
@@ -4400,13 +4410,13 @@ mod tests {
         let glow = |app: &FilesApp| app.registry.get(id).unwrap().swipe_glow;
         let plain = app.render_fingerprint();
 
-        assert!(app.handle_pointer(id, touchpad(-50.0, 0.0, false, 100), x, y));
+        assert!(app.handle_pointer(id, touchpad(-100.0, 0.0, false, 100), x, y));
         assert_eq!(glow(&app), Some(SwipeDirection::Back));
         let glow_back = app.render_fingerprint();
         assert_ne!(glow_back, plain);
-        assert!(app.handle_pointer(id, touchpad(-50.0, 0.0, false, 116), x, y));
+        assert!(app.handle_pointer(id, touchpad(-100.0, 0.0, false, 116), x, y));
         assert_eq!(glow(&app), Some(SwipeDirection::Back));
-        assert!(app.handle_pointer(id, touchpad(20.0, 0.0, false, 132), x, y));
+        assert!(app.handle_pointer(id, touchpad(40.0, 0.0, false, 132), x, y));
         assert_eq!(glow(&app), Some(SwipeDirection::Forward));
         assert_ne!(app.render_fingerprint(), glow_back);
         assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 148), x, y));
@@ -4420,9 +4430,9 @@ mod tests {
         assert!(app.handle_pointer(id, touchpad(-60.0, 0.0, false, 200), x, y));
         assert_eq!(glow(&app), Some(SwipeDirection::Back));
         assert!(app.handle_pointer(id, touchpad(-60.0, 0.0, false, 216), x, y));
-        assert!(app.handle_pointer(id, touchpad(20.0, 0.0, false, 232), x, y));
+        assert!(app.handle_pointer(id, touchpad(40.0, 0.0, false, 232), x, y));
         assert_eq!(glow(&app), Some(SwipeDirection::Forward));
-        assert!(app.handle_pointer(id, touchpad(80.0, 0.0, false, 248), x, y));
+        assert!(app.handle_pointer(id, touchpad(SWIPE_NAV_THRESHOLD_PX, 0.0, false, 248), x, y));
         assert_eq!(glow(&app), Some(SwipeDirection::Forward));
         assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 264), x, y));
         assert_eq!(glow(&app), None);
@@ -4518,7 +4528,12 @@ mod tests {
         assert!(app.handle_pointer(id, touchpad(60.0, 0.0, false, 400), x, y));
         assert_eq!(glow(&app), None, "unavailable forward direction stays dark");
         assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 416), x, y));
-        assert!(app.handle_pointer(id, touchpad(-60.0, 0.0, false, 500), x, y));
+        assert!(app.handle_pointer(
+            id,
+            touchpad(-(SWIPE_NAV_THRESHOLD_PX + 40.0), 0.0, false, 500),
+            x,
+            y
+        ));
         assert_eq!(glow(&app), Some(SwipeDirection::Back));
         assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), x, y));
         assert_eq!(glow(&app), None, "press cancels swipe glow");
@@ -4577,26 +4592,42 @@ mod tests {
         assert_eq!(app.registry.get(id).unwrap().scroll.offset, 0.0);
         assert_eq!(app.registry.get(id).unwrap().path, sub_path);
 
-        assert!(app.handle_pointer(id, touchpad(60.0, 0.0, false, 300), x, y));
-        assert!(app.handle_pointer(id, touchpad(-50.0, 0.0, false, 316), x, y));
-        assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 332), x, y));
+        assert!(app.handle_pointer(id, touchpad(-SWIPE_NAV_THRESHOLD_PX, 0.0, false, 300), x, y));
+        assert!(app.handle_pointer(id, touchpad(-SWIPE_NAV_THRESHOLD_PX, 0.0, false, 316), x, y));
+        assert!(app.handle_pointer(id, touchpad(40.0, 0.0, false, 332), x, y));
+        assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 348), x, y));
         assert_eq!(
             app.registry.get(id).unwrap().path,
             sub_path,
             "reversing the swipe cancels navigation"
         );
 
-        assert!(app.handle_pointer(id, touchpad(120.0, 0.0, false, 400), x, y));
+        assert!(app.handle_pointer(
+            id,
+            touchpad(SWIPE_NAV_THRESHOLD_PX + 40.0, 0.0, false, 400),
+            x,
+            y
+        ));
         assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), x, y));
         assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 416), x, y));
         assert_eq!(app.registry.get(id).unwrap().path, sub_path);
 
-        assert!(app.handle_pointer(id, touchpad(120.0, 0.0, false, 500), x, y));
+        assert!(app.handle_pointer(
+            id,
+            touchpad(SWIPE_NAV_THRESHOLD_PX + 40.0, 0.0, false, 500),
+            x,
+            y
+        ));
         let _ = app.handle_key(id, Key::Down, Modifiers::default());
         assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 516), x, y));
         assert_eq!(app.registry.get(id).unwrap().path, sub_path);
 
-        assert!(app.handle_pointer(id, touchpad(-120.0, 0.0, false, 600), x, y));
+        assert!(app.handle_pointer(
+            id,
+            touchpad(-(SWIPE_NAV_THRESHOLD_PX + 40.0), 0.0, false, 600),
+            x,
+            y
+        ));
         assert!(app.handle_pointer(id, PointerKind::Axis { dx: 0.0, dy: 15.0 }, x, y));
         assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 616), x, y));
         assert_eq!(app.registry.get(id).unwrap().path, sub_path);
