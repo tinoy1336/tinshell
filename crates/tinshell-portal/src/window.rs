@@ -1619,6 +1619,8 @@ mod tests {
             source: InputSource::Pointer,
             x,
             y,
+            modifiers: Default::default(),
+            serial: None,
         };
         window.begin_path_edit();
         assert!(window.path_editing);

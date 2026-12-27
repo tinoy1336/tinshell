@@ -2552,6 +2552,8 @@ mod tests {
                 source: tinshell_app::InputSource::Pointer,
                 x: header.x + header.width / 2.0,
                 y: header.y + header.height / 2.0,
+                modifiers: Default::default(),
+                serial: None,
             };
             crate::pointer::handle_pointer(window, pointer, &event);
         };
@@ -3081,6 +3083,8 @@ mod tests {
             source: InputSource::Pointer,
             x: 40.0,
             y: layout.places.y + 40.0,
+            modifiers: Default::default(),
+            serial: None,
         };
         assert!(handle_pointer(&mut window, &mut pointer, &event));
         assert_eq!(window.places_scroll, step);
@@ -3090,6 +3094,8 @@ mod tests {
             source: InputSource::Pointer,
             x: 40.0,
             y: layout.places.y + 40.0,
+            modifiers: Default::default(),
+            serial: None,
         };
         assert!(handle_pointer(&mut window, &mut pointer, &event));
         assert_eq!(window.places_scroll, max_scroll);
@@ -3099,6 +3105,8 @@ mod tests {
             source: InputSource::Pointer,
             x: layout.listing.x + 20.0,
             y: layout.listing.y + 40.0,
+            modifiers: Default::default(),
+            serial: None,
         };
         assert!(handle_pointer(&mut window, &mut pointer, &event));
         assert_eq!(window.scroll_offset, 10.0);

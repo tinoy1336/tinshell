@@ -255,7 +255,22 @@ paths, names or machine state.
   `Runtime` implements `WindowPresenter`. Notes, files, annotate, media, dock,
   keyboard, launcher, notifications, clipboard, promptd, polkit, portal and
   greeter implement `WindowApplication`. Notes, files, annotate and media
-  expose last-window unload signals.
+  expose last-window unload signals. `WindowEvent::Pointer` carries keyboard
+  modifiers and the event serial, and `WindowApplication::take_drag_start` /
+  `WindowPresenter::start_drag` initiate Wayland drag-and-drop. The host binds
+  `wl_data_device_manager`, tracks pointer press serials, offers `text/uri-list`
+  and GNOME copied-files payloads with copy/move actions on a `wl_data_source`,
+  adds a `text/plain;charset=utf-8` offer when `DragStartRequest::text` carries
+  a text payload, renders the drag icon on a dedicated `wl_surface`, and delivers
+  `DndEnter`, `DndMotion`, `DndLeave`, `DndDrop` (decoded URI-list paths plus
+  the negotiated action) and `DragSourceFinished` window events. Target drops
+  read `text/uri-list` through a pipe off the event loop. A drag offer stays
+  alive across enter, motion and drop even when the source is this same
+  client, negotiates actions inside the source action mask, accepts
+  `text/uri-list` or nothing, and finishes only after an accepted offer
+  received an action; a selection offer is destroyed without disturbing an
+  active drag. `WindowApplication::drag_start_failed` restores an app's
+  in-window drag fallback when the presenter cannot start the Wayland drag.
 - `tinshell-app::session` owns the shared window-session and placement
   contract: validated `WindowGeometry`, `WindowRecord` and `WindowSession`
   records written atomically through each app's `StateStore` under its

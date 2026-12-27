@@ -1810,6 +1810,8 @@ mod tests {
             source: tinshell_app::InputSource::Pointer,
             x: point.x,
             y: point.y,
+            modifiers: Default::default(),
+            serial: None,
         };
         assert!(h.app.handle_window_event(&motion));
         assert!(h.app.render_view(1440.0).hovered.is_some());
@@ -1819,6 +1821,8 @@ mod tests {
             source: tinshell_app::InputSource::Pointer,
             x: point.x,
             y: point.y,
+            modifiers: Default::default(),
+            serial: None,
         }));
         assert_eq!(drain_log(&h.log), vec!["key:a"]);
         assert!(h.app.handle_window_event(&WindowEvent::Pointer {
@@ -1827,6 +1831,8 @@ mod tests {
             source: tinshell_app::InputSource::Pointer,
             x: point.x,
             y: point.y,
+            modifiers: Default::default(),
+            serial: None,
         }));
         let space = frame
             .keys

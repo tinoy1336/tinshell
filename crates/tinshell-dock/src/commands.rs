@@ -341,6 +341,8 @@ fn command_debug_pointer(app: &mut DockApp, args: &[String]) -> Reply {
             source: RuntimeInputSource::Pointer,
             x,
             y,
+            modifiers: Default::default(),
+            serial: None,
         },
         "leave" => WindowEvent::Pointer {
             window,
@@ -348,6 +350,8 @@ fn command_debug_pointer(app: &mut DockApp, args: &[String]) -> Reply {
             source: RuntimeInputSource::Pointer,
             x: 0.0,
             y: 0.0,
+            modifiers: Default::default(),
+            serial: None,
         },
         "press" => WindowEvent::Pointer {
             window,
@@ -355,6 +359,8 @@ fn command_debug_pointer(app: &mut DockApp, args: &[String]) -> Reply {
             source: RuntimeInputSource::Pointer,
             x,
             y,
+            modifiers: Default::default(),
+            serial: None,
         },
         "release" => WindowEvent::Pointer {
             window,
@@ -362,6 +368,8 @@ fn command_debug_pointer(app: &mut DockApp, args: &[String]) -> Reply {
             source: RuntimeInputSource::Pointer,
             x,
             y,
+            modifiers: Default::default(),
+            serial: None,
         },
         "motion" => WindowEvent::Pointer {
             window,
@@ -369,6 +377,8 @@ fn command_debug_pointer(app: &mut DockApp, args: &[String]) -> Reply {
             source: RuntimeInputSource::Pointer,
             x,
             y,
+            modifiers: Default::default(),
+            serial: None,
         },
         "touch" => WindowEvent::Touch {
             window,

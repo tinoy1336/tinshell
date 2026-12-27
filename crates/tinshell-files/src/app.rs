@@ -3118,6 +3118,7 @@ impl WindowApplication for FilesApp {
                     let _ = self.handle_key_release(id, key);
                 }
             }
+            _ => {}
         }
     }
 
@@ -3272,6 +3273,8 @@ mod tests {
             source: tinshell_app::InputSource::Pointer,
             x,
             y,
+            modifiers: Default::default(),
+            serial: None,
         }
     }
 

@@ -12,6 +12,15 @@ use tinshell_window::{
 };
 
 use crate::event::{OutputEvent, OutputInfo, WindowEvent, WindowId};
+
+/// One Wayland drag-and-drop request emitted by an app after a row drag
+/// crosses its motion threshold.
+pub struct DragStartRequest {
+    pub serial: u32,
+    pub paths: Vec<String>,
+    pub text: Option<String>,
+    pub icon: ImageSurface,
+}
 use crate::frame_log;
 use crate::host::HostError;
 use crate::runtime::Runtime;
@@ -105,6 +114,15 @@ pub trait WindowApplication {
     fn pointer_cursor(&self, _key: &str, _x: f64, _y: f64) -> CursorRole {
         CursorRole::Default
     }
+
+    /// Take a pending Wayland drag start emitted by the last window event.
+    fn take_drag_start(&mut self) -> Option<DragStartRequest> {
+        None
+    }
+
+    /// Called when the presenter could not start the requested Wayland drag,
+    /// allowing the app to restore an in-window drag fallback.
+    fn drag_start_failed(&mut self) {}
 }
 
 /// Host window operations the bridge presents through.
@@ -153,6 +171,17 @@ pub trait WindowPresenter {
         &mut self,
         _window: WindowId,
         _role: CursorRole,
+    ) -> Result<(), HostError> {
+        Ok(())
+    }
+    /// Start one Wayland drag-and-drop operation from `origin`.
+    fn start_drag(
+        &mut self,
+        _origin: WindowId,
+        _serial: u32,
+        _paths: &[String],
+        _text: Option<&str>,
+        _icon: &ImageSurface,
     ) -> Result<(), HostError> {
         Ok(())
     }
@@ -217,6 +246,17 @@ impl WindowPresenter for Runtime {
 
     fn window_size_pending(&self, window: WindowId) -> bool {
         Runtime::size_pending(self, window)
+    }
+
+    fn start_drag(
+        &mut self,
+        origin: WindowId,
+        serial: u32,
+        paths: &[String],
+        text: Option<&str>,
+        icon: &ImageSurface,
+    ) -> Result<(), HostError> {
+        Runtime::start_drag(self, origin, serial, paths, text, icon)
     }
 
     fn set_pointer_cursor(&mut self, window: WindowId, role: CursorRole) -> Result<(), HostError> {
@@ -309,6 +349,11 @@ pub fn event_window(event: &WindowEvent) -> WindowId {
         | WindowEvent::Close(window)
         | WindowEvent::Focus { window, .. }
         | WindowEvent::Pointer { window, .. }
+        | WindowEvent::DndEnter { window, .. }
+        | WindowEvent::DndMotion { window, .. }
+        | WindowEvent::DndLeave { window }
+        | WindowEvent::DndDrop { window, .. }
+        | WindowEvent::DragSourceFinished { window, .. }
         | WindowEvent::Touch { window, .. }
         | WindowEvent::Key { window, .. } => *window,
     }
@@ -707,6 +752,19 @@ impl WindowBridge {
             }
             _ => {
                 app.window_event(&key, event);
+                if let Some(request) = app.take_drag_start()
+                    && presenter
+                        .start_drag(
+                            id,
+                            request.serial,
+                            &request.paths,
+                            request.text.as_deref(),
+                            &request.icon,
+                        )
+                        .is_err()
+                {
+                    app.drag_start_failed();
+                }
                 if let WindowEvent::Pointer { kind, x, y, .. } = event {
                     let role = if matches!(kind, crate::event::PointerKind::Leave) {
                         CursorRole::Default
@@ -1062,6 +1120,11 @@ mod tests {
                 WindowEvent::Focus { focused, .. } if *focused => "focus",
                 WindowEvent::Focus { .. } => "unfocus",
                 WindowEvent::Pointer { .. } => "pointer",
+                WindowEvent::DndEnter { .. } => "dnd-enter",
+                WindowEvent::DndMotion { .. } => "dnd-motion",
+                WindowEvent::DndLeave { .. } => "dnd-leave",
+                WindowEvent::DndDrop { .. } => "dnd-drop",
+                WindowEvent::DragSourceFinished { .. } => "drag-source-finished",
                 WindowEvent::Touch { .. } => "touch",
                 WindowEvent::Key { .. } => "key",
             };
@@ -1126,6 +1189,8 @@ mod tests {
                     source: crate::event::InputSource::Pointer,
                     x: 50.0,
                     y: 10.0,
+                    modifiers: Default::default(),
+                    serial: None,
                 },
             )
             .unwrap();
@@ -1140,6 +1205,8 @@ mod tests {
                     source: crate::event::InputSource::Pointer,
                     x: 10.0,
                     y: 10.0,
+                    modifiers: Default::default(),
+                    serial: None,
                 },
             )
             .unwrap();
@@ -1157,6 +1224,8 @@ mod tests {
                     source: crate::event::InputSource::Pointer,
                     x: 50.0,
                     y: 10.0,
+                    modifiers: Default::default(),
+                    serial: None,
                 },
             )
             .unwrap();
@@ -1180,6 +1249,8 @@ mod tests {
                     source: crate::event::InputSource::Pointer,
                     x: 12.0,
                     y: 8.0,
+                    modifiers: Default::default(),
+                    serial: None,
                 },
             )
             .unwrap();
@@ -1204,6 +1275,8 @@ mod tests {
                     source: crate::event::InputSource::Pointer,
                     x: 12.0,
                     y: 8.0,
+                    modifiers: Default::default(),
+                    serial: None,
                 },
             )
             .unwrap();
@@ -1223,6 +1296,8 @@ mod tests {
                     source: crate::event::InputSource::Pointer,
                     x: 0.0,
                     y: 0.0,
+                    modifiers: Default::default(),
+                    serial: None,
                 },
             )
             .unwrap();
@@ -1322,6 +1397,8 @@ mod tests {
                         source: crate::event::InputSource::Pointer,
                         x: 3.0,
                         y: 4.0,
+                        modifiers: Default::default(),
+                        serial: None,
                     },
                 )
                 .unwrap()
@@ -1781,6 +1858,8 @@ mod tests {
                         source: crate::event::InputSource::Pointer,
                         x: 8.0,
                         y: 4.0,
+                        modifiers: Default::default(),
+                        serial: None,
                     },
                 )
                 .unwrap()

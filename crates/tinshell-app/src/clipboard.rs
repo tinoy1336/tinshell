@@ -8,6 +8,8 @@ use tinshell_paths::Deployment;
 
 /// Freedesktop file-list clipboard MIME.
 pub const URI_LIST_MIME: &str = "text/uri-list";
+/// UTF-8 plain-text MIME offered by drag sources that carry text.
+pub const TEXT_PLAIN_UTF8_MIME: &str = "text/plain;charset=utf-8";
 /// GNOME's copy/cut file-list MIME (`copy`/`cut` header then URIs).
 pub const GNOME_COPIED_FILES_MIME: &str = "x-special/gnome-copied-files";
 /// KDE marks cut file selections with this flag alongside `text/uri-list`.

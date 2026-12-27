@@ -1644,6 +1644,8 @@ cat >/dev/null
             source: tinshell_app::InputSource::Pointer,
             x: row.rect.x + 300.0,
             y: row.rect.y + row.rect.height / 2.0,
+            modifiers: Default::default(),
+            serial: None,
         };
         assert!(app.handle_window_event(&motion, &mut writer, &mut preview, now));
         assert_eq!(app.picker.hovered_row, Some(0));
@@ -1654,6 +1656,8 @@ cat >/dev/null
                 source: tinshell_app::InputSource::Pointer,
                 x: row.rect.x + 300.0,
                 y: row.rect.y + row.rect.height / 2.0,
+                modifiers: Default::default(),
+                serial: None,
             },
             &mut writer,
             &mut preview,
@@ -1672,6 +1676,8 @@ cat >/dev/null
                 source: tinshell_app::InputSource::Pointer,
                 x: delete.x + delete.width / 2.0,
                 y: delete.y + delete.height / 2.0,
+                modifiers: Default::default(),
+                serial: None,
             },
             &mut writer,
             &mut preview,
@@ -1694,6 +1700,8 @@ cat >/dev/null
                 source: tinshell_app::InputSource::Pointer,
                 x: preview_rect.x + preview_rect.width / 2.0,
                 y: preview_rect.y + preview_rect.height / 2.0,
+                modifiers: Default::default(),
+                serial: None,
             },
             &mut writer,
             &mut preview,
@@ -1747,6 +1755,8 @@ cat >/dev/null
                 source: tinshell_app::InputSource::Pointer,
                 x: annotate_x,
                 y: annotate_y,
+                modifiers: Default::default(),
+                serial: None,
             },
             &mut writer,
             &mut preview,
@@ -1776,6 +1786,8 @@ cat >/dev/null
                 source: tinshell_app::InputSource::Pointer,
                 x: annotate_x,
                 y: text_row.rect.y + text_row.rect.height / 2.0,
+                modifiers: Default::default(),
+                serial: None,
             },
             &mut writer,
             &mut preview,
@@ -1959,6 +1971,8 @@ cat >/dev/null
             source: tinshell_app::InputSource::Pointer,
             x: row.rect.x + row.rect.width / 2.0,
             y: row.rect.y + row.rect.height / 2.0,
+            modifiers: Default::default(),
+            serial: None,
         }
     }
 

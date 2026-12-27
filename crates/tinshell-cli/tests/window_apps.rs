@@ -157,6 +157,8 @@ fn pointer_event(window: WindowId, kind: PointerKind, x: f64, y: f64) -> WindowE
         source: InputSource::Pointer,
         x,
         y,
+        modifiers: Default::default(),
+        serial: None,
     }
 }
 

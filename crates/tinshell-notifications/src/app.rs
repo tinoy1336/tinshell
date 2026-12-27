@@ -1110,6 +1110,7 @@ impl NotificationsApp {
                     self.centre_touch = None;
                 }
             },
+            _ => {}
         }
     }
 
@@ -1140,6 +1141,7 @@ impl NotificationsApp {
                 }
             },
             WindowEvent::Close(_) | WindowEvent::Focus { .. } | WindowEvent::Key { .. } => {}
+            _ => {}
         }
     }
 
@@ -1892,6 +1894,8 @@ mod tests {
                 source: tinshell_app::InputSource::Pointer,
                 x: cx,
                 y: cy,
+                modifiers: Default::default(),
+                serial: None,
             },
         );
         assert!(app.store.live_entry(first.id).is_some());
@@ -1903,6 +1907,8 @@ mod tests {
                 source: tinshell_app::InputSource::Pointer,
                 x: cx,
                 y: cy,
+                modifiers: Default::default(),
+                serial: None,
             },
         );
         assert!(app.store.live_entry(first.id).is_none());
@@ -1955,6 +1961,8 @@ mod tests {
                 source: tinshell_app::InputSource::Pointer,
                 x: x + w / 2.0,
                 y: y + h / 2.0,
+                modifiers: Default::default(),
+                serial: None,
             },
         );
         assert!(app.store.live_entry(third.id).is_none());
@@ -1997,6 +2005,8 @@ mod tests {
             source: tinshell_app::InputSource::Pointer,
             x,
             y,
+            modifiers: Default::default(),
+            serial: None,
         };
         app.window_event("popups", &pointer(PointerKind::Press(0x110), x));
         assert!(
@@ -2100,6 +2110,8 @@ mod tests {
                 source: tinshell_app::event::InputSource::Pointer,
                 x: 434.0,
                 y: 34.0,
+                modifiers: Default::default(),
+                serial: None,
             },
         );
         let hovered = surface_pixels(&app.render_window("centre", width, height, 1.0).unwrap());
@@ -2732,6 +2744,8 @@ mod tests {
             source: tinshell_app::InputSource::Pointer,
             x,
             y,
+            modifiers: Default::default(),
+            serial: None,
         };
         let (dnd_x, dnd_y) = app.centre.scene_point(434.0, 34.0);
         app.window_event("centre", &pointer(PointerKind::Motion, dnd_x, dnd_y));

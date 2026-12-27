@@ -1595,6 +1595,7 @@ impl WindowApplication for AnnotateApp {
                 }
             }
             WindowEvent::Touch { .. } | WindowEvent::Key { .. } => {}
+            _ => {}
         }
     }
 
@@ -2013,6 +2014,8 @@ mod tests {
             source: tinshell_app::InputSource::Pointer,
             x,
             y,
+            modifiers: Default::default(),
+            serial: None,
         }
     }
 
@@ -2710,6 +2713,8 @@ mod tests {
             source: tinshell_app::InputSource::Pointer,
             x: 300.0,
             y: 200.0,
+            modifiers: Default::default(),
+            serial: None,
         };
         app.window_event(&key, &wheel(15.0));
         assert_eq!(app.save_dialogs[0].scroll, 1);
@@ -2733,6 +2738,8 @@ mod tests {
             source: tinshell_app::InputSource::Pointer,
             x,
             y,
+            modifiers: Default::default(),
+            serial: None,
         }
     }
 

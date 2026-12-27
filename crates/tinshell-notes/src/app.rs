@@ -1279,6 +1279,7 @@ impl WindowApplication for NotesApp {
                 }
             }
             WindowEvent::Touch { .. } | WindowEvent::Key { .. } => {}
+            _ => {}
         }
     }
 
@@ -1397,6 +1398,8 @@ mod tests {
             source: tinshell_app::InputSource::Pointer,
             x,
             y,
+            modifiers: Default::default(),
+            serial: None,
         }
     }
 
@@ -2284,6 +2287,8 @@ mod tests {
             source: tinshell_app::InputSource::Pointer,
             x: width / 2.0,
             y: height / 2.0,
+            modifiers: Default::default(),
+            serial: None,
         };
         app.window_event(&path, &touchpad(16.0, false, 100));
         app.window_event(&path, &touchpad(16.0, false, 116));
@@ -2344,6 +2349,8 @@ mod tests {
             source: tinshell_app::InputSource::Pointer,
             x: width / 2.0,
             y: height / 2.0,
+            modifiers: Default::default(),
+            serial: None,
         };
         let mut raw = 0.0;
         let mut timestamp = 1_000u64;

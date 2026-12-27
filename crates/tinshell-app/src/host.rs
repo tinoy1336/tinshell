@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::io::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,11 +15,12 @@ use tinshell_window::session_lock_protocol::{
 };
 use tinshell_window::{CursorRole, InputRegion, KeyboardInteractivity, WindowKind, WindowSpec};
 use wayland_client::{
-    Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
+    Connection, Dispatch, Proxy, QueueHandle, delegate_noop, event_created_child,
     globals::{GlobalListContents, registry_queue_init},
     protocol::{
-        wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry,
-        wl_seat, wl_shm, wl_shm_pool, wl_surface, wl_touch,
+        wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+        wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat,
+        wl_shm, wl_shm_pool, wl_surface, wl_touch,
     },
 };
 use wayland_protocols::ext::background_effect::v1::client::{
@@ -36,9 +37,13 @@ use xkbcommon::xkb::{
     Keymap, State as XkbState,
 };
 
+use crate::clipboard::{
+    GNOME_COPIED_FILES_MIME, TEXT_PLAIN_UTF8_MIME, URI_LIST_MIME, gnome_copied_files_payload,
+    parse_file_list, uri_list_payload,
+};
 use crate::event::{
-    AxisSource, InputSource, KeyModifiers, OutputChange, OutputEvent, OutputId, OutputInfo,
-    OutputTransform, PointerKind, RuntimeEvent, TouchPhase, WindowEvent, WindowId,
+    AxisSource, DragAction, InputSource, KeyModifiers, OutputChange, OutputEvent, OutputId,
+    OutputInfo, OutputTransform, PointerKind, RuntimeEvent, TouchPhase, WindowEvent, WindowId,
 };
 use crate::runtime::LoopData;
 
@@ -426,6 +431,80 @@ fn cursor_shape_for(role: CursorRole) -> wp_cursor_shape_device_v1::Shape {
     }
 }
 
+struct DragSourceData {
+    window: WindowId,
+    uri_list: Vec<u8>,
+    gnome: Vec<u8>,
+    text: Option<Vec<u8>>,
+}
+
+impl DragSourceData {
+    fn payload_for(&self, mime_type: &str) -> Vec<u8> {
+        if mime_type == GNOME_COPIED_FILES_MIME {
+            self.gnome.clone()
+        } else if mime_type == TEXT_PLAIN_UTF8_MIME {
+            self.text.clone().unwrap_or_default()
+        } else {
+            self.uri_list.clone()
+        }
+    }
+}
+
+struct DragIconState {
+    surface: wl_surface::WlSurface,
+    slot: ShmSlot,
+}
+
+impl DragIconState {
+    fn commit_buffer(&self) {
+        let width = self.slot.geometry.width as i32;
+        let height = self.slot.geometry.height as i32;
+        self.surface.set_buffer_scale(1);
+        self.surface.attach(Some(&self.slot.buffer), 0, 0);
+        self.surface.damage(0, 0, width, height);
+        self.surface.commit();
+    }
+}
+
+struct ActiveDragSource {
+    source: wl_data_source::WlDataSource,
+    icon: Option<DragIconState>,
+    action: DragAction,
+    dropped: bool,
+}
+
+struct DndOfferState {
+    offer: wl_data_offer::WlDataOffer,
+    mimes: Vec<String>,
+    window: Option<WindowId>,
+    x: f64,
+    y: f64,
+    serial: u32,
+    action: DragAction,
+    action_received: bool,
+    source_actions: wl_data_device_manager::DndAction,
+    source_actions_received: bool,
+    accepted: bool,
+}
+
+impl DndOfferState {
+    fn new(offer: wl_data_offer::WlDataOffer) -> Self {
+        Self {
+            offer,
+            mimes: Vec::new(),
+            window: None,
+            x: 0.0,
+            y: 0.0,
+            serial: 0,
+            action: DragAction::None,
+            action_received: false,
+            source_actions: wl_data_device_manager::DndAction::empty(),
+            source_actions_received: false,
+            accepted: false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct HostShared {
     registry: Option<wl_registry::WlRegistry>,
@@ -456,6 +535,13 @@ pub(crate) struct HostShared {
     axis_clock_anchor: Option<(u32, u64)>,
     axis_last_mapped_ms: Option<u64>,
     keyboard_focus: Option<WindowId>,
+    data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+    data_device: Option<wl_data_device::WlDataDevice>,
+    dnd_offer: Option<DndOfferState>,
+    pending_offer: Option<DndOfferState>,
+    active_drag_source: Option<ActiveDragSource>,
+    drag_icon_generation: u64,
+    pointer_press_serial: Option<u32>,
     touches: HashMap<i32, (WindowId, f64, f64)>,
     xkb_context: Option<XkbContext>,
     xkb_state: Option<XkbState>,
@@ -474,6 +560,27 @@ pub(crate) struct HostShared {
 }
 
 impl HostShared {
+    fn active_offer_mut(
+        &mut self,
+        offer: &wl_data_offer::WlDataOffer,
+    ) -> Option<&mut DndOfferState> {
+        let matches_pending = self
+            .pending_offer
+            .as_ref()
+            .is_some_and(|current| current.offer.id() == offer.id());
+        if matches_pending {
+            return self.pending_offer.as_mut();
+        }
+        let matches_active = self
+            .dnd_offer
+            .as_ref()
+            .is_some_and(|current| current.offer.id() == offer.id());
+        if matches_active {
+            return self.dnd_offer.as_mut();
+        }
+        None
+    }
+
     fn reset_axis_frame(&mut self) {
         self.axis_pending_x = 0.0;
         self.axis_pending_y = 0.0;
@@ -568,6 +675,18 @@ impl HostShared {
 
 impl Drop for HostShared {
     fn drop(&mut self) {
+        if let Some(active) = self.active_drag_source.take() {
+            active.source.destroy();
+            if let Some(icon) = active.icon {
+                cleanup_drag_icon(icon);
+            }
+        }
+        if let Some(offer) = self.dnd_offer.take() {
+            offer.offer.destroy();
+        }
+        if let Some(offer) = self.pending_offer.take() {
+            offer.offer.destroy();
+        }
         if let Some(lock) = self.session_lock.take() {
             lock.unlock_and_destroy();
         }
@@ -631,6 +750,13 @@ pub(crate) fn bind_globals(
     let seat = globals
         .bind::<wl_seat::WlSeat, LoopData, ()>(&qh, 1..=7, ())
         .ok();
+    let data_device_manager = globals
+        .bind::<wl_data_device_manager::WlDataDeviceManager, LoopData, ()>(&qh, 1..=3, ())
+        .ok();
+    let data_device = data_device_manager
+        .as_ref()
+        .zip(seat.as_ref())
+        .map(|(manager, seat)| manager.get_data_device(seat, &qh, ()));
     let registry = globals.registry().clone();
     let mut shared = HostShared {
         registry: Some(registry.clone()),
@@ -660,6 +786,13 @@ pub(crate) fn bind_globals(
         axis_clock_anchor: None,
         axis_last_mapped_ms: None,
         keyboard_focus: None,
+        data_device_manager,
+        data_device,
+        dnd_offer: None,
+        pending_offer: None,
+        active_drag_source: None,
+        drag_icon_generation: 0,
+        pointer_press_serial: None,
         touches: HashMap::new(),
         xkb_context: None,
         xkb_state: None,
@@ -1518,6 +1651,501 @@ pub(crate) fn destroy_window(shared: &mut HostShared, id: WindowId) -> Result<()
     Ok(())
 }
 
+fn drag_action_from_wl(
+    action: wayland_client::WEnum<wl_data_device_manager::DndAction>,
+) -> DragAction {
+    match action {
+        wayland_client::WEnum::Value(wl_data_device_manager::DndAction::Copy) => DragAction::Copy,
+        wayland_client::WEnum::Value(wl_data_device_manager::DndAction::Move) => DragAction::Move,
+        wayland_client::WEnum::Value(wl_data_device_manager::DndAction::Ask) => DragAction::Ask,
+        _ => DragAction::None,
+    }
+}
+
+fn cleanup_drag_icon(icon: DragIconState) {
+    icon.slot.buffer.destroy();
+    let _ = fs::remove_file(&icon.slot.path);
+    icon.surface.destroy();
+}
+
+fn create_drag_icon(
+    shared: &mut HostShared,
+    qh: &QueueHandle<LoopData>,
+    shm_dir: &Path,
+    origin: WindowId,
+    image: &ImageSurface,
+) -> Result<DragIconState, HostError> {
+    let compositor = shared.compositor.clone().ok_or(HostError::NotConnected)?;
+    let shm = shared.shm.clone().ok_or(HostError::NotConnected)?;
+    image.flush();
+    let width = image.width();
+    let height = image.height();
+    if width <= 0 || height <= 0 {
+        return Err(HostError::Shm("empty drag icon".to_string()));
+    }
+    let stride = image.stride();
+    let geometry = SlotGeometry {
+        width: width as u32,
+        height: height as u32,
+        stride,
+        len: (stride as usize).saturating_mul(height as usize),
+    };
+    shared.drag_icon_generation += 1;
+    let generation = shared.drag_icon_generation;
+    let mut slot = create_slot(&shm, qh, shm_dir, origin, generation, geometry)?;
+    let mut write = None;
+    image
+        .with_data(|data| {
+            write = Some(slot.mapping.write(data));
+        })
+        .map_err(|error| HostError::Shm(error.to_string()))?;
+    write.ok_or_else(|| HostError::Shm("surface data unavailable".to_string()))??;
+    slot.released.store(false, Ordering::Release);
+    slot.current = true;
+    let surface = compositor.create_surface(qh, ());
+    Ok(DragIconState { surface, slot })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_drag(
+    shared: &mut HostShared,
+    qh: &QueueHandle<LoopData>,
+    shm_dir: &Path,
+    origin: WindowId,
+    serial: u32,
+    paths: &[String],
+    text: Option<&str>,
+    icon: &ImageSurface,
+) -> Result<(), HostError> {
+    if paths.is_empty() {
+        return Err(HostError::Protocol("drag has no paths".to_string()));
+    }
+    let manager = shared
+        .data_device_manager
+        .clone()
+        .ok_or_else(|| HostError::Global("wl_data_device_manager".to_string()))?;
+    let device = shared
+        .data_device
+        .clone()
+        .ok_or_else(|| HostError::Global("wl_data_device".to_string()))?;
+    let origin_surface = shared
+        .windows
+        .get(&origin)
+        .ok_or(HostError::UnknownWindow(origin))?
+        .surface
+        .clone();
+    let serial = if serial != 0 {
+        serial
+    } else {
+        shared
+            .pointer_press_serial
+            .ok_or_else(|| HostError::Protocol("drag has no press serial".to_string()))?
+    };
+    let data = DragSourceData {
+        window: origin,
+        uri_list: uri_list_payload(paths).into_bytes(),
+        gnome: gnome_copied_files_payload(paths, false).into_bytes(),
+        text: text.map(|value| value.as_bytes().to_vec()),
+    };
+    let source = manager.create_data_source(qh, data);
+    source.offer(URI_LIST_MIME.to_string());
+    source.offer(GNOME_COPIED_FILES_MIME.to_string());
+    if text.is_some() {
+        source.offer(TEXT_PLAIN_UTF8_MIME.to_string());
+    }
+    if source.version() >= 3 {
+        source.set_actions(
+            wl_data_device_manager::DndAction::Copy | wl_data_device_manager::DndAction::Move,
+        );
+    }
+    let icon_state = match create_drag_icon(shared, qh, shm_dir, origin, icon) {
+        Ok(icon) => icon,
+        Err(error) => {
+            source.destroy();
+            return Err(error);
+        }
+    };
+    if let Some(previous) = shared.active_drag_source.take() {
+        previous.source.destroy();
+        if let Some(icon) = previous.icon {
+            cleanup_drag_icon(icon);
+        }
+    }
+    device.start_drag(
+        Some(&source),
+        &origin_surface,
+        Some(&icon_state.surface),
+        serial,
+    );
+    icon_state.commit_buffer();
+    shared.active_drag_source = Some(ActiveDragSource {
+        source,
+        icon: Some(icon_state),
+        action: DragAction::None,
+        dropped: false,
+    });
+    Ok(())
+}
+
+impl Dispatch<wl_data_device_manager::WlDataDeviceManager, ()> for LoopData {
+    fn event(
+        _state: &mut Self,
+        _manager: &wl_data_device_manager::WlDataDeviceManager,
+        _event: wl_data_device_manager::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_data_source::WlDataSource, DragSourceData> for LoopData {
+    fn event(
+        state: &mut Self,
+        _source: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        data: &DragSourceData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::Target { .. } => {}
+            wl_data_source::Event::Send { mime_type, fd } => {
+                let payload = data.payload_for(&mime_type);
+                let mut file = fs::File::from(fd);
+                let _ = std::thread::Builder::new()
+                    .name("tinshell-app-dnd-send".to_string())
+                    .spawn(move || {
+                        let _ = file.write_all(&payload);
+                        let _ = file.flush();
+                    });
+            }
+            wl_data_source::Event::Cancelled => {
+                let mut host = state.host.borrow_mut();
+                if let Some(active) = host.active_drag_source.take() {
+                    active.source.destroy();
+                    if let Some(icon) = active.icon {
+                        cleanup_drag_icon(icon);
+                    }
+                }
+                drop(host);
+                state.events.borrow_mut().push(RuntimeEvent::Window(
+                    WindowEvent::DragSourceFinished {
+                        window: data.window,
+                        action: DragAction::None,
+                        dropped: false,
+                    },
+                ));
+            }
+            wl_data_source::Event::DndDropPerformed => {
+                if let Some(active) = state.host.borrow_mut().active_drag_source.as_mut() {
+                    active.dropped = true;
+                }
+            }
+            wl_data_source::Event::Action { dnd_action } => {
+                let action = drag_action_from_wl(dnd_action);
+                if let Some(active) = state.host.borrow_mut().active_drag_source.as_mut() {
+                    active.action = action;
+                }
+            }
+            wl_data_source::Event::DndFinished => {
+                let action = {
+                    let mut host = state.host.borrow_mut();
+                    host.active_drag_source
+                        .take()
+                        .map(|active| {
+                            active.source.destroy();
+                            if let Some(icon) = active.icon {
+                                cleanup_drag_icon(icon);
+                            }
+                            active.action
+                        })
+                        .unwrap_or(DragAction::None)
+                };
+                state.events.borrow_mut().push(RuntimeEvent::Window(
+                    WindowEvent::DragSourceFinished {
+                        window: data.window,
+                        action,
+                        dropped: true,
+                    },
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_data_offer::WlDataOffer, ()> for LoopData {
+    fn event(
+        state: &mut Self,
+        offer: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let mut host = state.host.borrow_mut();
+        match event {
+            wl_data_offer::Event::Offer { mime_type } => {
+                if let Some(current) = host.active_offer_mut(offer)
+                    && !current.mimes.iter().any(|known| known == &mime_type)
+                {
+                    current.mimes.push(mime_type);
+                }
+            }
+            wl_data_offer::Event::Action { dnd_action } => {
+                if let Some(current) = host.active_offer_mut(offer) {
+                    current.action = drag_action_from_wl(dnd_action);
+                    current.action_received = true;
+                }
+            }
+            wl_data_offer::Event::SourceActions { source_actions } => {
+                if let Some(current) = host.active_offer_mut(offer) {
+                    current.source_actions = match source_actions {
+                        wayland_client::WEnum::Value(actions) => actions,
+                        wayland_client::WEnum::Unknown(_) => {
+                            wl_data_device_manager::DndAction::empty()
+                        }
+                    };
+                    current.source_actions_received = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for LoopData {
+    fn event(
+        state: &mut Self,
+        _device: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_device::Event::DataOffer { id } => {
+                let mut host = state.host.borrow_mut();
+                if let Some(old) = host.pending_offer.take() {
+                    old.offer.destroy();
+                }
+                host.pending_offer = Some(DndOfferState::new(id));
+            }
+            wl_data_device::Event::Enter {
+                serial,
+                surface,
+                x,
+                y,
+                id,
+            } => {
+                let (window, accepts, offer, source_actions) = {
+                    let mut host = state.host.borrow_mut();
+                    let mut chosen = None;
+                    if let Some(id) = id {
+                        let pending_matches = host
+                            .pending_offer
+                            .as_ref()
+                            .is_some_and(|pending| pending.offer.id() == id.id());
+                        let active_matches = host
+                            .dnd_offer
+                            .as_ref()
+                            .is_some_and(|current| current.offer.id() == id.id());
+                        if pending_matches {
+                            chosen = host.pending_offer.take();
+                        } else if !active_matches {
+                            chosen = Some(DndOfferState::new(id));
+                        }
+                    } else if host.dnd_offer.is_none() {
+                        chosen = host.pending_offer.take();
+                    }
+                    if let Some(chosen) = chosen {
+                        if let Some(old) = host.dnd_offer.take() {
+                            old.offer.destroy();
+                        }
+                        host.dnd_offer = Some(chosen);
+                    }
+                    if let Some(stale) = host.pending_offer.take() {
+                        stale.offer.destroy();
+                    }
+                    let window = surface_window(&host, &surface);
+                    let mut accepts = false;
+                    let mut source_actions = wl_data_device_manager::DndAction::empty();
+                    if let Some(current) = host.dnd_offer.as_mut() {
+                        current.window = window;
+                        current.x = x;
+                        current.y = y;
+                        current.serial = serial;
+                        accepts = current.mimes.iter().any(|mime| mime == URI_LIST_MIME);
+                        current.accepted = accepts;
+                        if current.source_actions_received {
+                            source_actions = current.source_actions;
+                        }
+                    }
+                    let offer = host.dnd_offer.as_ref().map(|current| current.offer.clone());
+                    (window, accepts, offer, source_actions)
+                };
+                if let Some(offer) = offer {
+                    if accepts {
+                        offer_accept_uri(&offer, serial, offer.version() >= 3, source_actions);
+                    } else {
+                        offer.accept(serial, None);
+                    }
+                }
+                if let Some(window) = window {
+                    state
+                        .events
+                        .borrow_mut()
+                        .push(RuntimeEvent::Window(WindowEvent::DndEnter {
+                            window,
+                            x,
+                            y,
+                            accepts_uri_list: accepts,
+                        }));
+                }
+            }
+            wl_data_device::Event::Selection { .. } => {
+                let mut host = state.host.borrow_mut();
+                if let Some(pending) = host.pending_offer.take() {
+                    pending.offer.destroy();
+                }
+                if let Some(current) = host.dnd_offer.take() {
+                    if current.window.is_none() {
+                        current.offer.destroy();
+                    } else {
+                        host.dnd_offer = Some(current);
+                    }
+                }
+            }
+            wl_data_device::Event::Motion { x, y, .. } => {
+                let window = {
+                    let mut host = state.host.borrow_mut();
+                    if let Some(current) = host.dnd_offer.as_mut() {
+                        current.x = x;
+                        current.y = y;
+                        current.window
+                    } else {
+                        None
+                    }
+                };
+                if let Some(window) = window {
+                    state
+                        .events
+                        .borrow_mut()
+                        .push(RuntimeEvent::Window(WindowEvent::DndMotion {
+                            window,
+                            x,
+                            y,
+                        }));
+                }
+            }
+            wl_data_device::Event::Leave => {
+                let (window, offer) = {
+                    let mut host = state.host.borrow_mut();
+                    let state = host.dnd_offer.take();
+                    match state {
+                        Some(current) => (current.window, Some(current.offer)),
+                        None => (None, None),
+                    }
+                };
+                if let Some(offer) = offer {
+                    offer.destroy();
+                }
+                if let Some(window) = window {
+                    state
+                        .events
+                        .borrow_mut()
+                        .push(RuntimeEvent::Window(WindowEvent::DndLeave { window }));
+                }
+            }
+            wl_data_device::Event::Drop => {
+                let Some(current) = state.host.borrow_mut().dnd_offer.take() else {
+                    return;
+                };
+                let Some(window) = current.window else {
+                    current.offer.destroy();
+                    return;
+                };
+                if !current.accepted {
+                    current.offer.destroy();
+                    return;
+                }
+                let action = if current.action_received {
+                    current.action
+                } else {
+                    DragAction::Move
+                };
+                let x = current.x;
+                let y = current.y;
+                let offer = current.offer;
+                let finish = offer.version() >= 3
+                    && current.action_received
+                    && current.action != DragAction::None;
+                let Ok((reader, writer)) = std::io::pipe() else {
+                    offer.destroy();
+                    return;
+                };
+                offer.receive(URI_LIST_MIME.to_string(), writer.as_fd());
+                drop(writer);
+                if finish {
+                    offer.finish();
+                }
+                offer.destroy();
+                let sender = state.sender.clone();
+                let _ = std::thread::Builder::new()
+                    .name("tinshell-app-dnd-drop".to_string())
+                    .spawn(move || {
+                        let mut payload = String::new();
+                        let mut reader = reader;
+                        let _ = reader
+                            .by_ref()
+                            .take(MAX_DND_DROP_BYTES as u64 + 1)
+                            .read_to_string(&mut payload);
+                        if payload.len() > MAX_DND_DROP_BYTES {
+                            payload.clear();
+                        }
+                        let paths = parse_file_list(&payload);
+                        let _ = sender.send(RuntimeEvent::Window(WindowEvent::DndDrop {
+                            window,
+                            x,
+                            y,
+                            paths,
+                            action,
+                        }));
+                    });
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(LoopData, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+    ]);
+}
+
+fn offer_accept_uri(
+    offer: &wl_data_offer::WlDataOffer,
+    serial: u32,
+    actions: bool,
+    source_actions: wl_data_device_manager::DndAction,
+) {
+    if actions {
+        let supported = source_actions
+            & (wl_data_device_manager::DndAction::Copy | wl_data_device_manager::DndAction::Move);
+        if !supported.is_empty() {
+            let preferred = if supported.contains(wl_data_device_manager::DndAction::Move) {
+                wl_data_device_manager::DndAction::Move
+            } else {
+                wl_data_device_manager::DndAction::Copy
+            };
+            offer.set_actions(supported, preferred);
+        }
+    }
+    offer.accept(serial, Some(URI_LIST_MIME.to_string()));
+}
+
+const MAX_DND_DROP_BYTES: usize = crate::clipboard::MAX_FILE_LIST_BYTES;
+
 impl Dispatch<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1, ()> for LoopData {
     fn event(
         _state: &mut Self,
@@ -2092,7 +2720,15 @@ pub(crate) fn arm_test_repeat(
         .press(window, keycode, Some(keysym), None, now);
 }
 
-fn emit_pointer(state: &mut LoopData, window: WindowId, kind: PointerKind, x: f64, y: f64) {
+fn emit_pointer(
+    state: &mut LoopData,
+    window: WindowId,
+    kind: PointerKind,
+    x: f64,
+    y: f64,
+    serial: Option<u32>,
+) {
+    let modifiers = state.host.borrow().modifiers;
     state
         .events
         .borrow_mut()
@@ -2102,6 +2738,8 @@ fn emit_pointer(state: &mut LoopData, window: WindowId, kind: PointerKind, x: f6
             source: InputSource::Pointer,
             x,
             y,
+            modifiers,
+            serial,
         }));
 }
 
@@ -2200,7 +2838,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for LoopData {
                     window
                 };
                 if let Some(window) = window {
-                    emit_pointer(state, window, PointerKind::Enter, surface_x, surface_y);
+                    emit_pointer(
+                        state,
+                        window,
+                        PointerKind::Enter,
+                        surface_x,
+                        surface_y,
+                        Some(serial),
+                    );
                 }
             }
             wl_pointer::Event::Leave { surface, .. } => {
@@ -2213,7 +2858,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for LoopData {
                     (focused, host.pointer_position)
                 };
                 if let Some(window) = focused {
-                    emit_pointer(state, window, PointerKind::Leave, position.0, position.1);
+                    emit_pointer(
+                        state,
+                        window,
+                        PointerKind::Leave,
+                        position.0,
+                        position.1,
+                        None,
+                    );
                 }
             }
             wl_pointer::Event::Motion {
@@ -2227,16 +2879,33 @@ impl Dispatch<wl_pointer::WlPointer, ()> for LoopData {
                     host.pointer_focus
                 };
                 if let Some(window) = window {
-                    emit_pointer(state, window, PointerKind::Motion, surface_x, surface_y);
+                    emit_pointer(
+                        state,
+                        window,
+                        PointerKind::Motion,
+                        surface_x,
+                        surface_y,
+                        None,
+                    );
                 }
             }
             wl_pointer::Event::Button {
+                serial,
                 button,
                 state: button_state,
                 ..
             } => {
                 let focused = {
-                    let host = state.host.borrow_mut();
+                    let mut host = state.host.borrow_mut();
+                    match button_state {
+                        wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed) => {
+                            host.pointer_press_serial = Some(serial);
+                        }
+                        wayland_client::WEnum::Value(wl_pointer::ButtonState::Released) => {
+                            host.pointer_press_serial = None;
+                        }
+                        _ => {}
+                    }
                     (host.pointer_focus, host.pointer_position)
                 };
                 if let Some(window) = focused.0 {
@@ -2249,7 +2918,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for LoopData {
                         }
                         _ => return,
                     };
-                    emit_pointer(state, window, kind, focused.1.0, focused.1.1);
+                    emit_pointer(state, window, kind, focused.1.0, focused.1.1, Some(serial));
                 }
             }
             wl_pointer::Event::Axis {
@@ -2305,10 +2974,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for LoopData {
                     return;
                 };
                 if let Some(kind) = first {
-                    emit_pointer(state, window, kind, focused.1.0, focused.1.1);
+                    emit_pointer(state, window, kind, focused.1.0, focused.1.1, None);
                 }
                 if let Some(kind) = second {
-                    emit_pointer(state, window, kind, focused.1.0, focused.1.1);
+                    emit_pointer(state, window, kind, focused.1.0, focused.1.1, None);
                 }
             }
             _ => {}
@@ -3270,5 +3939,29 @@ mod tests {
         emit_due_key_repeats(&mut stopped, &mut shared, now + Duration::from_secs(1));
         assert!(stopped.is_empty());
         assert!(shared.key_repeat.next_due().is_none());
+    }
+
+    #[test]
+    fn drag_source_serves_uri_list_gnome_and_plain_text_payloads() {
+        let data = DragSourceData {
+            window: WindowId(9),
+            uri_list: b"file:///tmp/a\r\n".to_vec(),
+            gnome: b"copy\nfile:///tmp/a".to_vec(),
+            text: Some(b"selected note text".to_vec()),
+        };
+        assert_eq!(
+            data.payload_for(URI_LIST_MIME),
+            b"file:///tmp/a\r\n".to_vec()
+        );
+        assert_eq!(
+            data.payload_for(GNOME_COPIED_FILES_MIME),
+            b"copy\nfile:///tmp/a".to_vec()
+        );
+        assert_eq!(
+            data.payload_for(TEXT_PLAIN_UTF8_MIME),
+            b"selected note text".to_vec()
+        );
+        let files_only = DragSourceData { text: None, ..data };
+        assert!(files_only.payload_for(TEXT_PLAIN_UTF8_MIME).is_empty());
     }
 }

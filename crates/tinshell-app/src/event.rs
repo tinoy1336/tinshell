@@ -60,6 +60,16 @@ impl AxisSource {
     }
 }
 
+/// Drag-and-drop action negotiated with the compositor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DragAction {
+    #[default]
+    None,
+    Copy,
+    Move,
+    Ask,
+}
+
 /// Pointer input kind delivered with surface-local coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PointerKind {
@@ -197,6 +207,34 @@ pub enum WindowEvent {
         source: InputSource,
         x: f64,
         y: f64,
+        modifiers: KeyModifiers,
+        serial: Option<u32>,
+    },
+    DndEnter {
+        window: WindowId,
+        x: f64,
+        y: f64,
+        accepts_uri_list: bool,
+    },
+    DndMotion {
+        window: WindowId,
+        x: f64,
+        y: f64,
+    },
+    DndLeave {
+        window: WindowId,
+    },
+    DndDrop {
+        window: WindowId,
+        x: f64,
+        y: f64,
+        paths: Vec<String>,
+        action: DragAction,
+    },
+    DragSourceFinished {
+        window: WindowId,
+        action: DragAction,
+        dropped: bool,
     },
     Touch {
         window: WindowId,

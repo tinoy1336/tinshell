@@ -443,6 +443,34 @@ impl Runtime {
         host::set_pointer_cursor(&mut shared, window, role)
     }
 
+    /// Start one Wayland drag-and-drop operation from `origin` with an icon
+    /// surface rendered from `icon` and optional UTF-8 text payload.
+    pub fn start_drag(
+        &mut self,
+        origin: WindowId,
+        serial: u32,
+        paths: &[String],
+        text: Option<&str>,
+        icon: &ImageSurface,
+    ) -> Result<(), HostError> {
+        let qh = self
+            .queue_handle
+            .as_ref()
+            .ok_or(HostError::NotConnected)?
+            .clone();
+        let mut shared = self.host.borrow_mut();
+        host::start_drag(
+            &mut shared,
+            &qh,
+            &self.shm_dir,
+            origin,
+            serial,
+            paths,
+            text,
+            icon,
+        )
+    }
+
     /// Update wl_surface buffer scale for an existing window.
     pub fn set_buffer_scale(&mut self, window: WindowId, scale: i32) -> Result<(), HostError> {
         let mut shared = self.host.borrow_mut();
@@ -534,7 +562,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use crate::bridge::{WindowApplication, WindowBinding, WindowBridge};
-    use crate::event::{OutputChange, OutputId, ServiceEvent, WindowEvent};
+    use crate::event::{DragAction, OutputChange, OutputId, ServiceEvent, WindowEvent, WindowId};
     use crate::test_support::ShortTempDir;
     use serde_json::json;
     use tinshell_window::{SessionLockSpec, WindowSpec};
@@ -751,6 +779,11 @@ mod tests {
         LockSurface,
         Surface,
         Callback,
+        Seat,
+        DataDeviceManager,
+        DataSource,
+        DataDevice,
+        DataOffer,
         Unknown,
     }
 
@@ -783,6 +816,20 @@ mod tests {
         acked: bool,
         committed_buffers: Vec<(i32, i32, i32)>,
         scale_requests: Vec<i32>,
+        surfaces_created: Vec<u32>,
+        surface_destroys: Vec<u32>,
+        surface_commits: Vec<(u32, Option<u32>, i32)>,
+        data_devices: Vec<u32>,
+        data_sources: Vec<u32>,
+        source_offers: Vec<(u32, String)>,
+        source_actions: Vec<(u32, u32)>,
+        source_destroys: Vec<u32>,
+        start_drags: Vec<(u32, u32, u32, u32)>,
+        wire_order: Vec<(&'static str, u32)>,
+        offer_log: Vec<(u32, &'static str)>,
+        offer_accepts: Vec<(u32, Option<String>)>,
+        offer_actions: Vec<(u32, u32, u32)>,
+        offer_receives: Vec<(u32, String)>,
     }
 
     #[derive(Clone)]
@@ -805,8 +852,22 @@ mod tests {
     }
 
     enum FakeCommand {
-        AddOutput { name: u32, spec: FakeOutputSpec },
-        RemoveOutput { name: u32 },
+        AddOutput {
+            name: u32,
+            spec: FakeOutputSpec,
+        },
+        RemoveOutput {
+            name: u32,
+        },
+        SendEvent {
+            object: u32,
+            opcode: u16,
+            payload: Vec<u8>,
+        },
+        AddObject {
+            id: u32,
+            kind: FakeObject,
+        },
     }
 
     struct FakeServerShared {
@@ -911,6 +972,14 @@ mod tests {
                             self.send(registry, 1, &name.to_le_bytes());
                         }
                     }
+                    FakeCommand::SendEvent {
+                        object,
+                        opcode,
+                        payload,
+                    } => self.send(object, opcode, &payload),
+                    FakeCommand::AddObject { id, kind } => {
+                        self.objects.insert(id, kind);
+                    }
                 }
             }
         }
@@ -972,6 +1041,8 @@ mod tests {
                 (3, "zwlr_layer_shell_v1", 3),
                 (4, "xdg_wm_base", 1),
                 (5, "ext_session_lock_manager_v1", 1),
+                (12, "wl_seat", 7),
+                (13, "wl_data_device_manager", 3),
             ];
             for (name, interface, version) in globals {
                 let mut payload = Vec::new();
@@ -1045,6 +1116,8 @@ mod tests {
                             "zwlr_layer_shell_v1" => FakeObject::LayerShell,
                             "xdg_wm_base" => FakeObject::WmBase,
                             "ext_session_lock_manager_v1" => FakeObject::SessionLockManager,
+                            "wl_seat" => FakeObject::Seat,
+                            "wl_data_device_manager" => FakeObject::DataDeviceManager,
                             "wl_output" => FakeObject::Output,
                             _ => FakeObject::Unknown,
                         };
@@ -1073,6 +1146,12 @@ mod tests {
                         let surface = payload_u32(payload, 0);
                         self.objects.insert(surface, FakeObject::Surface);
                         self.surfaces.insert(surface, FakeSurface::default());
+                        self.shared
+                            .assertions
+                            .lock()
+                            .unwrap()
+                            .surfaces_created
+                            .push(surface);
                     }
                     1 => {
                         let region = payload_u32(payload, 0);
@@ -1111,6 +1190,118 @@ mod tests {
                         .released_outputs
                         .push(object);
                 }
+                FakeObject::Seat => {
+                    let child = payload_u32(payload, 0);
+                    self.objects.insert(child, FakeObject::Unknown);
+                }
+                FakeObject::DataDeviceManager => match opcode {
+                    0 => {
+                        let source = payload_u32(payload, 0);
+                        self.objects.insert(source, FakeObject::DataSource);
+                        self.shared
+                            .assertions
+                            .lock()
+                            .unwrap()
+                            .data_sources
+                            .push(source);
+                    }
+                    1 => {
+                        let device = payload_u32(payload, 0);
+                        self.objects.insert(device, FakeObject::DataDevice);
+                        self.shared
+                            .assertions
+                            .lock()
+                            .unwrap()
+                            .data_devices
+                            .push(device);
+                    }
+                    _ => {}
+                },
+                FakeObject::DataSource => match opcode {
+                    0 => {
+                        let mut offset = 0;
+                        let mime = payload_string(payload, &mut offset);
+                        self.shared
+                            .assertions
+                            .lock()
+                            .unwrap()
+                            .source_offers
+                            .push((object, mime));
+                    }
+                    1 => {
+                        self.objects.remove(&object);
+                        self.shared
+                            .assertions
+                            .lock()
+                            .unwrap()
+                            .source_destroys
+                            .push(object);
+                    }
+                    2 => {
+                        let actions = payload_u32(payload, 0);
+                        self.shared
+                            .assertions
+                            .lock()
+                            .unwrap()
+                            .source_actions
+                            .push((object, actions));
+                    }
+                    _ => {}
+                },
+                FakeObject::DataDevice => match opcode {
+                    0 => {
+                        let source = payload_u32(payload, 0);
+                        let origin = payload_u32(payload, 4);
+                        let icon = payload_u32(payload, 8);
+                        let serial = payload_u32(payload, 12);
+                        let mut assertions = self.shared.assertions.lock().unwrap();
+                        assertions.wire_order.push(("start_drag", icon));
+                        assertions.start_drags.push((source, origin, icon, serial));
+                    }
+                    1 => {}
+                    2 => {
+                        self.objects.remove(&object);
+                    }
+                    _ => {}
+                },
+                FakeObject::DataOffer => match opcode {
+                    0 => {
+                        let mut offset = 4;
+                        let mime = payload_string(payload, &mut offset);
+                        let mime = (!mime.is_empty()).then_some(mime);
+                        let mut assertions = self.shared.assertions.lock().unwrap();
+                        assertions.offer_log.push((object, "accept"));
+                        assertions.offer_accepts.push((object, mime));
+                    }
+                    1 => {
+                        let mut offset = 0;
+                        let mime = payload_string(payload, &mut offset);
+                        let mut assertions = self.shared.assertions.lock().unwrap();
+                        assertions.offer_log.push((object, "receive"));
+                        assertions.offer_receives.push((object, mime));
+                    }
+                    2 => {
+                        self.objects.remove(&object);
+                        let mut assertions = self.shared.assertions.lock().unwrap();
+                        assertions.offer_log.push((object, "destroy"));
+                    }
+                    3 => {
+                        self.shared
+                            .assertions
+                            .lock()
+                            .unwrap()
+                            .offer_log
+                            .push((object, "finish"));
+                    }
+                    4 => {
+                        let actions = payload_u32(payload, 0);
+                        let preferred = payload_u32(payload, 4);
+                        let mut assertions = self.shared.assertions.lock().unwrap();
+                        assertions.offer_log.push((object, "set_actions"));
+                        assertions.offer_actions.push((object, actions, preferred));
+                    }
+                    _ => {}
+                },
                 FakeObject::SessionLockManager => match opcode {
                     0 => {
                         self.objects.remove(&object);
@@ -1184,6 +1375,12 @@ mod tests {
                 0 => {
                     self.objects.remove(&surface);
                     self.surfaces.remove(&surface);
+                    self.shared
+                        .assertions
+                        .lock()
+                        .unwrap()
+                        .surface_destroys
+                        .push(surface);
                 }
                 1 => {
                     let buffer = payload_u32(payload, 0);
@@ -1209,6 +1406,18 @@ mod tests {
                     }
                     let attached = state.attached;
                     let scale = state.scale;
+                    self.shared
+                        .assertions
+                        .lock()
+                        .unwrap()
+                        .surface_commits
+                        .push((surface, attached, scale));
+                    self.shared
+                        .assertions
+                        .lock()
+                        .unwrap()
+                        .wire_order
+                        .push(("surface_commit", surface));
                     let lock = state.lock;
                     let Some(lock) = lock else {
                         return;
@@ -1520,6 +1729,532 @@ mod tests {
         runtime.destroy_window(second_lock).unwrap();
         runtime.destroy_window(third_lock).unwrap();
         runtime.destroy_window(first_lock).unwrap();
+
+        shared.stop.store(true, Ordering::Release);
+        drop(runtime);
+        handle.join().unwrap();
+    }
+
+    fn pump_until(
+        shared: &Arc<FakeServerShared>,
+        runtime: &mut Runtime,
+        mut check: impl FnMut(&FakeAssertions) -> bool,
+    ) -> Vec<RuntimeEvent> {
+        let mut collected = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            runtime.flush_wayland().unwrap();
+            collected.extend(runtime.poll(Some(Duration::from_millis(10))).unwrap());
+            if check(&shared.assertions.lock().unwrap()) {
+                return collected;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for fake compositor state"
+            );
+        }
+    }
+
+    fn poll_until_event(
+        runtime: &mut Runtime,
+        mut predicate: impl FnMut(&RuntimeEvent) -> bool,
+    ) -> Vec<RuntimeEvent> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut collected = Vec::new();
+        loop {
+            runtime.flush_wayland().unwrap();
+            let events = runtime.poll(Some(Duration::from_millis(10))).unwrap();
+            for event in events {
+                let hit = predicate(&event);
+                collected.push(event);
+                if hit {
+                    return collected;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for wayland event"
+            );
+        }
+    }
+
+    fn fake_drag_runtime() -> (
+        Arc<FakeServerShared>,
+        std::thread::JoinHandle<()>,
+        Runtime,
+        WindowId,
+        u32,
+    ) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (shared, handle) = FakeServer::start(server);
+        let connection = Connection::from_socket(client).unwrap();
+        let mut runtime = Runtime::new().unwrap();
+        runtime.connect_wayland_with_connection(connection).unwrap();
+        let window = runtime
+            .create_window(
+                WindowSpec::xdg(
+                    "test",
+                    "test",
+                    tinshell_window::WindowSizeRules::pinned(120, 80),
+                ),
+                1,
+            )
+            .unwrap();
+        let _ = pump_until(&shared, &mut runtime, |assertions| {
+            !assertions.surfaces_created.is_empty() && !assertions.data_devices.is_empty()
+        });
+        let origin = shared.assertions.lock().unwrap().surfaces_created[0];
+        (shared, handle, runtime, window, origin)
+    }
+
+    fn send_server_event(
+        shared: &Arc<FakeServerShared>,
+        object: u32,
+        opcode: u16,
+        payload: Vec<u8>,
+    ) {
+        shared
+            .commands
+            .lock()
+            .unwrap()
+            .push(FakeCommand::SendEvent {
+                object,
+                opcode,
+                payload,
+            });
+    }
+
+    fn begin_test_drag(
+        runtime: &mut Runtime,
+        shared: &Arc<FakeServerShared>,
+        window: WindowId,
+        origin: u32,
+    ) -> (u32, u32) {
+        let icon = cairo::ImageSurface::create(cairo::Format::ARgb32, 42, 42).unwrap();
+        {
+            let context = cairo::Context::new(&icon).unwrap();
+            context.set_source_rgba(1.0, 0.0, 0.0, 1.0);
+            context.paint().unwrap();
+        }
+        runtime
+            .start_drag(
+                window,
+                77,
+                &["/tmp/a".to_string(), "/tmp/b".to_string()],
+                None,
+                &icon,
+            )
+            .unwrap();
+        let _ = pump_until(shared, runtime, |assertions| {
+            !assertions.start_drags.is_empty()
+        });
+        let assertions = shared.assertions.lock().unwrap();
+        assert_eq!(assertions.start_drags.len(), 1);
+        let (source, drag_origin, icon_surface, serial) = assertions.start_drags[0];
+        assert_eq!(drag_origin, origin);
+        assert_eq!(serial, 77);
+        assert_ne!(source, 0);
+        assert_ne!(icon_surface, 0);
+        assert_ne!(icon_surface, origin);
+        assert!(assertions.data_sources.contains(&source));
+        assert!(
+            assertions
+                .source_offers
+                .contains(&(source, "text/uri-list".to_string()))
+        );
+        assert!(
+            assertions
+                .source_offers
+                .contains(&(source, "x-special/gnome-copied-files".to_string()))
+        );
+        assert!(assertions.source_actions.contains(&(source, 3)));
+        let icon_commit = assertions
+            .surface_commits
+            .iter()
+            .find(|(surface, _, _)| *surface == icon_surface)
+            .copied();
+        assert_eq!(
+            icon_commit.map(|(_, buffer, scale)| (buffer.is_some(), scale)),
+            Some((true, 1))
+        );
+        let start_index = assertions
+            .wire_order
+            .iter()
+            .position(|(kind, surface)| *kind == "start_drag" && *surface == icon_surface)
+            .expect("start_drag request");
+        let commit_index = assertions
+            .wire_order
+            .iter()
+            .position(|(kind, surface)| *kind == "surface_commit" && *surface == icon_surface)
+            .expect("icon surface commit");
+        assert!(
+            start_index < commit_index,
+            "drag icon buffer must commit after start_drag: {:?}",
+            assertions.wire_order
+        );
+        drop(assertions);
+        (source, icon_surface)
+    }
+
+    fn send_enter(
+        shared: &Arc<FakeServerShared>,
+        data_device: u32,
+        origin: u32,
+        offer_id: u32,
+        mime: &str,
+        x: u32,
+        y: u32,
+    ) {
+        shared
+            .commands
+            .lock()
+            .unwrap()
+            .push(FakeCommand::AddObject {
+                id: offer_id,
+                kind: FakeObject::DataOffer,
+            });
+        send_server_event(shared, data_device, 0, offer_id.to_le_bytes().to_vec());
+        let mut offer = Vec::new();
+        push_string(&mut offer, mime);
+        send_server_event(shared, offer_id, 0, offer);
+        send_server_event(shared, offer_id, 1, 3u32.to_le_bytes().to_vec());
+        let mut enter = Vec::new();
+        enter.extend(91u32.to_le_bytes());
+        enter.extend(origin.to_le_bytes());
+        enter.extend((x * 256).to_le_bytes());
+        enter.extend((y * 256).to_le_bytes());
+        enter.extend(offer_id.to_le_bytes());
+        send_server_event(shared, data_device, 1, enter);
+    }
+
+    #[test]
+    fn data_device_drag_accepts_uri_list_and_routes_drop_coordinates() {
+        let (shared, handle, mut runtime, window, origin) = fake_drag_runtime();
+        let (_source, _icon_surface) = begin_test_drag(&mut runtime, &shared, window, origin);
+        let data_device = shared.assertions.lock().unwrap().data_devices[0];
+        let offer_id = 0xff00_0000u32;
+
+        send_enter(
+            &shared,
+            data_device,
+            origin,
+            offer_id,
+            "text/uri-list",
+            24,
+            36,
+        );
+        let events = pump_until(&shared, &mut runtime, |assertions| {
+            assertions
+                .offer_log
+                .iter()
+                .any(|(id, kind)| *id == offer_id && *kind == "accept")
+        });
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RuntimeEvent::Window(WindowEvent::DndEnter {
+                window: w,
+                x,
+                y,
+                accepts_uri_list: true,
+            }) if *w == window && (*x - 24.0).abs() < 0.01 && (*y - 36.0).abs() < 0.01
+        )));
+        {
+            let assertions = shared.assertions.lock().unwrap();
+            let log: Vec<&str> = assertions
+                .offer_log
+                .iter()
+                .filter(|(id, _)| *id == offer_id)
+                .map(|(_, kind)| *kind)
+                .collect();
+            assert_eq!(log, vec!["set_actions", "accept"]);
+            assert_eq!(assertions.offer_actions, vec![(offer_id, 3, 2)]);
+            assert_eq!(
+                assertions.offer_accepts,
+                vec![(offer_id, Some("text/uri-list".to_string()))]
+            );
+        }
+
+        let mut motion = Vec::new();
+        motion.extend(0u32.to_le_bytes());
+        motion.extend((50i32 * 256).to_le_bytes());
+        motion.extend((60i32 * 256).to_le_bytes());
+        send_server_event(&shared, data_device, 3, motion);
+        let events = poll_until_event(&mut runtime, |event| {
+            matches!(event, RuntimeEvent::Window(WindowEvent::DndMotion { .. }))
+        });
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RuntimeEvent::Window(WindowEvent::DndMotion { window: w, x, y }) if *w == window && (*x - 50.0).abs() < 0.01 && (*y - 60.0).abs() < 0.01
+        )));
+
+        send_server_event(&shared, offer_id, 2, 2u32.to_le_bytes().to_vec());
+        send_server_event(&shared, data_device, 4, Vec::new());
+        let events = poll_until_event(&mut runtime, |event| {
+            matches!(event, RuntimeEvent::Window(WindowEvent::DndDrop { .. }))
+        });
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RuntimeEvent::Window(WindowEvent::DndDrop {
+                window: w,
+                x,
+                y,
+                paths,
+                action,
+            }) if *w == window
+                && (*x - 50.0).abs() < 0.01
+                && (*y - 60.0).abs() < 0.01
+                && paths.is_empty()
+                && *action == DragAction::Move
+        )));
+        let _ = pump_until(&shared, &mut runtime, |assertions| {
+            assertions
+                .offer_log
+                .iter()
+                .any(|(id, kind)| *id == offer_id && *kind == "destroy")
+        });
+        {
+            let assertions = shared.assertions.lock().unwrap();
+            let log: Vec<&str> = assertions
+                .offer_log
+                .iter()
+                .filter(|(id, _)| *id == offer_id)
+                .map(|(_, kind)| *kind)
+                .collect();
+            assert_eq!(
+                log,
+                vec!["set_actions", "accept", "receive", "finish", "destroy"]
+            );
+            assert_eq!(
+                assertions.offer_receives,
+                vec![(offer_id, "text/uri-list".to_string())]
+            );
+        }
+
+        shared.stop.store(true, Ordering::Release);
+        drop(runtime);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn data_device_drag_rejects_non_uri_offer_without_finish() {
+        let (shared, handle, mut runtime, window, origin) = fake_drag_runtime();
+        let _ = begin_test_drag(&mut runtime, &shared, window, origin);
+        let data_device = shared.assertions.lock().unwrap().data_devices[0];
+        let offer_id = 0xff00_0000u32;
+
+        send_enter(&shared, data_device, origin, offer_id, "text/plain", 10, 12);
+        let events = pump_until(&shared, &mut runtime, |assertions| {
+            assertions
+                .offer_log
+                .iter()
+                .any(|(id, kind)| *id == offer_id && *kind == "accept")
+        });
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RuntimeEvent::Window(WindowEvent::DndEnter {
+                window: w,
+                accepts_uri_list: false,
+                ..
+            }) if *w == window
+        )));
+        {
+            let assertions = shared.assertions.lock().unwrap();
+            let log: Vec<&str> = assertions
+                .offer_log
+                .iter()
+                .filter(|(id, _)| *id == offer_id)
+                .map(|(_, kind)| *kind)
+                .collect();
+            assert_eq!(log, vec!["accept"]);
+            assert_eq!(assertions.offer_accepts, vec![(offer_id, None)]);
+        }
+
+        send_server_event(&shared, data_device, 4, Vec::new());
+        let _ = pump_until(&shared, &mut runtime, |assertions| {
+            assertions
+                .offer_log
+                .iter()
+                .any(|(id, kind)| *id == offer_id && *kind == "destroy")
+        });
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let mut dropped = false;
+        while Instant::now() < deadline {
+            runtime.flush_wayland().unwrap();
+            for event in runtime.poll(Some(Duration::from_millis(20))).unwrap() {
+                if matches!(event, RuntimeEvent::Window(WindowEvent::DndDrop { .. })) {
+                    dropped = true;
+                }
+            }
+        }
+        assert!(!dropped);
+        let assertions = shared.assertions.lock().unwrap();
+        let log: Vec<&str> = assertions
+            .offer_log
+            .iter()
+            .filter(|(id, _)| *id == offer_id)
+            .map(|(_, kind)| *kind)
+            .collect();
+        assert_eq!(log, vec!["accept", "destroy"]);
+        assert!(assertions.offer_receives.is_empty());
+        drop(assertions);
+
+        shared.stop.store(true, Ordering::Release);
+        drop(runtime);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn selection_offer_during_drag_keeps_active_drag_offer_alive() {
+        let (shared, handle, mut runtime, window, origin) = fake_drag_runtime();
+        let _ = begin_test_drag(&mut runtime, &shared, window, origin);
+        let data_device = shared.assertions.lock().unwrap().data_devices[0];
+        let drag_offer = 0xff00_0000u32;
+
+        send_enter(
+            &shared,
+            data_device,
+            origin,
+            drag_offer,
+            "text/uri-list",
+            24,
+            36,
+        );
+        let _ = pump_until(&shared, &mut runtime, |assertions| {
+            assertions
+                .offer_log
+                .iter()
+                .any(|(id, kind)| *id == drag_offer && *kind == "accept")
+        });
+
+        let selection_offer = 0xff00_0001u32;
+        shared
+            .commands
+            .lock()
+            .unwrap()
+            .push(FakeCommand::AddObject {
+                id: selection_offer,
+                kind: FakeObject::DataOffer,
+            });
+        send_server_event(
+            &shared,
+            data_device,
+            0,
+            selection_offer.to_le_bytes().to_vec(),
+        );
+        let mut mime = Vec::new();
+        push_string(&mut mime, "text/plain");
+        send_server_event(&shared, selection_offer, 0, mime);
+        send_server_event(
+            &shared,
+            data_device,
+            5,
+            selection_offer.to_le_bytes().to_vec(),
+        );
+        let _ = pump_until(&shared, &mut runtime, |assertions| {
+            assertions
+                .offer_log
+                .iter()
+                .any(|(id, kind)| *id == selection_offer && *kind == "destroy")
+        });
+        {
+            let assertions = shared.assertions.lock().unwrap();
+            assert!(
+                !assertions
+                    .offer_log
+                    .iter()
+                    .any(|(id, kind)| *id == drag_offer && *kind == "destroy")
+            );
+        }
+
+        send_server_event(&shared, drag_offer, 2, 2u32.to_le_bytes().to_vec());
+        send_server_event(&shared, data_device, 4, Vec::new());
+        let events = poll_until_event(&mut runtime, |event| {
+            matches!(event, RuntimeEvent::Window(WindowEvent::DndDrop { .. }))
+        });
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RuntimeEvent::Window(WindowEvent::DndDrop { window: w, .. }) if *w == window
+        )));
+        let _ = pump_until(&shared, &mut runtime, |assertions| {
+            assertions
+                .offer_log
+                .iter()
+                .any(|(id, kind)| *id == drag_offer && *kind == "destroy")
+        });
+
+        shared.stop.store(true, Ordering::Release);
+        drop(runtime);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn data_source_with_text_offers_plain_text_utf8_mime() {
+        let (shared, handle, mut runtime, window, origin) = fake_drag_runtime();
+        let icon = cairo::ImageSurface::create(cairo::Format::ARgb32, 42, 42).unwrap();
+        runtime
+            .start_drag(
+                window,
+                77,
+                &["/tmp/note.md".to_string()],
+                Some("selected note text"),
+                &icon,
+            )
+            .unwrap();
+        let _ = pump_until(&shared, &mut runtime, |assertions| {
+            assertions
+                .source_offers
+                .iter()
+                .any(|(_, mime)| mime == crate::clipboard::TEXT_PLAIN_UTF8_MIME)
+        });
+        let assertions = shared.assertions.lock().unwrap();
+        let source = assertions.start_drags[0].0;
+        assert_eq!(assertions.start_drags[0].1, origin);
+        assert!(
+            assertions
+                .source_offers
+                .contains(&(source, crate::clipboard::TEXT_PLAIN_UTF8_MIME.to_string()))
+        );
+        assert!(
+            assertions
+                .source_offers
+                .contains(&(source, "text/uri-list".to_string()))
+        );
+        assert!(
+            assertions
+                .source_offers
+                .contains(&(source, "x-special/gnome-copied-files".to_string()))
+        );
+        drop(assertions);
+
+        shared.stop.store(true, Ordering::Release);
+        drop(runtime);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn data_source_cancel_cleans_up_icon_and_reports_finished() {
+        let (shared, handle, mut runtime, window, origin) = fake_drag_runtime();
+        let (source, icon_surface) = begin_test_drag(&mut runtime, &shared, window, origin);
+
+        send_server_event(&shared, source, 2, Vec::new());
+        let events = poll_until_event(&mut runtime, |event| {
+            matches!(
+                event,
+                RuntimeEvent::Window(WindowEvent::DragSourceFinished { dropped: false, .. })
+            )
+        });
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RuntimeEvent::Window(WindowEvent::DragSourceFinished {
+                window: w,
+                action: DragAction::None,
+                dropped: false,
+            }) if *w == window
+        )));
+        let _ = pump_until(&shared, &mut runtime, |assertions| {
+            assertions.source_destroys.contains(&source)
+                && assertions.surface_destroys.contains(&icon_surface)
+        });
 
         shared.stop.store(true, Ordering::Release);
         drop(runtime);

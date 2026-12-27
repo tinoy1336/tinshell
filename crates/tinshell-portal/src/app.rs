@@ -420,6 +420,7 @@ impl WindowApplication for PortalApp {
                     backend.sync_handle(&handle);
                 }
             }
+            _ => {}
         }
     }
 
@@ -598,6 +599,8 @@ mod tests {
             source: InputSource::Pointer,
             x,
             y,
+            modifiers: Default::default(),
+            serial: None,
         }
     }
 

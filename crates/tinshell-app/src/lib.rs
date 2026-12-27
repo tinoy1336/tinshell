@@ -28,21 +28,22 @@ pub mod timers;
 mod test_support;
 
 pub use bridge::{
-    BridgeError, WindowApplication, WindowBinding, WindowBridge, WindowPresenter, event_window,
+    BridgeError, DragStartRequest, WindowApplication, WindowBinding, WindowBridge, WindowPresenter,
+    event_window,
 };
 pub use clipboard::{
     ClipboardTransport, FileClipboard, GNOME_COPIED_FILES_MIME, KDE_CUT_SELECTION_MIME,
-    MAX_FILE_LIST_BYTES, SystemClipboardTransport, SystemFileClipboard, URI_LIST_MIME, file_uri,
-    gnome_copied_files_payload, parse_file_list, publish_files_with, read_files_with,
-    uri_list_payload,
+    MAX_FILE_LIST_BYTES, SystemClipboardTransport, SystemFileClipboard, TEXT_PLAIN_UTF8_MIME,
+    URI_LIST_MIME, file_uri, gnome_copied_files_payload, parse_file_list, publish_files_with,
+    read_files_with, uri_list_payload,
 };
 pub use commands::{CommandFn, CommandRegistry, CommandResult, DeferredCommandFn};
 pub use config_commands::{ConfigApp, register_config_commands};
 pub use detach::{scoped_spawn_argv, spawn_detached};
 pub use event::{
-    AxisSource, CommandResponder, InputSource, IpcRequest, KeyModifiers, OutputEvent, OutputId,
-    OutputInfo, OutputTransform, PointerKind, RuntimeEvent, ServiceEvent, TouchPhase, WindowEvent,
-    WindowId,
+    AxisSource, CommandResponder, DragAction, InputSource, IpcRequest, KeyModifiers, OutputEvent,
+    OutputId, OutputInfo, OutputTransform, PointerKind, RuntimeEvent, ServiceEvent, TouchPhase,
+    WindowEvent, WindowId,
 };
 pub use hooks::ServiceHooks;
 pub use host::HostError;

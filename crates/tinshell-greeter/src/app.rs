@@ -1243,6 +1243,7 @@ impl WindowApplication for GreeterApp {
                 let _ = self.handle_key_event_for(key, mapped_key, &mods, modifiers.caps_lock);
             }
             WindowEvent::Key { .. } => {}
+            _ => {}
         }
     }
 
@@ -1927,6 +1928,8 @@ mod tests {
                 source: tinshell_app::InputSource::Pointer,
                 x: eye.x + eye.width / 2.0,
                 y: eye.y + eye.height / 2.0,
+                modifiers: Default::default(),
+                serial: None,
             },
         );
         assert!(app.card_for_window("greeter-1").hovered.is_some());
@@ -1939,6 +1942,8 @@ mod tests {
                 source: tinshell_app::InputSource::Pointer,
                 x: eye.x + eye.width / 2.0,
                 y: eye.y + eye.height / 2.0,
+                modifiers: Default::default(),
+                serial: None,
             },
         );
         assert!(app.card_for_window("greeter-1").password_visible());
@@ -1953,6 +1958,8 @@ mod tests {
                 source: tinshell_app::InputSource::Pointer,
                 x: field.x + field.width / 2.0,
                 y: field.y + field.height / 2.0,
+                modifiers: Default::default(),
+                serial: None,
             },
         );
         assert_eq!(
@@ -2660,6 +2667,8 @@ mod tests {
             source: tinshell_app::InputSource::Pointer,
             x,
             y,
+            modifiers: Default::default(),
+            serial: None,
         };
         let closed_frame = app.render_png(1.0).unwrap();
         app.window_event(&key, &pointer(PointerKind::Press(0x110), power_x, power_y));
@@ -2732,6 +2741,8 @@ mod tests {
             source: tinshell_app::InputSource::Pointer,
             x,
             y,
+            modifiers: Default::default(),
+            serial: None,
         };
         let start = app.strip.state.now_ms();
         app.window_event(&key, &pointer(PointerKind::Press(0x110), power_x, power_y));

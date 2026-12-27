@@ -488,6 +488,7 @@ impl DockApp {
                 source,
                 x,
                 y,
+                ..
             } => {
                 let role = self.window_role(*window);
                 let source = match source {
@@ -619,6 +620,7 @@ impl DockApp {
                 }
                 Vec::new()
             }
+            _ => Vec::new(),
         }
     }
 
@@ -3265,6 +3267,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x,
                 y,
+                modifiers: Default::default(),
+                serial: None,
             },
             1_000,
         );
@@ -3416,6 +3420,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x,
                 y,
+                modifiers: Default::default(),
+                serial: None,
             },
             0,
         );
@@ -3902,6 +3908,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x,
                 y,
+                modifiers: Default::default(),
+                serial: None,
             },
             100,
         );
@@ -3971,6 +3979,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x,
                 y,
+                modifiers: Default::default(),
+                serial: None,
             },
             10,
         );
@@ -5226,6 +5236,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x,
                 y,
+                modifiers: Default::default(),
+                serial: None,
             },
             entered_ms,
         );
@@ -5240,6 +5252,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x: 0.0,
                 y: 0.0,
+                modifiers: Default::default(),
+                serial: None,
             },
             now_ms,
         );
@@ -5758,6 +5772,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x: ws_point.0,
                 y: ws_point.1,
+                modifiers: Default::default(),
+                serial: None,
             },
             2_000,
         );
@@ -5775,6 +5791,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x: ws7_x,
                 y: ws7_y,
+                modifiers: Default::default(),
+                serial: None,
             },
             2_400,
         );
@@ -5785,6 +5803,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x: ws7_x,
                 y: ws7_y,
+                modifiers: Default::default(),
+                serial: None,
             },
             2_450,
         );
@@ -5911,6 +5931,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x,
                 y,
+                modifiers: Default::default(),
+                serial: None,
             },
             0,
         );
@@ -6285,6 +6307,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x,
                 y,
+                modifiers: Default::default(),
+                serial: None,
             },
             now_ms,
         );
@@ -6298,6 +6322,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x,
                 y,
+                modifiers: Default::default(),
+                serial: None,
             },
             now_ms,
         );
@@ -6311,6 +6337,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x,
                 y,
+                modifiers: Default::default(),
+                serial: None,
             },
             now_ms,
         );
@@ -6324,6 +6352,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x: 0.0,
                 y: 0.0,
+                modifiers: Default::default(),
+                serial: None,
             },
             now_ms,
         );
@@ -6428,6 +6458,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x,
                 y,
+                modifiers: Default::default(),
+                serial: None,
             },
             100,
         );
@@ -6462,6 +6494,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x: eye_x,
                 y: eye_y,
+                modifiers: Default::default(),
+                serial: None,
             },
             150,
         );
@@ -6498,6 +6532,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x,
                 y,
+                modifiers: Default::default(),
+                serial: None,
             },
             200,
         );
@@ -6524,6 +6560,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x: 280.0,
                 y: 148.0,
+                modifiers: Default::default(),
+                serial: None,
             },
             100,
         );
@@ -6544,6 +6582,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x,
                 y,
+                modifiers: Default::default(),
+                serial: None,
             },
             200,
         );
@@ -6558,6 +6598,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x: 10.0,
                 y: 10.0,
+                modifiers: Default::default(),
+                serial: None,
             },
             300,
         );
@@ -7051,6 +7093,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x,
                 y,
+                modifiers: Default::default(),
+                serial: None,
             },
             now_ms,
         );
@@ -10228,6 +10272,8 @@ mod tests {
                     source: RuntimeInputSource::Pointer,
                     x: panel.x + crate::menu::MENU_PAD + 40.0,
                     y: clip_top + 20.0,
+                    modifiers: Default::default(),
+                    serial: None,
                 },
                 1_300,
             );
@@ -10347,6 +10393,8 @@ mod tests {
             source: RuntimeInputSource::Pointer,
             x,
             y,
+            modifiers: Default::default(),
+            serial: None,
         };
         app.handle_window_event(&scroll_event(40.0, false, 1_000), 1_000);
         app.handle_window_event(&scroll_event(40.0, false, 1_016), 1_016);
@@ -10397,6 +10445,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x,
                 y,
+                modifiers: Default::default(),
+                serial: None,
             },
             1_548,
         );
@@ -10471,6 +10521,8 @@ mod tests {
             source: RuntimeInputSource::Pointer,
             x,
             y,
+            modifiers: Default::default(),
+            serial: None,
         };
         let frame_delta = 3.25;
         let mut raw = 0.0;
@@ -11662,6 +11714,8 @@ mod tests {
                 source: RuntimeInputSource::Pointer,
                 x,
                 y,
+                modifiers: Default::default(),
+                serial: None,
             },
             1_000,
         );

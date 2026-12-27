@@ -430,6 +430,7 @@ impl PromptBackend for LivePromptBackend {
                     TouchPhase::Motion => false,
                 }
             }
+            _ => false,
         }
     }
 }
@@ -667,6 +668,8 @@ mod tests {
                 source: tinshell_app::InputSource::Pointer,
                 x: point.x,
                 y: point.y,
+                modifiers: Default::default(),
+                serial: None,
             },
             20,
         ));
@@ -922,6 +925,8 @@ mod tests {
                 source: tinshell_app::InputSource::Pointer,
                 x: confirm.x,
                 y: confirm.y,
+                modifiers: Default::default(),
+                serial: None,
             },
             120,
         );
@@ -1081,6 +1086,8 @@ mod tests {
             source: tinshell_app::InputSource::Pointer,
             x: point.x,
             y: point.y,
+            modifiers: Default::default(),
+            serial: None,
         }
     }
 

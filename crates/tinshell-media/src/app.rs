@@ -2076,6 +2076,7 @@ impl WindowApplication for MediaApp {
                 self.handle_media_touch(id, *phase, *x, *y);
             }
             WindowEvent::Key { .. } => {}
+            _ => {}
         }
     }
 
@@ -2357,6 +2358,8 @@ mod tests {
             source: tinshell_app::InputSource::Pointer,
             x,
             y,
+            modifiers: Default::default(),
+            serial: None,
         }
     }
 

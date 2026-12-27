@@ -291,6 +291,7 @@ impl LauncherApp {
                     }
                 }
             }
+            _ => false,
         }
     }
 
@@ -839,6 +840,8 @@ mod integration_tests {
             source: InputSource::Pointer,
             x: list.x + 5.0,
             y: list.y + 5.0,
+            modifiers: Default::default(),
+            serial: None,
         };
         app.handle_window_event(&touchpad(50.0, false, 100));
         app.handle_window_event(&touchpad(50.0, false, 116));
@@ -855,6 +858,8 @@ mod integration_tests {
             source: InputSource::Pointer,
             x: list.x + 5.0,
             y: list.y + 5.0,
+            modifiers: Default::default(),
+            serial: None,
         });
         let stepped = app.window.selected;
         assert_ne!(stepped, held);
@@ -896,6 +901,8 @@ mod integration_tests {
             source: InputSource::Pointer,
             x: list.x + 5.0,
             y: list.y + 5.0,
+            modifiers: Default::default(),
+            serial: None,
         };
         let frame_delta = 2.5;
         app.handle_window_event(&touchpad(frame_delta, false, 1_000));
@@ -992,6 +999,8 @@ mod integration_tests {
             source: InputSource::Pointer,
             x: row.x + 10.0,
             y: row.y + 10.0,
+            modifiers: Default::default(),
+            serial: None,
         });
         assert_eq!(app.window.hovered_row, Some(0));
     }
@@ -1031,6 +1040,8 @@ mod integration_tests {
             source: InputSource::Pointer,
             x: list.x + 5.0,
             y: list.y + 5.0,
+            modifiers: Default::default(),
+            serial: None,
         });
         assert_eq!(app.window.selected, 1);
 
@@ -1048,6 +1059,8 @@ mod integration_tests {
             source: InputSource::Pointer,
             x: point.x,
             y: point.y,
+            modifiers: Default::default(),
+            serial: None,
         });
         assert_eq!(app.window.hovered_row, Some(0));
         app.handle_window_event(&WindowEvent::Pointer {
@@ -1056,6 +1069,8 @@ mod integration_tests {
             source: InputSource::Pointer,
             x: point.x,
             y: point.y,
+            modifiers: Default::default(),
+            serial: None,
         });
         app.handle_window_event(&WindowEvent::Pointer {
             window: WindowId(1),
@@ -1063,6 +1078,8 @@ mod integration_tests {
             source: InputSource::Pointer,
             x: point.x,
             y: point.y,
+            modifiers: Default::default(),
+            serial: None,
         });
         assert_eq!(calls.borrow().opens, vec!["https://example.com"]);
         assert!(!app.window.visible);
@@ -1698,6 +1715,8 @@ mod integration_tests {
             source: InputSource::Pointer,
             x,
             y,
+            modifiers: Default::default(),
+            serial: None,
         };
         app.window.input.set_text("hello world");
         let layout = app.window.layout(620.0, 420.0, &app.config);
