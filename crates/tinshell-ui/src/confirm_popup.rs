@@ -49,6 +49,7 @@ pub struct ConfirmPopup {
     pub body: Option<String>,
     pub focus: ConfirmAction,
     pub hovered: Option<ConfirmAction>,
+    pub pressed: Option<ConfirmAction>,
 }
 
 impl ConfirmPopup {
@@ -56,8 +57,9 @@ impl ConfirmPopup {
         Self {
             title: title.into(),
             body,
-            focus: ConfirmAction::Cancel,
+            focus: ConfirmAction::Confirm,
             hovered: None,
+            pressed: None,
         }
     }
 
@@ -71,6 +73,20 @@ impl ConfirmPopup {
 
     pub fn set_hover(&mut self, action: Option<ConfirmAction>) {
         self.hovered = action;
+    }
+
+    pub fn set_pressed(&mut self, action: Option<ConfirmAction>) {
+        self.pressed = action;
+    }
+
+    pub fn take_pressed(&mut self) -> Option<ConfirmAction> {
+        self.pressed.take()
+    }
+
+    /// Clear pointer hover and armed key press glow without closing the popup.
+    pub fn clear_transient(&mut self) {
+        self.hovered = None;
+        self.pressed = None;
     }
 
     /// Content-sized geometry centered inside `bounds`.
@@ -258,9 +274,9 @@ impl ConfirmPopup {
     }
 
     fn draw_glyph_action(&self, canvas: &Canvas, rect: Rect, action: ConfirmAction, glyph: &str) {
-        let hovered = self.hovered == Some(action);
+        let active = self.hovered == Some(action) || self.pressed == Some(action);
         let family = tinshell_ui_style_family();
-        if hovered {
+        if active {
             crate::glow::draw_glyph_hover_glow(
                 canvas,
                 rect,
@@ -730,9 +746,36 @@ mod tests {
         };
         assert!(surface_differs(&rest, &hovered));
         assert!(read_alpha(&hovered) >= read_alpha(&rest));
-        assert_eq!(popup.focus, ConfirmAction::Cancel);
-        popup.toggle_focus();
         assert_eq!(popup.focus, ConfirmAction::Confirm);
+        popup.toggle_focus();
+        assert_eq!(popup.focus, ConfirmAction::Cancel);
+    }
+
+    #[test]
+    fn pressed_action_glows_and_clear_transient_restores_rest_state() {
+        let bounds = Rect::new(0.0, 0.0, 620.0, 390.0);
+        let mut popup = ConfirmPopup::new("Move to trash?", Some("asset.bin".into()));
+        let layout = popup.layout(bounds);
+        let render = |popup: &ConfirmPopup| {
+            HeadlessSurface::render(RenderTarget::new(620.0, 390.0, 1.0), |canvas| {
+                popup.paint(canvas, &layout)
+            })
+            .unwrap()
+        };
+        let rest = render(&popup);
+        popup.set_pressed(Some(ConfirmAction::Confirm));
+        let pressed = render(&popup);
+        assert!(surface_differs(&rest, &pressed));
+        assert_eq!(popup.take_pressed(), Some(ConfirmAction::Confirm));
+        assert_eq!(popup.pressed, None);
+        assert!(!surface_differs(&rest, &render(&popup)));
+
+        popup.set_hover(Some(ConfirmAction::Confirm));
+        popup.set_pressed(Some(ConfirmAction::Confirm));
+        popup.clear_transient();
+        assert_eq!(popup.hovered, None);
+        assert_eq!(popup.pressed, None);
+        assert!(!surface_differs(&rest, &render(&popup)));
     }
 
     fn surface_differs(left: &cairo::ImageSurface, right: &cairo::ImageSurface) -> bool {

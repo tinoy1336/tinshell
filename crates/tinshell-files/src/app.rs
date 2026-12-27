@@ -1000,6 +1000,9 @@ impl FilesApp {
                         pending.popup.hovered.map(|action| {
                             matches!(action, tinshell_ui::confirm_popup::ConfirmAction::Confirm)
                         }),
+                        pending.popup.pressed.map(|action| {
+                            matches!(action, tinshell_ui::confirm_popup::ConfirmAction::Confirm)
+                        }),
                         match &pending.kind {
                             crate::browser::PendingConfirmationKind::Trash { path, use_trash } => {
                                 (0u8, path.as_str(), *use_trash)
@@ -1549,7 +1552,7 @@ impl FilesApp {
                     if let Some(window) = self.registry.get_mut(window_id)
                         && let Some(pending) = window.pending_confirmation.as_mut()
                     {
-                        pending.popup.set_hover(None);
+                        pending.popup.clear_transient();
                     }
                     return true;
                 }
@@ -1565,6 +1568,9 @@ impl FilesApp {
                     let inside = layout.contains(point);
                     let hub = &self.hub;
                     if let Some(window) = self.registry.get_mut(window_id) {
+                        if let Some(pending) = window.pending_confirmation.as_mut() {
+                            pending.popup.clear_transient();
+                        }
                         match action {
                             Some(tinshell_ui::confirm_popup::ConfirmAction::Cancel) => {
                                 window.cancel_pending_confirmation();
@@ -2646,6 +2652,15 @@ impl FilesApp {
         action
     }
 
+    /// Handle one key release on a browser window.
+    pub fn handle_key_release(&mut self, window_id: u64, key: Key) -> BrowserKeyOutcome {
+        let hub = &self.hub;
+        match self.registry.get_mut(window_id) {
+            Some(window) => window.handle_key_release(key, hub),
+            None => BrowserKeyOutcome::None,
+        }
+    }
+
     /// Handle one key press on a browser window.
     pub fn handle_key(
         &mut self,
@@ -3087,7 +3102,22 @@ impl WindowApplication for FilesApp {
             WindowEvent::Touch { phase, x, y, .. } => {
                 self.handle_touch(id, *phase, *x, *y);
             }
-            WindowEvent::Key { .. } => {}
+            WindowEvent::Key {
+                keysym,
+                utf8,
+                pressed: false,
+                ..
+            } => {
+                let key = utf8
+                    .as_deref()
+                    .and_then(|text| text.chars().next())
+                    .filter(|ch| !ch.is_control())
+                    .map(Key::Character)
+                    .or_else(|| keysym.and_then(Key::from_keysym));
+                if let Some(key) = key {
+                    let _ = self.handle_key_release(id, key);
+                }
+            }
         }
     }
 
@@ -8485,18 +8515,83 @@ mod tests {
         assert!(app.wait_for_listings(Duration::from_secs(2)));
         assert!(!work.join("alpha.txt").exists());
 
-        // Keyboard default is Cancel; Tab moves focus to Confirm.
+        // Keyboard default focuses Confirm: press arms glow, release commits.
+        let key = format!("files-{id}");
+        let enter_press = WindowEvent::Key {
+            window: WindowId(1),
+            keycode: 0,
+            keysym: Some(0xff0d),
+            utf8: Some("\r".to_string()),
+            pressed: true,
+            modifiers: tinshell_app::KeyModifiers::default(),
+        };
+        let enter_release = WindowEvent::Key {
+            window: WindowId(1),
+            keycode: 0,
+            keysym: Some(0xff0d),
+            utf8: None,
+            pressed: false,
+            modifiers: tinshell_app::KeyModifiers::default(),
+        };
         select(&mut app, "beta.txt");
         app.trash_active().unwrap();
-        let _ = app.handle_key(id, Key::Enter, Modifiers::default());
-        assert!(app.registry.get(id).unwrap().pending_confirmation.is_none());
-        assert!(work.join("beta.txt").exists());
-        app.trash_active().unwrap();
-        let _ = app.handle_key(id, Key::Tab, Modifiers::default());
-        let _ = app.handle_key(id, Key::Enter, Modifiers::default());
+        app.tick(5_000);
+        let rest = crate::render::render_browser_png(app.registry.get(id).unwrap(), 1.0).unwrap();
+        app.window_event(&key, &enter_press);
+        {
+            let window = app.registry.get(id).unwrap();
+            let pending = window.pending_confirmation.as_ref().unwrap();
+            assert_eq!(pending.popup.focus, ConfirmAction::Confirm);
+            assert_eq!(pending.popup.pressed, Some(ConfirmAction::Confirm));
+            assert!(work.join("beta.txt").exists());
+        }
+        let pressed_render =
+            crate::render::render_browser_png(app.registry.get(id).unwrap(), 1.0).unwrap();
+        assert_ne!(
+            rest, pressed_render,
+            "holding Enter glows the focused confirm action"
+        );
+        app.window_event(&key, &enter_release);
         assert!(app.registry.get(id).unwrap().pending_confirmation.is_none());
         assert!(app.wait_for_listings(Duration::from_secs(2)));
         assert!(!work.join("beta.txt").exists());
+
+        // Tab moves focus to Cancel; Enter press/release cancels without deleting.
+        std::fs::write(work.join("gamma.txt"), b"three").unwrap();
+        {
+            let hub = &app.hub;
+            app.registry.get_mut(id).unwrap().reload(hub);
+        }
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        select(&mut app, "gamma.txt");
+        app.trash_active().unwrap();
+        let _ = app.handle_key(id, Key::Tab, Modifiers::default());
+        assert_eq!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .pending_confirmation
+                .as_ref()
+                .unwrap()
+                .popup
+                .focus,
+            ConfirmAction::Cancel
+        );
+        app.window_event(&key, &enter_press);
+        assert_eq!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .pending_confirmation
+                .as_ref()
+                .unwrap()
+                .popup
+                .pressed,
+            Some(ConfirmAction::Cancel)
+        );
+        app.window_event(&key, &enter_release);
+        assert!(app.registry.get(id).unwrap().pending_confirmation.is_none());
+        assert!(work.join("gamma.txt").exists());
 
         // Rename collision popup: cancel keeps both entries, confirm overwrites.
         std::fs::write(work.join("source.txt"), b"new").unwrap();
@@ -8548,16 +8643,168 @@ mod tests {
             .confirm_popup
             .unwrap();
         let confirm = center(layout.confirm);
-        assert!(app.handle_pointer(
-            id,
-            PointerKind::Press(POINTER_PRIMARY),
-            confirm.0,
-            confirm.1
-        ));
+        app.tick(10_000);
+        let rest = crate::render::render_browser_png(app.registry.get(id).unwrap(), 1.0).unwrap();
+        app.window_event(&key, &enter_press);
+        {
+            let pending = app
+                .registry
+                .get(id)
+                .unwrap()
+                .pending_confirmation
+                .as_ref()
+                .unwrap();
+            assert_eq!(pending.popup.pressed, Some(ConfirmAction::Confirm));
+            assert!(work.join("source.txt").exists());
+            assert_eq!(std::fs::read(work.join("target.txt")).unwrap(), b"old");
+        }
+        let pressed_render =
+            crate::render::render_browser_png(app.registry.get(id).unwrap(), 1.0).unwrap();
+        assert_ne!(
+            rest, pressed_render,
+            "holding Enter glows the rename collision confirm action"
+        );
+        app.window_event(&key, &enter_release);
         assert!(app.registry.get(id).unwrap().pending_confirmation.is_none());
         assert!(app.wait_for_listings(Duration::from_secs(2)));
         assert!(!work.join("source.txt").exists());
         assert_eq!(std::fs::read(work.join("target.txt")).unwrap(), b"new");
+        let _ = confirm;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn confirmation_enter_glow_clears_on_leave_blur_press_cancel_and_close() {
+        use tinshell_ui::confirm_popup::ConfirmAction;
+        let dir = scratch("confirm-glow-clear");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("alpha.txt"), b"one").unwrap();
+        std::fs::write(work.join("beta.txt"), b"two").unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        app.config
+            .set_live("trash.confirm", serde_json::json!(true));
+        app.config
+            .set_live("trash.useTrash", serde_json::json!(false));
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let key = format!("files-{id}");
+        let enter_press = WindowEvent::Key {
+            window: WindowId(1),
+            keycode: 0,
+            keysym: Some(0xff0d),
+            utf8: Some("\r".to_string()),
+            pressed: true,
+            modifiers: tinshell_app::KeyModifiers::default(),
+        };
+        let enter_release = WindowEvent::Key {
+            window: WindowId(1),
+            keycode: 0,
+            keysym: Some(0xff0d),
+            utf8: None,
+            pressed: false,
+            modifiers: tinshell_app::KeyModifiers::default(),
+        };
+        let select = |app: &mut FilesApp, name: &str| {
+            let window = app.registry.get_mut(id).unwrap();
+            let index = window.rows.iter().position(|row| row.name == name).unwrap();
+            window.select(Some(index));
+        };
+        let armed = |app: &FilesApp| {
+            app.registry
+                .get(id)
+                .unwrap()
+                .pending_confirmation
+                .as_ref()
+                .and_then(|pending| pending.popup.pressed)
+        };
+        let open = |app: &mut FilesApp, name: &str| {
+            select(app, name);
+            app.trash_active().unwrap();
+            let next = app.registry.get(id).unwrap().now_ms.saturating_add(1_000);
+            app.tick(next);
+        };
+
+        // Pointer leave clears the Enter glow and disarms release commit.
+        open(&mut app, "alpha.txt");
+        app.window_event(&key, &enter_press);
+        assert_eq!(armed(&app), Some(ConfirmAction::Confirm));
+        assert!(app.handle_pointer(id, PointerKind::Leave, 0.0, 0.0));
+        assert_eq!(armed(&app), None);
+        app.window_event(&key, &enter_release);
+        assert!(app.registry.get(id).unwrap().pending_confirmation.is_some());
+        assert!(work.join("alpha.txt").exists());
+
+        // Escape cancel clears the glow and the closing copy stays unlit.
+        app.window_event(&key, &enter_press);
+        assert_eq!(armed(&app), Some(ConfirmAction::Confirm));
+        let _ = app.handle_key(id, Key::Escape, Modifiers::default());
+        assert!(app.registry.get(id).unwrap().pending_confirmation.is_none());
+        assert_eq!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .closing_confirmation
+                .as_ref()
+                .unwrap()
+                .popup
+                .pressed,
+            None
+        );
+        app.window_event(&key, &enter_release);
+        assert!(app.registry.get(id).unwrap().pending_confirmation.is_none());
+        assert!(work.join("alpha.txt").exists());
+
+        // Focus loss clears the glow without closing; release no longer commits.
+        open(&mut app, "alpha.txt");
+        app.window_event(&key, &enter_press);
+        assert_eq!(armed(&app), Some(ConfirmAction::Confirm));
+        app.window_event(
+            &key,
+            &WindowEvent::Focus {
+                window: WindowId(1),
+                focused: false,
+            },
+        );
+        assert!(app.registry.get(id).unwrap().pending_confirmation.is_some());
+        assert_eq!(armed(&app), None);
+        app.window_event(&key, &enter_release);
+        assert!(app.registry.get(id).unwrap().pending_confirmation.is_some());
+        assert!(work.join("alpha.txt").exists());
+        let _ = app.handle_key(id, Key::Escape, Modifiers::default());
+
+        // Pointer press inside the panel clears the glow; release does not commit.
+        open(&mut app, "alpha.txt");
+        let layout = crate::render::compute_layout(app.registry.get(id).unwrap())
+            .confirm_popup
+            .unwrap();
+        app.window_event(&key, &enter_press);
+        assert_eq!(armed(&app), Some(ConfirmAction::Confirm));
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            layout.panel.x + layout.panel.width / 2.0,
+            layout.panel.y + 8.0,
+        ));
+        assert!(app.registry.get(id).unwrap().pending_confirmation.is_some());
+        assert_eq!(armed(&app), None);
+        app.window_event(&key, &enter_release);
+        assert!(app.registry.get(id).unwrap().pending_confirmation.is_some());
+        assert!(work.join("alpha.txt").exists());
+        let _ = app.handle_key(id, Key::Escape, Modifiers::default());
+
+        // Reopening a fresh popup after a press does not inherit the arming.
+        open(&mut app, "alpha.txt");
+        app.window_event(&key, &enter_press);
+        assert_eq!(armed(&app), Some(ConfirmAction::Confirm));
+        let _ = app.handle_key(id, Key::Escape, Modifiers::default());
+        open(&mut app, "beta.txt");
+        assert_eq!(armed(&app), None);
+        app.window_event(&key, &enter_release);
+        assert!(app.registry.get(id).unwrap().pending_confirmation.is_some());
+        assert!(work.join("beta.txt").exists());
+        let _ = app.handle_key(id, Key::Escape, Modifiers::default());
+        assert!(work.join("alpha.txt").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

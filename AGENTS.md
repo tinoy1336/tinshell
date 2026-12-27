@@ -358,6 +358,10 @@ paths, names or machine state.
   paint it with their own base and glow ink. The shared confirmation popup uses
   the glass panel fill, promptd-style outset shadows and compact padding with
   content-sized wrapped text and glyph-only glowing cancel and confirm actions.
+  It focuses Confirm by default; a held Enter arms the focused action glow
+  without committing, and release commits only while that same popup still has
+  the press armed. Pointer press, pointer leave, cancel, focus loss and popup
+  close clear hover and armed press glow.
 - `card` provides the shared floating card window framework: `CardFrameSpec`,
   `CardFrame` and `CardGeometry` split header, body, status line and action bar;
   header controls, status bar, action bar, key bindings, path bar state and
@@ -1235,7 +1239,12 @@ Notes, files, annotate and media:
   cycling with Right acceptance and Enter navigation/commit. Confirmations
   (trash and rename collisions) use the shared content-sized confirmation
   popup with glowing glyph cancel/confirm actions and never overwrite existing
-  files until confirmed. Breadcrumb menus and confirmation popups retain a
+  files until confirmed. The confirmation popup focuses Confirm by default:
+  holding Enter arms the focused action glow without committing, releasing
+  Enter commits Confirm (or toggled Cancel) only when that press is still armed
+  on the same popup, and Tab/Left/Right clears the armed glow while moving
+  focus. Escape cancels, and pointer press, pointer leave, focus loss, cancel
+  or popup close clear hover and press glow before any fade copy. Breadcrumb menus and confirmation popups retain a
   closing copy with the shared `PopupFade` timeline so close, cancel, confirm
   and navigation all fade out over the popup duration; active hit regions and
   interaction clear immediately, opacity advances on window ticks, and the

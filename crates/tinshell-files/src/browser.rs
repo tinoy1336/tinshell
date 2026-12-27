@@ -1370,6 +1370,14 @@ impl BrowserWindow {
     pub fn blur_text_inputs(&mut self) {
         self.blur_path_edit();
         self.blur_status_rename();
+        self.clear_confirmation_glow();
+    }
+
+    /// Clear confirmation hover and armed key-press glow without closing it.
+    pub fn clear_confirmation_glow(&mut self) {
+        if let Some(pending) = self.pending_confirmation.as_mut() {
+            pending.popup.clear_transient();
+        }
     }
 
     /// Commit the status-bar rename through the existing rename path. Invalid
@@ -1556,10 +1564,11 @@ impl BrowserWindow {
     /// out without keeping hit regions or keyboard focus active.
     fn take_pending_confirmation_for_fade(&mut self) -> Option<PendingConfirmationKind> {
         let layout = crate::render::compute_layout(self).confirm_popup;
-        let Some(pending) = self.pending_confirmation.take() else {
+        let Some(mut pending) = self.pending_confirmation.take() else {
             self.confirm_fade = None;
             return None;
         };
+        pending.popup.clear_transient();
         if let Some(layout) = layout {
             self.closing_confirmation = Some(ClosingConfirmation {
                 popup: pending.popup,
@@ -1807,6 +1816,29 @@ impl BrowserWindow {
     }
 
     /// Window-level key handling: path edit keys, list keys and shortcuts.
+    /// Window-level key release handling for the armed confirmation action.
+    pub fn handle_key_release(&mut self, key: Key, hub: &ListingHub) -> BrowserKeyOutcome {
+        if self.pending_confirmation.is_some() {
+            if key == Key::Enter {
+                let action = self
+                    .pending_confirmation
+                    .as_mut()
+                    .and_then(|pending| pending.popup.take_pressed());
+                match action {
+                    Some(ConfirmAction::Confirm) => {
+                        if let Err(error) = self.confirm_pending_confirmation(hub) {
+                            self.set_error(Some(error));
+                        }
+                    }
+                    Some(ConfirmAction::Cancel) => self.cancel_pending_confirmation(),
+                    None => {}
+                }
+            }
+            return BrowserKeyOutcome::Handled;
+        }
+        BrowserKeyOutcome::None
+    }
+
     pub fn handle_key(
         &mut self,
         key: Key,
@@ -1821,23 +1853,21 @@ impl BrowserWindow {
                 }
                 Key::Tab | Key::Left | Key::Right => {
                     if let Some(pending) = self.pending_confirmation.as_mut() {
+                        pending.popup.set_pressed(None);
                         pending.popup.toggle_focus();
                     }
                 }
                 Key::Enter => {
-                    let confirm = self
-                        .pending_confirmation
-                        .as_ref()
-                        .is_some_and(|pending| pending.popup.focus == ConfirmAction::Confirm);
-                    if confirm {
-                        if let Err(error) = self.confirm_pending_confirmation(hub) {
-                            self.set_error(Some(error));
-                        }
-                    } else {
-                        self.cancel_pending_confirmation();
+                    if let Some(pending) = self.pending_confirmation.as_mut() {
+                        let action = pending.popup.focus;
+                        pending.popup.set_pressed(Some(action));
                     }
                 }
-                _ => {}
+                _ => {
+                    if let Some(pending) = self.pending_confirmation.as_mut() {
+                        pending.popup.set_pressed(None);
+                    }
+                }
             }
             let _ = modifiers;
             return BrowserKeyOutcome::Handled;
