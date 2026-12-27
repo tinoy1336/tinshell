@@ -317,6 +317,8 @@ pub struct BrowserWindow {
     pub items: Vec<DirEntry>,
     pub rows: Vec<DirEntry>,
     pub error: Option<String>,
+    pub footer_flash: tinshell_ui::FooterFlash,
+    pub caret_pulse: tinshell_ui::TextCaretPulse,
     pub generation: u64,
     pub loading: bool,
     pub destroyed: bool,
@@ -423,6 +425,8 @@ impl BrowserWindow {
             items: Vec::new(),
             rows: Vec::new(),
             error: None,
+            footer_flash: tinshell_ui::FooterFlash::default(),
+            caret_pulse: tinshell_ui::TextCaretPulse::default(),
             generation: 0,
             loading: false,
             destroyed: false,
@@ -518,8 +522,7 @@ impl BrowserWindow {
             Ok(cancel) => self.cancel = Some(cancel),
             Err(message) => {
                 self.loading = false;
-                self.error = Some(message);
-                self.update_status();
+                self.set_error(Some(message));
             }
         }
     }
@@ -595,6 +598,8 @@ impl BrowserWindow {
             self.closing_confirmation
                 .as_ref()
                 .and_then(|closing| closing.fade.next_deadline_ms(now_ms)),
+            self.footer_flash.next_deadline_ms(now_ms),
+            self.caret_pulse.next_deadline_ms(now_ms),
         ]
         .into_iter()
         .flatten()
@@ -701,11 +706,15 @@ impl BrowserWindow {
             Ok(items) => {
                 self.items = items;
                 self.error = None;
+                if self.footer_flash.kind() == Some(tinshell_ui::FooterMessageKind::Error) {
+                    self.footer_flash.clear();
+                }
             }
             Err(crate::fs::ListError::Cancelled) => return,
             Err(crate::fs::ListError::Failed(message)) => {
                 self.items.clear();
-                self.error = Some(message);
+                self.error = Some(message.clone());
+                self.footer_flash.set_error(message);
             }
         }
         self.rerender();
@@ -946,6 +955,9 @@ impl BrowserWindow {
         }
         self.advance_flicks(now_ms);
         self.now_ms = now_ms;
+        if self.footer_flash.tick(now_ms) {
+            self.update_status();
+        }
         let dismissed = tinshell_ui::path_navigator::tick_breadcrumb_popup_fade(
             &mut self.breadcrumb_fade,
             &mut self.closing_breadcrumb_menu,
@@ -1406,7 +1418,12 @@ impl BrowserWindow {
     }
 
     pub fn set_error(&mut self, message: Option<String>) {
-        self.error = message;
+        self.error = message.clone();
+        if let Some(message) = message {
+            self.footer_flash.set_error(message);
+        } else if self.footer_flash.kind() == Some(tinshell_ui::FooterMessageKind::Error) {
+            self.footer_flash.clear();
+        }
         self.update_status();
     }
 
@@ -1454,13 +1471,16 @@ impl BrowserWindow {
 
     /// Status line text: error, or selection, count and free space.
     pub fn status_text(&self) -> String {
-        if let Some(error) = &self.error {
-            return format!("error: {error}");
-        }
-        match self.status_name_label() {
-            Some(name) => format!("{name}{STATUS_SEPARATOR}{}", self.status_counts_text()),
-            None => self.status_counts_text(),
-        }
+        let base = if self.error.is_some() {
+            String::new()
+        } else {
+            match self.status_name_label() {
+                Some(name) => format!("{name}{STATUS_SEPARATOR}{}", self.status_counts_text()),
+                None => self.status_counts_text(),
+            }
+        };
+        self.footer_flash
+            .format_status(&base, self.now_ms, STATUS_SEPARATOR)
     }
 
     /// Begin inline renaming of the selected entry in the status bar.
@@ -1480,6 +1500,7 @@ impl BrowserWindow {
             target_path: entry.path,
             input,
         });
+        self.caret_pulse.touch(self.now_ms);
         true
     }
 
@@ -1613,6 +1634,7 @@ impl BrowserWindow {
                             .handle_key_with_clipboard(&other, &modifiers, &mut clipboard);
                 }
                 if handled {
+                    self.caret_pulse.touch(self.now_ms);
                     let text = self
                         .status_rename
                         .as_ref()
@@ -1816,6 +1838,9 @@ impl BrowserWindow {
             return Err("nothing selected".to_string());
         }
         self.error = None;
+        if self.footer_flash.kind() == Some(tinshell_ui::FooterMessageKind::Error) {
+            self.footer_flash.clear();
+        }
         self.update_status();
         Ok(paths)
     }
@@ -2247,6 +2272,7 @@ impl BrowserWindow {
                 .set_home(std::path::PathBuf::from(&self.home));
             self.path_autofill.reset();
             self.path_bar.begin_edit();
+            self.caret_pulse.touch(self.now_ms);
             return BrowserKeyOutcome::Handled;
         }
         if modifiers.alt && key == Key::Left {
@@ -2406,6 +2432,7 @@ impl BrowserWindow {
                     &mut clipboard,
                 );
                 if handled {
+                    self.caret_pulse.touch(self.now_ms);
                     let text = self.path_bar.input().text().to_string();
                     if matches!(
                         other,
@@ -2430,6 +2457,7 @@ impl BrowserWindow {
             .set_home(std::path::PathBuf::from(&self.home));
         self.path_autofill.reset();
         self.path_bar.begin_edit();
+        self.caret_pulse.touch(self.now_ms);
     }
 
     /// Navigate from a path bar segment target.

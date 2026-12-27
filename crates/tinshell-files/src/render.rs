@@ -2254,6 +2254,7 @@ fn draw_path_entry(
             placeholder_colour: window.style.ink.with_alpha(0.55),
             focused: true,
             caret_visible: true,
+            caret_opacity: window.caret_pulse.opacity(window.now_ms),
             caret_colour: FILES_CARET_INK,
             selection_colour: Paint::new(53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.3),
         },
@@ -3270,6 +3271,7 @@ pub fn status_rename_press_at(
     layout: &BrowserLayout,
     x: f64,
 ) -> Option<usize> {
+    window.caret_pulse.touch(window.now_ms);
     let rename = window.status_rename.as_mut()?;
     let ui_style = UiStyle::builtin();
     let area = status_rename_area(layout);
@@ -3357,6 +3359,7 @@ pub fn path_edit_press_at(
     if !window.path_bar.is_editing() {
         return None;
     }
+    window.caret_pulse.touch(window.now_ms);
     let ui_style = UiStyle::builtin();
     let text_style = entry_text_style(&ui_style, PATH_FONT_SIZE, window.style.ink);
     let inner = path_edit_text_rect(layout);
@@ -3434,6 +3437,7 @@ fn draw_status_rename(
             placeholder_colour: window.style.ink.with_alpha(0.55),
             focused: true,
             caret_visible: true,
+            caret_opacity: window.caret_pulse.opacity(window.now_ms),
             caret_colour: FILES_CARET_INK,
             selection_colour: Paint::new(53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.3),
         },
@@ -8832,5 +8836,39 @@ mod tests {
             "visible rows reuse cached icon ink bounds"
         );
         assert_eq!(first.3, second.3, "reused layouts paint identical pixels");
+    }
+    #[test]
+    fn footer_flash_and_pulsing_caret_use_shared_components() {
+        let mut window = sample_window(false, 620.0, 390.0);
+        window.now_ms = 100;
+        window.footer_flash.set_flash("renamed", 100);
+        assert_eq!(
+            window.status_text(),
+            format!("{}{STATUS_SEPARATOR}renamed", {
+                match window.status_name_label() {
+                    Some(name) => {
+                        format!("{name}{STATUS_SEPARATOR}{}", window.status_counts_text())
+                    }
+                    None => window.status_counts_text(),
+                }
+            })
+        );
+        assert!(
+            window
+                .footer_flash
+                .tick(100 + tinshell_ui::FOOTER_FLASH_DURATION_MS)
+        );
+        assert!(!window.status_text().contains("renamed"));
+
+        window.path = "/tmp/demo".into();
+        window.path_bar.set_path("/tmp/demo");
+        window.path_bar.begin_edit();
+        window.path_bar.input_mut().set_cursor(4);
+        window.caret_pulse.touch(0);
+        window.now_ms = 0;
+        let visible = render_rgba(&window, 1.0);
+        window.now_ms = 1200;
+        let hidden = render_rgba(&window, 1.0);
+        assert_ne!(visible.3, hidden.3, "path caret uses shared pulse");
     }
 }

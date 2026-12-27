@@ -944,6 +944,8 @@ impl FilesApp {
             window.loading.hash(&mut hasher);
             window.generation.hash(&mut hasher);
             window.error.hash(&mut hasher);
+            window.footer_flash.hash(&mut hasher);
+            window.caret_pulse.hash(&mut hasher);
             window.rows.len().hash(&mut hasher);
             window.selection.hash(&mut hasher);
             window.selection_revision.hash(&mut hasher);
