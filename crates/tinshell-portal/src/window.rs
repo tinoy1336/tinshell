@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use tinshell_paths::Paths;
+use tinshell_ui::confirm_popup::ConfirmPopupLayout;
 use tinshell_ui::path_navigator::{
     BreadcrumbPopupLayout, BreadcrumbPopupMenu, ClosingBreadcrumbPopup,
     breadcrumb_popup_deadline_ms, breadcrumb_popup_interactive, closing_breadcrumb_popup,
@@ -68,6 +69,14 @@ pub enum KeyOutcome {
     Ignored,
 }
 
+/// Portal modal retained while its close fade finishes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosingPortalModal {
+    pub modal: Modal,
+    pub layout: ConfirmPopupLayout,
+    pub fade: PopupFade,
+}
+
 /// State of one FileChooser dialog window.
 pub struct ChooserWindow {
     pub mode: ChooserMode,
@@ -97,6 +106,11 @@ pub struct ChooserWindow {
     pub focus: Focus,
     pub active_filter: Option<usize>,
     pub modal: Option<Modal>,
+    pub modal_fade: Option<PopupFade>,
+    pub closing_modal: Option<ClosingPortalModal>,
+    pub modal_frost_cache:
+        std::cell::RefCell<Option<tinshell_ui::popup_surface::PopupSurfaceCache>>,
+    pub modal_hover: Option<tinshell_ui::confirm_popup::ConfirmAction>,
     pub preview_path: Option<String>,
     pub preview: PortalPreview,
     pub scroll_offset: f64,
@@ -219,6 +233,10 @@ impl ChooserWindow {
             },
             active_filter,
             modal: None,
+            modal_fade: None,
+            closing_modal: None,
+            modal_frost_cache: std::cell::RefCell::new(None),
+            modal_hover: None,
             preview_path: None,
             preview: PortalPreview::new(),
             scroll_offset: 0.0,
@@ -690,7 +708,7 @@ impl ChooserWindow {
                 } else {
                     "Please select a file."
                 };
-                self.modal = Some(Modal::Alert {
+                self.set_modal(Modal::Alert {
                     message: message.to_string(),
                 });
                 return true;
@@ -719,7 +737,7 @@ impl ChooserWindow {
                     )
                 };
                 let target = join(&folder, &clashes[0]);
-                self.modal = Some(Modal::ConfirmOverwrite {
+                self.set_modal(Modal::ConfirmOverwrite {
                     target,
                     detail,
                     pending: PendingAccept::SaveMany,
@@ -732,13 +750,13 @@ impl ChooserWindow {
         }
         let name = self.name_input.text().trim().to_string();
         if name.is_empty() {
-            self.modal = Some(Modal::Alert {
+            self.set_modal(Modal::Alert {
                 message: "Please enter a file name.".to_string(),
             });
             return true;
         }
         if name.contains('/') {
-            self.modal = Some(Modal::Alert {
+            self.set_modal(Modal::Alert {
                 message: "A file name cannot contain a slash.".to_string(),
             });
             return true;
@@ -749,7 +767,7 @@ impl ChooserWindow {
                 self.navigate(&target, true);
                 return true;
             }
-            self.modal = Some(Modal::ConfirmOverwrite {
+            self.set_modal(Modal::ConfirmOverwrite {
                 target,
                 detail: "Do you want to replace it?".to_string(),
                 pending: PendingAccept::Save,
@@ -761,27 +779,73 @@ impl ChooserWindow {
         true
     }
 
-    pub fn modal_ok(&mut self) {
+    pub fn set_modal(&mut self, modal: Modal) {
+        self.closing_modal = None;
+        self.modal_frost_cache.borrow_mut().take();
+        self.modal_fade = Some(PopupFade::opening(self.now_ms));
+        self.modal_hover = None;
+        self.modal = Some(modal);
+    }
+
+    fn dismiss_modal(&mut self) {
+        let layout = crate::render::ChooserLayout::compute(self).modal_popup;
         let Some(modal) = self.modal.take() else {
+            self.modal_fade = None;
+            self.modal_hover = None;
             return;
         };
-        match modal {
-            Modal::Alert { .. } => {}
-            Modal::ConfirmOverwrite { pending, .. } => match pending {
-                PendingAccept::Save => {
-                    let uris = self.collect_uris();
-                    self.respond(0, uris);
-                }
-                PendingAccept::SaveMany => {
-                    let uris = self.collect_uris();
-                    self.respond(0, uris);
-                }
-            },
+        if let Some(layout) = layout {
+            self.closing_modal = Some(ClosingPortalModal {
+                modal,
+                layout,
+                fade: PopupFade::closing(self.now_ms),
+            });
+        }
+        self.modal_fade = None;
+        self.modal_hover = None;
+    }
+
+    pub fn modal_ok(&mut self) {
+        let Some(modal) = self.modal.as_ref() else {
+            return;
+        };
+        if matches!(modal, Modal::Alert { .. }) {
+            self.dismiss_modal();
+            return;
+        }
+        let Some(Modal::ConfirmOverwrite { pending, .. }) = self.modal.take() else {
+            return;
+        };
+        self.modal_fade = None;
+        self.modal_hover = None;
+        match pending {
+            PendingAccept::Save | PendingAccept::SaveMany => {
+                let uris = self.collect_uris();
+                self.respond(0, uris);
+            }
         }
     }
 
     pub fn modal_cancel(&mut self) {
-        self.modal = None;
+        self.dismiss_modal();
+    }
+
+    pub fn tick_modal(&mut self, now_ms: u64) -> bool {
+        if let Some(fade) = self.modal_fade.as_mut() {
+            fade.tick(now_ms);
+        }
+        let mut dismiss = false;
+        if let Some(closing) = self.closing_modal.as_mut() {
+            closing.fade.tick(now_ms);
+            dismiss = closing.fade.phase == tinshell_ui::popup_surface::PopupFadePhase::Closed;
+        }
+        if dismiss {
+            self.closing_modal = None;
+            if self.modal.is_none() {
+                self.modal_frost_cache.borrow_mut().take();
+            }
+        }
+        dismiss
     }
 
     /// Emit the response unless one was already sent.
@@ -791,6 +855,9 @@ impl ChooserWindow {
         }
         self.responded = Some(ChooserResponse { code, uris });
         self.modal = None;
+        self.modal_fade = None;
+        self.closing_modal = None;
+        self.modal_hover = None;
         self.clear_preview();
         self.destroyed = true;
         true
@@ -816,6 +883,7 @@ impl ChooserWindow {
     /// Advance kinetic glides and popup fade deadlines.
     pub fn advance_flicks(&mut self, now_ms: u64) -> bool {
         let mut changed = self.tick_breadcrumb_popup(now_ms);
+        changed |= self.tick_modal(now_ms);
         if self.flick_listing.is_active() {
             let layout = crate::render::ChooserLayout::compute(self);
             let viewport =
@@ -872,6 +940,17 @@ impl ChooserWindow {
             self.closing_breadcrumb_popup.as_ref(),
             now_ms,
         ))
+        .chain(
+            [
+                self.modal_fade
+                    .and_then(|fade| fade.next_deadline_ms(now_ms)),
+                self.closing_modal
+                    .as_ref()
+                    .and_then(|closing| closing.fade.next_deadline_ms(now_ms)),
+            ]
+            .into_iter()
+            .flatten(),
+        )
         .min()
     }
 
@@ -1246,15 +1325,8 @@ impl ChooserWindow {
                     .handle_key_with_clipboard(&key, &modifiers, &mut clipboard);
             if changed {
                 self.follow_current_item();
-                return KeyOutcome::Handled;
             }
-            if key == Key::Backspace
-                || (modifiers.ctrl
-                    && matches!(
-                        key,
-                        Key::Character('a' | 'A' | 'c' | 'C' | 'x' | 'X' | 'v' | 'V')
-                    ))
-            {
+            if key != Key::Enter {
                 return KeyOutcome::Handled;
             }
         }

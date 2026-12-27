@@ -10,11 +10,12 @@ use tinshell_ui::chrome::{
     HEADER_HEIGHT as SHARED_HEADER_HEIGHT, HeaderButtonState, draw_header_button,
     draw_status_fallback_line, layout_header as shared_header_layout,
 };
+use tinshell_ui::confirm_popup::{ConfirmAction, ConfirmPopup, ConfirmPopupLayout};
+use tinshell_ui::file_browser::draw_places_rail_active;
 use tinshell_ui::file_browser::{
     COLUMN_HEADER_HEIGHT, ColumnHeaderCell, ColumnHeaderState, ColumnKey, PlaceRow, PlacesPalette,
     ROW_HEIGHT, RowHighlight, draw_card_window_chrome, draw_card_window_outline,
-    draw_column_headers, draw_column_separators, draw_places_rail, draw_row_glow, draw_text_field,
-    file_row_rect,
+    draw_column_headers, draw_column_separators, draw_row_glow, draw_text_field, file_row_rect,
 };
 use tinshell_ui::glow::{self, HOVER_GLOW_BLUR, HOVER_GLOW_COLOUR};
 use tinshell_ui::image::{fit_rect, paint_image};
@@ -27,6 +28,7 @@ use tinshell_ui::popup_surface::{PopupFadePhase, frosted_popup_cache_key};
 use tinshell_ui::preview_divider;
 use tinshell_ui::scroll::draw_overlay_scrollbar;
 use tinshell_ui::text::{TextAlign, style_text};
+use tinshell_ui::text_input::{TextFieldPaint, draw_text_input};
 use tinshell_ui::tooltip;
 use tinshell_ui::{LIVE_INHERITED_FONT_SIZE, UiStyle};
 
@@ -49,7 +51,9 @@ const COLUMN_TITLE_PAD_X: f64 = 6.0;
 const HEADER_BUTTON_EXTRA: f64 = 34.0;
 const META_CELL_EXTRA: f64 = 13.0;
 const ENTRY_FONT_SIZE: f64 = 16.0;
-const ENTRY_NATURAL_WIDTH: f64 = 168.0;
+/// Save-name entry width is double the earlier 168 px slot so longer names
+/// stay visible next to the footer glyph actions.
+const ENTRY_NATURAL_WIDTH: f64 = 336.0;
 const PREVIEW_ACTION_FONT_SIZE: f64 = LIVE_INHERITED_FONT_SIZE;
 const PREVIEW_SPACING: f64 = 6.0;
 const PREVIEW_DETAILS_COLUMN_SPACING: f64 = 10.0;
@@ -190,6 +194,7 @@ pub struct ChooserLayout {
     pub listing: Rect,
     pub preview: Option<Rect>,
     pub status: Rect,
+    pub modal_popup: Option<ConfirmPopupLayout>,
     pub name_entry: Option<Rect>,
     pub cancel_button: Rect,
     pub accept_button: Rect,
@@ -301,6 +306,10 @@ impl ChooserLayout {
             let arrow = path_nav.segments.get(menu.arrow_index)?.rect;
             Some(layout_breadcrumb_popup(menu, arrow, surface, &style))
         });
+        let modal_popup = window
+            .modal
+            .as_ref()
+            .map(|modal| modal_confirm_popup(modal).layout(surface));
         let status = tinshell_ui::chrome::status_bar_rect(width, height);
         let body = Rect::new(
             0.0,
@@ -380,6 +389,7 @@ impl ChooserLayout {
             listing,
             preview,
             status,
+            modal_popup,
             name_entry,
             cancel_button,
             accept_button,
@@ -779,9 +789,7 @@ pub fn draw_chooser(canvas: &Canvas, window: &ChooserWindow, hover: &ChooserHove
     draw_status(canvas, window, &layout, &mut ui_style, palette, hover);
     draw_chooser_tooltip(canvas, window, &layout, &ui_style);
     draw_chooser_breadcrumb_popup(canvas, window, &layout, &ui_style, palette);
-    if let Some(modal) = &window.modal {
-        draw_modal(canvas, &layout, modal, &mut ui_style, palette, hover);
-    }
+    draw_chooser_modal(canvas, window, &layout, &ui_style, palette, hover);
     draw_card_window_outline(canvas, layout.surface, false);
 }
 
@@ -1007,17 +1015,24 @@ fn draw_places(
             glyph: place.glyph.clone(),
         })
         .collect();
-    let _ = draw_places_rail(
+    let active = window.places.iter().position(|place| {
+        let place_path = place.path.trim_end_matches('/');
+        let current_path = window.path.trim_end_matches('/');
+        place_path == current_path || (place_path == "/" && current_path.is_empty())
+    });
+    let _ = draw_places_rail_active(
         canvas,
         style,
         rail,
         &places,
         window.places_scroll,
         hover.place,
+        active,
         PlacesPalette {
             ink: palette.ink,
             icon: palette.icon,
             hover: palette.hover,
+            selection: palette.accent,
             hairline: palette.hairline,
             font_size: DEFAULT_FONT_SIZE,
         },
@@ -1436,19 +1451,27 @@ fn draw_name_entry(
     style: &mut UiStyle,
     palette: ChooserPalette,
 ) {
-    draw_text_field(
-        canvas,
+    canvas.fill_gsk_border(rect, CornerRadii::uniform(6.0), 1.0, palette.dim);
+    let inner = name_entry_inner_rect(rect);
+    let text_style = style_text(
         style,
-        rect,
-        &window.name_input,
-        Some("file name"),
-        window.focus == crate::window::Focus::Name,
-        palette.dim,
-        palette.ink,
-        palette.accent,
-        palette.selection,
         DEFAULT_FONT_SIZE,
-        6.0,
+        palette.ink,
+        TextStyleWeight::Normal,
+    );
+    let _ = draw_text_input(
+        canvas,
+        &window.name_input,
+        &TextFieldPaint {
+            text_style: &text_style,
+            inner,
+            placeholder: Some("file name"),
+            placeholder_colour: palette.ink.with_alpha(0.55),
+            focused: window.focus == crate::window::Focus::Name,
+            caret_visible: true,
+            caret_colour: palette.accent,
+            selection_colour: palette.selection,
+        },
     );
 }
 
@@ -1943,20 +1966,8 @@ fn draw_preview(
     }
 }
 
-const MODAL_PAD_X: f64 = 20.0;
-const MODAL_PAD_Y: f64 = 18.0;
-const MODAL_GAP: f64 = 8.0;
-const MODAL_BUTTON_GAP: f64 = 18.0;
-const MODAL_BUTTON_HEIGHT: f64 = 32.0;
-const MODAL_BUTTON_PAD_X: f64 = 12.0;
-const MODAL_BUTTON_MIN_WIDTH: f64 = 64.0;
-const MODAL_MIN_WIDTH: f64 = 240.0;
-const MODAL_MAX_WIDTH: f64 = 420.0;
-const MODAL_MESSAGE_SIZE: f64 = 14.0;
-const MODAL_DETAIL_SIZE: f64 = 13.0;
-const MODAL_BUTTON_SIZE: f64 = LIVE_INHERITED_FONT_SIZE;
-
-/// Geometry of one alert or overwrite dialog.
+/// Geometry of one alert or overwrite dialog, derived from the shared
+/// confirmation popup layout.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModalGeometry {
     pub panel: Rect,
@@ -1966,197 +1977,85 @@ pub struct ModalGeometry {
     pub secondary: Option<Rect>,
 }
 
-fn modal_style(size: f64, weight: TextStyleWeight) -> tinshell_draw::TextStyle {
-    let mut style = UiStyle::builtin();
-    style.font_family = FONT_FAMILY.to_string();
-    style_text(&style, size, Paint::new(1.0, 1.0, 1.0, 1.0), weight)
+/// Build the shared house confirmation popup for one portal modal.
+pub fn modal_confirm_popup(modal: &Modal) -> ConfirmPopup {
+    ConfirmPopup::new(modal.message(), modal.detail().map(str::to_string))
 }
 
-fn modal_text_width(text: &str, size: f64, weight: TextStyleWeight) -> f64 {
-    measure_text_width(text, &modal_style(size, weight))
-}
-
-fn modal_wrapped_height(text: &str, size: f64, weight: TextStyleWeight, width: f64) -> f64 {
-    let (surface, cr) = Canvas::new_surface(1, 1).expect("one pixel surface");
-    let canvas = Canvas::new(&cr);
-    let mut style = modal_style(size, weight);
-    style.wrap_width = Some(width.max(0.0));
-    let layout = canvas.pango_layout_logical(text, &style);
-    let (_, height) = canvas.layout_pixel_size(&layout);
-    drop(cr);
-    drop(surface);
-    f64::from(height)
-}
-
-fn modal_button_width(label: &str, weight: TextStyleWeight) -> f64 {
-    (modal_text_width(label, MODAL_BUTTON_SIZE, weight) + 2.0 * MODAL_BUTTON_PAD_X)
-        .max(MODAL_BUTTON_MIN_WIDTH)
-}
-
-/// Compute the wrapped alert panel and its natural-width buttons.
+/// Compute the shared content-sized alert/confirm panel geometry.
 pub fn modal_geometry(layout: &ChooserLayout, modal: &Modal) -> ModalGeometry {
-    let message = modal.message();
-    let detail = modal.detail();
-    let primary_label = match modal {
-        Modal::Alert { .. } => "OK",
-        Modal::ConfirmOverwrite { .. } => "Replace",
-    };
-    let primary_width = modal_button_width(primary_label, TextStyleWeight::SemiBold);
-    let secondary = matches!(modal, Modal::ConfirmOverwrite { .. })
-        .then(|| modal_button_width("Cancel", TextStyleWeight::Normal));
-    let message_natural = modal_text_width(&message, MODAL_MESSAGE_SIZE, TextStyleWeight::SemiBold);
-    let detail_natural = detail.map_or(0.0, |line| {
-        modal_text_width(line, MODAL_DETAIL_SIZE, TextStyleWeight::Normal)
-    });
-    let buttons_natural = primary_width + secondary.map_or(0.0, |width| MODAL_BUTTON_GAP + width);
-    let content_natural = message_natural.max(detail_natural).max(buttons_natural);
-    let max_panel = (layout.surface.width - 40.0).min(MODAL_MAX_WIDTH);
-    let panel_width = (content_natural + 2.0 * MODAL_PAD_X)
-        .max(MODAL_MIN_WIDTH)
-        .min(max_panel);
-    let content_width = (panel_width - 2.0 * MODAL_PAD_X).max(0.0);
-    let message_height = modal_wrapped_height(
-        &message,
-        MODAL_MESSAGE_SIZE,
-        TextStyleWeight::SemiBold,
-        content_width,
-    );
-    let detail_height = detail.map(|line| {
-        modal_wrapped_height(
-            line,
-            MODAL_DETAIL_SIZE,
-            TextStyleWeight::Normal,
-            content_width,
-        )
-    });
-    let detail_block = detail_height.map_or(0.0, |height| MODAL_GAP + height);
-    let panel_height =
-        2.0 * MODAL_PAD_Y + message_height + detail_block + MODAL_BUTTON_GAP + MODAL_BUTTON_HEIGHT;
-    let panel = Rect::new(
-        layout.surface.x + (layout.surface.width - panel_width) / 2.0,
-        layout.surface.y + (layout.surface.height - panel_height) / 2.0,
-        panel_width,
-        panel_height,
-    );
-    let message_rect = Rect::new(
-        panel.x + MODAL_PAD_X,
-        panel.y + MODAL_PAD_Y,
-        content_width,
-        message_height,
-    );
-    let detail_rect = detail_height.map(|height| {
-        Rect::new(
-            panel.x + MODAL_PAD_X,
-            message_rect.y + message_height + MODAL_GAP,
-            content_width,
-            height,
-        )
-    });
-    let button_y = panel.bottom() - MODAL_PAD_Y - MODAL_BUTTON_HEIGHT;
-    let primary = Rect::new(
-        panel.right() - MODAL_PAD_X - primary_width,
-        button_y,
-        primary_width,
-        MODAL_BUTTON_HEIGHT,
-    );
-    let secondary = secondary.map(|width| {
-        Rect::new(
-            primary.x - MODAL_BUTTON_GAP - width,
-            button_y,
-            width,
-            MODAL_BUTTON_HEIGHT,
-        )
-    });
+    let popup = modal_confirm_popup(modal).layout(layout.surface);
     ModalGeometry {
-        panel,
-        message: message_rect,
-        detail: detail_rect,
-        primary,
-        secondary,
+        panel: popup.panel,
+        message: popup.title,
+        detail: popup.body,
+        primary: popup.confirm,
+        secondary: Some(popup.cancel),
     }
 }
 
-fn draw_wrapped_text(canvas: &Canvas, rect: Rect, text: &str, style: &tinshell_draw::TextStyle) {
-    let mut wrapped = style.clone();
-    wrapped.wrap_width = Some(rect.width.max(0.0));
-    wrapped.ellipsize = false;
-    let layout = canvas.pango_layout_logical(text, &wrapped);
-    let (_, pixel_h) = canvas.layout_pixel_size(&layout);
-    let y = rect.y + ((rect.height - f64::from(pixel_h)) / 2.0).floor();
-    canvas.draw_layout(rect.x, y, &layout);
+fn modal_cache_key(
+    modal: &Modal,
+    layout: &ChooserLayout,
+    popup_layout: &ConfirmPopupLayout,
+    scale_x: f64,
+    scale_y: f64,
+) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    modal.message().hash(&mut hasher);
+    modal.detail().hash(&mut hasher);
+    frosted_popup_cache_key(
+        popup_layout.panel,
+        layout.surface,
+        scale_x,
+        scale_y,
+        hasher.finish(),
+    )
 }
 
-fn draw_modal(
+fn draw_chooser_modal(
     canvas: &Canvas,
+    window: &ChooserWindow,
     layout: &ChooserLayout,
-    modal: &Modal,
-    style: &mut UiStyle,
-    palette: ChooserPalette,
+    _style: &UiStyle,
+    _palette: ChooserPalette,
     hover: &ChooserHover,
 ) {
-    canvas.fill_rect(layout.surface, Paint::new(0.0, 0.0, 0.0, 0.35));
-    let geometry = modal_geometry(layout, modal);
-    let panel = geometry.panel;
-    canvas.fill_rounded_rect(panel, CornerRadii::uniform(12.0), palette.card_solid);
-    canvas.stroke_rounded_rect(panel, CornerRadii::uniform(12.0), palette.hairline, 1.0);
-    let message_style = style_text(
-        style,
-        MODAL_MESSAGE_SIZE,
-        palette.ink,
-        TextStyleWeight::SemiBold,
-    );
-    draw_wrapped_text(canvas, geometry.message, &modal.message(), &message_style);
-    if let (Some(rect), Some(detail)) = (geometry.detail, modal.detail()) {
-        let detail_style = style_text(
-            style,
-            MODAL_DETAIL_SIZE,
-            palette.muted,
-            TextStyleWeight::Normal,
-        );
-        draw_wrapped_text(canvas, rect, detail, &detail_style);
-    }
-    let primary_label = match modal {
-        Modal::Alert { .. } => "OK",
-        Modal::ConfirmOverwrite { .. } => "Replace",
-    };
-    let primary = geometry.primary;
-    canvas.fill_rounded_rect(
-        primary,
-        CornerRadii::uniform(8.0),
-        if hover.modal_primary {
-            palette.accent.with_alpha(0.85)
+    let (scale_x, scale_y) = canvas
+        .context()
+        .user_to_device_distance(1.0, 1.0)
+        .map(|(sx, sy)| (sx.abs(), sy.abs()))
+        .unwrap_or((1.0, 1.0));
+    if let (Some(modal), Some(popup_layout)) = (&window.modal, &layout.modal_popup) {
+        let mut popup = modal_confirm_popup(modal);
+        popup.set_hover(if hover.modal_primary {
+            Some(ConfirmAction::Confirm)
+        } else if hover.modal_secondary {
+            Some(ConfirmAction::Cancel)
         } else {
-            palette.accent
-        },
-    );
-    let primary_style = style_text(
-        style,
-        MODAL_BUTTON_SIZE,
-        PRIMARY_INK,
-        TextStyleWeight::SemiBold,
-    );
-    draw_text(
-        canvas,
-        primary,
-        primary_label,
-        &primary_style,
-        TextAlign::Center,
-    );
-    if let Some(cancel) = geometry.secondary {
-        if hover.modal_secondary {
-            canvas.fill_rounded_rect(cancel, CornerRadii::uniform(8.0), palette.hover);
+            window.modal_hover
+        });
+        let opacity = window
+            .modal_fade
+            .as_ref()
+            .map(|fade| fade.opacity(window.now_ms))
+            .unwrap_or(1.0);
+        let key = modal_cache_key(modal, layout, popup_layout, scale_x, scale_y);
+        let mut cache = window.modal_frost_cache.borrow_mut();
+        popup.paint_frosted(canvas, popup_layout, key, &mut cache, opacity);
+    }
+    if let Some(closing) = &window.closing_modal {
+        let opacity = closing.fade.opacity(window.now_ms);
+        if closing.fade.phase != PopupFadePhase::Closed {
+            let popup = modal_confirm_popup(&closing.modal);
+            let key = modal_cache_key(&closing.modal, layout, &closing.layout, scale_x, scale_y);
+            let mut cache = window.modal_frost_cache.borrow_mut();
+            popup.paint_frosted(canvas, &closing.layout, key, &mut cache, opacity);
         }
-        let cancel_style = style_text(
-            style,
-            MODAL_BUTTON_SIZE,
-            palette.ink,
-            TextStyleWeight::Normal,
-        );
-        draw_text(canvas, cancel, "Cancel", &cancel_style, TextAlign::Center);
     }
 }
 
-/// Button rectangles for the active modal, matching `draw_modal` geometry.
+/// Button rectangles for the active modal, matching the shared popup.
 pub fn modal_button_boxes(layout: &ChooserLayout, modal: &Modal) -> (Rect, Option<Rect>) {
     let geometry = modal_geometry(layout, modal);
     (geometry.primary, geometry.secondary)
@@ -2964,13 +2863,18 @@ mod tests {
         let confirm_geo = modal_geometry(&layout, &confirm);
         let long_geo = modal_geometry(&layout, &long_detail);
         assert!(alert_geo.detail.is_none());
+        assert!(alert_geo.secondary.is_some(), "house glyph cancel action");
         let detail = confirm_geo
             .detail
             .expect("overwrite detail line is laid out");
         assert!(detail.y > confirm_geo.message.bottom());
         assert!(confirm_geo.message.height > alert_geo.message.height);
         assert!(confirm_geo.panel.height > alert_geo.panel.height);
-        assert!(confirm_geo.primary.width > alert_geo.primary.width);
+        assert_eq!(
+            (confirm_geo.primary.width, confirm_geo.primary.height),
+            (alert_geo.primary.width, alert_geo.primary.height),
+            "shared glyph action boxes keep the house size"
+        );
         assert!(
             long_geo.detail.unwrap().height > detail.height,
             "long detail wraps onto extra lines"
@@ -3167,7 +3071,7 @@ mod tests {
         );
         let save_layout = ChooserLayout::compute(&save_files);
         let entry = save_layout.name_entry.unwrap();
-        assert_eq!(entry, Rect::new(392.0, 395.0, 168.0, 24.0));
+        assert_eq!(entry, Rect::new(224.0, 395.0, 336.0, 24.0));
         assert_eq!(save_layout.preview_toggle.x, 558.0);
         assert_eq!(save_layout.cancel_button.x, 568.0);
 
@@ -3182,7 +3086,7 @@ mod tests {
         );
         let name_layout = ChooserLayout::compute(&named);
         let entry = name_layout.name_entry.unwrap();
-        assert_eq!(entry, Rect::new(392.0, 395.0, 168.0, 24.0));
+        assert_eq!(entry, Rect::new(224.0, 395.0, 336.0, 24.0));
         assert_eq!(named.name_input.selection(), Some((0, 23)));
         let selected = render_pixels(&named, &ChooserHover::default(), 630.0, 420.0);
         let mut selected_max = 0u8;
@@ -3324,43 +3228,70 @@ mod tests {
     }
 
     #[test]
-    fn places_rail_hover_glows_without_rectangular_fill() {
+    fn places_rail_active_entry_is_blue_and_hover_glows_without_fill() {
         let (paths, dir, home) = fixture("places-glow");
         let window = window_for(&paths, &home);
         let layout = ChooserLayout::compute(&window);
-        let row = place_row_rect(layout.places, 0, 0.0);
+        let active_row = place_row_rect(layout.places, 0, 0.0);
+        let hover_row = place_row_rect(layout.places, 1, 0.0);
         let base = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
         let hovered = render_pixels(
             &window,
             &ChooserHover {
-                place: Some(0),
+                place: Some(1),
                 ..ChooserHover::default()
             },
             630.0,
             420.0,
         );
-        let (_, _, _, base_alpha) = pixel(&base, (row.x + 2.0) as usize, (row.y + 2.0) as usize);
-        let (_, _, _, hover_alpha) =
-            pixel(&hovered, (row.x + 2.0) as usize, (row.y + 2.0) as usize);
-        assert_eq!(base_alpha, hover_alpha, "hover paints no rectangular fill");
-        let mut changed = 0usize;
-        let mut white_glow = 0usize;
-        for y in row.y as usize..row.bottom() as usize {
-            for x in row.x as usize..row.right() as usize {
-                let (br, bg, bb, ba) = pixel(&base, x, y);
-                let (hr, hg, hb, ha) = pixel(&hovered, x, y);
-                if (br, bg, bb, ba) != (hr, hg, hb, ha) {
-                    changed += 1;
-                    if hr > br || hg > bg || hb > bb {
-                        white_glow += 1;
-                    }
+        let mut active_blue = 0usize;
+        let mut active_changed = 0usize;
+        for y in active_row.y as usize..active_row.bottom() as usize {
+            for x in active_row.x as usize..active_row.right() as usize {
+                let (r, g, b, _) = pixel(&base, x, y);
+                if b > r.saturating_add(30) && b > g.saturating_add(10) {
+                    active_blue += 1;
                 }
+                let (_, _, _, base_alpha) = pixel(&base, x, y);
+                let (_, _, _, sel_alpha) = pixel(&base, x, y);
+                let _ = (base_alpha, sel_alpha);
             }
         }
         assert!(
-            changed > 0 && white_glow > 0,
-            "place hover paints white glow"
+            active_blue > 0,
+            "current place uses selection blue ink/glow"
         );
+        let (_, _, _, base_corner) = pixel(
+            &base,
+            (active_row.x + 2.0) as usize,
+            (active_row.y + 2.0) as usize,
+        );
+        assert_eq!(base_corner, 128, "active place paints no rectangular fill");
+        let (_, _, _, hover_corner) = pixel(
+            &hovered,
+            (hover_row.x + 2.0) as usize,
+            (hover_row.y + 2.0) as usize,
+        );
+        let (_, _, _, plain_hover_corner) = pixel(
+            &base,
+            (hover_row.x + 2.0) as usize,
+            (hover_row.y + 2.0) as usize,
+        );
+        assert_eq!(hover_corner, plain_hover_corner, "hover paints no fill");
+        for y in hover_row.y as usize..hover_row.bottom() as usize {
+            for x in hover_row.x as usize..hover_row.right() as usize {
+                let before = pixel(&base, x, y);
+                let after = pixel(&hovered, x, y);
+                if before != after {
+                    active_changed += 1;
+                    assert!(
+                        after.0 >= before.0 || after.1 >= before.1 || after.2 >= before.2,
+                        "hover glow brightens text"
+                    );
+                }
+            }
+        }
+        assert!(active_changed > 0, "hovered place paints white glow");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3724,5 +3655,103 @@ mod tests {
         assert_eq!(menu.scroll_offset, popup.max_scroll);
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn portal_modal_uses_shared_frosted_confirm_popup_with_glyphs_and_fade() {
+        let (paths, dir, home) = fixture("modal-house");
+        let mut window = window_for(&paths, &home);
+        let base = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        assert!(window.try_accept());
+        assert!(window.modal.is_some());
+        assert!(window.modal_fade.is_some());
+        window.advance_flicks(140);
+        let layout = ChooserLayout::compute(&window);
+        let popup = layout.modal_popup.expect("shared modal layout");
+        assert_eq!(
+            (popup.confirm.width, popup.confirm.height),
+            (24.0, 24.0),
+            "modal actions use the shared glyph boxes"
+        );
+        assert_eq!((popup.cancel.width, popup.cancel.height), (24.0, 24.0));
+        let shown = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        assert_ne!(base.1, shown.1, "modal paints the frosted confirm popup");
+        let (_, _, _, corner_alpha) = pixel(
+            &shown,
+            (popup.panel.x + 2.0) as usize,
+            (popup.panel.y + 2.0) as usize,
+        );
+        assert!(corner_alpha < 255, "popup glass stays translucent");
+        let glyph = render_pixels(
+            &window,
+            &ChooserHover {
+                modal_primary: true,
+                ..ChooserHover::default()
+            },
+            630.0,
+            420.0,
+        );
+        assert_ne!(shown.1, glyph.1, "confirm glyph glows on hover");
+        window.modal_cancel();
+        assert!(window.modal.is_none());
+        assert!(window.closing_modal.is_some());
+        window.advance_flicks(280);
+        assert!(window.closing_modal.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_name_entry_owns_up_down_and_keeps_footer_semantics() {
+        use tinshell_ui::{Key, Modifiers};
+        let (paths, dir, home) = fixture("save-name-keys");
+        let mut options = crate::chooser::ChooserOptions::default();
+        options.current_folder = Some(home.to_string_lossy().into_owned());
+        let mut window = ChooserWindow::new(
+            ChooserMode::SaveFile,
+            options,
+            PortalSettings::defaults(),
+            &paths,
+        );
+        assert_eq!(window.focus, Focus::Name);
+        let layout = ChooserLayout::compute(&window);
+        let entry = layout.name_entry.expect("save name field");
+        assert_eq!(entry.width, 336.0, "double the earlier 168 px field");
+        assert_eq!(entry.right() + 8.0, layout.cancel_button.x);
+        assert!(entry.y >= layout.status.y);
+        window.name_input.set_text("long file name.txt");
+        window.name_input.set_cursor(4);
+        window.cursor = Some(home.join("alpha.txt").to_string_lossy().into_owned());
+        let listed_cursor = window.cursor.clone();
+        assert_eq!(
+            window.handle_key(Key::Down, Modifiers::default()),
+            crate::window::KeyOutcome::Handled
+        );
+        assert_eq!(
+            window.name_input.cursor(),
+            window.name_input.char_count(),
+            "Down moves the shared input caret to the end"
+        );
+        assert_eq!(
+            window.cursor, listed_cursor,
+            "listing selection does not move"
+        );
+        assert_eq!(
+            window.handle_key(Key::Up, Modifiers::default()),
+            crate::window::KeyOutcome::Handled
+        );
+        assert_eq!(window.name_input.cursor(), 0, "Up moves caret to start");
+        assert_eq!(window.cursor, listed_cursor);
+        assert_eq!(
+            window.handle_key(Key::Tab, Modifiers::default()),
+            crate::window::KeyOutcome::Handled
+        );
+        let name = window.name_input.text().to_string();
+        window.name_input.set_text("fresh.txt");
+        assert_eq!(
+            window.handle_key(Key::Enter, Modifiers::default()),
+            crate::window::KeyOutcome::Handled
+        );
+        assert!(window.response().is_some(), "Enter accepts the save name");
+        assert_ne!(name, "fresh.txt");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

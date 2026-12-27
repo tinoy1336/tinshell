@@ -251,6 +251,14 @@ impl PortalApp {
                         ((closing.fade.opacity(window.now_ms) * 1000.0).round() as u64)
                             .hash(&mut hasher);
                     }
+                    window.modal.is_some().hash(&mut hasher);
+                    if let Some(fade) = &window.modal_fade {
+                        ((fade.opacity(window.now_ms) * 1000.0).round() as u64).hash(&mut hasher);
+                    }
+                    if let Some(closing) = &window.closing_modal {
+                        ((closing.fade.opacity(window.now_ms) * 1000.0).round() as u64)
+                            .hash(&mut hasher);
+                    }
                 }
             }
         }
