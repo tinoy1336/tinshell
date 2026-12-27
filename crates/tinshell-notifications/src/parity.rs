@@ -8,6 +8,13 @@ use std::rc::Rc;
 // capture renders one scenario on one thread.
 thread_local! {
     pub(crate) static BACKDROP_SNAPSHOT: RefCell<Option<Rc<cairo::ImageSurface>>> = const { RefCell::new(None) };
+    static BLUR_SCRATCH: RefCell<BlurScratch> = RefCell::new(BlurScratch::default());
+}
+
+#[derive(Default)]
+struct BlurScratch {
+    div: Vec<u8>,
+    tmp: Vec<u8>,
 }
 
 use tinshell_ui::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight};
@@ -217,18 +224,29 @@ fn blur_argb32(surface: &mut cairo::ImageSurface, radius: usize, iterations: usi
     let height = surface.height() as usize;
     let stride = surface.stride() as usize;
     let kernel = radius * 2 + 1;
-    let mut div = vec![0u8; 256 * kernel];
-    for (i, entry) in div.iter_mut().enumerate() {
+    let mut scratch = BLUR_SCRATCH.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    scratch.div.resize(256 * kernel, 0);
+    for (i, entry) in scratch.div.iter_mut().enumerate() {
         *entry = (i / kernel) as u8;
     }
-    let mut tmp = vec![0u8; stride * height];
+    scratch.tmp.resize(stride * height, 0);
     let Ok(mut data) = surface.data() else {
+        BLUR_SCRATCH.with(|slot| *slot.borrow_mut() = scratch);
         return;
     };
     for _ in 0..iterations {
-        blur_once(data.as_mut(), &mut tmp, width, height, stride, radius, &div);
+        blur_once(
+            data.as_mut(),
+            &mut scratch.tmp,
+            width,
+            height,
+            stride,
+            radius,
+            &scratch.div,
+        );
     }
     drop(data);
+    BLUR_SCRATCH.with(|slot| *slot.borrow_mut() = scratch);
     surface.mark_dirty();
 }
 
