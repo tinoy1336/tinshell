@@ -1832,7 +1832,9 @@ Dock and applets:
   placement edges and margins, move mode, touch and tablet handling. Finger tap
   opens a panel with touch origin; hover enter waits 60 ms and a press cancels
   it; a touch sample never updates cursor position; an emulated leave is
-  ignored. Press inside and release outside closes the panel; release never
+  ignored. Touch enter and motion emit no route hover events, so touch motion
+  neither cancels panel leave nor reopens a closing panel as pointer-origin
+  hover. Press inside and release outside closes the panel; release never
   opens; touch auto-close restarts on touch and selection. Touch hold suspends
   panel and disc auto-close deadlines while a finger stays down and rearms the
   close span on release. The pill layer
@@ -1840,7 +1842,11 @@ Dock and applets:
   committed buffer agree. The router pins the union of every overflow mode's
   full reveal envelope as the band allocation floor, so settling, mode changes
   and moves keep the preallocated pill extent instead of shrinking to the
-  resting width on the first reveal. Closed menu and corner layers carry explicit empty
+  resting width on the first reveal. The allocation band excludes currently
+  deactivated tablet-only entries; growth applies immediately while shrink is
+  deferred until reveal or collapse/hide animations settle, then refreshes
+  layer extents, router band, bindings revision and scene fingerprints so the
+  pill shrinks to the settled row width after deferred tablet applets leave. Closed menu and corner layers carry explicit empty
   input regions. The pill input region is the union of the painted pill strip
   band with its rounded caps and the open panel stadiums; gaps, disc corners
   and band caps inside the painted strip absorb pointer and touch events as
