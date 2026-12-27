@@ -48,7 +48,6 @@ pub const STATUS_HEIGHT: f64 = tinshell_ui::chrome::STATUS_HEIGHT;
 pub const PLACES_WIDTH: f64 = 150.0;
 const COLUMN_TITLE_PAD_X: f64 = 6.0;
 const META_CELL_EXTRA: f64 = 13.0;
-const ENTRY_FONT_SIZE: f64 = 16.0;
 /// Save-name entry width is double the earlier 168 px slot so longer names
 /// stay visible next to the footer glyph actions.
 const ENTRY_NATURAL_WIDTH: f64 = 336.0;
@@ -847,9 +846,10 @@ fn path_edit_text_style(window: &ChooserWindow) -> TextStyle {
     entry_text_style(PATH_FONT_SIZE, palette.ink)
 }
 
-fn name_entry_text_style(window: &ChooserWindow) -> TextStyle {
+/// Text style used by both the painted save-name entry and pointer hit math.
+pub(crate) fn name_entry_text_style(window: &ChooserWindow) -> TextStyle {
     let palette = ChooserPalette::from_appearance(&window.settings.appearance);
-    entry_text_style(ENTRY_FONT_SIZE, palette.ink)
+    entry_text_style(DEFAULT_FONT_SIZE, palette.ink)
 }
 
 /// Character boundary under pointer x in the header path editor.
@@ -1365,7 +1365,7 @@ fn draw_status(
     );
     let _ = cr.restore();
     if let Some(rect) = layout.name_entry {
-        draw_name_entry(canvas, window, rect, style, palette);
+        draw_name_entry(canvas, window, rect, palette);
     }
     draw_footer_glyph_button(
         canvas,
@@ -1429,20 +1429,9 @@ fn draw_footer_glyph_button(
     canvas.draw_layout(x, y, &layout);
 }
 
-fn draw_name_entry(
-    canvas: &Canvas,
-    window: &ChooserWindow,
-    rect: Rect,
-    style: &mut UiStyle,
-    palette: ChooserPalette,
-) {
+fn draw_name_entry(canvas: &Canvas, window: &ChooserWindow, rect: Rect, palette: ChooserPalette) {
     let inner = name_entry_inner_rect(rect);
-    let text_style = style_text(
-        style,
-        DEFAULT_FONT_SIZE,
-        palette.ink,
-        TextStyleWeight::Normal,
-    );
+    let text_style = name_entry_text_style(window);
     let _ = draw_shared_text_field(
         canvas,
         inner,
@@ -3905,6 +3894,169 @@ mod tests {
         assert_eq!(pulse.opacity(1800), 1.0);
         assert_eq!(pulse.next_deadline_ms(0), Some(900));
         assert_eq!(pulse.next_deadline_ms(900), Some(916));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn portal_save_name_clicks_hit_rendered_glyph_boundaries_at_both_scales() {
+        use tinshell_app::{InputSource, PointerKind, WindowEvent, WindowId};
+        use tinshell_draw::{Paint, TextStyle, TextStyleWeight};
+        use tinshell_ui::text_input::layout_caret_x;
+        let (paths, dir, home) = fixture("save-click-rendered");
+        let mut options = crate::chooser::ChooserOptions::default();
+        options.current_folder = Some(home.to_string_lossy().into_owned());
+        options.current_name =
+            Some("a-very-long-save-as-filename-that-scrolls-past-the-entry-width.png".to_string());
+        let mut window = ChooserWindow::new(
+            ChooserMode::SaveFile,
+            options,
+            PortalSettings::defaults(),
+            &paths,
+        );
+        window.name_input.clear_selection();
+        window.name_input.set_cursor(window.name_input.char_count());
+        window.caret_pulse.touch(0);
+        window.now_ms = 0;
+        let layout = ChooserLayout::compute(&window);
+        let inner = name_entry_inner_rect(layout.name_entry.unwrap());
+        let mut draw_style = TextStyle::new(DEFAULT_FONT_SIZE, Paint::new(1.0, 1.0, 1.0, 1.0));
+        draw_style.family = FONT_FAMILY.to_string();
+        draw_style.weight = TextStyleWeight::Normal;
+        let style = name_entry_text_style(&window);
+        assert_eq!(style.size_px, draw_style.size_px);
+        assert_eq!(style.family, draw_style.family);
+        let display = window.name_input.visible_text();
+        let (scroll, boundaries) = measure_canvas(|canvas| {
+            let text_layout = canvas.pango_layout_logical(&display, &draw_style);
+            let scroll = window
+                .name_input
+                .scroll_offset(canvas, inner.width, &draw_style);
+            let boundaries: Vec<f64> = (0..=display.chars().count())
+                .map(|index| inner.x + layout_caret_x(&text_layout, &display, index) - scroll)
+                .collect();
+            (scroll, boundaries)
+        });
+        assert!(scroll > 0.0, "long save name scrolls to its tail");
+        let len = window.name_input.char_count();
+        let visible: Vec<usize> = (0..=len)
+            .filter(|index| {
+                let x = boundaries[*index];
+                x >= inner.x && x <= inner.right() - 1.0
+            })
+            .collect();
+        assert!(visible.len() > 8);
+        let mut pointer = crate::pointer::PortalPointerState::default();
+        let y_points = [
+            inner.y + 2.0,
+            inner.y + inner.height / 2.0,
+            inner.bottom() - 2.0,
+        ];
+        for (slot, &target) in visible.iter().take(6).enumerate() {
+            let boundary = boundaries[target];
+            let x = if target == len {
+                boundary - 0.5
+            } else {
+                boundary + 0.5
+            };
+            let y = y_points[slot % y_points.len()];
+            let press = WindowEvent::Pointer {
+                window: WindowId(0),
+                kind: PointerKind::Press(0x110),
+                source: InputSource::Pointer,
+                x,
+                y,
+                modifiers: Default::default(),
+                serial: None,
+            };
+            assert!(crate::pointer::handle_pointer(
+                &mut window,
+                &mut pointer,
+                &press
+            ));
+            assert_eq!(window.name_input.cursor(), target, "click at {x},{y}");
+            assert!(window.name_input.selection().is_none());
+            assert!(
+                (name_entry_caret_x(&window, &layout, target).unwrap() - boundary).abs() < 0.01,
+                "caret helper matches rendered draw metrics"
+            );
+            let release = WindowEvent::Pointer {
+                window: WindowId(0),
+                kind: PointerKind::Release(0x110),
+                source: InputSource::Pointer,
+                x,
+                y,
+                modifiers: Default::default(),
+                serial: None,
+            };
+            crate::pointer::handle_pointer(&mut window, &mut pointer, &release);
+            for scale in [1.0, 2.0] {
+                let surface = render_chooser_surface(&window, &ChooserHover::default(), scale)
+                    .expect("chooser renders");
+                surface.flush();
+                let stride = surface.stride() as usize;
+                let width_px = surface.width() as usize;
+                let height_px = surface.height() as usize;
+                let mut bytes = Vec::new();
+                surface
+                    .with_data(|data| bytes.extend_from_slice(&data[..stride * height_px]))
+                    .unwrap();
+                let image = (stride, bytes);
+                let mut min_accent = usize::MAX;
+                for py in ((inner.y * scale) as usize)..((inner.bottom() * scale).ceil() as usize) {
+                    for px in
+                        ((inner.x * scale) as usize)..((inner.right() * scale).ceil() as usize)
+                    {
+                        if px >= width_px || py >= height_px {
+                            continue;
+                        }
+                        let (r, g, b, a) = pixel(&image, px, py);
+                        if b > 180 && r > 80 && g > 100 && b > r.saturating_add(30) && a > 120 {
+                            min_accent = min_accent.min(px);
+                        }
+                    }
+                }
+                assert!(
+                    min_accent != usize::MAX,
+                    "rendered caret paints at {scale}x"
+                );
+                let expected = boundary * scale;
+                assert!(
+                    (min_accent as f64 - expected).abs() <= 2.0 * scale + 2.0,
+                    "{scale}x click {x} caret at {min_accent} expected {expected}"
+                );
+            }
+        }
+        let start = visible[1];
+        let end = visible[4];
+        let start_x = boundaries[start] + 0.5;
+        let end_x = boundaries[end] + 0.5;
+        let y = inner.y + inner.height / 2.0;
+        let event = |kind, x: f64| WindowEvent::Pointer {
+            window: WindowId(0),
+            kind,
+            source: InputSource::Pointer,
+            x,
+            y,
+            modifiers: Default::default(),
+            serial: None,
+        };
+        crate::pointer::handle_pointer(
+            &mut window,
+            &mut pointer,
+            &event(PointerKind::Press(0x110), start_x),
+        );
+        crate::pointer::handle_pointer(
+            &mut window,
+            &mut pointer,
+            &event(PointerKind::Motion, end_x),
+        );
+        assert_eq!(window.name_input.selection(), Some((start, end)));
+        assert_eq!(window.name_input.cursor(), end);
+        crate::pointer::handle_pointer(
+            &mut window,
+            &mut pointer,
+            &event(PointerKind::Release(0x110), end_x),
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -991,6 +991,185 @@ mod tests {
     }
 
     #[test]
+    fn save_as_clicks_land_on_rendered_boundaries_through_bridge_at_scales() {
+        use tinshell_draw::{Paint, TextStyle, TextStyleWeight};
+        use tinshell_theme::FONT_FAMILY;
+        use tinshell_ui::LIVE_INHERITED_FONT_SIZE;
+        use tinshell_ui::text_input::layout_caret_x;
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-portal-app-save-click-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut options = BTreeMap::new();
+        options.insert(
+            "current_folder".to_string(),
+            DbusValue::Array(
+                home.to_string_lossy()
+                    .bytes()
+                    .chain(std::iter::once(0))
+                    .map(DbusValue::Byte)
+                    .collect(),
+            ),
+        );
+        options.insert(
+            "current_name".to_string(),
+            DbusValue::String(
+                "a-very-long-save-as-filename-that-scrolls-past-the-entry-width.png".to_string(),
+            ),
+        );
+        let (mut app, handle) =
+            mount_mode_request(&dir, "save_click_bridge", ChooserMode::SaveFile, &options);
+        app.backend
+            .window_mut(&handle)
+            .unwrap()
+            .name_input
+            .clear_selection();
+        app.backend
+            .window_mut(&handle)
+            .unwrap()
+            .caret_pulse
+            .touch(0);
+        app.backend.window_mut(&handle).unwrap().now_ms = 0;
+        let mut presenter = FakePresenter::default();
+        let mut bridge = WindowBridge::new(1.0);
+        bridge.sync(&mut presenter, &app).unwrap();
+        configure(&mut presenter, &mut bridge, &mut app, &handle, 630, 420);
+        let id = bridge.window_id(&handle).unwrap();
+        let layout = ChooserLayout::compute(app.backend.window(&handle).unwrap());
+        let inner = crate::render::name_entry_inner_rect(layout.name_entry.unwrap());
+        let mut draw_style =
+            TextStyle::new(LIVE_INHERITED_FONT_SIZE, Paint::new(1.0, 1.0, 1.0, 1.0));
+        draw_style.family = FONT_FAMILY.to_string();
+        draw_style.weight = TextStyleWeight::Normal;
+        let display = app
+            .backend
+            .window(&handle)
+            .unwrap()
+            .name_input
+            .visible_text();
+        let (surface, cr) = tinshell_draw::Canvas::new_surface(1, 1).unwrap();
+        let canvas = tinshell_draw::Canvas::new(&cr);
+        let text_layout = canvas.pango_layout_logical(&display, &draw_style);
+        let scroll = app
+            .backend
+            .window(&handle)
+            .unwrap()
+            .name_input
+            .scroll_offset(&canvas, inner.width, &draw_style);
+        assert!(scroll > 0.0, "long save name starts scrolled");
+        let boundaries: Vec<f64> = (0..=display.chars().count())
+            .map(|index| inner.x + layout_caret_x(&text_layout, &display, index) - scroll)
+            .collect();
+        drop(cr);
+        drop(surface);
+        let len = display.chars().count();
+        let visible: Vec<usize> = (0..=len)
+            .filter(|index| {
+                let x = boundaries[*index];
+                x >= inner.x && x <= inner.right() - 1.0
+            })
+            .collect();
+        assert!(visible.len() > 6);
+        let y = inner.y + inner.height / 2.0;
+        for target in [
+            visible[1],
+            visible[visible.len() / 2],
+            visible[visible.len() - 1],
+        ] {
+            let boundary = boundaries[target];
+            let x = (boundary + 0.5).min(inner.right() - 0.5);
+            bridge
+                .handle_event(
+                    &mut presenter,
+                    &mut app,
+                    &pointer_event(id, PointerKind::Press(0x110), x, y),
+                )
+                .unwrap();
+            assert_eq!(
+                app.backend.window(&handle).unwrap().name_input.cursor(),
+                target,
+                "bridge click at {x}"
+            );
+            bridge
+                .handle_event(
+                    &mut presenter,
+                    &mut app,
+                    &pointer_event(id, PointerKind::Release(0x110), x, y),
+                )
+                .unwrap();
+            for scale in [1.0, 2.0] {
+                let surface = app.render_window(&handle, 630, 420, scale).unwrap();
+                surface.flush();
+                let stride = surface.stride() as usize;
+                let width_px = surface.width() as usize;
+                let height_px = surface.height() as usize;
+                let mut bytes = Vec::new();
+                surface
+                    .with_data(|data| bytes.extend_from_slice(&data[..stride * height_px]))
+                    .unwrap();
+                let mut min_accent = usize::MAX;
+                for py in ((inner.y * scale) as usize)..((inner.bottom() * scale).ceil() as usize) {
+                    for px in
+                        ((inner.x * scale) as usize)..((inner.right() * scale).ceil() as usize)
+                    {
+                        if px >= width_px || py >= height_px {
+                            continue;
+                        }
+                        let offset = py * stride + px * 4;
+                        let (b, g, r, a) = (
+                            bytes[offset],
+                            bytes[offset + 1],
+                            bytes[offset + 2],
+                            bytes[offset + 3],
+                        );
+                        if b > 180 && r > 80 && g > 100 && b > r.saturating_add(30) && a > 120 {
+                            min_accent = min_accent.min(px);
+                        }
+                    }
+                }
+                assert!(min_accent != usize::MAX, "caret renders at {scale}x");
+                let expected = boundary * scale;
+                assert!(
+                    (min_accent as f64 - expected).abs() <= 2.0 * scale + 2.0,
+                    "{scale}x click {x} rendered caret at {min_accent}, expected {expected}"
+                );
+            }
+        }
+        let start = visible[1];
+        let end = visible[4];
+        let start_x = boundaries[start] + 0.5;
+        let end_x = boundaries[end] + 0.5;
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &pointer_event(id, PointerKind::Press(0x110), start_x, y),
+            )
+            .unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &pointer_event(id, PointerKind::Motion, end_x, y),
+            )
+            .unwrap();
+        let window = app.backend.window(&handle).unwrap();
+        assert_eq!(window.name_input.selection(), Some((start, end)));
+        assert_eq!(window.name_input.cursor(), end);
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &pointer_event(id, PointerKind::Release(0x110), end_x, y),
+            )
+            .unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn pointer_preview_open_button_accepts_selected_file_through_bridge() {
         let dir = std::env::temp_dir().join(format!(
             "tinshell-portal-app-preview-open-{}",
