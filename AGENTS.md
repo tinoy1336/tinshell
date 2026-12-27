@@ -402,9 +402,13 @@ paths, names or machine state.
   glyph glow with no rectangular fill, and an active/current place paints
   selection-blue ink and glow. `text_input::draw_text_input` is the shared
   single-line input paint path (text/placeholder/scroll/selection/caret through
-  `TextCaretSpec` and `tinshell_draw::caret`) used by Files path edit, inline
-  rename and Portal path/save-name fields; TextInput Up/Down move to line
-  start/end with Shift selection. `tooltip` owns lowercase tooltip wording
+  `TextCaretSpec`, `TextCaretPulse` and `tinshell_draw::caret`) used by Files
+  path edit, inline rename and Portal path/save-name fields; carets pulse on
+  the shared GTK blink timeline and TextInput Up/Down move to line start/end
+  with Shift selection. `footer_flash` owns the shared footer error and timed
+  flash state (`FooterFlash`, `FooterMessageKind`, `format_status`); Files and
+  Portal render error/warning messages through it instead of validation
+  modals. `tooltip` owns lowercase tooltip wording
   (`tooltip_label`), the 350 ms `TooltipState` delay, placement and paint;
   every app renders tooltips through it. `path_navigator` owns the shared
   breadcrumb path strip used by Files and Portal: root and segment geometry,
@@ -1154,13 +1158,21 @@ Portal:
   glyph/text with blue glow, Files-style selected/hover row text glow instead
   of rectangular selection fills, shared status-bar typography in the thin
   footer strip with glyph-only cancel/accept actions, shared text input fields
-  and lowercase tooltips. Validation and overwrite alerts (including the
-  `Please select a file.` modal) use the shared `ConfirmPopup` frosted glass
-  panel with outset shadows, fade timeline and glyph-only cancel/confirm
-  actions, never a square dark message box or text button. Files path edit and
-  inline rename, Portal path/save-name fields and dock menu entries paint their
-  caret through the shared text-input/caret components. The SaveFile/SaveFiles
-  name field is the shared text input.
+  and lowercase tooltips. Validation warnings and errors (no file selected, missing
+  name, slash in name, directory errors) render in the footer status strip
+  through the shared `FooterFlash` instead of opening a modal; the only
+  remaining chooser modal is the overwrite confirmation, rendered with the
+  shared `ConfirmPopup` frosted glass panel, fade and glyph-only actions, and
+  it closes when its target disappears, the chooser navigates or the window
+  closes. Duplicate portal chooser requests for the same shell window focus
+  and raise the existing chooser window (including switching workspace) rather
+  than opening another; `FileChooserPrompt::focus_existing` and
+  `focus_existing_file_chooser` expose the same focus path for trigger
+  clients. Files path edit and inline rename, Portal path/save-name fields and
+  dock menu entries paint their caret through the shared text-input/caret
+  components. The SaveFile/SaveFiles name field is the shared borderless text
+  input; quick-access place labels match actual directory basenames and omit a
+  synthetic Home entry.
 - Chooser pointer input routes hover, row and place selection, double-click
   accept, navigation, path edit, name focus, modal buttons, listing scroll,
   preview divider drag, filter dropdown open and option select, and the
