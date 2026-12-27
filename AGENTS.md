@@ -1873,10 +1873,14 @@ Dock and applets:
   is revealed defers its removal so currently visible entries keep their
   existing slots and the pill extent stays stable until overflow collapses;
   the existing collapse/fade/glide timeline then removes them with the rest of
-  the fan. Laptop-to-tablet keeps the original deferred reveal behaviour:
-  restoring entries while overflow stays revealed defers pending-visible
-  entries until collapse or collapsed mode instead of adding a reveal-reconcile
-  animation, and collapsed tablet toggles still hide and show normally. Live step panels fade option glyphs in with
+  the fan. In laptop-to-tablet restoration, overflow clock movement joins the
+  glide phase before newly appearing applets start, so painted slots never
+  overlap with duplicate glyphs. Deactivation changes grow the pill allocation
+  and layer spec first and stage the restore animation until the configured
+  pill extent matches the requested layer size; restore glide runs before
+  appear, pending-visible entries stay deferred while overflow stays revealed
+  or a pill resize is pending, and collapsed tablet toggles still hide and
+  show normally. Live step panels fade option glyphs in with
   panel growth under a clip shaped to the rounded leading pill cap, so the
   leading option crossfades with the applet's own fading glyph while the legacy
   reference path keeps the flat reveal edge. Live panel rings retract
