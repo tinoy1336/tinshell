@@ -397,7 +397,7 @@ App operations:
 
 | App | Operations |
 | --- | --- |
-| `annotate` | `ping`, `open <image-path>`, `save`, `close`, `config get\|set\|reload\|all`. |
+| `annotate` | `ping`, `open [<image-path>]` (an empty path opens an empty editor), `save`, `close`, `config get\|set\|reload\|all`. |
 | `clipboard` | `toggle`, `show`, `hide`, `focus-search`, `history [<limit>]`, `entry <id> [--reveal]`, `clear`, `delete <id>`, `pin <id>`, `unpin <id>`, `debug`, `dump-heap <absolute-path>`, `config get\|set\|reload`. |
 | `dock` | `config get\|set\|reload\|update`, `debug geo\|gc\|windows\|toplevels\|state\|redraw\|menu\|wifi\|screengrab\|overflow\|region\|focus`, `menu wifi\|bluetooth\|close\|screengrab-capture\|screengrab-settings`, `screengrab capture still\|video fullscreen\|window\|select`, `tablet get\|set`, `quit`. |
 | `files` | `ping`, `open [path]`, `new [path]`, `navigate <path>`, `up`, `back`, `forward`, `reload`, `close`, `toggle-hidden`, `mkdir <name>`, `rename <new-name>`, `trash`, `reveal <path>`, `config get\|set\|reload\|all`. |
