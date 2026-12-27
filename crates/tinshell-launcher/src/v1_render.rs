@@ -608,21 +608,35 @@ fn draw_entry(canvas: &Canvas, natural: &Natural, window: &LauncherWindow, store
         canvas.draw_layout(x, y, &layout);
         x += metrics.logical_width;
     }
-    if selection.is_none() && window.cursor_blink_visible() {
-        tinshell_ui::draw_text_caret_and_selection(
+    let caret_opacity = window.cursor_blink_opacity();
+    if selection.is_none() && caret_opacity > 0.0 {
+        let inner = Rect::new(ENTRY_TEXT_X, 4.0, viewport_width, 28.0);
+        let layout = canvas.pango_layout_logical(window.input.text(), &text_style);
+        let metrics = canvas.layout_metrics(&layout);
+        let line_height = if window.input.text().is_empty() || metrics.logical_height.ceil() <= 0.0
+        {
+            let probe = canvas.pango_layout_logical("Ag", &text_style);
+            canvas
+                .layout_metrics(&probe)
+                .logical_height
+                .ceil()
+                .max(text_style.size_px + 2.0)
+        } else {
+            metrics.logical_height.ceil().max(1.0)
+        };
+        let y = inner.y + ((inner.height - line_height) * 0.5).floor();
+        let boundary = tinshell_ui::layout_caret_x(
+            &layout,
+            window.input.text(),
+            window.input.cursor().min(chars.len()),
+        );
+        let max_x = (inner.right() - tinshell_ui::ENTRY_CARET_WIDTH).max(inner.x);
+        let x = (inner.x - scroll + boundary).clamp(inner.x, max_x);
+        tinshell_draw::caret::draw(
             canvas,
-            &tinshell_ui::TextCaretSpec {
-                text: window.input.text(),
-                style: &text_style,
-                inner: Rect::new(ENTRY_TEXT_X, 4.0, viewport_width, 28.0),
-                cursor: window.input.cursor(),
-                selection: None,
-                scroll,
-                focused: true,
-                caret_visible: window.cursor_blink_visible(),
-                caret_colour: accent(store),
-                selection_colour: accent(store).with_alpha(0.3),
-            },
+            Rect::new(x, y, tinshell_ui::ENTRY_CARET_WIDTH, line_height),
+            accent(store),
+            caret_opacity,
         );
     }
     if scroll > 0.0 {
@@ -1360,11 +1374,15 @@ mod tests {
         window.reset_cursor_blink(0);
         let target = RenderTarget::new(307.0, 48.0, 2.0);
         let caret_on = window.render_png(target, &config).unwrap();
-        window.tick(600);
+        window.tick(1050);
+        assert!((window.cursor_blink_opacity() - 0.5).abs() < 1e-6);
+        let caret_fading = window.render_png(target, &config).unwrap();
+        assert_ne!(caret_on, caret_fading);
+        window.tick(1200);
         assert!(!window.cursor_blink_visible());
         let caret_off = window.render_png(target, &config).unwrap();
         assert_ne!(caret_on, caret_off);
-        window.tick(1200);
+        window.tick(1800);
         assert!(window.cursor_blink_visible());
         let caret_again = window.render_png(target, &config).unwrap();
         assert_eq!(caret_on, caret_again);

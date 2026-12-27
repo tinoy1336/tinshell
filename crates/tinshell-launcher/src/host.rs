@@ -1134,6 +1134,55 @@ mod integration_tests {
     }
 
     #[test]
+    fn approved_bang_lookups_auto_save_after_settle_and_searches_need_enter() {
+        let fixture = Fixture::new("bang-recents");
+        let (mut app, calls) = fixture.app("bang-recents");
+        app.show();
+        app.set_query("!def hy");
+        app.set_query("!def hyprland");
+        app.tick(1_000);
+        assert_eq!(app.window.history, vec!["!def hyprland"]);
+        app.hide();
+        app.show();
+        app.set_query("!b64 hello");
+        app.tick(2_000);
+        assert_eq!(app.window.history, vec!["!b64 hello", "!def hyprland"]);
+
+        app.set_query("!wiki hyprland");
+        app.tick(3_000);
+        assert_eq!(app.window.history.len(), 2);
+        app.hide();
+        assert_eq!(app.window.history.len(), 2);
+        app.show();
+        app.set_query("!wiki hyprland");
+        app.handle_window_event(&key_event(0xff0d, "\r", true));
+        assert_eq!(app.window.history[0], "!wiki hyprland");
+        assert_eq!(calls.borrow().opens.len(), 1);
+        assert!(calls.borrow().opens[0].contains("wikipedia"));
+    }
+
+    #[test]
+    fn right_arrow_on_recent_row_fills_query_and_enter_executes() {
+        let fixture = Fixture::new("recent-right");
+        let (mut app, calls) = fixture.app("recent-right");
+        app.window.history = vec!["https://example.com".into()];
+        app.show();
+        assert_eq!(
+            app.window.results[0].action,
+            RowAction::CommitQuery("https://example.com".into())
+        );
+        app.handle_window_event(&key_event(0xff53, "", true));
+        assert!(app.window.visible);
+        assert_eq!(app.window.input.text(), "https://example.com");
+        assert!(calls.borrow().opens.is_empty());
+        assert_eq!(app.window.history, vec!["https://example.com"]);
+        app.handle_window_event(&key_event(0xff0d, "\r", true));
+        assert_eq!(calls.borrow().opens, vec!["https://example.com"]);
+        assert_eq!(app.window.history, vec!["https://example.com"]);
+        assert!(!app.window.visible);
+    }
+
+    #[test]
     fn enter_once_on_empty_recent_rows_commits_conversion_and_launches_app() {
         let fixture = Fixture::new("recent-direct");
         let apps_dir = fixture.dir.join("apps");
@@ -1736,7 +1785,7 @@ mod integration_tests {
     }
 
     #[test]
-    fn caret_blink_deadline_toggles_while_focused_and_visible() {
+    fn caret_pulse_deadline_toggles_while_focused_and_visible() {
         let fixture = Fixture::new("caret-blink");
         let (mut app, _) = fixture.app("caret-blink");
         app.show();
@@ -1745,12 +1794,18 @@ mod integration_tests {
         app.window.reset_cursor_blink(0);
         app.tick(0);
         assert!(app.window.cursor_blink_visible());
-        assert_eq!(app.next_deadline_ms(), Some(600));
-        app.tick(600);
-        assert!(!app.window.cursor_blink_visible());
-        assert_eq!(app.next_deadline_ms(), Some(1200));
+        assert_eq!(app.next_deadline_ms(), Some(900));
+        app.tick(1050);
+        assert!((app.window.cursor_blink_opacity() - 0.5).abs() < 1e-6);
+        assert_eq!(app.next_deadline_ms(), Some(1066));
         app.tick(1200);
+        assert!(!app.window.cursor_blink_visible());
+        assert_eq!(app.next_deadline_ms(), Some(1500));
+        app.tick(1800);
         assert!(app.window.cursor_blink_visible());
+        app.tick(10_001);
+        assert!(app.window.cursor_blink_visible());
+        assert_eq!(app.next_deadline_ms(), None);
     }
 
     #[test]
@@ -1773,11 +1828,12 @@ mod integration_tests {
         assert!(app.window.focused);
         assert!(app.window.show_cursor);
         assert!(app.window.cursor_blink_visible());
-        assert_eq!(app.next_deadline_ms(), Some(1_600));
+        assert_eq!(app.next_deadline_ms(), Some(1_900));
         let target = tinshell_ui::RenderTarget::new(456.0, 96.0, 1.0);
         let caret_on = app.window.render_png(target, &app.config).unwrap();
-        app.tick(1_600);
+        app.tick(2_200);
         assert!(!app.window.cursor_blink_visible());
+        assert_eq!(app.next_deadline_ms(), Some(2_500));
         let caret_off = app.window.render_png(target, &app.config).unwrap();
         assert_ne!(
             caret_on, caret_off,
@@ -1785,18 +1841,18 @@ mod integration_tests {
         );
 
         app.key(Key::Character('a'), Modifiers::default());
-        app.tick(1_600);
+        app.tick(2_200);
         assert!(app.window.cursor_blink_visible());
         assert!(
             app.next_deadline_ms()
-                .is_some_and(|deadline| deadline <= 2_200)
+                .is_some_and(|deadline| deadline <= 3_100)
         );
 
         app.hide();
         app.show();
-        app.tick(1_600);
+        app.tick(2_200);
         assert!(app.window.cursor_blink_visible());
-        assert_eq!(app.next_deadline_ms(), Some(2_200));
+        assert_eq!(app.next_deadline_ms(), Some(3_100));
     }
 
     #[test]

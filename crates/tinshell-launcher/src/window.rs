@@ -46,8 +46,6 @@ pub const SCROLL_ANIM_MS: u64 = 120;
 pub const FRAME_INTERVAL_MS: u64 = 16;
 /// One full spinner revolution in milliseconds.
 pub const SPIN_PERIOD_MS: u64 = 2500;
-/// Caret blink half-cycle in milliseconds.
-pub const CURSOR_BLINK_MS: u64 = 600;
 
 /// Cubic ease-in-out for the card height animation.
 pub fn ease_cubic_in_out(t: f64) -> f64 {
@@ -253,10 +251,34 @@ fn row_executes(action: &RowAction) -> bool {
     )
 }
 
-/// Calculator, unit and currency rows settle into history without Enter;
-/// shapes share the calculator category but require explicit activation.
+/// Calculator, unit, currency and approved lookup bangs settle into history
+/// without Enter; shapes and search/action bangs require explicit activation.
 fn row_auto_commits(row: &LauncherRow) -> bool {
-    row.category == RowCategory::Calc && !row.id.starts_with("shape:")
+    if row.category == RowCategory::Calc {
+        return !row.id.starts_with("shape:");
+    }
+    if row.category != RowCategory::Bang {
+        return false;
+    }
+    matches!(
+        row.id.as_str(),
+        "bang:b64"
+            | "bang:b64d"
+            | "bang:enc"
+            | "bang:dec"
+            | "bang:json"
+            | "bang:rgb"
+            | "bang:cron"
+            | "bang:jwt"
+            | "bang:epoch"
+            | "bang:sha"
+            | "bang:md5"
+            | "bang:uuid"
+            | "bang:wc"
+            | "bang:cc"
+    ) || row.id.starts_with("bang:port:")
+        || row.id.starts_with("bang:!def:")
+        || row.id.starts_with("bang:!tr:")
 }
 
 fn rows_settle_history(rows: &[LauncherRow]) -> bool {
@@ -390,14 +412,15 @@ impl LauncherWindow {
         self.cursor_blink_origin_ms = now_ms;
     }
 
-    pub fn cursor_blink_visible(&self) -> bool {
-        if !(self.focused && self.show_cursor) {
-            return false;
+    pub fn cursor_blink_opacity(&self) -> f64 {
+        if !(self.focused && self.show_cursor) || self.entry_selection().is_some() {
+            return 0.0;
         }
-        let elapsed = self
-            .anim_clock_ms
-            .saturating_sub(self.cursor_blink_origin_ms);
-        (elapsed / CURSOR_BLINK_MS).is_multiple_of(2)
+        tinshell_draw::caret::blink_alpha(self.anim_clock_ms, self.cursor_blink_origin_ms)
+    }
+
+    pub fn cursor_blink_visible(&self) -> bool {
+        self.cursor_blink_opacity() > 0.0
     }
 
     pub fn entry_selection(&self) -> Option<(usize, usize)> {
@@ -779,7 +802,7 @@ impl LauncherWindow {
         self.hovered_emoji.hash(&mut hasher);
         self.scroll_offset.to_bits().hash(&mut hasher);
         self.spinner_angle().to_bits().hash(&mut hasher);
-        self.cursor_blink_visible().hash(&mut hasher);
+        self.cursor_blink_opacity().to_bits().hash(&mut hasher);
         self.pending_glyphs.hash(&mut hasher);
         self.results.len().hash(&mut hasher);
         for row in &self.results {
@@ -868,15 +891,10 @@ impl LauncherWindow {
         merge(self.spinner.next_deadline_ms(now_ms, self.busy));
         merge(self.noninteractive_deadline_ms);
         if self.focused && self.show_cursor && self.entry_selection().is_none() {
-            let deadline = if now_ms < self.cursor_blink_origin_ms {
-                self.cursor_blink_origin_ms
-            } else {
-                let elapsed = now_ms.saturating_sub(self.cursor_blink_origin_ms);
-                let steps = elapsed / CURSOR_BLINK_MS + 1;
-                self.cursor_blink_origin_ms
-                    .saturating_add(steps.saturating_mul(CURSOR_BLINK_MS))
-            };
-            merge(Some(deadline));
+            merge(tinshell_draw::caret::next_deadline(
+                now_ms,
+                self.cursor_blink_origin_ms,
+            ));
         }
         next
     }
@@ -1706,23 +1724,32 @@ impl LauncherWindow {
         })
     }
 
+    fn recent_query_for_row(&self, row: &LauncherRow, ctx: &SourceContext<'_>) -> Option<String> {
+        if let RowAction::CommitQuery(query) = &row.action {
+            let query = query.trim();
+            return (!query.is_empty()).then(|| query.to_string());
+        }
+        self.history.iter().find_map(|entry| {
+            let candidate = entry.trim();
+            (!candidate.is_empty()
+                && ctx
+                    .apps
+                    .search(candidate)
+                    .into_iter()
+                    .next()
+                    .is_some_and(|app| app.id == row.id))
+            .then(|| candidate.to_string())
+        })
+    }
+
     fn activation_query(&self, row: &LauncherRow, ctx: &SourceContext<'_>) -> Option<String> {
         let input = self.input.text();
         let trimmed = input.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
         }
-        if let Some(entry) = self.history.iter().find(|entry| {
-            let candidate = entry.trim();
-            !candidate.is_empty()
-                && ctx
-                    .apps
-                    .search(candidate)
-                    .into_iter()
-                    .next()
-                    .is_some_and(|app| app.id == row.id)
-        }) {
-            return Some(entry.trim().to_string());
+        if let Some(query) = self.recent_query_for_row(row, ctx) {
+            return Some(query);
         }
         let current = self.combiner.query().trim();
         (!current.is_empty()).then(|| current.to_string())
@@ -2126,6 +2153,13 @@ impl LauncherWindow {
             Key::Right => {
                 if self.emoji_grid_active() {
                     self.move_emoji_selection(1, ctx.config);
+                    KeyOutcome::Handled
+                } else if let Some(query) = self
+                    .results
+                    .get(self.selected)
+                    .and_then(|row| self.recent_query_for_row(row, ctx))
+                {
+                    self.set_query(&query, ctx);
                     KeyOutcome::Handled
                 } else {
                     self.autofill.set_home(std::path::PathBuf::from(&ctx.home));
@@ -2781,12 +2815,21 @@ mod tests {
         window.anim_clock_ms = 0;
         window.reset_cursor_blink(0);
         assert!(window.cursor_blink_visible());
-        assert_eq!(window.next_animation_deadline_ms(0), Some(600));
-        window.tick(600);
-        assert!(!window.cursor_blink_visible());
-        assert_eq!(window.next_animation_deadline_ms(600), Some(1200));
-        window.tick(1200);
+        assert_eq!(window.next_animation_deadline_ms(0), Some(900));
+        window.tick(1050);
         assert!(window.cursor_blink_visible());
+        assert!((window.cursor_blink_opacity() - 0.5).abs() < 1e-6);
+        assert_eq!(window.next_animation_deadline_ms(1050), Some(1066));
+        window.tick(1200);
+        assert!(!window.cursor_blink_visible());
+        assert_eq!(window.next_animation_deadline_ms(1200), Some(1500));
+        window.tick(1500);
+        assert_eq!(window.next_animation_deadline_ms(1500), Some(1516));
+        window.tick(1800);
+        assert!(window.cursor_blink_visible());
+        window.tick(10_001);
+        assert!(window.cursor_blink_visible());
+        assert_eq!(window.next_animation_deadline_ms(10_001), None);
     }
 
     #[test]
@@ -2799,7 +2842,7 @@ mod tests {
         assert!(window.focused);
         assert!(window.show_cursor);
         assert!(window.cursor_blink_visible());
-        assert_eq!(window.next_animation_deadline_ms(0), Some(600));
+        assert_eq!(window.next_animation_deadline_ms(0), Some(900));
 
         window.hide();
         assert!(!window.focused);
@@ -2813,7 +2856,7 @@ mod tests {
         assert!(window.focused);
         assert!(window.show_cursor);
         assert!(window.cursor_blink_visible());
-        assert_eq!(window.next_animation_deadline_ms(1_000), Some(1_600));
+        assert_eq!(window.next_animation_deadline_ms(1_000), Some(1_900));
     }
 
     #[test]
@@ -3174,6 +3217,132 @@ mod tests {
         };
         assert!(matches!(activation.action, RowAction::Launch { .. }));
         assert!(activation.hide);
+        assert!(!window.visible);
+    }
+
+    #[test]
+    fn auto_commit_classifies_conversions_and_approved_bang_lookups() {
+        let row = |id: &str, category: RowCategory| {
+            LauncherRow::new(id, id, category).action(RowAction::Copy(id.to_string()))
+        };
+        for id in [
+            "unit:1 cup = 250 mL",
+            "calc:qalc",
+            "calc:stub",
+            "bang:!def:word",
+            "bang:!tr:hi",
+            "bang:port:22",
+            "bang:b64",
+            "bang:b64d",
+            "bang:enc",
+            "bang:dec",
+            "bang:json",
+            "bang:rgb",
+            "bang:cron",
+            "bang:jwt",
+            "bang:epoch",
+            "bang:sha",
+            "bang:md5",
+            "bang:uuid",
+            "bang:wc",
+            "bang:cc",
+        ] {
+            let category = if id.starts_with("bang:") {
+                RowCategory::Bang
+            } else {
+                RowCategory::Calc
+            };
+            assert!(
+                row_auto_commits(&row(id, category)),
+                "{id} should auto-save"
+            );
+        }
+        for id in [
+            "shape:#ff0000",
+            "time",
+            "bang:!wiki:word",
+            "bang:!g:word",
+            "bang:!f:word",
+            "bang:!gh:repo",
+            "bang:!pac:pkg",
+            "bang:!man:ls",
+            "bang:py",
+            "bang:grab",
+            "bang:pick",
+            "bang:mixer",
+            "bang:kill:x",
+            "bang:n:note",
+            "bang:p:path",
+            "bang:code:path",
+            "bang:a:path",
+        ] {
+            let category = if id == "time" {
+                RowCategory::Time
+            } else if id.starts_with("shape:") {
+                RowCategory::Calc
+            } else {
+                RowCategory::Bang
+            };
+            assert!(!row_auto_commits(&row(id, category)), "{id} needs Enter");
+        }
+    }
+
+    #[test]
+    fn right_arrow_on_recent_row_fills_query_without_executing() {
+        let mut fixture = Fixture::new("window-recent-right");
+        std::fs::write(
+            fixture.dir.join("apps/annotate.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Annotate\nIcon=annotate\nExec=annotate\n",
+        )
+        .unwrap();
+        fixture.apps = crate::sources::applications::AppIndex::from_dir(&fixture.dir.join("apps"));
+        let history = vec!["annotate".to_string(), "1 cup to ml".to_string()];
+        let ctx = fixture.context(&history);
+        let mut window = LauncherWindow::new();
+        window.history = history.clone();
+        window.show(&ctx);
+        let conversion = window
+            .results
+            .iter()
+            .position(|row| row.title == "1 cup to ml")
+            .unwrap();
+        window.selected = conversion;
+        let outcome = window.handle_key(Key::Right, Modifiers::default(), &ctx);
+        assert!(matches!(outcome, KeyOutcome::Handled));
+        assert!(window.visible);
+        assert_eq!(window.input.text(), "1 cup to ml");
+        assert_eq!(window.history, history);
+        assert!(
+            window
+                .results
+                .iter()
+                .any(|row| matches!(row.action, RowAction::Copy(_)))
+        );
+
+        let mut window = LauncherWindow::new();
+        window.history = history.clone();
+        window.show(&ctx);
+        let app_row = window
+            .results
+            .iter()
+            .position(|row| row.id == "app:annotate.desktop")
+            .unwrap();
+        window.selected = app_row;
+        let outcome = window.handle_key(Key::Right, Modifiers::default(), &ctx);
+        assert!(matches!(outcome, KeyOutcome::Handled));
+        assert!(window.visible);
+        assert_eq!(window.input.text(), "annotate");
+        assert_eq!(window.history, history);
+        assert!(
+            window
+                .results
+                .iter()
+                .any(|row| row.id == "app:annotate.desktop")
+        );
+        let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
+        assert!(
+            matches!(outcome, KeyOutcome::Activate(activation) if matches!(activation.action, RowAction::Launch { .. }))
+        );
         assert!(!window.visible);
     }
 
