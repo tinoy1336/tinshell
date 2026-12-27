@@ -1198,7 +1198,9 @@ Notes, files, annotate and media:
   cancelled or failed pastes leave targets unchanged, stale or missing paths
   report an error, non-file text clipboards report nothing to paste, errors
   report in the status bar, and a successful paste reloads and selects the
-  first pasted entry. Two-finger touchpad
+  first pasted entry. Shift-click extends a contiguous range from the existing
+  selection anchor, keeping the anchor fixed for subsequent Shift-clicks.
+  Two-finger touchpad
   horizontal swipes on the body navigate history on the axis stop frame:
   rightward negative dx goes back, leftward positive dx goes forward, with a
   100 px threshold, horizontal dominance lock, and cancellation by press, key,

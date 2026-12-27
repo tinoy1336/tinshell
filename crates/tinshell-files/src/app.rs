@@ -16,9 +16,9 @@ use tinshell_app::session::{
     WindowSession, resolve_placement,
 };
 use tinshell_app::{
-    AppEnv, AppError, AxisSource, CommandRegistry, ConfigApp, FileClipboard, OutputEvent,
-    OutputInfo, PointerKind, Service, ServiceError, ServiceHooks, SystemFileClipboard, TouchPhase,
-    WindowApplication, WindowBinding, WindowEvent, register_config_commands,
+    AppEnv, AppError, AxisSource, CommandRegistry, ConfigApp, FileClipboard, KeyModifiers,
+    OutputEvent, OutputInfo, PointerKind, Service, ServiceError, ServiceHooks, SystemFileClipboard,
+    TouchPhase, WindowApplication, WindowBinding, WindowEvent, register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_draw::{Point, Rect};
@@ -1520,7 +1520,20 @@ impl FilesApp {
         window.hover_column = None;
     }
 
+    #[cfg(test)]
     fn handle_pointer(&mut self, window_id: u64, kind: PointerKind, x: f64, y: f64) -> bool {
+        self.handle_pointer_with_modifiers(window_id, kind, x, y, KeyModifiers::default(), None)
+    }
+
+    pub fn handle_pointer_with_modifiers(
+        &mut self,
+        window_id: u64,
+        kind: PointerKind,
+        x: f64,
+        y: f64,
+        modifiers: KeyModifiers,
+        _serial: Option<u32>,
+    ) -> bool {
         if self.registry.get(window_id).is_none() {
             return false;
         }
@@ -1907,6 +1920,18 @@ impl FilesApp {
                     .map_or(0, |window| window.rows.len() as u64);
                 if id.0 >= HIT_ROW_BASE && id.0 < HIT_ROW_BASE + row_count {
                     let index = (id.0 - HIT_ROW_BASE) as usize;
+                    if modifiers.shift {
+                        self.last_row_press = None;
+                        let now_ms = self.now;
+                        if let Some(window) = self.registry.get_mut(window_id) {
+                            let before = window.scroll.offset;
+                            window.extend_selection_to(index);
+                            if window.scroll.offset != before {
+                                window.note_listing_scrollbar_activity(now_ms);
+                            }
+                        }
+                        return true;
+                    }
                     let now = Instant::now();
                     let double = matches!(
                         self.last_row_press,
@@ -3096,8 +3121,15 @@ impl WindowApplication for FilesApp {
                 };
                 let _ = self.handle_key(id, key, mods);
             }
-            WindowEvent::Pointer { kind, x, y, .. } => {
-                self.handle_pointer(id, *kind, *x, *y);
+            WindowEvent::Pointer {
+                kind,
+                x,
+                y,
+                modifiers,
+                serial,
+                ..
+            } => {
+                self.handle_pointer_with_modifiers(id, *kind, *x, *y, *modifiers, *serial);
             }
             WindowEvent::Touch { phase, x, y, .. } => {
                 self.handle_touch(id, *phase, *x, *y);
@@ -9496,6 +9528,122 @@ mod tests {
                 .status_text()
                 .contains("no longer exists")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn row_point_for(app: &FilesApp, id: u64, name: &str) -> (f64, f64) {
+        let window = app.registry.get(id).unwrap();
+        let index = window
+            .rows
+            .iter()
+            .position(|row| row.name == name)
+            .unwrap_or_else(|| panic!("missing row {name}"));
+        let layout = crate::render::compute_layout(window);
+        let list = layout.list.expect("listing visible");
+        center(crate::render::row_rect(list, index, window.scroll.offset))
+    }
+
+    #[test]
+    fn shift_click_extends_contiguous_range_from_anchor_with_pointer_modifiers() {
+        let dir = scratch("shift-select");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        for name in ["alpha.txt", "beta.txt", "gamma.txt", "delta.txt"] {
+            std::fs::write(work.join(name), b"x").unwrap();
+        }
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let key = format!("files-{id}");
+        let order: Vec<String> = app
+            .registry
+            .get(id)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| row.name.clone())
+            .collect();
+        let first = order[0].clone();
+        let second = order[1].clone();
+        let third = order[2].clone();
+        let (ax, ay) = row_point_for(&app, id, &first);
+        app.handle_pointer_with_modifiers(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            ax,
+            ay,
+            KeyModifiers::default(),
+            Some(3),
+        );
+        app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), ax, ay);
+        assert_eq!(
+            app.registry.get(id).unwrap().selected_path(),
+            Some(work.join(&first).to_string_lossy().as_ref())
+        );
+        let (gx, gy) = row_point_for(&app, id, &third);
+        let shift = KeyModifiers {
+            shift: true,
+            ..KeyModifiers::default()
+        };
+        app.window_event(
+            &key,
+            &WindowEvent::Pointer {
+                window: WindowId(1),
+                kind: PointerKind::Press(POINTER_PRIMARY),
+                source: tinshell_app::InputSource::Pointer,
+                x: gx,
+                y: gy,
+                modifiers: shift,
+                serial: Some(4),
+            },
+        );
+        app.window_event(
+            &key,
+            &WindowEvent::Pointer {
+                window: WindowId(1),
+                kind: PointerKind::Release(POINTER_PRIMARY),
+                source: tinshell_app::InputSource::Pointer,
+                x: gx,
+                y: gy,
+                modifiers: KeyModifiers::default(),
+                serial: Some(5),
+            },
+        );
+        let names: Vec<String> = app
+            .registry
+            .get(id)
+            .unwrap()
+            .selected_entries()
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        assert_eq!(names, vec![first.clone(), second.clone(), third.clone()]);
+        let (bx, by) = row_point_for(&app, id, &second);
+        app.handle_pointer_with_modifiers(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            bx,
+            by,
+            shift,
+            Some(6),
+        );
+        app.handle_pointer_with_modifiers(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            bx,
+            by,
+            KeyModifiers::default(),
+            Some(7),
+        );
+        let names: Vec<String> = app
+            .registry
+            .get(id)
+            .unwrap()
+            .selected_entries()
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        assert_eq!(names, vec![first, second]);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
