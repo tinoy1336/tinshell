@@ -299,6 +299,19 @@ pub struct ClosingConfirmation {
     pub fade: PopupFade,
 }
 
+/// Frame cadence and period for the pulsing drag-and-drop target glow.
+pub const DROP_PULSE_FRAME_MS: u64 = 16;
+pub const DROP_PULSE_PERIOD_MS: u64 = 640;
+
+/// Valid drag-and-drop target currently under the pointer in one window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DropHoverTarget {
+    Row(usize),
+    BreadcrumbSegment(usize),
+    BreadcrumbPopupRow(usize),
+    ListingBackground,
+}
+
 /// One browser window.
 pub struct BrowserWindow {
     pub id: u64,
@@ -340,6 +353,11 @@ pub struct BrowserWindow {
     pub status_rename: Option<StatusRename>,
     pub pending_confirmation: Option<PendingConfirmation>,
     pub drag_ghost: Option<DragGhostVisual>,
+    pub drop_target: Option<DropHoverTarget>,
+    pub drop_accepts_uri_list: bool,
+    pub(crate) drop_pulse_elapsed_ms: u64,
+    pub(crate) drop_pulse_last_tick_ms: Option<u64>,
+    pub(crate) drop_pulse_deadline_ms: Option<u64>,
     pub free_space: Option<FreeSpace>,
     pub back_stack: Vec<String>,
     pub forward_stack: Vec<String>,
@@ -440,6 +458,11 @@ impl BrowserWindow {
             status_rename: None,
             pending_confirmation: None,
             drag_ghost: None,
+            drop_target: None,
+            drop_accepts_uri_list: false,
+            drop_pulse_elapsed_ms: 0,
+            drop_pulse_last_tick_ms: None,
+            drop_pulse_deadline_ms: None,
             free_space: None,
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
@@ -633,6 +656,7 @@ impl BrowserWindow {
         self.debounce.cancel();
         self.path = path.to_string();
         self.drag_ghost = None;
+        self.clear_drop_hover();
         let _ = self.take_pending_confirmation_for_fade();
         self.path_autofill.reset();
         self.rename_autofill
@@ -729,6 +753,71 @@ impl BrowserWindow {
             }
         }
         self.rerender();
+    }
+
+    /// Set the valid drag-and-drop hover target and restart the pulse only when
+    /// the target changes. Returns true when the target changed.
+    pub fn set_drop_hover(&mut self, target: Option<DropHoverTarget>, now_ms: u64) -> bool {
+        if target == self.drop_target {
+            if target.is_some() && self.drop_pulse_deadline_ms.is_none() {
+                self.drop_pulse_last_tick_ms = Some(now_ms);
+                self.drop_pulse_deadline_ms = Some(now_ms.saturating_add(DROP_PULSE_FRAME_MS));
+                return true;
+            }
+            return false;
+        }
+        self.drop_target = target;
+        self.drop_pulse_elapsed_ms = 0;
+        if target.is_some() {
+            self.drop_pulse_last_tick_ms = Some(now_ms);
+            self.drop_pulse_deadline_ms = Some(now_ms.saturating_add(DROP_PULSE_FRAME_MS));
+        } else {
+            self.drop_pulse_last_tick_ms = None;
+            self.drop_pulse_deadline_ms = None;
+        }
+        true
+    }
+
+    /// Clear the drop hover target, payload acceptance and pulse timer.
+    pub fn clear_drop_hover(&mut self) {
+        self.drop_target = None;
+        self.drop_accepts_uri_list = false;
+        self.drop_pulse_elapsed_ms = 0;
+        self.drop_pulse_last_tick_ms = None;
+        self.drop_pulse_deadline_ms = None;
+    }
+
+    /// Next drop-target pulse frame deadline while a valid target is hovered.
+    pub fn drop_pulse_deadline_ms(&self) -> Option<u64> {
+        if self.destroyed || self.drop_target.is_none() {
+            return None;
+        }
+        self.drop_pulse_deadline_ms
+    }
+
+    /// Current pulse phase in `0.0..1.0`.
+    pub fn drop_pulse_phase(&self) -> f64 {
+        self.drop_pulse_elapsed_ms as f64 / DROP_PULSE_PERIOD_MS as f64
+    }
+
+    /// Current white glow opacity for a hovered drop target.
+    pub fn drop_pulse_alpha(&self) -> f64 {
+        let wave = 0.5 + 0.5 * (std::f64::consts::TAU * self.drop_pulse_phase()).cos();
+        0.45 + 0.55 * wave
+    }
+
+    fn tick_drop_pulse(&mut self, now_ms: u64) {
+        if self.drop_target.is_none() || self.destroyed {
+            self.drop_pulse_elapsed_ms = 0;
+            self.drop_pulse_last_tick_ms = None;
+            self.drop_pulse_deadline_ms = None;
+            return;
+        }
+        let last = self.drop_pulse_last_tick_ms.unwrap_or(now_ms);
+        let elapsed = now_ms.saturating_sub(last);
+        self.drop_pulse_last_tick_ms = Some(now_ms);
+        self.drop_pulse_elapsed_ms = (self.drop_pulse_elapsed_ms + elapsed) % DROP_PULSE_PERIOD_MS;
+        self.drop_pulse_deadline_ms = Some(now_ms.saturating_add(DROP_PULSE_FRAME_MS));
     }
 
     /// Poll the background preview worker.
@@ -934,6 +1023,7 @@ impl BrowserWindow {
         self.preview.tick_loading(now_ms);
         let animation_visible = self.focused && self.preview.enabled;
         self.preview.tick_animation(now_ms, animation_visible);
+        self.tick_drop_pulse(now_ms);
         self.listing_scrollbar.tick(now_ms as f64);
         self.update_tooltip();
         if self.monitor.changed(now_ms) {
@@ -2367,6 +2457,7 @@ impl BrowserWindow {
         self.confirm_frost_cache.borrow_mut().take();
         self.pending_confirmation = None;
         self.drag_ghost = None;
+        self.clear_drop_hover();
         self.breadcrumb_menu = None;
         self.breadcrumb_fade = None;
         self.closing_breadcrumb_menu = None;

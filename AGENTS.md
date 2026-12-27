@@ -1228,7 +1228,12 @@ Notes, files, annotate and media:
   and glows its column text white, using the shared glow blur and row-bounded
   clip so the glow stays inside the row. Row icons sit centered in a fixed-width
   cell measured from the file-type glyph metrics, so every row's Name text
-  starts at the same x regardless of glyph width or type. Drops move
+  starts at the same x regardless of glyph width or type. While a drag hovers a
+  valid drop target, folder rows, breadcrumb segments and breadcrumb popup rows
+  pulse a white hover glow on window frame deadlines and the listing background
+  shows a pulsing white edge glow; invalid, self and descendant targets stay
+  unlit, and the pulse clears on leave, drop, cancel, focus loss, navigation or
+  teardown so idle rendering returns to no animation deadline. Drops move
   within a filesystem and fall back to copy plus delete across devices, or copy
   for the copy drop action; self and descendant targets are refused, valid
   targets are folder rows, breadcrumb segments/popups and the listing

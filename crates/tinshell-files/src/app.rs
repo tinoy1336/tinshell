@@ -34,7 +34,8 @@ use crate::actions::{
 };
 use crate::browser::{
     BrowserControl, BrowserKeyOutcome, BrowserOptions, BrowserRegistry, BrowserWindow,
-    ControlOutcome, DragGhostVisual, DropAction, SwipeDirection, TrashConfig, is_directory_entry,
+    ControlOutcome, DragGhostVisual, DropAction, DropHoverTarget, SwipeDirection, TrashConfig,
+    is_directory_entry,
 };
 use crate::commands;
 use crate::config;
@@ -912,6 +913,7 @@ impl FilesApp {
                     window.debounce.deadline(),
                     window.monitor.next_deadline_ms(),
                     window.preview_deadline_ms(),
+                    window.drop_pulse_deadline_ms(),
                     window.popup_deadline_ms(self.now),
                     window.flick_deadline_ms(self.now),
                 ]
@@ -1123,6 +1125,8 @@ impl FilesApp {
                 .to_bits()
                 .hash(&mut hasher);
             window.preview.enabled.hash(&mut hasher);
+            window.drop_target.hash(&mut hasher);
+            window.drop_pulse_phase().to_bits().hash(&mut hasher);
             let preview_mode = match window.preview.mode {
                 PreviewMode::Pane => 0u8,
                 PreviewMode::Full => 1,
@@ -2007,6 +2011,7 @@ impl FilesApp {
                         let now_ms = self.now;
                         if let Some(window) = self.registry.get_mut(window_id) {
                             window.drag_ghost = None;
+                            window.clear_drop_hover();
                             let before = window.scroll.offset;
                             window.extend_selection_to(index);
                             if window.scroll.offset != before {
@@ -2021,6 +2026,7 @@ impl FilesApp {
                         let now_ms = self.now;
                         if let Some(window) = self.registry.get_mut(window_id) {
                             window.drag_ghost = None;
+                            window.clear_drop_hover();
                             let before = window.scroll.offset;
                             window.toggle_row(index);
                             if window.scroll.offset != before {
@@ -2040,6 +2046,7 @@ impl FilesApp {
                     if double {
                         self.last_row_press = None;
                         self.drag = None;
+                        self.clear_drop_hover_for(window_id);
                         let _ = self.activate_row(window_id, index);
                     } else {
                         self.last_row_press = Some((window_id, index, now));
@@ -2095,6 +2102,7 @@ impl FilesApp {
                     self.pointer_pressed_control = None;
                     self.last_row_press = None;
                     self.drag = None;
+                    self.clear_drop_hover_for(window_id);
                     let key = self
                         .registry
                         .get(window_id)
@@ -2737,40 +2745,60 @@ impl FilesApp {
 
     /// Activate a row by pointer index; directories navigate in place.
     fn update_drag_motion(&mut self, window_id: u64, x: f64, y: f64) {
-        let Some(drag) = self.drag.as_mut() else {
-            return;
-        };
-        if drag.window_id != window_id {
-            return;
-        }
-        drag.last_x = x;
-        drag.last_y = y;
-        if !drag.started {
-            let dx = x - drag.start_x;
-            let dy = y - drag.start_y;
-            if dx * dx + dy * dy >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX {
-                drag.started = true;
-                if let Ok(icon) = crate::render::render_drag_icon(drag.emoji, drag.count) {
-                    self.pending_drag_start = Some(DragStartRequest {
-                        serial: drag.serial,
-                        paths: drag.paths.clone(),
-                        text: None,
-                        icon,
-                    });
-                }
-                self.last_row_press = None;
-            }
-        }
-        if drag.started && !drag.wayland_requested {
-            let ghost = DragGhostVisual {
-                x,
-                y,
-                emoji: drag.emoji,
-                count: drag.count,
+        let started = {
+            let Some(drag) = self.drag.as_mut() else {
+                return;
             };
-            if let Some(window) = self.registry.get_mut(window_id) {
-                window.drag_ghost = Some(ghost);
+            if drag.window_id != window_id {
+                return;
             }
+            drag.last_x = x;
+            drag.last_y = y;
+            if !drag.started {
+                let dx = x - drag.start_x;
+                let dy = y - drag.start_y;
+                if dx * dx + dy * dy >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX {
+                    drag.started = true;
+                    if let Ok(icon) = crate::render::render_drag_icon(drag.emoji, drag.count) {
+                        self.pending_drag_start = Some(DragStartRequest {
+                            serial: drag.serial,
+                            paths: drag.paths.clone(),
+                            text: None,
+                            icon,
+                        });
+                    }
+                    self.last_row_press = None;
+                }
+            }
+            if drag.started && !drag.wayland_requested {
+                let ghost = DragGhostVisual {
+                    x,
+                    y,
+                    emoji: drag.emoji,
+                    count: drag.count,
+                };
+                if let Some(window) = self.registry.get_mut(window_id) {
+                    window.drag_ghost = Some(ghost);
+                }
+            }
+            drag.started
+        };
+        if started {
+            self.update_drop_hover(window_id, x, y);
+        }
+    }
+
+    fn update_drop_hover(&mut self, window_id: u64, x: f64, y: f64) {
+        let target = self.drop_hover_target_at(window_id, x, y);
+        let now = self.now;
+        if let Some(window) = self.registry.get_mut(window_id) {
+            window.set_drop_hover(target, now);
+        }
+    }
+
+    fn clear_drop_hover_for(&mut self, window_id: u64) {
+        if let Some(window) = self.registry.get_mut(window_id) {
+            window.clear_drop_hover();
         }
     }
 
@@ -2781,6 +2809,7 @@ impl FilesApp {
         };
         if let Some(window) = self.registry.get_mut(window_id) {
             window.drag_ghost = None;
+            window.clear_drop_hover();
         }
         if !drag.started {
             if drag.pressed_selected
@@ -2845,6 +2874,87 @@ impl FilesApp {
             && y < list.bottom()
         {
             return Some(window.path.clone());
+        }
+        None
+    }
+
+    fn drop_target_valid(paths: &[String], dest_dir: &str) -> bool {
+        if paths.is_empty() || !std::path::Path::new(dest_dir).is_dir() {
+            return false;
+        }
+        for source in paths {
+            if std::fs::symlink_metadata(source).is_err() {
+                return false;
+            }
+            let target = crate::fs::join(dest_dir, &crate::fs::basename(source));
+            if target == *source {
+                return false;
+            }
+            let prefix = if source.ends_with('/') {
+                source.clone()
+            } else {
+                format!("{source}/")
+            };
+            if target.starts_with(&prefix) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn drop_hover_target_at(&self, window_id: u64, x: f64, y: f64) -> Option<DropHoverTarget> {
+        let window = self.registry.get(window_id)?;
+        let layout = crate::render::compute_layout(window);
+        let point = Point::new(x, y);
+        let paths = self
+            .drag
+            .as_ref()
+            .filter(|drag| drag.window_id == window_id)
+            .map(|drag| drag.paths.as_slice());
+        let valid = |dest_dir: &str| -> bool {
+            match paths {
+                Some(paths) => Self::drop_target_valid(paths, dest_dir),
+                None => std::path::Path::new(dest_dir).is_dir(),
+            }
+        };
+        if window.breadcrumb_menu_interactive()
+            && let Some(hit) = layout.hit_map(window).hit(point)
+            && hit.0 >= HIT_BREADCRUMB_ROW_BASE
+            && let Some(menu) = &window.breadcrumb_menu
+        {
+            let index = (hit.0 - HIT_BREADCRUMB_ROW_BASE) as usize;
+            if let Some(entry) = menu.entries.get(index) {
+                return valid(&entry.path).then_some(DropHoverTarget::BreadcrumbPopupRow(index));
+            }
+            return None;
+        }
+        if let Some(hit) = layout.hit_map(window).hit(point) {
+            let row_count = window.rows.len() as u64;
+            if hit.0 >= HIT_ROW_BASE && hit.0 < HIT_ROW_BASE + row_count {
+                let index = (hit.0 - HIT_ROW_BASE) as usize;
+                let entry = &window.rows[index];
+                return (is_directory_entry(entry) && valid(&entry.path))
+                    .then_some(DropHoverTarget::Row(index));
+            }
+            if (HIT_SEGMENT_BASE..=HIT_SEGMENT_END).contains(&hit.0) {
+                let index = (hit.0 - HIT_SEGMENT_BASE) as usize;
+                if let Some(segment) = layout.segments.get(index)
+                    && !segment.target.is_empty()
+                {
+                    return valid(&segment.target)
+                        .then_some(DropHoverTarget::BreadcrumbSegment(index));
+                }
+                return None;
+            }
+        }
+        if let Some(list) = layout.list
+            && x >= list.x
+            && x < list.right()
+            && y >= list.y
+            && y < list.bottom()
+            && valid(&window.path)
+        {
+            return Some(DropHoverTarget::ListingBackground);
         }
         None
     }
@@ -3328,6 +3438,7 @@ impl WindowApplication for FilesApp {
                     window.focused = false;
                     window.blur_text_inputs();
                     window.drag_ghost = None;
+                    window.clear_drop_hover();
                 }
             }
             WindowEvent::Key {
@@ -3387,13 +3498,40 @@ impl WindowApplication for FilesApp {
             } => {
                 self.handle_pointer_with_modifiers(id, *kind, *x, *y, *modifiers, *serial);
             }
-            WindowEvent::DndEnter { x, y, .. } | WindowEvent::DndMotion { x, y, .. } => {
-                let _ = (x, y);
+            WindowEvent::DndEnter {
+                x,
+                y,
+                accepts_uri_list,
+                ..
+            } => {
+                let now = self.now;
+                if let Some(window) = self.registry.get_mut(id) {
+                    window.drop_accepts_uri_list = *accepts_uri_list;
+                    if !*accepts_uri_list {
+                        window.clear_drop_hover();
+                    }
+                }
+                if *accepts_uri_list {
+                    let target = self.drop_hover_target_at(id, *x, *y);
+                    if let Some(window) = self.registry.get_mut(id) {
+                        window.set_drop_hover(target, now);
+                    }
+                }
+            }
+            WindowEvent::DndMotion { x, y, .. } => {
+                let accepts = self
+                    .registry
+                    .get(id)
+                    .is_some_and(|window| window.drop_accepts_uri_list);
+                if accepts {
+                    self.update_drop_hover(id, *x, *y);
+                }
             }
             WindowEvent::DndLeave { .. } => {
                 self.drag = None;
                 if let Some(window) = self.registry.get_mut(id) {
                     window.drag_ghost = None;
+                    window.clear_drop_hover();
                 }
             }
             WindowEvent::DndDrop {
@@ -3423,12 +3561,14 @@ impl WindowApplication for FilesApp {
                 self.drag = None;
                 if let Some(window) = self.registry.get_mut(id) {
                     window.drag_ghost = None;
+                    window.clear_drop_hover();
                 }
             }
             WindowEvent::DragSourceFinished { .. } => {
                 self.drag = None;
                 if let Some(window) = self.registry.get_mut(id) {
                     window.drag_ghost = None;
+                    window.clear_drop_hover();
                 }
             }
             WindowEvent::Touch { phase, x, y, .. } => {
@@ -10608,6 +10748,171 @@ mod tests {
             std::fs::read(work.join("external.txt")).unwrap(),
             b"external"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn drop_hover_lights_valid_targets_and_clears_on_leave_invalid_and_focus_loss() {
+        let dir = scratch("drop-hover");
+        let work = dir.join("work");
+        let dest = work.join("dest");
+        let nested = dest.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(work.join("alpha.txt"), b"a").unwrap();
+        std::fs::write(work.join("beta.txt"), b"b").unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let key = format!("files-{id}");
+        let (ax, ay) = row_point_for(&app, id, "alpha.txt");
+        let (dx, dy) = row_point_for(&app, id, "dest");
+        let dest_index = app
+            .registry
+            .get(id)
+            .unwrap()
+            .rows
+            .iter()
+            .position(|row| row.name == "dest")
+            .unwrap();
+        assert_eq!(
+            app.drop_hover_target_at(id, dx, dy),
+            Some(crate::browser::DropHoverTarget::Row(dest_index))
+        );
+        assert_eq!(app.drop_hover_target_at(id, ax, ay), None);
+        assert!(!FilesApp::drop_target_valid(
+            &[dest.to_string_lossy().into_owned()],
+            &nested.to_string_lossy()
+        ));
+        assert!(!FilesApp::drop_target_valid(
+            &[dest.to_string_lossy().into_owned()],
+            &dest.to_string_lossy()
+        ));
+        assert!(FilesApp::drop_target_valid(
+            &[work.join("alpha.txt").to_string_lossy().into_owned()],
+            &dest.to_string_lossy()
+        ));
+
+        app.update_drop_hover(id, dx, dy);
+        {
+            let window = app.registry.get(id).unwrap();
+            assert_eq!(
+                window.drop_target,
+                Some(crate::browser::DropHoverTarget::Row(dest_index))
+            );
+            assert_eq!(window.drop_pulse_deadline_ms(), Some(app.now + 16));
+            assert!(
+                app.next_deadline_ms()
+                    .is_some_and(|deadline| deadline <= app.now + 16)
+            );
+        }
+        let start = app.now;
+        app.tick(start + 80);
+        {
+            let window = app.registry.get(id).unwrap();
+            assert!(window.drop_pulse_phase() > 0.0);
+            assert_eq!(window.drop_pulse_deadline_ms(), Some(start + 80 + 16));
+        }
+        app.window_event(
+            &key,
+            &WindowEvent::DndEnter {
+                window: WindowId(1),
+                x: dx,
+                y: dy,
+                accepts_uri_list: true,
+            },
+        );
+        assert_eq!(
+            app.registry.get(id).unwrap().drop_target,
+            Some(crate::browser::DropHoverTarget::Row(dest_index))
+        );
+        app.window_event(
+            &key,
+            &WindowEvent::DndMotion {
+                window: WindowId(1),
+                x: ax,
+                y: ay,
+            },
+        );
+        assert_eq!(app.registry.get(id).unwrap().drop_target, None);
+        app.window_event(
+            &key,
+            &WindowEvent::DndMotion {
+                window: WindowId(1),
+                x: dx,
+                y: dy,
+            },
+        );
+        assert_eq!(
+            app.registry.get(id).unwrap().drop_target,
+            Some(crate::browser::DropHoverTarget::Row(dest_index))
+        );
+        app.window_event(
+            &key,
+            &WindowEvent::DndLeave {
+                window: WindowId(1),
+            },
+        );
+        {
+            let window = app.registry.get(id).unwrap();
+            assert_eq!(window.drop_target, None);
+            assert_eq!(window.drop_pulse_deadline_ms(), None);
+        }
+
+        app.handle_pointer_with_modifiers(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            ax,
+            ay,
+            KeyModifiers::default(),
+            Some(1),
+        );
+        app.handle_pointer_with_modifiers(
+            id,
+            PointerKind::Motion,
+            dx,
+            dy,
+            KeyModifiers::default(),
+            None,
+        );
+        assert_eq!(
+            app.registry.get(id).unwrap().drop_target,
+            Some(crate::browser::DropHoverTarget::Row(dest_index))
+        );
+        assert!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .drop_pulse_deadline_ms()
+                .is_some()
+        );
+        app.handle_pointer_with_modifiers(
+            id,
+            PointerKind::Motion,
+            ax,
+            ay,
+            KeyModifiers::default(),
+            None,
+        );
+        assert_eq!(app.registry.get(id).unwrap().drop_target, None);
+        assert_eq!(app.registry.get(id).unwrap().drop_pulse_deadline_ms(), None);
+        app.handle_pointer_with_modifiers(
+            id,
+            PointerKind::Motion,
+            dx,
+            dy,
+            KeyModifiers::default(),
+            None,
+        );
+        assert!(app.registry.get(id).unwrap().drop_target.is_some());
+        app.window_event(
+            &key,
+            &WindowEvent::Focus {
+                window: WindowId(1),
+                focused: false,
+            },
+        );
+        assert_eq!(app.registry.get(id).unwrap().drop_target, None);
+        assert_eq!(app.registry.get(id).unwrap().drop_pulse_deadline_ms(), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

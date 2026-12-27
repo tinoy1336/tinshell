@@ -28,8 +28,8 @@ use tinshell_ui::{
 };
 
 use crate::browser::{
-    BreadcrumbMenu, BrowserControl, BrowserWindow, COLUMN_HEADER_HEIGHT, HEADER_HEIGHT, ROW_HEIGHT,
-    STATUS_HEIGHT, STATUS_SEPARATOR, SwipeDirection,
+    BreadcrumbMenu, BrowserControl, BrowserWindow, COLUMN_HEADER_HEIGHT, DropHoverTarget,
+    HEADER_HEIGHT, ROW_HEIGHT, STATUS_HEIGHT, STATUS_SEPARATOR, SwipeDirection,
 };
 use crate::fs::{
     DirEntry, ROW_GLYPHS, SortKey, glyph_for, listing_modified_text, listing_size_text,
@@ -2082,6 +2082,9 @@ pub fn draw_browser(canvas: &Canvas, window: &BrowserWindow) {
     draw_header(canvas, window, &layout, &ui_style);
     if let Some(list) = layout.list {
         draw_listing(canvas, window, list, &ui_style);
+        if window.drop_target == Some(DropHoverTarget::ListingBackground) {
+            draw_drop_background_glow(canvas, list, window.drop_pulse_alpha());
+        }
     }
     if let (Some(outer), Some(preview)) = (layout.preview_outer, &layout.preview) {
         draw_preview(canvas, window, &layout, outer, preview, &ui_style);
@@ -2200,6 +2203,8 @@ fn popup_surface_cache_key(
     }
     window.hover_row.hash(&mut hasher);
     window.hover_segment.hash(&mut hasher);
+    window.drop_target.hash(&mut hasher);
+    window.drop_pulse_phase().to_bits().hash(&mut hasher);
     window
         .hover_column
         .map(|key| match key {
@@ -2372,6 +2377,11 @@ fn draw_breadcrumb_menu_pane(
         .unwrap_or((1.0, 1.0));
     let key = popup_surface_cache_key(window, layout, menu_layout.rect, ui_style, scale_x, scale_y);
     let hover_row = window.hover_breadcrumb_menu_row;
+    let drop_hover_row = match window.drop_target {
+        Some(DropHoverTarget::BreadcrumbPopupRow(index)) => Some(index),
+        _ => None,
+    };
+    let drop_pulse = window.drop_pulse_alpha();
     let mut cache = window.menu_frost_cache.borrow_mut();
     let _ = popup_surface::paint_frosted_popup(
         canvas,
@@ -2395,7 +2405,9 @@ fn draw_breadcrumb_menu_pane(
                     continue;
                 };
                 let hovered = hover_row == Some(row.index);
-                let glow = row.active || hovered;
+                let drop_hovered = drop_hover_row == Some(row.index);
+                let glow = row.active || hovered || drop_hovered;
+                let glow_alpha = if drop_hovered { drop_pulse } else { 1.0 };
                 let colour = if row.active {
                     ui_style.accent
                 } else {
@@ -2442,15 +2454,22 @@ fn draw_breadcrumb_menu_pane(
                     let _ = cr.save();
                     cr.rectangle(glow_clip.x, glow_clip.y, glow_clip.width, glow_clip.height);
                     cr.clip();
-                    draw_text_shadow(
-                        group,
-                        &label_layout,
-                        x,
-                        y,
-                        &metrics,
-                        HOVER_GLOW_COLOUR,
-                        HOVER_GLOW_BLUR,
-                    );
+                    let draw_glow = |target: &Canvas| {
+                        draw_text_shadow(
+                            target,
+                            &label_layout,
+                            x,
+                            y,
+                            &metrics,
+                            HOVER_GLOW_COLOUR,
+                            HOVER_GLOW_BLUR,
+                        );
+                    };
+                    if glow_alpha < 1.0 {
+                        group.paint_group(glow_alpha.clamp(0.0, 1.0), draw_glow);
+                    } else {
+                        draw_glow(group);
+                    }
                     let _ = cr.restore();
                 }
                 let _ = cr.save();
@@ -2761,18 +2780,35 @@ fn draw_path_segments(
         glow_clip.height.max(0.0),
     );
     cr.clip();
-    let draw_text = |label: Rect, layout: &Layout, metrics: &LayoutMetrics, hovered: bool| {
-        if hovered {
+    let drop_segment = match window.drop_target {
+        Some(DropHoverTarget::BreadcrumbSegment(index)) => Some(index),
+        _ => None,
+    };
+    let drop_pulse = window.drop_pulse_alpha();
+    let draw_text = |label: Rect,
+                     layout: &Layout,
+                     metrics: &LayoutMetrics,
+                     hovered: bool,
+                     drop_hovered: bool| {
+        if hovered || drop_hovered {
             let (x, y) = aligned_text_xy(label, metrics, 0.0, 0.5);
-            draw_text_shadow(
-                canvas,
-                layout,
-                x,
-                y,
-                metrics,
-                HOVER_GLOW_COLOUR,
-                HOVER_GLOW_BLUR,
-            );
+            let glow_alpha = if drop_hovered { drop_pulse } else { 1.0 };
+            let draw_glow = |target: &Canvas| {
+                draw_text_shadow(
+                    target,
+                    layout,
+                    x,
+                    y,
+                    metrics,
+                    HOVER_GLOW_COLOUR,
+                    HOVER_GLOW_BLUR,
+                );
+            };
+            if glow_alpha < 1.0 {
+                canvas.paint_group(glow_alpha.clamp(0.0, 1.0), draw_glow);
+            } else {
+                draw_glow(canvas);
+            }
         }
         let inner = canvas.context();
         let _ = inner.save();
@@ -2795,7 +2831,8 @@ fn draw_path_segments(
             window.render_cache.borrow_mut().path_drawn_segments += 1;
         }
         if segment.target.is_empty() {
-            let hovered = window.hover_segment == Some(index);
+            let drop_hovered = drop_segment == Some(index);
+            let hovered = window.hover_segment == Some(index) || drop_hovered;
             let colour = if hovered {
                 window.style.ink
             } else {
@@ -2820,10 +2857,11 @@ fn draw_path_segments(
                 segment.rect.width,
                 HEADER_CONTENT_HEIGHT,
             );
-            draw_text(label, &sep_layout, &metrics, hovered);
+            draw_text(label, &sep_layout, &metrics, hovered, drop_hovered);
             continue;
         }
-        let hovered = window.hover_segment == Some(index);
+        let drop_hovered = drop_segment == Some(index);
+        let hovered = window.hover_segment == Some(index) || drop_hovered;
         let colour = if segment.current {
             window.style.accent
         } else {
@@ -2843,7 +2881,7 @@ fn draw_path_segments(
             (segment.rect.width - 2.0 * PATH_PAD_X).max(0.0),
             PATH_CONTENT_HEIGHT,
         );
-        draw_text(label, &seg_layout, &metrics, hovered);
+        draw_text(label, &seg_layout, &metrics, hovered, drop_hovered);
     }
     let _ = cr.restore();
     draw_path_edge_indicators(canvas, window, layout);
@@ -3003,7 +3041,9 @@ fn draw_listing(canvas: &Canvas, window: &BrowserWindow, list: Rect, ui_style: &
             continue;
         };
         let row = row_rect(list, index, window.scroll.offset);
-        let highlight = if window.is_row_selected(index) {
+        let highlight = if window.drop_target == Some(DropHoverTarget::Row(index)) {
+            RowHighlight::DropHover
+        } else if window.is_row_selected(index) {
             RowHighlight::Selected
         } else if window.hover_row == Some(index) {
             RowHighlight::Hovered
@@ -3021,6 +3061,44 @@ fn draw_listing(canvas: &Canvas, window: &BrowserWindow, list: Rect, ui_style: &
     let _ = window
         .listing_scrollbar
         .paint(canvas, viewport, &window.scroll);
+}
+
+fn draw_drop_background_glow(canvas: &Canvas, list: Rect, pulse: f64) {
+    let peak = glow::HOVER_GLOW_PEAK_ALPHA * pulse.clamp(0.0, 1.0);
+    if peak <= 0.0 || list.width <= 0.0 || list.height <= 0.0 {
+        return;
+    }
+    let depth = glow::HOVER_GLOW_EXTENT.min(list.height / 2.0);
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.rectangle(list.x, list.y, list.width, list.height);
+    cr.clip();
+    let edges = [
+        (
+            cairo::LinearGradient::new(list.x, list.y, list.x, list.y + depth),
+            Rect::new(list.x, list.y, list.width, depth),
+        ),
+        (
+            cairo::LinearGradient::new(list.x, list.bottom(), list.x, list.bottom() - depth),
+            Rect::new(list.x, list.bottom() - depth, list.width, depth),
+        ),
+        (
+            cairo::LinearGradient::new(list.x, list.y, list.x + depth, list.y),
+            Rect::new(list.x, list.y, depth, list.height),
+        ),
+        (
+            cairo::LinearGradient::new(list.right(), list.y, list.right() - depth, list.y),
+            Rect::new(list.right() - depth, list.y, depth, list.height),
+        ),
+    ];
+    for (gradient, rect) in edges {
+        gradient.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, peak);
+        gradient.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0);
+        let _ = cr.set_source(&gradient);
+        cr.rectangle(rect.x, rect.y, rect.width.max(0.0), rect.height.max(0.0));
+        let _ = cr.fill();
+    }
+    let _ = cr.restore();
 }
 
 fn draw_column_separators(canvas: &Canvas, columns: &ColumnLayout) {
@@ -3342,28 +3420,36 @@ enum RowHighlight {
     None,
     Selected,
     Hovered,
+    DropHover,
 }
 
 impl RowHighlight {
     fn glow_colour(self, window: &BrowserWindow) -> Option<Paint> {
         match self {
             Self::Selected => Some(row_glow_colour(window, true)),
-            Self::Hovered => Some(row_glow_colour(window, false)),
+            Self::Hovered | Self::DropHover => Some(row_glow_colour(window, false)),
             Self::None => None,
+        }
+    }
+
+    fn glow_opacity(self, window: &BrowserWindow) -> f64 {
+        match self {
+            Self::DropHover => window.drop_pulse_alpha().clamp(0.0, 1.0),
+            Self::None | Self::Selected | Self::Hovered => 1.0,
         }
     }
 
     fn name_colour(self, window: &BrowserWindow) -> Paint {
         match self {
             Self::Selected => row_glow_colour(window, true),
-            Self::None | Self::Hovered => window.style.ink,
+            Self::None | Self::Hovered | Self::DropHover => window.style.ink,
         }
     }
 
     fn meta_colour(self, window: &BrowserWindow) -> Paint {
         match self {
             Self::Selected => row_glow_colour(window, true),
-            Self::None | Self::Hovered => window.style.text,
+            Self::None | Self::Hovered | Self::DropHover => window.style.text,
         }
     }
 }
@@ -3523,8 +3609,9 @@ fn draw_row_content(
                 colour,
             );
         };
-        if opacity < 1.0 {
-            canvas.paint_group(opacity, draw_glow);
+        if opacity < 1.0 || highlight.glow_opacity(window) < 1.0 {
+            let glow_opacity = opacity * highlight.glow_opacity(window);
+            canvas.paint_group(glow_opacity, draw_glow);
         } else {
             draw_glow(canvas);
         }
@@ -6619,6 +6706,117 @@ mod tests {
                 "image vertically centered for {window_width}x{window_height} {mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn drop_target_pulse_schedules_frames_and_clears_to_idle() {
+        let mut window = sample_window(false, 620.0, 390.0);
+        window.select(None);
+        let hub = crate::listing::ListingHub::new();
+        assert!(window.set_drop_hover(Some(DropHoverTarget::Row(1)), 1_000));
+        assert_eq!(window.drop_target, Some(DropHoverTarget::Row(1)));
+        assert_eq!(window.drop_pulse_deadline_ms(), Some(1_016));
+        assert_eq!(window.drop_pulse_phase(), 0.0);
+        assert!((window.drop_pulse_alpha() - 1.0).abs() < 1e-6);
+        window.tick(1_048, &hub);
+        assert_eq!(window.drop_pulse_deadline_ms(), Some(1_064));
+        assert!((window.drop_pulse_phase() - 48.0 / 640.0).abs() < 1e-6);
+        assert!((0.45..1.0).contains(&window.drop_pulse_alpha()));
+        window.tick(1_320, &hub);
+        assert!((window.drop_pulse_phase() - 0.5).abs() < 1e-6);
+        assert!((window.drop_pulse_alpha() - 0.45).abs() < 1e-6);
+        window.clear_drop_hover();
+        assert_eq!(window.drop_target, None);
+        assert_eq!(window.drop_pulse_deadline_ms(), None);
+        window.tick(1_400, &hub);
+        assert_eq!(window.drop_pulse_deadline_ms(), None);
+    }
+
+    #[test]
+    fn drop_target_glow_paints_valid_targets_and_clears() {
+        let mut window = sample_window(false, 620.0, 390.0);
+        window.select(None);
+        let layout = compute_layout(&window);
+        let list = layout.list.unwrap();
+        let row = row_rect(list, 1, window.scroll.offset);
+        let plain = render_rgba(&window, 1.0);
+        window.set_drop_hover(Some(DropHoverTarget::Row(1)), 1_000);
+        let row_lit = render_rgba(&window, 1.0);
+        let mut row_changed = 0usize;
+        for y in row.y as i32..row.bottom() as i32 {
+            for x in row.x as i32..row.right() as i32 {
+                if pixel(&plain, x, y) != pixel(&row_lit, x, y) {
+                    row_changed += 1;
+                }
+            }
+        }
+        assert!(row_changed > 20, "drop row target glows: {row_changed}");
+        window.tick(1_320, &crate::listing::ListingHub::new());
+        let row_dim = render_rgba(&window, 1.0);
+        assert_ne!(row_lit.3, row_dim.3, "pulse phase changes rendered glow");
+        window.clear_drop_hover();
+        let cleared = render_rgba(&window, 1.0);
+        assert_eq!(
+            plain.3, cleared.3,
+            "clearing the drop target restores the frame"
+        );
+
+        let segment_index = layout
+            .segments
+            .iter()
+            .position(|segment| !segment.target.is_empty())
+            .expect("path segment");
+        let segment_plain = render_rgba(&window, 1.0);
+        window.set_drop_hover(
+            Some(DropHoverTarget::BreadcrumbSegment(segment_index)),
+            1_000,
+        );
+        let segment_lit = render_rgba(&window, 1.0);
+        assert_ne!(segment_plain.3, segment_lit.3, "breadcrumb segment glows");
+        window.clear_drop_hover();
+
+        let background_plain = render_rgba(&window, 1.0);
+        window.set_drop_hover(Some(DropHoverTarget::ListingBackground), 1_000);
+        let background_lit = render_rgba(&window, 1.0);
+        assert_ne!(
+            background_plain.3, background_lit.3,
+            "listing background glows"
+        );
+        let edge_x = (list.x + 2.0) as i32;
+        let edge_y = (list.bottom() - 2.0) as i32;
+        let before = pixel(&background_plain, edge_x, edge_y);
+        let after = pixel(&background_lit, edge_x, edge_y);
+        assert!(
+            after.0 > before.0 || after.1 > before.1 || after.2 > before.2,
+            "listing edge glow brightens: {before:?} -> {after:?}"
+        );
+        window.clear_drop_hover();
+
+        let mut menu_window = sample_window(false, 620.0, 390.0);
+        let arrow_index = compute_layout(&menu_window)
+            .segments
+            .iter()
+            .position(|segment| segment.target.is_empty())
+            .unwrap();
+        menu_window.breadcrumb_menu = Some(BreadcrumbMenu {
+            arrow_index,
+            parent: "/".into(),
+            entries: vec![crate::browser::BreadcrumbEntry {
+                label: "alpha".into(),
+                path: "/alpha".into(),
+                current: false,
+            }],
+            scroll_offset: 0.0,
+            horizontal_scroll_offset: 0.0,
+        });
+        menu_window.select(None);
+        let menu_plain = render_rgba(&menu_window, 1.0);
+        menu_window.set_drop_hover(Some(DropHoverTarget::BreadcrumbPopupRow(0)), 1_000);
+        let menu_lit = render_rgba(&menu_window, 1.0);
+        assert_ne!(menu_plain.3, menu_lit.3, "breadcrumb popup row glows");
+        menu_window.clear_drop_hover();
+        let menu_cleared = render_rgba(&menu_window, 1.0);
+        assert_eq!(menu_plain.3, menu_cleared.3);
     }
 
     #[test]
