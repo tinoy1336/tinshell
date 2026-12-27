@@ -1,9 +1,6 @@
 //! Pure per-line Markdown parsing and view projection for the note editor.
-//!
-//! The parser never owns document state. It turns one raw logical line plus
-//! its fenced-code context into block metadata, styled raw cells, hidden
-//! delimiter ranges and a display projection with raw/display mappings. Raw
-//! text remains the only authoritative note content.
+//! Turns one raw line and fenced-code context into block metadata, styled
+//! cells, hidden delimiter ranges and raw/display mappings over raw text.
 
 /// Inline style flags applied to parsed characters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -467,6 +464,246 @@ fn token_with_hidden_markers(
     });
 }
 
+fn try_escape(
+    chars: &[char],
+    index: usize,
+    end: usize,
+    start: usize,
+    cells: &mut [Cell],
+    escapes: &mut Vec<(usize, usize)>,
+) -> Option<usize> {
+    if chars[index] != '\\'
+        || index + 1 >= end
+        || !is_escapable(chars[index + 1])
+        || escaped(chars, index, start)
+    {
+        return None;
+    }
+    let id = escapes.len();
+    escapes.push((index, index + 2));
+    cells[index].hide = Some(HideKind::Escape(id));
+    Some(index + 2)
+}
+
+fn try_code_span(
+    chars: &[char],
+    index: usize,
+    end: usize,
+    cells: &mut [Cell],
+    tokens: &mut Vec<Token>,
+) -> Option<usize> {
+    if chars[index] != '`' {
+        return None;
+    }
+    let run = run_length(chars, index, end, '`');
+    if let Some(close) = closing_backtick_run(chars, index + run, end, run) {
+        let style = InlineStyle::default().with_code();
+        let content_start = index + run;
+        token_with_hidden_markers(
+            cells,
+            tokens,
+            index,
+            content_start,
+            content_start,
+            close,
+            close,
+            close + run,
+            style,
+            None,
+        );
+        return Some(close + run);
+    }
+    Some(index + run)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_link_token(
+    chars: &[char],
+    index: usize,
+    start: usize,
+    end: usize,
+    cells: &mut [Cell],
+    tokens: &mut Vec<Token>,
+    escapes: &mut Vec<(usize, usize)>,
+) -> Option<usize> {
+    if chars[index] != '[' || escaped(chars, index, start) {
+        return None;
+    }
+    let label_close = find_bracket_close(chars, index, end)?;
+    if label_close + 1 >= end || chars[label_close + 1] != '(' {
+        return None;
+    }
+    let paren_close = find_paren_close(chars, label_close + 1, end)?;
+    let destination: String = chars[label_close + 2..paren_close].iter().collect();
+    let destination = destination.trim().to_string();
+    if destination.is_empty() {
+        return None;
+    }
+    let style = InlineStyle::default().with_link();
+    let id = tokens.len();
+    let label_start = index + 1;
+    let label_end = label_close;
+    token_with_hidden_markers(
+        cells,
+        tokens,
+        index,
+        label_start,
+        label_start,
+        label_end,
+        label_close,
+        paren_close + 1,
+        style,
+        Some(LinkData {
+            destination,
+            label_start,
+            label_end,
+        }),
+    );
+    // Hide the destination and the remaining `](` syntax.
+    hide_range(
+        cells,
+        label_close,
+        paren_close + 1,
+        HideKind::Token(id),
+        style,
+    );
+    parse_inline(chars, label_start, label_end, cells, tokens, escapes, false);
+    Some(paren_close + 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_strike_token(
+    chars: &[char],
+    index: usize,
+    end: usize,
+    cells: &mut [Cell],
+    tokens: &mut Vec<Token>,
+    escapes: &mut Vec<(usize, usize)>,
+    allow_links: bool,
+) -> Option<usize> {
+    if chars[index] != '~' || index + 1 >= end || chars[index + 1] != '~' {
+        return None;
+    }
+    if let Some(close) = find_emphasis_close(chars, index + 2, end, '~', 2) {
+        let style = InlineStyle::default().with_strike();
+        token_with_hidden_markers(
+            cells,
+            tokens,
+            index,
+            index + 2,
+            index + 2,
+            close,
+            close,
+            close + 2,
+            style,
+            None,
+        );
+        parse_inline(chars, index + 2, close, cells, tokens, escapes, allow_links);
+        return Some(close + 2);
+    }
+    let mut content_end = end;
+    if content_end > index + 3 && chars[content_end - 1] == '~' {
+        content_end -= 1;
+    }
+    let style = InlineStyle::default().with_strike();
+    set_range_style(cells, index + 2, content_end, style);
+    parse_inline(
+        chars,
+        index + 2,
+        content_end,
+        cells,
+        tokens,
+        escapes,
+        allow_links,
+    );
+    Some(end)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_emphasis_token(
+    chars: &[char],
+    index: usize,
+    start: usize,
+    end: usize,
+    delim: char,
+    cells: &mut [Cell],
+    tokens: &mut Vec<Token>,
+    escapes: &mut Vec<(usize, usize)>,
+    allow_links: bool,
+) -> Option<usize> {
+    if delim == '_' && !underscore_can_open(chars, index, start) {
+        return Some(index + 1);
+    }
+    let run = run_length(chars, index, end, delim);
+    if run >= 3
+        && let Some(close) = find_emphasis_close(chars, index + 3, end, delim, 3)
+    {
+        let style = InlineStyle::default().with_bold().with_italic();
+        token_with_hidden_markers(
+            cells,
+            tokens,
+            index,
+            index + 3,
+            index + 3,
+            close,
+            close,
+            close + 3,
+            style,
+            None,
+        );
+        parse_inline(chars, index + 3, close, cells, tokens, escapes, allow_links);
+        return Some(close + 3);
+    }
+    if run >= 2 {
+        if let Some(close) = find_emphasis_close(chars, index + 2, end, delim, 2)
+            && close > index + 2
+        {
+            let style = InlineStyle::default().with_bold();
+            token_with_hidden_markers(
+                cells,
+                tokens,
+                index,
+                index + 2,
+                index + 2,
+                close,
+                close,
+                close + 2,
+                style,
+                None,
+            );
+            parse_inline(chars, index + 2, close, cells, tokens, escapes, allow_links);
+            return Some(close + 2);
+        }
+        // Leave one unmatched opener literal so a remaining single
+        // delimiter can pair with a closer or apply partial styling.
+        return Some(index + 1);
+    }
+    if let Some(close) = find_emphasis_close(chars, index + 1, end, delim, 1)
+        && close > index + 1
+    {
+        let style = InlineStyle::default().with_italic();
+        token_with_hidden_markers(
+            cells,
+            tokens,
+            index,
+            index + 1,
+            index + 1,
+            close,
+            close,
+            close + 1,
+            style,
+            None,
+        );
+        parse_inline(chars, index + 1, close, cells, tokens, escapes, allow_links);
+        return Some(close + 1);
+    }
+    // Unmatched single marker stays visible with partial styling.
+    let style = InlineStyle::default().with_italic();
+    set_range_style(cells, index + 1, end, style);
+    parse_inline(chars, index + 1, end, cells, tokens, escapes, allow_links);
+    Some(end)
+}
+
 fn parse_inline(
     chars: &[char],
     start: usize,
@@ -478,201 +715,39 @@ fn parse_inline(
 ) {
     let mut index = start;
     while index < end {
-        if chars[index] == '\\'
-            && index + 1 < end
-            && is_escapable(chars[index + 1])
-            && !escaped(chars, index, start)
+        if let Some(next) = try_escape(chars, index, end, start, cells, escapes) {
+            index = next;
+            continue;
+        }
+        if let Some(next) = try_code_span(chars, index, end, cells, tokens) {
+            index = next;
+            continue;
+        }
+        if allow_links
+            && let Some(next) = try_link_token(chars, index, start, end, cells, tokens, escapes)
         {
-            let id = escapes.len();
-            escapes.push((index, index + 2));
-            cells[index].hide = Some(HideKind::Escape(id));
-            index += 2;
+            index = next;
             continue;
         }
-        if chars[index] == '`' {
-            let run = run_length(chars, index, end, '`');
-            if let Some(close) = closing_backtick_run(chars, index + run, end, run) {
-                let style = InlineStyle::default().with_code();
-                let content_start = index + run;
-                let content_end = close;
-                token_with_hidden_markers(
-                    cells,
-                    tokens,
-                    index,
-                    content_start,
-                    content_start,
-                    content_end,
-                    close,
-                    close + run,
-                    style,
-                    None,
-                );
-                index = close + run;
-                continue;
-            }
-            index += run;
+        if let Some(next) = try_strike_token(chars, index, end, cells, tokens, escapes, allow_links)
+        {
+            index = next;
             continue;
         }
-        if allow_links && chars[index] == '[' && !escaped(chars, index, start) {
-            if let Some(label_close) = find_bracket_close(chars, index, end)
-                && label_close + 1 < end
-                && chars[label_close + 1] == '('
-                && let Some(paren_close) = find_paren_close(chars, label_close + 1, end)
-            {
-                let destination: String = chars[label_close + 2..paren_close].iter().collect();
-                let destination = destination.trim().to_string();
-                if !destination.is_empty() {
-                    let style = InlineStyle::default().with_link();
-                    let id = tokens.len();
-                    let label_start = index + 1;
-                    let label_end = label_close;
-                    token_with_hidden_markers(
-                        cells,
-                        tokens,
-                        index,
-                        label_start,
-                        label_start,
-                        label_end,
-                        label_close,
-                        paren_close + 1,
-                        style,
-                        Some(LinkData {
-                            destination,
-                            label_start,
-                            label_end,
-                        }),
-                    );
-                    // Hide the destination and the remaining `](` syntax.
-                    hide_range(
-                        cells,
-                        label_close,
-                        paren_close + 1,
-                        HideKind::Token(id),
-                        style,
-                    );
-                    parse_inline(chars, label_start, label_end, cells, tokens, escapes, false);
-                    index = paren_close + 1;
-                    continue;
-                }
-            }
-            index += 1;
-            continue;
-        }
-        if chars[index] == '~' && index + 1 < end && chars[index + 1] == '~' {
-            if let Some(close) = find_emphasis_close(chars, index + 2, end, '~', 2) {
-                let style = InlineStyle::default().with_strike();
-                token_with_hidden_markers(
-                    cells,
-                    tokens,
-                    index,
-                    index + 2,
-                    index + 2,
-                    close,
-                    close,
-                    close + 2,
-                    style,
-                    None,
-                );
-                parse_inline(chars, index + 2, close, cells, tokens, escapes, allow_links);
-                index = close + 2;
-                continue;
-            }
-            let mut content_end = end;
-            if content_end > index + 3 && chars[content_end - 1] == '~' {
-                content_end -= 1;
-            }
-            let style = InlineStyle::default().with_strike();
-            set_range_style(cells, index + 2, content_end, style);
-            parse_inline(
+        if (chars[index] == '*' || chars[index] == '_')
+            && let Some(next) = try_emphasis_token(
                 chars,
-                index + 2,
-                content_end,
+                index,
+                start,
+                end,
+                chars[index],
                 cells,
                 tokens,
                 escapes,
                 allow_links,
-            );
-            index = end;
-            continue;
-        }
-        if chars[index] == '*' || chars[index] == '_' {
-            let delim = chars[index];
-            if delim == '_' && !underscore_can_open(chars, index, start) {
-                index += 1;
-                continue;
-            }
-            let run = run_length(chars, index, end, delim);
-            if run >= 3
-                && let Some(close) = find_emphasis_close(chars, index + 3, end, delim, 3)
-            {
-                let style = InlineStyle::default().with_bold().with_italic();
-                token_with_hidden_markers(
-                    cells,
-                    tokens,
-                    index,
-                    index + 3,
-                    index + 3,
-                    close,
-                    close,
-                    close + 3,
-                    style,
-                    None,
-                );
-                parse_inline(chars, index + 3, close, cells, tokens, escapes, allow_links);
-                index = close + 3;
-                continue;
-            }
-            if run >= 2 {
-                if let Some(close) = find_emphasis_close(chars, index + 2, end, delim, 2)
-                    && close > index + 2
-                {
-                    let style = InlineStyle::default().with_bold();
-                    token_with_hidden_markers(
-                        cells,
-                        tokens,
-                        index,
-                        index + 2,
-                        index + 2,
-                        close,
-                        close,
-                        close + 2,
-                        style,
-                        None,
-                    );
-                    parse_inline(chars, index + 2, close, cells, tokens, escapes, allow_links);
-                    index = close + 2;
-                    continue;
-                }
-                // Leave one unmatched opener literal so a remaining single
-                // delimiter can pair with a closer or apply partial styling.
-                index += 1;
-                continue;
-            }
-            if let Some(close) = find_emphasis_close(chars, index + 1, end, delim, 1)
-                && close > index + 1
-            {
-                let style = InlineStyle::default().with_italic();
-                token_with_hidden_markers(
-                    cells,
-                    tokens,
-                    index,
-                    index + 1,
-                    index + 1,
-                    close,
-                    close,
-                    close + 1,
-                    style,
-                    None,
-                );
-                parse_inline(chars, index + 1, close, cells, tokens, escapes, allow_links);
-                index = close + 1;
-                continue;
-            }
-            // Unmatched single marker stays visible with partial styling.
-            let style = InlineStyle::default().with_italic();
-            set_range_style(cells, index + 1, end, style);
-            parse_inline(chars, index + 1, end, cells, tokens, escapes, allow_links);
-            index = end;
+            )
+        {
+            index = next;
             continue;
         }
         index += 1;
@@ -693,6 +768,165 @@ fn simple_plain_line(raw_line: &str) -> bool {
         }
     }
     !matches!(first_non_space, Some(ch) if ch.is_ascii_digit())
+}
+
+fn parse_quote_line(
+    chars: &[char],
+    leading_spaces: usize,
+    cells: &mut [Cell],
+    tokens: &mut Vec<Token>,
+    escapes: &mut Vec<(usize, usize)>,
+) -> Option<(BlockKind, usize)> {
+    let len = chars.len();
+    let mut quote_index = leading_spaces;
+    let mut quote_level = 0usize;
+    while quote_index < len && chars[quote_index] == '>' {
+        quote_level += 1;
+        quote_index += 1;
+        if quote_index < len && chars[quote_index] == ' ' {
+            quote_index += 1;
+        }
+    }
+    if quote_level == 0 {
+        return None;
+    }
+    let marker_end = quote_index;
+    for cell in cells.iter_mut().take(marker_end) {
+        cell.hide = Some(HideKind::BlockMarker);
+    }
+    parse_inline(chars, marker_end, len, cells, tokens, escapes, true);
+    Some((BlockKind::Quote { level: quote_level }, marker_end))
+}
+
+fn parse_heading_line(
+    chars: &[char],
+    leading_spaces: usize,
+    cells: &mut [Cell],
+    tokens: &mut Vec<Token>,
+    escapes: &mut Vec<(usize, usize)>,
+) -> Option<(BlockKind, usize)> {
+    let len = chars.len();
+    if leading_spaces > 3 || leading_spaces >= len || chars[leading_spaces] != '#' {
+        return None;
+    }
+    let hashes = run_length(chars, leading_spaces, len, '#');
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let after = leading_spaces + hashes;
+    if after != len && chars[after] != ' ' && chars[after] != '\t' {
+        return None;
+    }
+    let mut marker_end = after;
+    if marker_end < len && chars[marker_end] == ' ' {
+        marker_end += 1;
+    }
+    for cell in cells.iter_mut().take(marker_end) {
+        cell.hide = Some(HideKind::BlockMarker);
+    }
+    parse_inline(chars, marker_end, len, cells, tokens, escapes, true);
+    Some((BlockKind::Heading(hashes as u8), marker_end))
+}
+
+fn parse_list_line(
+    chars: &[char],
+    leading_spaces: usize,
+    cells: &mut [Cell],
+    tokens: &mut Vec<Token>,
+    escapes: &mut Vec<(usize, usize)>,
+) -> Option<(BlockKind, usize, Option<CheckboxInfo>)> {
+    let len = chars.len();
+    let list_level = (leading_spaces / 2).min(5);
+    if leading_spaces >= len {
+        return None;
+    }
+    let marker = chars[leading_spaces];
+    let unordered = matches!(marker, '-' | '*' | '+');
+    if unordered
+        && leading_spaces + 1 < len
+        && (chars[leading_spaces + 1] == ' ' || chars[leading_spaces + 1] == '\t')
+    {
+        let after_bullet = leading_spaces + 2;
+        let checkbox_at = after_bullet;
+        if checkbox_at + 2 < len
+            && chars[checkbox_at] == '['
+            && chars[checkbox_at + 2] == ']'
+            && matches!(chars[checkbox_at + 1], ' ' | 'x' | 'X')
+            && (checkbox_at + 3 == len
+                || chars[checkbox_at + 3] == ' '
+                || chars[checkbox_at + 3] == '\t')
+        {
+            let checked = matches!(chars[checkbox_at + 1], 'x' | 'X');
+            let mut marker_end = checkbox_at + 3;
+            if marker_end < len && chars[marker_end] == ' ' {
+                marker_end += 1;
+            }
+            for cell in cells.iter_mut().take(marker_end) {
+                cell.hide = Some(HideKind::BlockMarker);
+            }
+            let checkbox = Some(CheckboxInfo {
+                checked,
+                toggle_char: checkbox_at + 1,
+                marker_start: 0,
+                marker_end,
+            });
+            parse_inline(chars, marker_end, len, cells, tokens, escapes, true);
+            return Some((
+                BlockKind::Checkbox {
+                    checked,
+                    level: list_level,
+                },
+                marker_end,
+                checkbox,
+            ));
+        }
+        let marker_end = (leading_spaces + 2).min(len);
+        for cell in cells.iter_mut().take(marker_end) {
+            cell.hide = Some(HideKind::BlockMarker);
+        }
+        parse_inline(chars, marker_end, len, cells, tokens, escapes, true);
+        return Some((
+            BlockKind::List {
+                ordered: false,
+                number: 0,
+                level: list_level,
+            },
+            marker_end,
+            None,
+        ));
+    }
+    if marker.is_ascii_digit() {
+        let mut digits_end = leading_spaces;
+        while digits_end < len && chars[digits_end].is_ascii_digit() {
+            digits_end += 1;
+        }
+        if digits_end < len
+            && matches!(chars[digits_end], '.' | ')')
+            && digits_end + 1 < len
+            && (chars[digits_end + 1] == ' ' || chars[digits_end + 1] == '\t')
+        {
+            let number: u32 = chars[leading_spaces..digits_end]
+                .iter()
+                .collect::<String>()
+                .parse()
+                .unwrap_or(1);
+            let marker_end = digits_end + 2;
+            for cell in cells.iter_mut().take(marker_end) {
+                cell.hide = Some(HideKind::BlockMarker);
+            }
+            parse_inline(chars, marker_end, len, cells, tokens, escapes, true);
+            return Some((
+                BlockKind::List {
+                    ordered: true,
+                    number,
+                    level: list_level,
+                },
+                marker_end,
+                None,
+            ));
+        }
+    }
+    None
 }
 
 impl ParsedLine {
@@ -787,34 +1021,17 @@ impl ParsedLine {
         let chars: Vec<char> = raw_line.chars().collect();
         let mut cells = blank_cells(len);
         let leading_spaces = chars.iter().take_while(|ch| **ch == ' ').count();
-        // Blockquote prefix, supporting repeated `>` nesting.
-        let mut quote_index = leading_spaces;
-        let mut quote_level = 0usize;
-        while quote_index < len && chars[quote_index] == '>' {
-            quote_level += 1;
-            quote_index += 1;
-            if quote_index < len && chars[quote_index] == ' ' {
-                quote_index += 1;
-            }
-        }
-        if quote_level > 0 {
-            let marker_end = quote_index;
-            for cell in cells.iter_mut().take(marker_end) {
-                cell.hide = Some(HideKind::BlockMarker);
-            }
-            parse_inline(
-                &chars,
-                marker_end,
-                len,
-                &mut cells,
-                &mut tokens,
-                &mut escapes,
-                true,
-            );
+        if let Some((block, content_start)) = parse_quote_line(
+            &chars,
+            leading_spaces,
+            &mut cells,
+            &mut tokens,
+            &mut escapes,
+        ) {
             return Self {
                 raw_char_len: len,
-                block: BlockKind::Quote { level: quote_level },
-                content_start: marker_end,
+                block,
+                content_start,
                 has_block_marker: true,
                 cells,
                 tokens,
@@ -823,175 +1040,44 @@ impl ParsedLine {
                 context_after,
             };
         }
-
-        // ATX heading.
-        if leading_spaces <= 3 && quote_index < len && chars[quote_index] == '#' {
-            let hashes = run_length(&chars, quote_index, len, '#');
-            if (1..=6).contains(&hashes) {
-                let after = quote_index + hashes;
-                if after == len || chars[after] == ' ' || chars[after] == '\t' {
-                    let mut marker_end = after;
-                    if marker_end < len && chars[marker_end] == ' ' {
-                        marker_end += 1;
-                    }
-                    for cell in cells.iter_mut().take(marker_end) {
-                        cell.hide = Some(HideKind::BlockMarker);
-                    }
-                    parse_inline(
-                        &chars,
-                        marker_end,
-                        len,
-                        &mut cells,
-                        &mut tokens,
-                        &mut escapes,
-                        true,
-                    );
-                    return Self {
-                        raw_char_len: len,
-                        block: BlockKind::Heading(hashes as u8),
-                        content_start: marker_end,
-                        has_block_marker: true,
-                        cells,
-                        tokens,
-                        escapes,
-                        checkbox,
-                        context_after,
-                    };
-                }
-            }
+        if let Some((block, content_start)) = parse_heading_line(
+            &chars,
+            leading_spaces,
+            &mut cells,
+            &mut tokens,
+            &mut escapes,
+        ) {
+            return Self {
+                raw_char_len: len,
+                block,
+                content_start,
+                has_block_marker: true,
+                cells,
+                tokens,
+                escapes,
+                checkbox,
+                context_after,
+            };
         }
-
-        // Unordered and ordered lists including task-list checkboxes.
-        let list_level = (leading_spaces / 2).min(5);
-        if leading_spaces < len {
-            let marker = chars[leading_spaces];
-            let unordered = matches!(marker, '-' | '*' | '+');
-            if unordered
-                && leading_spaces + 1 < len
-                && (chars[leading_spaces + 1] == ' ' || chars[leading_spaces + 1] == '\t')
-            {
-                let after_bullet = leading_spaces + 2;
-                let checkbox_at = after_bullet;
-                if checkbox_at + 2 < len
-                    && chars[checkbox_at] == '['
-                    && chars[checkbox_at + 2] == ']'
-                    && matches!(chars[checkbox_at + 1], ' ' | 'x' | 'X')
-                    && (checkbox_at + 3 == len
-                        || chars[checkbox_at + 3] == ' '
-                        || chars[checkbox_at + 3] == '\t')
-                {
-                    let checked = matches!(chars[checkbox_at + 1], 'x' | 'X');
-                    let mut marker_end = checkbox_at + 3;
-                    if marker_end < len && chars[marker_end] == ' ' {
-                        marker_end += 1;
-                    }
-                    for cell in cells.iter_mut().take(marker_end) {
-                        cell.hide = Some(HideKind::BlockMarker);
-                    }
-                    checkbox = Some(CheckboxInfo {
-                        checked,
-                        toggle_char: checkbox_at + 1,
-                        marker_start: 0,
-                        marker_end,
-                    });
-                    parse_inline(
-                        &chars,
-                        marker_end,
-                        len,
-                        &mut cells,
-                        &mut tokens,
-                        &mut escapes,
-                        true,
-                    );
-                    return Self {
-                        raw_char_len: len,
-                        block: BlockKind::Checkbox {
-                            checked,
-                            level: list_level,
-                        },
-                        content_start: marker_end,
-                        has_block_marker: true,
-                        cells,
-                        tokens,
-                        escapes,
-                        checkbox,
-                        context_after,
-                    };
-                }
-                let marker_end = (leading_spaces + 2).min(len);
-                for cell in cells.iter_mut().take(marker_end) {
-                    cell.hide = Some(HideKind::BlockMarker);
-                }
-                parse_inline(
-                    &chars,
-                    marker_end,
-                    len,
-                    &mut cells,
-                    &mut tokens,
-                    &mut escapes,
-                    true,
-                );
-                return Self {
-                    raw_char_len: len,
-                    block: BlockKind::List {
-                        ordered: false,
-                        number: 0,
-                        level: list_level,
-                    },
-                    content_start: marker_end,
-                    has_block_marker: true,
-                    cells,
-                    tokens,
-                    escapes,
-                    checkbox,
-                    context_after,
-                };
-            }
-            if marker.is_ascii_digit() {
-                let mut digits_end = leading_spaces;
-                while digits_end < len && chars[digits_end].is_ascii_digit() {
-                    digits_end += 1;
-                }
-                if digits_end < len
-                    && matches!(chars[digits_end], '.' | ')')
-                    && digits_end + 1 < len
-                    && (chars[digits_end + 1] == ' ' || chars[digits_end + 1] == '\t')
-                {
-                    let number: u32 = chars[leading_spaces..digits_end]
-                        .iter()
-                        .collect::<String>()
-                        .parse()
-                        .unwrap_or(1);
-                    let marker_end = digits_end + 2;
-                    for cell in cells.iter_mut().take(marker_end) {
-                        cell.hide = Some(HideKind::BlockMarker);
-                    }
-                    parse_inline(
-                        &chars,
-                        marker_end,
-                        len,
-                        &mut cells,
-                        &mut tokens,
-                        &mut escapes,
-                        true,
-                    );
-                    return Self {
-                        raw_char_len: len,
-                        block: BlockKind::List {
-                            ordered: true,
-                            number,
-                            level: list_level,
-                        },
-                        content_start: marker_end,
-                        has_block_marker: true,
-                        cells,
-                        tokens,
-                        escapes,
-                        checkbox,
-                        context_after,
-                    };
-                }
-            }
+        if let Some((block, content_start, list_checkbox)) = parse_list_line(
+            &chars,
+            leading_spaces,
+            &mut cells,
+            &mut tokens,
+            &mut escapes,
+        ) {
+            checkbox = list_checkbox;
+            return Self {
+                raw_char_len: len,
+                block,
+                content_start,
+                has_block_marker: true,
+                cells,
+                tokens,
+                escapes,
+                checkbox,
+                context_after,
+            };
         }
 
         parse_inline(&chars, 0, len, &mut cells, &mut tokens, &mut escapes, true);
@@ -1223,279 +1309,5 @@ pub fn display_title(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn parse_project(line: &str, cursor: usize) -> (ParsedLine, DisplayLine) {
-        let parsed = ParsedLine::parse(line, BlockContext::default());
-        let reveal = parsed.reveal_for(0, cursor, None);
-        let display = parsed.project(line, &reveal);
-        (parsed, display)
-    }
-
-    #[test]
-    fn bold_delimiters_hide_outside_and_reveal_inside() {
-        let (parsed, display) = parse_project("**foo**", 7);
-        assert_eq!(display.text, "foo");
-        assert_eq!(display.spans.len(), 1);
-        assert!(display.spans[0].style.bold);
-        assert_eq!(display.raw_to_display(0), 0);
-        assert_eq!(display.raw_to_display(2), 0);
-        assert_eq!(display.raw_to_display(7), 3);
-        assert_eq!(display.display_to_raw(0), 2);
-        assert_eq!(display.display_to_raw(3), 7);
-        assert!(parsed.cells[0].hide.is_some());
-
-        let (_, revealed) = parse_project("**foo**", 4);
-        assert_eq!(revealed.text, "**foo**");
-        assert!(revealed.spans.iter().any(|span| span.style.bold));
-    }
-
-    #[test]
-    fn partial_emphasis_resolves_inner_pair_and_keeps_unmatched_marker() {
-        let (parsed, display) = parse_project("**foo*", 0);
-        assert_eq!(display.text, "*foo");
-        assert_eq!(parsed.tokens.len(), 1);
-        assert_eq!(display.raw_to_display(0), 0);
-        assert_eq!(display.raw_to_display(1), 1);
-        assert_eq!(display.raw_to_display(6), 4);
-        assert_eq!(display.display_to_raw(0), 0);
-        assert_eq!(display.display_to_raw(1), 2);
-        assert_eq!(display.display_to_raw(4), 6);
-        assert!(
-            display
-                .spans
-                .iter()
-                .any(|span| span.style.italic && span.start == 1 && span.end == 4)
-        );
-        assert!(!display.spans.iter().any(|span| span.style.bold));
-
-        let (_, revealed) = parse_project("**foo*", 3);
-        assert_eq!(revealed.text, "**foo*");
-        assert!(revealed.spans.iter().any(|span| span.style.italic));
-
-        let (_, no_close) = parse_project("**foo", 0);
-        assert_eq!(no_close.text, "**foo");
-        assert!(no_close.spans.iter().any(|span| span.style.italic));
-
-        let (_, nested_partial) = parse_project("***foo*", 0);
-        assert_eq!(nested_partial.text, "**foo");
-        assert!(
-            nested_partial
-                .spans
-                .iter()
-                .any(|span| span.style.italic && span.start == 2 && span.end == 5)
-        );
-
-        let (_, partial_strike) = parse_project("~~cut~", 0);
-        assert_eq!(partial_strike.text, "~~cut~");
-        assert!(
-            partial_strike
-                .spans
-                .iter()
-                .any(|span| span.style.strike && span.start == 2 && span.end == 5)
-        );
-    }
-
-    #[test]
-    fn italic_bold_bolditalic_strike_and_code_spans_parse_and_hide() {
-        let (_, display) = parse_project("*it* ***both*** ~~cut~~ `**raw**`", 0);
-        assert_eq!(display.text, "it both cut **raw**");
-        let styles: Vec<InlineStyle> = display
-            .text
-            .chars()
-            .map(|_| InlineStyle::default())
-            .collect();
-        let _ = styles;
-        let mut flags = Vec::new();
-        for index in 0..display.text.chars().count() {
-            flags.push(
-                display
-                    .spans
-                    .iter()
-                    .find(|span| index >= span.start && index < span.end)
-                    .map(|span| span.style)
-                    .unwrap_or_default(),
-            );
-        }
-        assert!(flags[0].italic && !flags[0].bold);
-        assert!(flags[3].bold && flags[3].italic);
-        assert!(flags[8].strike);
-        assert!(flags[12].code);
-        assert!(!flags[12].bold, "code span suppresses inner parsing");
-    }
-
-    #[test]
-    fn backslash_escapes_suppress_inner_parsing_and_reveal_adjacent() {
-        let (_, display) = parse_project(r"\*not italic\*", 6);
-        assert_eq!(display.text, "*not italic*");
-        assert!(display.spans.iter().all(|span| !span.style.italic));
-        let (_, adjacent) = parse_project(r"\*not italic\*", 0);
-        assert_eq!(adjacent.text, "\\*not italic*");
-    }
-
-    #[test]
-    fn escaped_sequences_reveal_raw_syntax_and_map_every_raw_char() {
-        for raw in [r"\*", r"\_", r"\\", r"\["] {
-            let parsed = ParsedLine::parse(raw, BlockContext::default());
-            assert_eq!(parsed.escapes, vec![(0, 2)]);
-            for cursor in 0..=2 {
-                let display = parsed.project(raw, &parsed.reveal_for(0, cursor, None));
-                assert_eq!(display.text, raw, "cursor {cursor} reveals {raw:?}");
-                assert_eq!(display.raw_to_display(0), 0);
-                assert_eq!(display.raw_to_display(1), 1);
-                assert_eq!(display.raw_to_display(2), 2);
-                assert_eq!(display.display_to_raw(0), 0);
-                assert_eq!(display.display_to_raw(1), 1);
-                assert_eq!(display.display_to_raw(2), 2);
-            }
-            let hidden = parsed.project(raw, &parsed.reveal_for(0, 3, None));
-            let literal: String = raw.chars().skip(1).collect();
-            assert_eq!(hidden.text, literal, "away renders literal {raw:?}");
-            assert_eq!(hidden.raw_to_display(0), 0);
-            assert_eq!(hidden.raw_to_display(1), 0);
-            assert_eq!(hidden.raw_to_display(2), 1);
-            assert_eq!(hidden.display_to_raw(0), 1);
-            assert_eq!(hidden.display_to_raw(1), 2);
-            let selected = parsed.project(raw, &parsed.reveal_for(0, 3, Some((0, 1))));
-            assert_eq!(selected.text, raw);
-            let adjacent = parsed.project(raw, &parsed.reveal_for(0, 3, Some((2, 2))));
-            assert_eq!(adjacent.text, raw);
-        }
-    }
-
-    #[test]
-    fn headings_lists_quotes_fences_and_checkboxes_project_blocks() {
-        let mut ctx = BlockContext::default();
-        let heading = ParsedLine::parse("## Title", ctx);
-        assert_eq!(heading.block, BlockKind::Heading(2));
-        let display = heading.project("## Title", &heading.reveal_for(0, 8, None));
-        assert_eq!(display.text, "Title");
-        assert!(display.marker_hidden);
-        let revealed = heading.project("## Title", &heading.reveal_for(0, 1, None));
-        assert_eq!(revealed.text, "## Title");
-
-        let item = ParsedLine::parse("- item", ctx);
-        assert!(matches!(item.block, BlockKind::List { ordered: false, .. }));
-        assert_eq!(
-            item.project("- item", &item.reveal_for(0, 6, None)).text,
-            "item"
-        );
-        let ordered = ParsedLine::parse("3. third", ctx);
-        assert!(matches!(
-            ordered.block,
-            BlockKind::List {
-                ordered: true,
-                number: 3,
-                ..
-            }
-        ));
-        assert_eq!(
-            ordered
-                .project("3. third", &ordered.reveal_for(0, 8, None))
-                .text,
-            "third"
-        );
-        let quote = ParsedLine::parse("> quoted", ctx);
-        assert_eq!(quote.block, BlockKind::Quote { level: 1 });
-        assert_eq!(
-            quote
-                .project("> quoted", &quote.reveal_for(0, 8, None))
-                .text,
-            "quoted"
-        );
-
-        let checkbox = ParsedLine::parse("- [ ] task", ctx);
-        assert!(matches!(
-            checkbox.block,
-            BlockKind::Checkbox { checked: false, .. }
-        ));
-        let box_display = checkbox.project("- [ ] task", &checkbox.reveal_for(0, 10, None));
-        assert_eq!(box_display.text, "task");
-        let info = box_display.checkbox.expect("checkbox hit info");
-        assert!(!info.checked);
-        assert_eq!(info.toggle_char, 3);
-
-        let fence = ParsedLine::parse("```rust", ctx);
-        assert!(matches!(fence.block, BlockKind::CodeFence(FenceKind::Open)));
-        assert_eq!(
-            fence
-                .project("```rust", &fence.reveal_for(0, 99, None))
-                .text,
-            ""
-        );
-        assert_eq!(
-            fence.project("```rust", &fence.reveal_for(0, 7, None)).text,
-            "```rust"
-        );
-        ctx = fence.context_after;
-        assert!(ctx.in_code);
-        let inside = ParsedLine::parse("- **not bold** ![a](b.png)", ctx);
-        assert_eq!(inside.block, BlockKind::CodeBlockLine);
-        assert_eq!(
-            inside
-                .project("- **not bold** ![a](b.png)", &inside.reveal_for(0, 0, None))
-                .text,
-            "- **not bold** ![a](b.png)"
-        );
-        assert!(inside.tokens.is_empty());
-        let close = ParsedLine::parse("```", ctx);
-        assert!(matches!(
-            close.block,
-            BlockKind::CodeFence(FenceKind::Close)
-        ));
-        assert!(!close.context_after.in_code);
-    }
-
-    #[test]
-    fn link_projects_label_and_bounds_and_safe_targets_are_allowlisted() {
-        let (parsed, display) = parse_project("see [docs](https://example.com/a) now", 0);
-        assert_eq!(display.text, "see docs now");
-        assert_eq!(display.links.len(), 1);
-        assert_eq!(display.links[0].disp_start, 4);
-        assert_eq!(display.links[0].disp_end, 8);
-        assert_eq!(display.links[0].destination, "https://example.com/a");
-        assert!(parsed.tokens[0].link.is_some());
-        assert!(safe_link_target("https://example.com").is_some());
-        assert!(safe_link_target("mailto:a@b.c").is_some());
-        assert!(safe_link_target("javascript:alert(1)").is_none());
-        assert!(safe_link_target("data:text/html,x").is_none());
-        assert!(safe_link_target("file:///etc/passwd").is_none());
-    }
-
-    #[test]
-    fn selection_overlap_reveals_token_and_title_strips_markdown() {
-        let parsed = ParsedLine::parse("hello **world**", BlockContext::default());
-        let reveal = parsed.reveal_for(0, 0, Some((7, 9)));
-        assert!(reveal.tokens[0]);
-        let reveal = parsed.reveal_for(0, 0, None);
-        assert!(!reveal.tokens[0]);
-        assert_eq!(display_title("## **Hello** `world`"), "Hello world");
-        assert_eq!(display_title("# Plain #"), "Plain #");
-        assert_eq!(display_title("no heading"), "no heading");
-    }
-
-    #[test]
-    fn image_syntax_is_a_block_only_outside_code() {
-        let parsed = ParsedLine::parse("![pic](pic.png)", BlockContext::default());
-        assert_eq!(parsed.block, BlockKind::Image);
-        let code = ParsedLine::parse("![pic](pic.png)", BlockContext { in_code: true });
-        assert_eq!(code.block, BlockKind::CodeBlockLine);
-    }
-
-    #[test]
-    fn plain_line_fast_path_omits_cells_spans_and_mapping_vectors() {
-        let line = "plain words 123 and more";
-        let parsed = ParsedLine::parse(line, BlockContext::default());
-        assert!(parsed.cells.is_empty());
-        assert!(parsed.tokens.is_empty());
-        let display = parsed.project(line, &LineReveal::default());
-        assert_eq!(display.text, line);
-        assert!(display.spans.is_empty());
-        assert!(display.raw_to_disp.is_none());
-        assert!(display.disp_to_raw.is_none());
-        assert_eq!(display.raw_to_display(5), 5);
-        assert_eq!(display.display_to_raw(5), 5);
-        assert_eq!(display.byte_spans(), Vec::new());
-    }
-}
+#[path = "markdown_tests.rs"]
+mod tests;

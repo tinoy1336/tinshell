@@ -86,6 +86,7 @@ fn reopen_last(app: &mut AnnotateApp, tokens: &[String]) -> Reply {
 mod tests {
     use super::*;
     use crate::effects::SideEffects;
+    use crate::test_support::scratch;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
     use tinshell_app::{AppEnv, AppIdentity, Service};
@@ -117,16 +118,6 @@ mod tests {
         fn copy_text(&self, text: &str) {
             self.0.lock().unwrap().copied_texts.push(text.to_string());
         }
-    }
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "tinshell-annotate-cmd-{}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     fn app_at(dir: &Path) -> AnnotateApp {
@@ -202,7 +193,7 @@ mod tests {
 
     #[test]
     fn every_annotate_route_is_registered_and_basic_commands_work() {
-        let dir = scratch("routes");
+        let dir = scratch("cmd", "routes");
         let mut app = app_at(&dir);
         let registry = app.register_commands();
         for path in COMMAND_PATHS {
@@ -237,7 +228,7 @@ mod tests {
 
     #[test]
     fn open_empty_mounts_an_editor_and_refuses_invalid_paths() {
-        let dir = scratch("open-refused");
+        let dir = scratch("cmd", "open-refused");
         let mut app = app_at(&dir);
         let registry = app.register_commands();
         assert_eq!(
@@ -293,7 +284,7 @@ mod tests {
 
     #[test]
     fn open_mounts_one_editor_per_call_and_save_and_close_work() {
-        let dir = scratch("open-save-close");
+        let dir = scratch("cmd", "open-save-close");
         let mut app = app_at(&dir);
         let recorded = Arc::new(Mutex::new(Recorded::default()));
         app.effects = Box::new(FakeEffects(Arc::clone(&recorded)));
@@ -336,7 +327,7 @@ mod tests {
 
     #[test]
     fn reopen_last_command_restores_closed_editor_and_blank_falls_back() {
-        let dir = scratch("reopen-command");
+        let dir = scratch("cmd", "reopen-command");
         let mut app = app_at(&dir);
         app.effects = Box::new(FakeEffects(Arc::new(Mutex::new(Recorded::default()))));
         let registry = app.register_commands();
@@ -385,7 +376,7 @@ mod tests {
 
     #[test]
     fn empty_editor_save_reports_no_image_loaded() {
-        let dir = scratch("empty-editor");
+        let dir = scratch("cmd", "empty-editor");
         let mut app = app_at(&dir);
         app.effects = Box::new(FakeEffects(Arc::new(Mutex::new(Recorded::default()))));
         let registry = app.register_commands();
@@ -401,7 +392,7 @@ mod tests {
 
     #[test]
     fn service_envelopes_round_trip_invoke_errors_namespaces_and_quit() {
-        let dir = scratch("service");
+        let dir = scratch("cmd", "service");
         let mut app = app_at(&dir);
         app.effects = Box::new(FakeEffects(Arc::new(Mutex::new(Recorded::default()))));
         let registry = app.register_commands();
@@ -457,7 +448,7 @@ mod tests {
 
     #[test]
     fn cold_start_args_open_the_named_image_or_an_empty_editor() {
-        let dir = scratch("cold-start");
+        let dir = scratch("cmd", "cold-start");
         let image = fixture(&dir, "shot.png");
         let base = app_at(&dir);
         let env = base.env.clone();

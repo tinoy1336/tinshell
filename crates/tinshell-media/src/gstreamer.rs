@@ -1,8 +1,6 @@
-//! GStreamer `playbin3` backend over the system libgstreamer.
-//!
-//! GStreamer initializes on the first play request, never at process start.
-//! Each load builds a fresh pipeline because reusing one keeps the previous
-//! stream's duration and position after an end-of-stream auto-advance.
+//! GStreamer `playbin3` backend over the system libgstreamer. GStreamer
+//! initializes on the first play request, never at process start; each load
+//! builds a fresh pipeline because reuse keeps stale duration after auto-advance.
 
 use crate::pipeline::{PlaybackBackend, UnavailableBackend};
 

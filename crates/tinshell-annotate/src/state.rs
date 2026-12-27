@@ -502,17 +502,8 @@ pub fn dedupe(colours: Vec<String>) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::config;
+    use crate::test_support::scratch;
     use tinshell_app::session::WindowGeometry;
-
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "tinshell-annotate-state-{}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     fn paths_at(dir: &std::path::Path) -> Paths {
         let env = tinshell_paths::MapEnv::new()
@@ -539,7 +530,7 @@ mod tests {
 
     #[test]
     fn history_seeds_from_config_and_records_reused_colours() {
-        let dir = scratch("history");
+        let dir = scratch("state", "history");
         let paths = paths_at(&dir);
         let config = ConfigStore::new(
             paths.config_file("annotate"),
@@ -601,7 +592,7 @@ mod tests {
 
     #[test]
     fn windows_key_validates_records_and_payloads() {
-        let dir = scratch("windows-valid");
+        let dir = scratch("state", "windows-valid");
         let paths = paths_at(&dir);
         let mut state = AnnotateState::for_paths(&paths);
         let image = dir.join("shot.png");
@@ -676,7 +667,7 @@ mod tests {
 
     #[test]
     fn restore_signal_requires_existing_source_or_working_image() {
-        let dir = scratch("windows-signal");
+        let dir = scratch("state", "windows-signal");
         let paths = paths_at(&dir);
         let mut state = AnnotateState::for_paths(&paths);
         let image = dir.join("shot.png");
@@ -720,7 +711,7 @@ mod tests {
 
     #[test]
     fn closed_stack_validates_entries_geometry_and_payloads() {
-        let dir = scratch("closed-stack");
+        let dir = scratch("state", "closed-stack");
         let paths = paths_at(&dir);
         let image = dir.join("shot.png");
         std::fs::write(&image, b"fixture").unwrap();

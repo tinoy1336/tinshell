@@ -72,10 +72,9 @@ fn run_bounded(program: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// Read the focused monitor from a `hyprctl -j monitors` reply.
-///
-/// The monitor reports native pixels plus a scale and transform; layout space
-/// divides by scale and swaps the axes on a quarter-turn transform.
+/// Read the focused monitor from a `hyprctl -j monitors` reply. The monitor
+/// reports native pixels plus a scale and transform; layout space divides by
+/// scale and swaps the axes on a quarter-turn transform.
 pub fn monitor_box_from_json(text: &str) -> Option<MonitorBox> {
     let parsed: Value = serde_json::from_str(text).ok()?;
     let list = parsed.as_array()?;
@@ -118,11 +117,9 @@ fn clamp_round(value: f64, min: f64, max: f64) -> f64 {
     bounded.round()
 }
 
-/// Cascade slot for one new window inside a monitor box.
-///
-/// The origin is the compositor's centred float position. Each slot steps down
-/// and right by one step, and slots wrap modulo the count that fits before the
-/// far edge so a window never leaves the output.
+/// Cascade slot for one new window inside a monitor box. The origin is the
+/// compositor's centred float position; each slot steps down and right and
+/// wraps modulo the count that fits before the far edge.
 pub fn cascade_target(slot: usize, mon: MonitorBox, size: (f64, f64)) -> (i64, i64) {
     let (w, h) = size;
     let base_x = clamp_round(mon.x + (mon.w - w) / 2.0, mon.x, mon.x + mon.w - w);

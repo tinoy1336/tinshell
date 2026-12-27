@@ -57,11 +57,9 @@ impl MediaStatus {
     }
 }
 
-/// Transport operations one media window exposes to commands and MPRIS.
-///
-/// Video output is the consumer's responsibility: a playbin3 video sink
-/// produces frames for the window's paint surface, as in the reference
-/// `gtk4paintablesink` path.
+/// Transport operations one media window exposes to commands and MPRIS. Video
+/// output is the consumer's responsibility: a playbin3 video sink produces
+/// frames for the window's paint surface.
 pub trait MediaTransport {
     fn open(&mut self, target: &str);
     fn append(&mut self, target: &str);

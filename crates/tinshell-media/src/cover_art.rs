@@ -1,7 +1,5 @@
-//! Shared album/cover art lookup and decoding for audio files.
-//!
-//! Media uses this for its transport cover art and Files preview can call the
-//! same path to show artwork for audio entries without duplicating extraction.
+//! Shared album/cover art lookup and decoding for audio files; media transport
+//! and the Files preview both call this path.
 
 use std::path::{Path, PathBuf};
 
@@ -384,6 +382,7 @@ pub fn load_cover_art(audio_path: &Path) -> Option<CoverArt> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::scratch;
 
     fn test_png(width: u32, height: u32) -> Vec<u8> {
         let image =
@@ -396,16 +395,6 @@ mod tests {
             )
             .unwrap();
         bytes
-    }
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "tinshell-media-cover-{}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     fn syncsafe(mut value: usize) -> [u8; 4] {
@@ -502,7 +491,7 @@ mod tests {
 
     #[test]
     fn folder_cover_art_found_when_no_embedded_art_exists() {
-        let dir = scratch("folder");
+        let dir = scratch("cover", "folder");
         std::fs::write(dir.join("track.mp3"), b"not really audio").unwrap();
         std::fs::write(dir.join("cover.png"), test_png(5, 4)).unwrap();
         let path = dir.join("track.mp3");
@@ -515,7 +504,7 @@ mod tests {
 
     #[test]
     fn embedded_art_wins_over_folder_cover_file() {
-        let dir = scratch("priority");
+        let dir = scratch("cover", "priority");
         let embedded = id3_fixture(&test_png(4, 3));
         std::fs::write(dir.join("track.mp3"), embedded).unwrap();
         std::fs::write(dir.join("cover.png"), test_png(5, 4)).unwrap();
@@ -527,7 +516,7 @@ mod tests {
 
     #[test]
     fn corrupt_embedded_art_falls_back_to_folder_cover() {
-        let dir = scratch("fallback");
+        let dir = scratch("cover", "fallback");
         let mut bad = id3_fixture(&test_png(4, 3));
         bad[20] = 0;
         bad.truncate(40);

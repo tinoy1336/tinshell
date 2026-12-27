@@ -105,17 +105,8 @@ pub fn resolve_target(target: &str, home: &Path, cwd: &Path) -> Result<PathBuf, 
 mod tests {
     use super::*;
     use crate::test_support::ShortTempDir;
+    use crate::test_support::scratch;
     use tinshell_window::WindowKind;
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "tinshell-annotate-window-{}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
     fn window_uses_annotate_app_id_and_pinned_size() {
@@ -169,7 +160,7 @@ mod tests {
 
     #[test]
     fn resolve_target_refuses_missing_directory_special_and_non_image_paths() {
-        let dir = scratch("target");
+        let dir = scratch("window", "target");
         let home = dir.join("home");
         std::fs::create_dir_all(&home).unwrap();
         let missing = dir.join("missing.png");

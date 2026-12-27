@@ -237,197 +237,252 @@ pub fn decode_gif_with_limits(
     } else {
         None
     };
+    GifDecoder {
+        bytes,
+        limits,
+        width,
+        height,
+        canvas_pixels,
+        pos,
+        global_table,
+        canvas: vec![[0u8, 0, 0, 0]; width * height],
+        frames: Vec::new(),
+        delay_ms: 0,
+        disposal: 0,
+        transparent: None,
+        loop_count: None,
+    }
+    .run()
+}
 
-    let mut canvas = vec![[0u8, 0, 0, 0]; width * height];
-    let mut frames = Vec::new();
-    let mut delay_ms = 0u64;
-    let mut disposal = 0u8;
-    let mut transparent: Option<u8> = None;
-    let mut loop_count: Option<u32> = None;
+enum Step {
+    Continue,
+    Stop,
+}
 
-    while let Some(&block) = bytes.get(pos) {
-        pos += 1;
-        match block {
-            0x3b => break,
-            0x21 => {
-                let Some(&label) = bytes.get(pos) else {
-                    break;
-                };
-                pos += 1;
-                match label {
-                    0xf9 => {
-                        let Some(&size) = bytes.get(pos) else {
-                            break;
-                        };
-                        pos += 1;
-                        if size < 4 || pos + size as usize > bytes.len() {
-                            return Err("truncated gif graphic control block".to_string());
-                        }
-                        let control = bytes[pos];
-                        disposal = (control >> 2) & 0x07;
-                        let delay = u16::from_le_bytes([bytes[pos + 1], bytes[pos + 2]]);
-                        delay_ms = u64::from(delay) * 10;
-                        transparent = (control & 0x01 != 0).then_some(bytes[pos + 3]);
-                        pos += size as usize;
-                        if bytes.get(pos) == Some(&0) {
-                            pos += 1;
-                        }
+struct GifDecoder<'a> {
+    bytes: &'a [u8],
+    limits: GifDecodeLimits,
+    width: usize,
+    height: usize,
+    canvas_pixels: u64,
+    pos: usize,
+    global_table: Option<Vec<[u8; 4]>>,
+    canvas: Vec<[u8; 4]>,
+    frames: Vec<AnimationFrame>,
+    delay_ms: u64,
+    disposal: u8,
+    transparent: Option<u8>,
+    loop_count: Option<u32>,
+}
+
+impl GifDecoder<'_> {
+    fn run(mut self) -> Result<DecodedAnimation, String> {
+        while let Some(&block) = self.bytes.get(self.pos) {
+            self.pos += 1;
+            match block {
+                0x3b => break,
+                0x21 => {
+                    if matches!(self.read_extension()?, Step::Stop) {
+                        break;
                     }
-                    0xff => {
-                        let Some(&size) = bytes.get(pos) else {
-                            break;
-                        };
-                        pos += 1;
-                        let id_len = size as usize;
-                        if pos + id_len > bytes.len() {
-                            break;
-                        }
-                        let id = &bytes[pos..pos + id_len];
-                        pos += id_len;
-                        if id == b"NETSCAPE2.0" || id == b"ANIMEXTS1.0" {
-                            while let Some(&sub_size) = bytes.get(pos) {
-                                pos += 1;
-                                if sub_size == 0 {
-                                    break;
-                                }
-                                let len = sub_size as usize;
-                                if pos + len > bytes.len() {
-                                    break;
-                                }
-                                if len >= 3 && bytes[pos] == 1 {
-                                    loop_count = Some(u32::from(u16::from_le_bytes([
-                                        bytes[pos + 1],
-                                        bytes[pos + 2],
-                                    ])));
-                                }
-                                pos += len;
-                            }
-                        } else {
-                            skip_sub_blocks(bytes, &mut pos);
-                        }
-                    }
-                    _ => skip_sub_blocks(bytes, &mut pos),
                 }
+                0x2c => {
+                    if matches!(self.read_frame()?, Step::Stop) {
+                        break;
+                    }
+                }
+                _ => return Err(format!("unexpected gif block 0x{block:02x}")),
             }
-            0x2c => {
-                if pos + 9 > bytes.len() {
-                    return Err("truncated gif image descriptor".to_string());
-                }
-                let left = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
-                let top = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
-                let frame_w = u16::from_le_bytes([bytes[pos + 4], bytes[pos + 5]]) as usize;
-                let frame_h = u16::from_le_bytes([bytes[pos + 6], bytes[pos + 7]]) as usize;
-                let flags = bytes[pos + 8];
-                pos += 9;
-                if frame_w as u32 > limits.max_edge || frame_h as u32 > limits.max_edge {
-                    return Err(format!(
-                        "gif frame is {frame_w}x{frame_h}, over the {} px edge limit",
-                        limits.max_edge
-                    ));
-                }
-                let frame_count = frames.len() + 1;
-                if frame_count > limits.max_frames {
-                    return Err(format!(
-                        "gif has {frame_count} frames, over the {} frame limit",
-                        limits.max_frames
-                    ));
-                }
-                let pixels = canvas_pixels.saturating_mul(frame_count as u64);
-                if pixels > limits.max_pixels {
-                    return Err(format!(
-                        "gif needs {pixels} pixels, over the {} pixel limit",
-                        limits.max_pixels
-                    ));
-                }
-                let local_table = if flags & 0x80 != 0 {
-                    let entries = 1usize << ((flags & 0x07) + 1);
-                    Some(read_palette(bytes, &mut pos, entries)?)
-                } else {
-                    None
+        }
+        if self.frames.is_empty() {
+            return Err("gif has no frames".to_string());
+        }
+        Ok(DecodedAnimation {
+            width: self.width as u32,
+            height: self.height as u32,
+            frames: self.frames,
+            loop_count: self.loop_count,
+        })
+    }
+
+    fn read_extension(&mut self) -> Result<Step, String> {
+        let Some(&label) = self.bytes.get(self.pos) else {
+            return Ok(Step::Stop);
+        };
+        self.pos += 1;
+        match label {
+            0xf9 => {
+                let Some(&size) = self.bytes.get(self.pos) else {
+                    return Ok(Step::Stop);
                 };
-                let interlaced = flags & 0x40 != 0;
-                let Some(&min_code_size) = bytes.get(pos) else {
-                    break;
-                };
-                pos += 1;
-                if !(2..=8).contains(&min_code_size) {
-                    return Err("invalid gif lzw code size".to_string());
+                self.pos += 1;
+                if size < 4 || self.pos + size as usize > self.bytes.len() {
+                    return Err("truncated gif graphic control block".to_string());
                 }
-                let mut lzw = Vec::new();
-                read_sub_blocks_into(bytes, &mut pos, &mut lzw);
-                let indices = lzw_decode(&lzw, min_code_size, frame_w * frame_h)?;
-                let palette = local_table
-                    .as_ref()
-                    .or(global_table.as_ref())
-                    .ok_or_else(|| "gif has no colour table".to_string())?;
-                let saved = (disposal == 3).then(|| canvas.clone());
-                let rows: Vec<usize> = if interlaced {
-                    interlaced_rows(frame_h)
-                } else {
-                    (0..frame_h).collect()
-                };
-                let mut source_row = 0usize;
-                for y in rows {
-                    for x in 0..frame_w {
-                        let index = indices[source_row * frame_w + x];
-                        let cx = left + x;
-                        let cy = top + y;
-                        if cx >= width || cy >= height {
-                            continue;
-                        }
-                        if Some(index) == transparent {
-                            continue;
-                        }
-                        let colour = palette
-                            .get(index as usize)
-                            .copied()
-                            .unwrap_or([0, 0, 0, 255]);
-                        canvas[cy * width + cx] = colour;
-                    }
-                    source_row += 1;
+                let control = self.bytes[self.pos];
+                self.disposal = (control >> 2) & 0x07;
+                let delay =
+                    u16::from_le_bytes([self.bytes[self.pos + 1], self.bytes[self.pos + 2]]);
+                self.delay_ms = u64::from(delay) * 10;
+                self.transparent = (control & 0x01 != 0).then_some(self.bytes[self.pos + 3]);
+                self.pos += size as usize;
+                if self.bytes.get(self.pos) == Some(&0) {
+                    self.pos += 1;
                 }
-                let mut rgba = Vec::with_capacity(width * height * 4);
-                for pixel in &canvas {
-                    rgba.extend_from_slice(pixel);
-                }
-                frames.push(AnimationFrame {
-                    delay_ms,
-                    width: width as u32,
-                    height: height as u32,
-                    rgba,
-                });
-                match disposal {
-                    2 => {
-                        for y in top..(top + frame_h).min(height) {
-                            for x in left..(left + frame_w).min(width) {
-                                canvas[y * width + x] = [0, 0, 0, 0];
-                            }
-                        }
-                    }
-                    3 => {
-                        if let Some(saved) = saved {
-                            canvas = saved;
-                        }
-                    }
-                    _ => {}
-                }
-                delay_ms = 0;
-                disposal = 0;
-                transparent = None;
+                Ok(Step::Continue)
             }
-            _ => return Err(format!("unexpected gif block 0x{block:02x}")),
+            0xff => {
+                let Some(&size) = self.bytes.get(self.pos) else {
+                    return Ok(Step::Stop);
+                };
+                self.pos += 1;
+                let id_len = size as usize;
+                if self.pos + id_len > self.bytes.len() {
+                    return Ok(Step::Stop);
+                }
+                let id = &self.bytes[self.pos..self.pos + id_len];
+                let is_loop_extension = id == b"NETSCAPE2.0" || id == b"ANIMEXTS1.0";
+                self.pos += id_len;
+                if is_loop_extension {
+                    while let Some(&sub_size) = self.bytes.get(self.pos) {
+                        self.pos += 1;
+                        if sub_size == 0 {
+                            break;
+                        }
+                        let len = sub_size as usize;
+                        if self.pos + len > self.bytes.len() {
+                            break;
+                        }
+                        if len >= 3 && self.bytes[self.pos] == 1 {
+                            self.loop_count = Some(u32::from(u16::from_le_bytes([
+                                self.bytes[self.pos + 1],
+                                self.bytes[self.pos + 2],
+                            ])));
+                        }
+                        self.pos += len;
+                    }
+                } else {
+                    skip_sub_blocks(self.bytes, &mut self.pos);
+                }
+                Ok(Step::Continue)
+            }
+            _ => {
+                skip_sub_blocks(self.bytes, &mut self.pos);
+                Ok(Step::Continue)
+            }
         }
     }
 
-    if frames.is_empty() {
-        return Err("gif has no frames".to_string());
+    fn read_frame(&mut self) -> Result<Step, String> {
+        if self.pos + 9 > self.bytes.len() {
+            return Err("truncated gif image descriptor".to_string());
+        }
+        let left = u16::from_le_bytes([self.bytes[self.pos], self.bytes[self.pos + 1]]) as usize;
+        let top = u16::from_le_bytes([self.bytes[self.pos + 2], self.bytes[self.pos + 3]]) as usize;
+        let frame_w =
+            u16::from_le_bytes([self.bytes[self.pos + 4], self.bytes[self.pos + 5]]) as usize;
+        let frame_h =
+            u16::from_le_bytes([self.bytes[self.pos + 6], self.bytes[self.pos + 7]]) as usize;
+        let flags = self.bytes[self.pos + 8];
+        self.pos += 9;
+        if frame_w as u32 > self.limits.max_edge || frame_h as u32 > self.limits.max_edge {
+            return Err(format!(
+                "gif frame is {frame_w}x{frame_h}, over the {} px edge limit",
+                self.limits.max_edge
+            ));
+        }
+        let frame_count = self.frames.len() + 1;
+        if frame_count > self.limits.max_frames {
+            return Err(format!(
+                "gif has {frame_count} frames, over the {} frame limit",
+                self.limits.max_frames
+            ));
+        }
+        let pixels = self.canvas_pixels.saturating_mul(frame_count as u64);
+        if pixels > self.limits.max_pixels {
+            return Err(format!(
+                "gif needs {pixels} pixels, over the {} pixel limit",
+                self.limits.max_pixels
+            ));
+        }
+        let local_table = if flags & 0x80 != 0 {
+            let entries = 1usize << ((flags & 0x07) + 1);
+            Some(read_palette(self.bytes, &mut self.pos, entries)?)
+        } else {
+            None
+        };
+        let interlaced = flags & 0x40 != 0;
+        let Some(&min_code_size) = self.bytes.get(self.pos) else {
+            return Ok(Step::Stop);
+        };
+        self.pos += 1;
+        if !(2..=8).contains(&min_code_size) {
+            return Err("invalid gif lzw code size".to_string());
+        }
+        let mut lzw = Vec::new();
+        read_sub_blocks_into(self.bytes, &mut self.pos, &mut lzw);
+        let indices = lzw_decode(&lzw, min_code_size, frame_w * frame_h)?;
+        let palette = local_table
+            .as_ref()
+            .or(self.global_table.as_ref())
+            .ok_or_else(|| "gif has no colour table".to_string())?;
+        let saved = (self.disposal == 3).then(|| self.canvas.clone());
+        let rows: Vec<usize> = if interlaced {
+            interlaced_rows(frame_h)
+        } else {
+            (0..frame_h).collect()
+        };
+        let mut source_row = 0usize;
+        for y in rows {
+            for x in 0..frame_w {
+                let index = indices[source_row * frame_w + x];
+                let cx = left + x;
+                let cy = top + y;
+                if cx >= self.width || cy >= self.height {
+                    continue;
+                }
+                if Some(index) == self.transparent {
+                    continue;
+                }
+                let colour = palette
+                    .get(index as usize)
+                    .copied()
+                    .unwrap_or([0, 0, 0, 255]);
+                self.canvas[cy * self.width + cx] = colour;
+            }
+            source_row += 1;
+        }
+        let mut rgba = Vec::with_capacity(self.width * self.height * 4);
+        for pixel in &self.canvas {
+            rgba.extend_from_slice(pixel);
+        }
+        self.frames.push(AnimationFrame {
+            delay_ms: self.delay_ms,
+            width: self.width as u32,
+            height: self.height as u32,
+            rgba,
+        });
+        match self.disposal {
+            2 => {
+                for y in top..(top + frame_h).min(self.height) {
+                    for x in left..(left + frame_w).min(self.width) {
+                        self.canvas[y * self.width + x] = [0, 0, 0, 0];
+                    }
+                }
+            }
+            3 => {
+                if let Some(saved) = saved {
+                    self.canvas = saved;
+                }
+            }
+            _ => {}
+        }
+        self.delay_ms = 0;
+        self.disposal = 0;
+        self.transparent = None;
+        Ok(Step::Continue)
     }
-    Ok(DecodedAnimation {
-        width: width as u32,
-        height: height as u32,
-        frames,
-        loop_count,
-    })
 }
 
 fn read_palette(bytes: &[u8], pos: &mut usize, entries: usize) -> Result<Vec<[u8; 4]>, String> {

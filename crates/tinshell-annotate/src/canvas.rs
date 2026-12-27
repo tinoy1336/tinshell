@@ -226,10 +226,9 @@ pub fn ensure_overlay(
     true
 }
 
-/// Draw the image and its strokes into `viewport`.
-///
-/// The image pixels render through the fitted destination, while the bounds
-/// outline and strokes replay under the same fit transform.
+/// Draw the image and its strokes into `viewport`. The image pixels render
+/// through the fitted destination while the bounds outline and strokes replay
+/// under the same fit transform.
 pub fn render_canvas(
     canvas: &Canvas,
     viewport: Rect,

@@ -1,7 +1,5 @@
-//! Custom colour chooser dialog for annotate.
-//!
-//! Save-as and open-image requests go through the XDG portal FileChooser so
-//! the Annotate chooser matches Files and the other card apps.
+//! Custom colour chooser dialog for annotate; save-as and open-image requests
+//! go through the XDG portal FileChooser like Files and the other card apps.
 
 use cairo::{ImageSurface, LinearGradient};
 use tinshell_app::PointerKind;

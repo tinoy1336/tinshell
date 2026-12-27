@@ -313,16 +313,7 @@ impl MediaState {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "tinshell-media-state-{}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::test_support::scratch;
 
     fn state_at(dir: &Path) -> MediaState {
         let env = tinshell_paths::MapEnv::new()
@@ -375,7 +366,7 @@ mod tests {
 
     #[test]
     fn state_validates_payloads_and_drops_invalid_records() {
-        let dir = scratch("validation");
+        let dir = scratch("state", "validation");
         let mut state = state_at(&dir);
         let existing = dir.join("photo.png");
         std::fs::write(&existing, b"x").unwrap();
@@ -430,7 +421,7 @@ mod tests {
 
     #[test]
     fn restore_signal_checks_local_targets_urls_and_empty_windows() {
-        let dir = scratch("signal");
+        let dir = scratch("state", "signal");
         let mut state = state_at(&dir);
         let mut session = WindowSession::default();
         session
