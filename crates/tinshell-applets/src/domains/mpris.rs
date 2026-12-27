@@ -136,22 +136,26 @@ fn now_us() -> i64 {
         .unwrap_or(0)
 }
 
+fn parse_playerctl_output(stdout: &str) -> Vec<PlayerEntry> {
+    stdout
+        .lines()
+        .enumerate()
+        .filter_map(|(index, line)| parse_playerctl_line(line, index as i64 + 1))
+        .collect()
+}
+
 fn read_players() -> Vec<PlayerEntry> {
     let format = "{{playerName}}\u{1f}{{status}}\u{1f}{{position}}\u{1f}{{mpris:length}}\u{1f}{{xesam:title}}\u{1f}{{xesam:artist}}";
     let args = ["--all-players", "metadata", "--format", format];
     let Ok(output) = run_bounded("playerctl", &args, 1000) else {
         return Vec::new();
     };
-    if !output.success || output.stdout.is_empty() {
+    if output.stdout.is_empty() {
         return Vec::new();
     }
-    let mut players = Vec::new();
-    for (index, line) in output.stdout.lines().enumerate() {
-        if let Some(entry) = parse_playerctl_line(line, index as i64 + 1) {
-            players.push(entry);
-        }
-    }
-    players
+    // One unresponsive player can make playerctl exit non-zero after printing
+    // lines for the healthy players; keep every complete line it emitted.
+    parse_playerctl_output(&output.stdout)
 }
 
 fn command_name(member: &str) -> &'static str {
@@ -432,6 +436,20 @@ mod tests {
         assert_eq!(parsed.last_seen_us, 4);
         assert!(parse_playerctl_line("missing", 1).is_none());
         assert!(parse_playerctl_line("\u{1f}\u{1f}0\u{1f}0\u{1f}t\u{1f}a", 1).is_none());
+    }
+
+    #[test]
+    fn partial_playerctl_output_keeps_healthy_players() {
+        let output = "chromium\u{1f}Playing\u{1f}10\u{1f}20\u{1f}Song\u{1f}Artist\nplayer\u{1f}Stopped\u{1f}0\u{1f}0\u{1f}\u{1f}\nbroken\u{1f}";
+        let players = parse_playerctl_output(output);
+        assert_eq!(players.len(), 2);
+        assert_eq!(players[0].name, "chromium");
+        assert!(players[0].playing);
+        assert!(!players[1].playing);
+        let state = state_from_players(&players, 42);
+        assert!(!state.no_player);
+        assert_eq!(state.player, "chromium");
+        assert_eq!(state.title, "Song");
     }
 
     #[test]
