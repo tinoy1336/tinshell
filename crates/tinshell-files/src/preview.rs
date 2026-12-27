@@ -1,8 +1,9 @@
 //! Preview pane state, shared preview preference and selection-following
 //! preview content.
 
+use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::Read;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -157,6 +158,35 @@ pub struct PreviewView {
     animation_last_tick_ms: Option<u64>,
     generation: u64,
     loading: Option<PreviewLoadJob>,
+    header_info: HeaderInfoCache,
+    #[cfg(test)]
+    pub(crate) header_reads: u64,
+}
+
+const HEADER_INFO_CACHE_CAP: usize = 64;
+
+type HeaderKey = (String, u64, u64);
+
+#[derive(Default)]
+struct HeaderInfoCache {
+    entries: HashMap<HeaderKey, Option<(u32, u32)>>,
+    order: VecDeque<HeaderKey>,
+}
+
+impl HeaderInfoCache {
+    fn get(&self, key: &HeaderKey) -> Option<Option<(u32, u32)>> {
+        self.entries.get(key).copied()
+    }
+
+    fn insert(&mut self, key: HeaderKey, dimensions: Option<(u32, u32)>) {
+        if self.entries.len() >= HEADER_INFO_CACHE_CAP
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, dimensions);
+    }
 }
 
 impl Default for PreviewView {
@@ -183,6 +213,9 @@ impl PreviewView {
             animation_last_tick_ms: None,
             generation: 0,
             loading: None,
+            header_info: HeaderInfoCache::default(),
+            #[cfg(test)]
+            header_reads: 0,
         }
     }
 
@@ -461,11 +494,25 @@ impl PreviewView {
         self.openable = false;
         if is_still_image(&entry.path) {
             let kind = media_kind(&entry.path);
-            let dimensions = still_header_dimensions(&entry.path);
+            let dimensions = self.header_dimensions_for(entry);
             self.details = file_details(&entry.path, &entry.display_name, kind, dimensions);
         }
         self.content = PreviewContent::Loading { frame: 0 };
         self.start_loading(entry);
+    }
+
+    fn header_dimensions_for(&mut self, entry: &DirEntry) -> Option<(u32, u32)> {
+        let key = (entry.path.clone(), entry.size, entry.modified_ms);
+        if let Some(hit) = self.header_info.get(&key) {
+            return hit;
+        }
+        let dimensions = still_header_dimensions(&entry.path);
+        #[cfg(test)]
+        {
+            self.header_reads += 1;
+        }
+        self.header_info.insert(key, dimensions);
+        dimensions
     }
 
     /// The entry the pane's open action targets, checked against the path the
@@ -509,45 +556,40 @@ fn still_header_dimensions(path: &str) -> Option<(u32, u32)> {
         return None;
     }
     if bytes.starts_with(&[0xff, 0xd8]) {
-        let mut all = Vec::with_capacity(64 * 1024);
-        all.extend_from_slice(bytes);
-        let mut extra = vec![0u8; 256 * 1024];
-        let count = file.read(&mut extra).ok()?;
-        all.extend_from_slice(&extra[..count]);
-        return jpeg_header_dimensions(&all);
+        let mut reader = BufReader::with_capacity(4096, file);
+        reader.seek(SeekFrom::Start(2)).ok()?;
+        return jpeg_header_dimensions(&mut reader);
     }
     None
 }
 
-fn jpeg_header_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    let mut index = 2usize;
-    while index + 4 <= bytes.len() {
-        if bytes[index] != 0xff {
-            index += 1;
-            continue;
+fn jpeg_header_dimensions<R: Read + Seek>(reader: &mut R) -> Option<(u32, u32)> {
+    let mut byte = [0u8; 1];
+    loop {
+        loop {
+            reader.read_exact(&mut byte).ok()?;
+            if byte[0] == 0xff {
+                break;
+            }
         }
-        let mut marker_index = index + 1;
-        while marker_index < bytes.len() && bytes[marker_index] == 0xff {
-            marker_index += 1;
-        }
-        if marker_index >= bytes.len() {
-            break;
-        }
-        let marker = bytes[marker_index];
-        index = marker_index + 1;
+        let marker = loop {
+            reader.read_exact(&mut byte).ok()?;
+            if byte[0] != 0xff {
+                break byte[0];
+            }
+        };
         match marker {
             0xd8 | 0x01 | 0xd0..=0xd7 => continue,
-            0xd9 | 0xda => break,
+            0xd9 | 0xda => return None,
             _ => {}
         }
-        if index + 2 > bytes.len() {
-            break;
+        let mut length = [0u8; 2];
+        reader.read_exact(&mut length).ok()?;
+        let segment_length = usize::from(u16::from_be_bytes(length));
+        if segment_length < 2 {
+            return None;
         }
-        let segment_length = usize::from(u16::from_be_bytes([bytes[index], bytes[index + 1]]));
-        if segment_length < 2 || index + segment_length > bytes.len() {
-            break;
-        }
-        if matches!(
+        let start_of_frame = matches!(
             marker,
             0xc0 | 0xc1
                 | 0xc2
@@ -561,17 +603,26 @@ fn jpeg_header_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                 | 0xcd
                 | 0xce
                 | 0xcf
-        ) && segment_length >= 7
-        {
-            let height = u32::from(u16::from_be_bytes([bytes[index + 3], bytes[index + 4]]));
-            let width = u32::from(u16::from_be_bytes([bytes[index + 5], bytes[index + 6]]));
+        );
+        if start_of_frame && segment_length >= 7 {
+            let mut fields = [0u8; 5];
+            reader.read_exact(&mut fields).ok()?;
+            let height = u32::from(u16::from_be_bytes([fields[1], fields[2]]));
+            let width = u32::from(u16::from_be_bytes([fields[3], fields[4]]));
             if width > 0 && height > 0 {
                 return Some((width, height));
             }
+            let skip = (segment_length - 7) as i64;
+            if skip > 0 {
+                reader.seek(SeekFrom::Current(skip)).ok()?;
+            }
+        } else {
+            let skip = (segment_length - 2) as i64;
+            if skip > 0 {
+                reader.seek(SeekFrom::Current(skip)).ok()?;
+            }
         }
-        index += segment_length;
     }
-    None
 }
 
 fn load_preview_payload(entry: &DirEntry, cancel: &AtomicBool) -> Option<PreviewPayload> {
@@ -1551,6 +1602,95 @@ mod tests {
         ));
         assert!(!view.is_animated());
         assert_eq!(view.next_deadline_ms(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn header_dimensions_cache_reuses_and_invalidates_by_identity() {
+        let dir = scratch("header-cache");
+        let png = |width: f64, height: f64| {
+            tinshell_ui::HeadlessSurface::render_png(
+                tinshell_ui::RenderTarget::new(width, height, 1.0),
+                |canvas| {
+                    canvas.fill_rect(
+                        tinshell_draw::Rect::new(0.0, 0.0, width, height),
+                        tinshell_draw::Paint::new(0.2, 0.4, 0.6, 1.0),
+                    );
+                },
+            )
+            .unwrap()
+        };
+        let first_path = dir.join("first.png");
+        let second_path = dir.join("second.png");
+        let first_bytes = png(3.0, 2.0);
+        let second_bytes = png(5.0, 4.0);
+        std::fs::write(&first_path, &first_bytes).unwrap();
+        std::fs::write(&second_path, &second_bytes).unwrap();
+        let entry_for = |path: &Path, bytes: &[u8], modified_ms: u64| DirEntry {
+            name: path.file_name().unwrap().to_string_lossy().into_owned(),
+            display_name: path.file_name().unwrap().to_string_lossy().into_owned(),
+            path: path.to_string_lossy().into_owned(),
+            kind: crate::fs::EntryKind::File,
+            is_dir: false,
+            is_symlink: false,
+            is_executable: false,
+            hidden: false,
+            size: bytes.len() as u64,
+            modified_ms,
+        };
+        let first = entry_for(&first_path, &first_bytes, 1000);
+        let second = entry_for(&second_path, &second_bytes, 1000);
+        let mut view = animated_preview_view();
+        view.follow(Some(&first));
+        wait_loaded(&mut view);
+        assert_eq!(view.header_reads, 1);
+        assert!(
+            view.details
+                .iter()
+                .any(|row| row.label == "dimensions" && row.value == "3 × 2")
+        );
+        view.follow(Some(&second));
+        wait_loaded(&mut view);
+        assert_eq!(view.header_reads, 2);
+        view.follow(Some(&first));
+        wait_loaded(&mut view);
+        assert_eq!(
+            view.header_reads, 2,
+            "same path, size and modified reuses header"
+        );
+        assert!(
+            view.details
+                .iter()
+                .any(|row| row.label == "dimensions" && row.value == "3 × 2")
+        );
+        let changed = entry_for(&first_path, &first_bytes, 1001);
+        view.follow(Some(&changed));
+        wait_loaded(&mut view);
+        assert_eq!(
+            view.header_reads, 3,
+            "changed modified time invalidates header"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn jpeg_header_skips_large_app_segments_without_buffering_them() {
+        let dir = scratch("jpeg-header");
+        let path = dir.join("large.jpg");
+        let mut bytes = vec![0xff, 0xd8];
+        for _ in 0..5 {
+            bytes.extend_from_slice(&[0xff, 0xe1, 0xff, 0xff]);
+            bytes.resize(bytes.len() + 65_533, 0);
+        }
+        bytes.extend_from_slice(&[
+            0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x20, 0x00, 0x30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(bytes.len() > 288 * 1024);
+        assert_eq!(
+            still_header_dimensions(path.to_string_lossy().as_ref()),
+            Some((48, 32))
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
