@@ -16,9 +16,9 @@ use tinshell_app::session::{
     WindowSession, resolve_placement,
 };
 use tinshell_app::{
-    AppEnv, AppError, AxisSource, CommandRegistry, ConfigApp, OutputEvent, OutputInfo, PointerKind,
-    Service, ServiceError, ServiceHooks, TouchPhase, WindowApplication, WindowBinding, WindowEvent,
-    register_config_commands,
+    AppEnv, AppError, AxisSource, CommandRegistry, ConfigApp, FileClipboard, OutputEvent,
+    OutputInfo, PointerKind, Service, ServiceError, ServiceHooks, SystemFileClipboard, TouchPhase,
+    WindowApplication, WindowBinding, WindowEvent, register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_draw::{Point, Rect};
@@ -156,6 +156,8 @@ pub struct FilesApp {
     pub registry: BrowserRegistry,
     pub hub: ListingHub,
     pub pending_prompts: Vec<PendingPrompt>,
+    pub file_clipboard: Vec<String>,
+    pub file_clipboard_backend: Box<dyn FileClipboard>,
     pub runner: Box<dyn ProcessRunner>,
     next_prompt_id: u64,
     unload_requested: bool,
@@ -228,6 +230,7 @@ const PANED_STRIP: f64 = 9.0;
 
 impl FilesApp {
     pub fn mount(env: AppEnv, args: &[String]) -> Result<Self, AppError> {
+        let deployment = env.paths.deployment;
         let mut config = config::open(&env.paths);
         let mut state = FilesState::for_paths(&env.paths);
         migrate_legacy_view_keys(&mut config, &mut state);
@@ -254,6 +257,8 @@ impl FilesApp {
             registry: BrowserRegistry::new(),
             hub: ListingHub::new(),
             pending_prompts: Vec::new(),
+            file_clipboard: Vec::new(),
+            file_clipboard_backend: Box::new(SystemFileClipboard::new(deployment)),
             runner: Box::<SystemRunner>::default(),
             next_prompt_id: 1,
             unload_requested: false,
@@ -297,6 +302,10 @@ impl FilesApp {
 
     pub fn set_runner(&mut self, runner: Box<dyn ProcessRunner>) {
         self.runner = runner;
+    }
+
+    pub fn set_file_clipboard(&mut self, backend: Box<dyn FileClipboard>) {
+        self.file_clipboard_backend = backend;
     }
 
     pub fn set_hyprland(&mut self, hypr: Box<dyn tinshell_app::HyprlandBridge>) {
@@ -903,6 +912,9 @@ impl FilesApp {
             window.error.hash(&mut hasher);
             window.rows.len().hash(&mut hasher);
             window.selection.hash(&mut hasher);
+            for path in &window.picked {
+                path.hash(&mut hasher);
+            }
             window.hover_row.hash(&mut hasher);
             window.hover_segment.hash(&mut hasher);
             window
@@ -997,6 +1009,15 @@ impl FilesApp {
                                 target_path,
                                 ..
                             } => (1u8, source_path.as_str(), !target_path.is_empty()),
+                            crate::browser::PendingConfirmationKind::PasteOverwrite {
+                                sources,
+                                dest_dir,
+                                ..
+                            } => (
+                                2u8,
+                                sources.first().map(String::as_str).unwrap_or(""),
+                                !dest_dir.is_empty(),
+                            ),
                         },
                     )
                 })
@@ -2662,11 +2683,60 @@ impl FilesApp {
                 self.trash_window(window_id);
                 BrowserKeyOutcome::Handled
             }
+            BrowserKeyOutcome::CopySelected => {
+                let _ = self.copy_window_selection(window_id);
+                BrowserKeyOutcome::Handled
+            }
+            BrowserKeyOutcome::PasteClipboard => {
+                let _ = self.paste_window_clipboard(window_id);
+                BrowserKeyOutcome::Handled
+            }
             BrowserKeyOutcome::Open(action) => {
                 let _ = self.launch_action(window_id, action);
                 outcome
             }
             other => other.clone(),
+        }
+    }
+
+    /// Copy the selected rows to the system file clipboard and keep the
+    /// internal list as an unavailable-clipboard fallback.
+    pub fn copy_window_selection(&mut self, window_id: u64) -> Result<Vec<String>, String> {
+        let paths = {
+            let Some(window) = self.registry.get_mut(window_id) else {
+                return Err("no window".to_string());
+            };
+            match window.copy_selected() {
+                Ok(paths) => paths,
+                Err(error) => {
+                    window.set_error(Some(error.clone()));
+                    return Err(error);
+                }
+            }
+        };
+        self.file_clipboard = paths.clone();
+        let _ = self.file_clipboard_backend.publish_files(&paths);
+        Ok(paths)
+    }
+
+    /// Paste copied file entries from the system clipboard, falling back to
+    /// the internal list only when the clipboard cannot be queried.
+    pub fn paste_window_clipboard(&mut self, window_id: u64) -> Result<(), String> {
+        let sources = match self.file_clipboard_backend.read_files() {
+            Ok(Some(paths)) if !paths.is_empty() => paths,
+            Ok(Some(_)) | Ok(None) => Vec::new(),
+            Err(_) => self.file_clipboard.clone(),
+        };
+        let hub = &self.hub;
+        let Some(window) = self.registry.get_mut(window_id) else {
+            return Err("no window".to_string());
+        };
+        match window.paste_from_clipboard(&sources, hub) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                window.set_error(Some(error.clone()));
+                Err(error)
+            }
         }
     }
 
@@ -8871,6 +8941,255 @@ mod tests {
             wide_menu.max_horizontal_scroll
         );
         assert!(wide_menu.horizontal_scrollbar.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[derive(Clone, Default)]
+    struct StubFileClipboard {
+        inner: Arc<std::sync::Mutex<StubFileClipboardInner>>,
+    }
+
+    #[derive(Default)]
+    struct StubFileClipboardInner {
+        published: Vec<Vec<String>>,
+        read: Option<Result<Option<Vec<String>>, String>>,
+    }
+
+    impl StubFileClipboard {
+        fn new(read: Result<Option<Vec<String>>, String>) -> Self {
+            Self {
+                inner: Arc::new(std::sync::Mutex::new(StubFileClipboardInner {
+                    published: Vec::new(),
+                    read: Some(read),
+                })),
+            }
+        }
+
+        fn set_read(&self, read: Result<Option<Vec<String>>, String>) {
+            self.inner.lock().unwrap().read = Some(read);
+        }
+
+        fn published(&self) -> Vec<Vec<String>> {
+            self.inner.lock().unwrap().published.clone()
+        }
+    }
+
+    impl FileClipboard for StubFileClipboard {
+        fn publish_files(&mut self, paths: &[String]) -> Result<(), String> {
+            self.inner.lock().unwrap().published.push(paths.to_vec());
+            Ok(())
+        }
+
+        fn read_files(&mut self) -> Result<Option<Vec<String>>, String> {
+            self.inner
+                .lock()
+                .unwrap()
+                .read
+                .clone()
+                .unwrap_or(Err("clipboard unavailable".to_string()))
+        }
+    }
+
+    #[test]
+    fn copy_publishes_files_and_external_paste_handles_collisions_and_missing_paths() {
+        let dir = scratch("external-clipboard");
+        let source = dir.join("source");
+        let other = dir.join("other");
+        let dest = dir.join("dest");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        let alpha = source.join("alpha.txt");
+        let beta = source.join("beta.txt");
+        let external = other.join("alpha.txt");
+        std::fs::write(&alpha, b"alpha").unwrap();
+        std::fs::write(&beta, b"beta").unwrap();
+        std::fs::write(&external, b"external").unwrap();
+        std::fs::write(dest.join("alpha.txt"), b"old").unwrap();
+
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let stub = StubFileClipboard::new(Ok(Some(vec![external.to_string_lossy().into_owned()])));
+        app.set_file_clipboard(Box::new(stub.clone()));
+        let source_id = app.create_window(&source.to_string_lossy());
+        let dest_id = app.create_window(&dest.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            app.handle_key(source_id, Key::Character('a'), ctrl),
+            BrowserKeyOutcome::Handled
+        );
+        assert_eq!(
+            app.handle_key(source_id, Key::Character('c'), ctrl),
+            BrowserKeyOutcome::Handled
+        );
+        let selected = app.registry.get(source_id).unwrap().selected_entries();
+        let expected: Vec<String> = selected.iter().map(|entry| entry.path.clone()).collect();
+        assert_eq!(stub.published(), vec![expected]);
+        assert_eq!(app.file_clipboard.len(), 2);
+
+        assert_eq!(
+            app.handle_key(dest_id, Key::Character('v'), ctrl),
+            BrowserKeyOutcome::Handled
+        );
+        assert!(
+            app.registry
+                .get(dest_id)
+                .unwrap()
+                .pending_confirmation
+                .is_some()
+        );
+        assert_eq!(std::fs::read(dest.join("alpha.txt")).unwrap(), b"old");
+        let hub = &app.hub;
+        app.registry
+            .get_mut(dest_id)
+            .unwrap()
+            .confirm_pending_confirmation(hub)
+            .unwrap();
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert_eq!(std::fs::read(dest.join("alpha.txt")).unwrap(), b"external");
+
+        std::fs::remove_file(&external).unwrap();
+        app.registry.get_mut(dest_id).unwrap().set_error(None);
+        let _ = app.handle_key(dest_id, Key::Character('v'), ctrl);
+        assert!(
+            app.registry
+                .get(dest_id)
+                .unwrap()
+                .status_text()
+                .contains("no longer exists")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn paste_falls_back_to_internal_when_clipboard_unavailable_and_rejects_non_file_text() {
+        let dir = scratch("clipboard-fallback");
+        let source = dir.join("source");
+        let dest = dir.join("dest");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(source.join("note.txt"), b"note").unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let stub = StubFileClipboard::new(Err("no wl-paste".to_string()));
+        app.set_file_clipboard(Box::new(stub.clone()));
+        let source_id = app.create_window(&source.to_string_lossy());
+        let dest_id = app.create_window(&dest.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            app.handle_key(source_id, Key::Character('a'), ctrl),
+            BrowserKeyOutcome::Handled
+        );
+        assert_eq!(
+            app.handle_key(source_id, Key::Character('c'), ctrl),
+            BrowserKeyOutcome::Handled
+        );
+        assert_eq!(
+            app.handle_key(dest_id, Key::Character('v'), ctrl),
+            BrowserKeyOutcome::Handled
+        );
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert_eq!(std::fs::read(dest.join("note.txt")).unwrap(), b"note");
+
+        stub.set_read(Ok(None));
+        let _ = app.handle_key(dest_id, Key::Character('v'), ctrl);
+        assert_eq!(
+            app.registry.get(dest_id).unwrap().status_text(),
+            "error: nothing to paste"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn copy_paste_selection_handles_collisions_refreshes_and_surfaces_errors() {
+        let dir = scratch("copy-paste");
+        let source_dir = dir.join("source");
+        let dest_dir = dir.join("dest");
+        std::fs::create_dir_all(source_dir.join("folder")).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        std::fs::write(source_dir.join("alpha.txt"), b"new").unwrap();
+        std::fs::write(source_dir.join("beta.txt"), b"beta").unwrap();
+        std::fs::write(source_dir.join("folder/nested.txt"), b"nested").unwrap();
+        std::fs::write(dest_dir.join("alpha.txt"), b"old").unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let source_id = app.create_window(&source_dir.to_string_lossy());
+        let dest_id = app.create_window(&dest_dir.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+
+        assert_eq!(
+            app.handle_key(source_id, Key::Character('v'), ctrl),
+            BrowserKeyOutcome::Handled
+        );
+        assert_eq!(
+            app.registry.get(source_id).unwrap().status_text(),
+            "error: nothing to paste"
+        );
+        assert_eq!(
+            app.handle_key(source_id, Key::Character('a'), ctrl),
+            BrowserKeyOutcome::Handled
+        );
+        assert_eq!(
+            app.handle_key(source_id, Key::Character('c'), ctrl),
+            BrowserKeyOutcome::Handled
+        );
+        assert_eq!(app.file_clipboard.len(), 3);
+        let first_target = dest_dir.join(crate::fs::basename(&app.file_clipboard[0]));
+        assert_eq!(
+            app.handle_key(dest_id, Key::Character('v'), ctrl),
+            BrowserKeyOutcome::Handled
+        );
+        assert!(
+            app.registry
+                .get(dest_id)
+                .unwrap()
+                .pending_confirmation
+                .is_some()
+        );
+        assert!(!dest_dir.join("beta.txt").exists());
+        assert_eq!(std::fs::read(dest_dir.join("alpha.txt")).unwrap(), b"old");
+        let hub = &app.hub;
+        app.registry
+            .get_mut(dest_id)
+            .unwrap()
+            .confirm_pending_confirmation(hub)
+            .unwrap();
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert_eq!(std::fs::read(dest_dir.join("alpha.txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read(dest_dir.join("beta.txt")).unwrap(), b"beta");
+        assert_eq!(
+            std::fs::read(dest_dir.join("folder/nested.txt")).unwrap(),
+            b"nested"
+        );
+        assert_eq!(
+            app.registry.get(dest_id).unwrap().selected_path(),
+            Some(first_target.to_string_lossy().as_ref())
+        );
+
+        let missing = source_dir.join("beta.txt");
+        std::fs::remove_file(&missing).unwrap();
+        app.registry.get_mut(dest_id).unwrap().set_error(None);
+        assert_eq!(
+            app.handle_key(source_id, Key::Character('c'), ctrl),
+            BrowserKeyOutcome::Handled
+        );
+        let _ = app.handle_key(dest_id, Key::Character('v'), ctrl);
+        assert!(
+            app.registry
+                .get(dest_id)
+                .unwrap()
+                .status_text()
+                .contains("no longer exists")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

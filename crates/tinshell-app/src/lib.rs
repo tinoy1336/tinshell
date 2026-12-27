@@ -7,6 +7,7 @@
 //! [`TimerQueue`] and command dispatch without a compositor connection.
 
 pub mod bridge;
+pub mod clipboard;
 pub mod commands;
 pub mod config_commands;
 pub mod detach;
@@ -28,6 +29,12 @@ mod test_support;
 
 pub use bridge::{
     BridgeError, WindowApplication, WindowBinding, WindowBridge, WindowPresenter, event_window,
+};
+pub use clipboard::{
+    ClipboardTransport, FileClipboard, GNOME_COPIED_FILES_MIME, KDE_CUT_SELECTION_MIME,
+    MAX_FILE_LIST_BYTES, SystemClipboardTransport, SystemFileClipboard, URI_LIST_MIME, file_uri,
+    gnome_copied_files_payload, parse_file_list, publish_files_with, read_files_with,
+    uri_list_payload,
 };
 pub use commands::{CommandFn, CommandRegistry, CommandResult, DeferredCommandFn};
 pub use config_commands::{ConfigApp, register_config_commands};

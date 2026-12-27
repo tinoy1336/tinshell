@@ -8,6 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use serde_json::{Value, json};
+use tinshell_app::clipboard::{
+    GNOME_COPIED_FILES_MIME, KDE_CUT_SELECTION_MIME, SystemClipboardTransport, URI_LIST_MIME,
+    parse_file_list, read_files_with, uri_list_payload,
+};
 use tinshell_paths::Deployment;
 
 use crate::store::{
@@ -33,6 +37,7 @@ pub type WakeSlot = Arc<Mutex<Option<WakeNotifier>>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeKind {
     Text,
+    Files,
     Png,
     Gif,
 }
@@ -41,17 +46,26 @@ impl ProbeKind {
     pub fn mime(self) -> &'static str {
         match self {
             ProbeKind::Text => "text/plain",
+            ProbeKind::Files => URI_LIST_MIME,
             ProbeKind::Png => "image/png",
             ProbeKind::Gif => "image/gif",
         }
     }
 }
 
-/// Flavour order implied by the selection's offered types. Text first unless
-/// the selection offers an image with no plain text; GIF wins over PNG.
+/// Flavour order implied by the selection's offered types. File lists win
+/// over plain text, then text, then image with GIF before PNG.
 pub fn probe_order(types: &[String]) -> Vec<ProbeKind> {
     let has = |mime: &str| types.iter().any(|kind| kind == mime);
     let has_prefix = |prefix: &str| types.iter().any(|kind| kind.starts_with(prefix));
+    if has(GNOME_COPIED_FILES_MIME) || has(URI_LIST_MIME) || has(KDE_CUT_SELECTION_MIME) {
+        return vec![
+            ProbeKind::Files,
+            ProbeKind::Text,
+            ProbeKind::Gif,
+            ProbeKind::Png,
+        ];
+    }
     if has_prefix("text/plain") {
         return vec![ProbeKind::Text, ProbeKind::Gif, ProbeKind::Png];
     }
@@ -76,6 +90,12 @@ pub trait CaptureBackend {
     fn claim_text(&mut self, text: &str);
     /// Re-claim captured image bytes as the current selection.
     fn claim_image(&mut self, bytes: &[u8], kind: ImageExt);
+    /// File paths offered as a selection, or None when not a valid file list.
+    fn read_files(&mut self) -> Option<Vec<String>> {
+        None
+    }
+    /// Re-claim captured file paths as the current selection.
+    fn claim_files(&mut self, _paths: &[String]) {}
 }
 
 /// Live `wl-paste` / `wl-copy` backend. Every probe is bounded by `timeout 1`.
@@ -189,6 +209,19 @@ impl CaptureBackend for LiveBackend {
         let mime = format!("image/{}", kind.as_str());
         self.wl_copy(Some(&mime), bytes);
     }
+
+    fn read_files(&mut self) -> Option<Vec<String>> {
+        let mut transport = SystemClipboardTransport::new(self.deployment);
+        read_files_with(&mut transport).ok().flatten()
+    }
+
+    fn claim_files(&mut self, paths: &[String]) {
+        if !self.live_allowed() || paths.is_empty() {
+            return;
+        }
+        let payload = uri_list_payload(paths);
+        self.wl_copy(Some(URI_LIST_MIME), payload.as_bytes());
+    }
 }
 
 /// Settings read from live config at capture time.
@@ -234,6 +267,7 @@ pub enum RestoreOutcome {
     NoHistory,
     MissingPayload,
     RestoredText { id: String },
+    RestoredFiles { id: String },
     RestoredImage { id: String, ext: ImageExt },
     SkippedOversize { id: String },
 }
@@ -375,6 +409,21 @@ impl CaptureMachine {
                 RestoreTextRead::Oversize => RestoreOutcome::SkippedOversize { id: entry.id },
                 RestoreTextRead::Missing => RestoreOutcome::MissingPayload,
             },
+            EntryMime::Files => match store.read_restore_text(&entry) {
+                RestoreTextRead::Text(payload) => {
+                    let paths = parse_file_list(&payload);
+                    if paths.is_empty() {
+                        return RestoreOutcome::MissingPayload;
+                    }
+                    backend.claim_files(&paths);
+                    let canonical = uri_list_payload(&paths);
+                    self.last_own_at_us = Some(clock.monotonic_us);
+                    self.last_own_fingerprint = Some(content_hash(canonical.as_bytes()));
+                    RestoreOutcome::RestoredFiles { id: entry.id }
+                }
+                RestoreTextRead::Oversize => RestoreOutcome::SkippedOversize { id: entry.id },
+                RestoreTextRead::Missing => RestoreOutcome::MissingPayload,
+            },
             EntryMime::Image => {
                 let ext = entry.image_ext.unwrap_or(ImageExt::Png);
                 let Some(image_path) = entry.image_path.as_deref() else {
@@ -488,6 +537,54 @@ impl CaptureMachine {
                     let stored = store.append(entry, settings.max_entries);
                     backend.claim_text(&text);
                     let kind_name = if stored.deduped { "text-dup" } else { "text" };
+                    self.last_event = Some(CaptureEvent {
+                        at_ms: clock.epoch_ms,
+                        kind: kind_name.to_string(),
+                        note: None,
+                    });
+                    return CaptureOutcome::Captured {
+                        kind,
+                        id: stored.id,
+                        deduped: stored.deduped,
+                        ok: stored.ok,
+                    };
+                }
+                ProbeKind::Files => {
+                    let Some(paths) = backend.read_files() else {
+                        continue;
+                    };
+                    if paths.is_empty() {
+                        continue;
+                    }
+                    let payload = uri_list_payload(&paths);
+                    if payload.len() > MAX_CAPTURE_TEXT_BYTES {
+                        self.last_event = Some(CaptureEvent {
+                            at_ms: clock.epoch_ms,
+                            kind: "skipped".to_string(),
+                            note: Some("maxTextBytes".to_string()),
+                        });
+                        return CaptureOutcome::SkippedOversizeText {
+                            bytes: payload.len(),
+                        };
+                    }
+                    let hash = content_hash(payload.as_bytes());
+                    if let Some(note) = self.is_own_echo(&hash, clock, false) {
+                        self.last_event = Some(CaptureEvent {
+                            at_ms: clock.epoch_ms,
+                            kind: "echo".to_string(),
+                            note: Some(note.to_string()),
+                        });
+                        return CaptureOutcome::Echo {
+                            kind,
+                            note: note.to_string(),
+                        };
+                    }
+                    self.last_own_at_us = Some(clock.monotonic_us);
+                    self.last_own_fingerprint = Some(hash.clone());
+                    let entry = ClipboardEntry::files(id.to_string(), clock.epoch_ms, payload);
+                    let stored = store.append(entry, settings.max_entries);
+                    backend.claim_files(&paths);
+                    let kind_name = if stored.deduped { "files-dup" } else { "files" };
                     self.last_event = Some(CaptureEvent {
                         at_ms: clock.epoch_ms,
                         kind: kind_name.to_string(),
@@ -839,8 +936,10 @@ mod tests {
     struct StubBackend {
         types: Vec<String>,
         text: Option<String>,
+        files: Option<Vec<String>>,
         images: VecDeque<(ImageExt, Vec<u8>)>,
         claimed_text: Vec<String>,
+        claimed_files: Vec<Vec<String>>,
         claimed_images: Vec<(ImageExt, Vec<u8>)>,
     }
 
@@ -849,8 +948,10 @@ mod tests {
             Self {
                 types: types.iter().map(|kind| (*kind).to_string()).collect(),
                 text: None,
+                files: None,
                 images: VecDeque::new(),
                 claimed_text: Vec::new(),
+                claimed_files: Vec::new(),
                 claimed_images: Vec::new(),
             }
         }
@@ -874,6 +975,14 @@ mod tests {
 
         fn claim_text(&mut self, text: &str) {
             self.claimed_text.push(text.to_string());
+        }
+
+        fn claim_files(&mut self, paths: &[String]) {
+            self.claimed_files.push(paths.to_vec());
+        }
+
+        fn read_files(&mut self) -> Option<Vec<String>> {
+            self.files.clone()
         }
 
         fn claim_image(&mut self, bytes: &[u8], kind: ImageExt) {
@@ -916,6 +1025,19 @@ mod tests {
                 "text/_moz_htmlinfo"
             ])),
             vec![ProbeKind::Gif, ProbeKind::Png, ProbeKind::Text]
+        );
+        assert_eq!(
+            probe_order(&texts(&[
+                "text/plain",
+                "text/uri-list",
+                "x-special/gnome-copied-files"
+            ])),
+            vec![
+                ProbeKind::Files,
+                ProbeKind::Text,
+                ProbeKind::Gif,
+                ProbeKind::Png
+            ]
         );
         assert_eq!(probe_order(&[]), vec![ProbeKind::Text]);
         assert_eq!(probe_order(&texts(&["text/html"])), vec![ProbeKind::Text]);
@@ -1474,6 +1596,89 @@ mod tests {
         let event = machine.last_event();
         assert_eq!(event.unwrap().kind, "skipped");
         assert_eq!(event.unwrap().note.as_deref(), Some("maxTextBytes"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_list_capture_stores_uri_list_claims_paths_and_ignores_own_echo() {
+        let dir = scratch("capture-files");
+        let store = ClipboardStore::new(&dir);
+        let settings = CaptureSettings {
+            persist_images: true,
+            max_entries: 10,
+        };
+        let mut machine = CaptureMachine::new();
+        machine.start(&store, clock(1_000_000, 2_000));
+        let paths = vec!["/tmp/a b".to_string(), "/tmp/c".to_string()];
+        let mut backend = StubBackend::new(&["text/plain", "text/uri-list"]);
+        backend.files = Some(paths.clone());
+        let outcome = machine.handle_watch(
+            &mut backend,
+            &store,
+            settings,
+            clock(2_000_000, 2_000),
+            "files1",
+        );
+        assert!(matches!(
+            outcome,
+            CaptureOutcome::Captured {
+                kind: ProbeKind::Files,
+                ref id,
+                ok: true,
+                ..
+            } if id == "files1"
+        ));
+        let rows = store.all();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].mime, EntryMime::Files);
+        assert_eq!(
+            rows[0].text.as_deref(),
+            Some("file:///tmp/a%20b\r\nfile:///tmp/c\r\n")
+        );
+        assert_eq!(backend.claimed_files, vec![paths]);
+        let echo = machine.handle_watch(
+            &mut backend,
+            &store,
+            settings,
+            clock(3_000_000, 3_000),
+            "files2",
+        );
+        assert!(matches!(
+            echo,
+            CaptureOutcome::Echo {
+                kind: ProbeKind::Files,
+                ..
+            }
+        ));
+        assert_eq!(store.all().len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn startup_restore_reclaims_newest_file_list() {
+        let dir = scratch("restore-files");
+        let store = ClipboardStore::new(&dir);
+        let paths = vec!["/tmp/one".to_string(), "/tmp/two".to_string()];
+        assert!(
+            store
+                .append(
+                    ClipboardEntry::files("files1", 200, "file:///tmp/one\r\nfile:///tmp/two\r\n"),
+                    10
+                )
+                .ok
+        );
+        let rows = store.all();
+        let mut machine = CaptureMachine::new();
+        let mut backend = StubBackend::new(&["text/uri-list"]);
+        let outcome = machine.restore_from_history(&store, &mut backend, clock(1_000_000, 2_000));
+        assert_eq!(
+            outcome,
+            RestoreOutcome::RestoredFiles {
+                id: "files1".to_string()
+            }
+        );
+        assert_eq!(backend.claimed_files, vec![paths]);
+        assert_eq!(store.all(), rows);
         let _ = fs::remove_dir_all(dir);
     }
 }

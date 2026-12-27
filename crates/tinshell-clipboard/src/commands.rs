@@ -164,7 +164,9 @@ fn entry(app: &mut ClipboardApp, args: &[String]) -> Reply {
     };
     if flag == Some("--reveal") {
         return match found.mime {
-            crate::store::EntryMime::Text => Reply::text(found.text.unwrap_or_default()),
+            crate::store::EntryMime::Text | crate::store::EntryMime::Files => {
+                Reply::text(found.text.unwrap_or_default())
+            }
             crate::store::EntryMime::Image => {
                 let ext = found.image_ext.unwrap_or(ImageExt::Png);
                 Reply::text(app.store.image_path_for(&found.id, ext).to_string_lossy())

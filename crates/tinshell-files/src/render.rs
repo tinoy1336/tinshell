@@ -2258,6 +2258,9 @@ fn popup_surface_cache_key(
         row.modified_ms.hash(&mut hasher);
     }
     window.selection.hash(&mut hasher);
+    for path in &window.picked {
+        path.hash(&mut hasher);
+    }
     window.hover_row.hash(&mut hasher);
     window.hover_segment.hash(&mut hasher);
     window
@@ -3058,7 +3061,7 @@ fn draw_listing(canvas: &Canvas, window: &BrowserWindow, list: Rect, ui_style: &
             continue;
         };
         let row = row_rect(list, index, window.scroll.offset);
-        if window.selection == Some(index) {
+        if window.is_row_selected(index) {
             let radii = CornerRadii::uniform(8.0);
             canvas.fill_rounded_rect_masked(row, radii, window.style.selection);
         } else if window.hover_row == Some(index) {

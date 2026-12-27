@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
+use tinshell_app::FileClipboard;
+use tinshell_app::clipboard::{SystemFileClipboard, parse_file_list};
 use tinshell_draw::{
     Canvas, CornerRadii, LayoutMetrics, Paint, Point, Rect, TextStyle, TextStyleWeight,
 };
@@ -72,12 +74,14 @@ pub enum RowControl {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardWriteError {
     DevelopmentIsolation,
+    Unavailable,
 }
 
 impl std::fmt::Display for ClipboardWriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::DevelopmentIsolation => write!(f, "development-isolation"),
+            Self::Unavailable => write!(f, "clipboard-unavailable"),
         }
     }
 }
@@ -85,6 +89,7 @@ impl std::fmt::Display for ClipboardWriteError {
 /// Clipboard write side used by picker activation.
 pub trait ClipboardWriter {
     fn copy_text(&mut self, text: &str) -> Result<(), ClipboardWriteError>;
+    fn copy_files(&mut self, paths: &[String]) -> Result<(), ClipboardWriteError>;
     fn copy_image(&mut self, bytes: &[u8], ext: ImageExt) -> Result<(), ClipboardWriteError>;
 }
 
@@ -109,6 +114,15 @@ impl ClipboardWriter for LiveClipboardWriter {
         Ok(())
     }
 
+    fn copy_files(&mut self, paths: &[String]) -> Result<(), ClipboardWriteError> {
+        if self.deployment != Deployment::Production {
+            return Err(ClipboardWriteError::DevelopmentIsolation);
+        }
+        SystemFileClipboard::new(self.deployment)
+            .publish_files(paths)
+            .map_err(|_| ClipboardWriteError::Unavailable)
+    }
+
     fn copy_image(&mut self, bytes: &[u8], ext: ImageExt) -> Result<(), ClipboardWriteError> {
         if self.deployment != Deployment::Production {
             return Err(ClipboardWriteError::DevelopmentIsolation);
@@ -131,7 +145,7 @@ pub fn compute_rows(
             return true;
         }
         let image_match = entry.mime == crate::store::EntryMime::Image && q.contains("image");
-        let text_match = entry.mime == crate::store::EntryMime::Text
+        let text_match = entry.mime.is_text_like()
             && entry
                 .text
                 .as_deref()
@@ -601,6 +615,23 @@ impl PickerState {
                     if writer.copy_text(text).is_err() {
                         return false;
                     }
+                }
+            }
+            crate::store::EntryMime::Files => {
+                let loaded;
+                let payload = if entry.text_truncated {
+                    let Some(full) = store.bounded_entry_text(&entry.id, RESTORE_TEXT_MAX_BYTES)
+                    else {
+                        return false;
+                    };
+                    loaded = full;
+                    loaded.as_str()
+                } else {
+                    entry.text.as_deref().unwrap_or("")
+                };
+                let paths = parse_file_list(payload);
+                if paths.is_empty() || writer.copy_files(&paths).is_err() {
+                    return false;
                 }
             }
             crate::store::EntryMime::Image => {
@@ -1517,7 +1548,9 @@ fn draw_picker(canvas: &Canvas, state: &mut PickerRenderState<'_>, layout: &Pick
             style.ink
         };
         let snippet_text = match row.mime {
-            crate::store::EntryMime::Text => snippet(row.text.as_deref().unwrap_or(""), 120),
+            crate::store::EntryMime::Text | crate::store::EntryMime::Files => {
+                snippet(row.text.as_deref().unwrap_or(""), 120)
+            }
             crate::store::EntryMime::Image => {
                 row.image_path.clone().unwrap_or_else(|| "image".into())
             }
@@ -1543,7 +1576,7 @@ fn draw_picker(canvas: &Canvas, state: &mut PickerRenderState<'_>, layout: &Pick
             style,
             style.body_size,
             snippet_colour,
-            row.mime == crate::store::EntryMime::Text,
+            row.mime.is_text_like(),
         );
         let timestamp_colour = if selected {
             style.selected_timestamp
@@ -1614,6 +1647,7 @@ mod tests {
 
     struct StubWriter {
         texts: Vec<String>,
+        files: Vec<Vec<String>>,
         images: Vec<(ImageExt, Vec<u8>)>,
         refusal: Option<ClipboardWriteError>,
     }
@@ -1622,6 +1656,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 texts: Vec::new(),
+                files: Vec::new(),
                 images: Vec::new(),
                 refusal: None,
             }
@@ -1641,6 +1676,14 @@ mod tests {
                 return Err(error);
             }
             self.texts.push(text.to_string());
+            Ok(())
+        }
+
+        fn copy_files(&mut self, paths: &[String]) -> Result<(), ClipboardWriteError> {
+            if let Some(error) = self.refusal {
+                return Err(error);
+            }
+            self.files.push(paths.to_vec());
             Ok(())
         }
 

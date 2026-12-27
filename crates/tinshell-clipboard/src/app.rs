@@ -1059,8 +1059,11 @@ cat >/dev/null
 
     #[derive(Default)]
     struct Stub {
+        types: Vec<String>,
         text: Option<String>,
+        files: Option<Vec<String>>,
         claimed_text: Vec<String>,
+        claimed_files: Vec<Vec<String>>,
         claimed_images: Vec<(ImageExt, Vec<u8>)>,
     }
 
@@ -1082,12 +1085,18 @@ cat >/dev/null
     #[derive(Default)]
     struct StubWriter {
         texts: Vec<String>,
+        files: Vec<Vec<String>>,
         images: Vec<(ImageExt, Vec<u8>)>,
     }
 
     impl ClipboardWriter for StubWriter {
         fn copy_text(&mut self, text: &str) -> Result<(), ClipboardWriteError> {
             self.texts.push(text.to_string());
+            Ok(())
+        }
+
+        fn copy_files(&mut self, paths: &[String]) -> Result<(), ClipboardWriteError> {
+            self.files.push(paths.to_vec());
             Ok(())
         }
 
@@ -1118,11 +1127,19 @@ cat >/dev/null
 
     impl CaptureBackend for Stub {
         fn list_types(&mut self) -> Vec<String> {
-            vec!["text/plain".to_string()]
+            if self.types.is_empty() {
+                vec!["text/plain".to_string()]
+            } else {
+                self.types.clone()
+            }
         }
 
         fn read_text(&mut self) -> Option<String> {
             self.text.clone()
+        }
+
+        fn read_files(&mut self) -> Option<Vec<String>> {
+            self.files.clone()
         }
 
         fn read_image(&mut self, _kind: ImageExt) -> Option<Vec<u8>> {
@@ -1131,6 +1148,10 @@ cat >/dev/null
 
         fn claim_text(&mut self, text: &str) {
             self.claimed_text.push(text.to_string());
+        }
+
+        fn claim_files(&mut self, paths: &[String]) {
+            self.claimed_files.push(paths.to_vec());
         }
 
         fn claim_image(&mut self, bytes: &[u8], kind: ImageExt) {
@@ -2044,6 +2065,38 @@ cat >/dev/null
         let calls = std::fs::read_to_string(&marker).unwrap();
         assert!(calls.contains("wl-copy --type image/png"));
         assert!(!calls.contains("fixture-selection"));
+    }
+
+    #[test]
+    fn clipboard_app_captures_and_activates_file_list_entries() {
+        let dir = scratch("files-entry");
+        let mut app = app_at(&dir);
+        app.capture_enabled = false;
+        let clock = CaptureClock {
+            monotonic_us: 1_000_000,
+            epoch_ms: 2_000,
+        };
+        let paths = vec!["/tmp/a b".to_string(), "/tmp/c".to_string()];
+        app.capture.start(&app.store, clock);
+        let mut stub = Stub {
+            types: vec!["text/uri-list".to_string()],
+            files: Some(paths.clone()),
+            ..Default::default()
+        };
+        let outcome = app.probe_capture(&mut stub, clock, "files1");
+        assert!(matches!(outcome, CaptureOutcome::Captured { .. }));
+        assert_eq!(stub.claimed_files, vec![paths.clone()]);
+        app.refresh_picker(None);
+        app.picker.show(&app.store);
+        assert_eq!(app.picker.rows.len(), 1);
+        assert_eq!(app.picker.rows[0].mime, crate::store::EntryMime::Files);
+        assert!(app.render_picker_frame_at(1.0, 1_000).unwrap().width() > 0);
+        let entry = app.picker.rows[0].clone();
+        let mut writer = StubWriter::default();
+        assert!(app.picker.activate_entry(&entry, &app.store, &mut writer));
+        assert_eq!(writer.files, vec![paths]);
+        assert!(!app.picker.visible);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -30,6 +30,7 @@ pub const TEXT_PREVIEW_MAX_BYTES: usize = 1024;
 #[serde(rename_all = "lowercase")]
 pub enum EntryMime {
     Text,
+    Files,
     Image,
 }
 
@@ -37,8 +38,14 @@ impl EntryMime {
     pub fn as_str(self) -> &'static str {
         match self {
             EntryMime::Text => "text",
+            EntryMime::Files => "files",
             EntryMime::Image => "image",
         }
+    }
+
+    /// Text-backed rows whose payload lives in the `text` field.
+    pub fn is_text_like(self) -> bool {
+        matches!(self, EntryMime::Text | EntryMime::Files)
     }
 }
 
@@ -96,6 +103,23 @@ impl ClipboardEntry {
             ts,
             mime: EntryMime::Text,
             text: Some(text),
+            image_path: None,
+            image_ext: None,
+            hash,
+            text_bytes: None,
+            text_truncated: false,
+        }
+    }
+
+    /// File-list row storing its canonical `text/uri-list` payload.
+    pub fn files(id: impl Into<String>, ts: i64, uri_list: impl Into<String>) -> Self {
+        let uri_list = uri_list.into();
+        let hash = Some(content_hash(uri_list.as_bytes()));
+        Self {
+            id: id.into(),
+            ts,
+            mime: EntryMime::Files,
+            text: Some(uri_list),
             image_path: None,
             image_ext: None,
             hash,
@@ -548,21 +572,22 @@ impl MetaRowParser {
         let id = self.id?;
         let mime = match self.mime.as_deref() {
             Some("text") => EntryMime::Text,
+            Some("files") => EntryMime::Files,
             Some("image") => EntryMime::Image,
             _ => return None,
         };
-        let hash_unknown = mime == EntryMime::Text && self.text_string && self.hash.is_none();
-        let (text_preview, text_bytes, text_truncated) =
-            if mime == EntryMime::Text && self.text_string {
-                let collected = String::from_utf8_lossy(&self.text_preview);
-                let (preview, mut truncated) = preview_text(&collected);
-                if self.text_bytes > self.text_preview.len() as u64 {
-                    truncated = true;
-                }
-                (Some(preview), Some(self.text_bytes), truncated)
-            } else {
-                (None, None, false)
-            };
+        let hash_unknown = mime.is_text_like() && self.text_string && self.hash.is_none();
+        let (text_preview, text_bytes, text_truncated) = if mime.is_text_like() && self.text_string
+        {
+            let collected = String::from_utf8_lossy(&self.text_preview);
+            let (preview, mut truncated) = preview_text(&collected);
+            if self.text_bytes > self.text_preview.len() as u64 {
+                truncated = true;
+            }
+            (Some(preview), Some(self.text_bytes), truncated)
+        } else {
+            (None, None, false)
+        };
         Some(HistoryMeta {
             id,
             ts: self.ts.unwrap_or(0),
@@ -667,7 +692,7 @@ struct HistoryMeta {
 
 impl HistoryMeta {
     fn from_entry(entry: &ClipboardEntry, line_offset: u64, line_len: u64) -> Self {
-        let (text_preview, text_bytes, text_truncated) = if entry.mime == EntryMime::Text {
+        let (text_preview, text_bytes, text_truncated) = if entry.mime.is_text_like() {
             match entry.text.as_deref() {
                 Some(text) => {
                     let (preview, truncated) = preview_text(text);
@@ -1207,7 +1232,7 @@ impl ClipboardStore {
     /// zero when an image blob is missing.
     pub fn payload_size(&self, entry: &ClipboardEntry) -> u64 {
         match entry.mime {
-            EntryMime::Text => entry.text_byte_len(),
+            EntryMime::Text | EntryMime::Files => entry.text_byte_len(),
             EntryMime::Image => {
                 let ext = entry.image_ext.unwrap_or(ImageExt::Png);
                 fs::metadata(self.image_path_for(&entry.id, ext))
@@ -1239,8 +1264,7 @@ impl ClipboardStore {
             let cache = self.cache.borrow();
             cache.history_loaded
                 && !cache.entries.iter().any(|row| {
-                    row.mime == EntryMime::Text
-                        && row.text_byte_len() > SMALL_HISTORY_LINE_MAX as u64
+                    row.mime.is_text_like() && row.text_byte_len() > SMALL_HISTORY_LINE_MAX as u64
                 })
         };
         if !loaded_small {
@@ -1540,7 +1564,7 @@ impl ClipboardStore {
         if self.cache.borrow().history_loaded {
             let cache = self.cache.borrow();
             let entry = cache.entries.iter().find(|entry| entry.id == id)?;
-            if entry.mime != EntryMime::Text {
+            if !entry.mime.is_text_like() {
                 return None;
             }
             let bytes = entry.text_byte_len();
@@ -1557,7 +1581,7 @@ impl ClipboardStore {
             .iter()
             .find(|row| row.id == id)
             .cloned()?;
-        if row.mime != EntryMime::Text {
+        if !row.mime.is_text_like() {
             return None;
         }
         let bytes = row.text_bytes.unwrap_or(0);
@@ -1582,8 +1606,7 @@ impl ClipboardStore {
             let cache = self.cache.borrow();
             cache.history_loaded
                 && !cache.entries.iter().any(|row| {
-                    row.mime == EntryMime::Text
-                        && row.text_byte_len() > SMALL_HISTORY_LINE_MAX as u64
+                    row.mime.is_text_like() && row.text_byte_len() > SMALL_HISTORY_LINE_MAX as u64
                 })
         };
         if !loaded_small {
@@ -1719,7 +1742,7 @@ pub fn entry_hash(entry: &ClipboardEntry) -> Option<String> {
         return Some(hash.clone());
     }
     match entry.mime {
-        EntryMime::Text => entry
+        EntryMime::Text | EntryMime::Files => entry
             .text
             .as_deref()
             .map(|text| content_hash(text.as_bytes())),
@@ -1840,6 +1863,7 @@ fn parse_history_line(line: &str) -> Option<ClipboardEntry> {
     let id = value.get("id").and_then(serde_json::Value::as_str)?;
     let mime = match value.get("mime").and_then(serde_json::Value::as_str) {
         Some("text") => EntryMime::Text,
+        Some("files") => EntryMime::Files,
         Some("image") => EntryMime::Image,
         _ => return None,
     };
@@ -1877,7 +1901,7 @@ fn parse_history_line(line: &str) -> Option<ClipboardEntry> {
 }
 
 fn preview_entry_from_full(entry: &ClipboardEntry) -> ClipboardEntry {
-    let (text, text_bytes, text_truncated) = if entry.mime == EntryMime::Text {
+    let (text, text_bytes, text_truncated) = if entry.mime.is_text_like() {
         match entry.text.as_deref() {
             Some(full) => {
                 let (preview, truncated) = preview_text(full);
@@ -1906,7 +1930,7 @@ fn meta_duplicate(rows: &[HistoryMeta], hash: &str) -> Result<Option<usize>, ()>
         return Ok(None);
     }
     for (index, row) in rows.iter().enumerate() {
-        if row.mime == EntryMime::Text && row.hash_unknown {
+        if row.mime.is_text_like() && row.hash_unknown {
             return Err(());
         }
         if row.hash.as_deref() == Some(hash) {

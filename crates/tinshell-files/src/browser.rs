@@ -1,6 +1,7 @@
 //! Browser window state, navigation history, selection, shortcuts and the
 //! multi-window registry.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -15,9 +16,9 @@ use tinshell_ui::text_input::TextInput;
 
 use crate::actions::{PromptRequest, RowAction, row_action};
 use crate::fs::{
-    DirEntry, FreeSpace, SortKey, SortOrder, SortPolicy, absolute_path, check_dir, clean_name,
-    delete_path, dirname, free_space, is_filesystem_root, mkdir_path, rename_path,
-    rename_path_overwrite, rename_target_conflict, trash_path,
+    DirEntry, FreeSpace, SortKey, SortOrder, SortPolicy, absolute_path, basename, check_dir,
+    clean_name, copy_path, delete_path, dirname, free_space, is_filesystem_root, mkdir_path,
+    rename_path, rename_path_overwrite, rename_target_conflict, trash_path,
 };
 use crate::listing::{DirectoryMonitor, ListingHub, ListingMessage, ReloadDebounce};
 use crate::preview::{PreviewSession, PreviewSettings, PreviewStore, PreviewView};
@@ -152,6 +153,8 @@ pub enum BrowserKeyOutcome {
     NewFolderPrompt,
     NewWindow(String),
     TrashSelected,
+    CopySelected,
+    PasteClipboard,
     Open(RowAction),
 }
 
@@ -208,6 +211,11 @@ pub enum PendingConfirmationKind {
         source_path: String,
         new_name: String,
         target_path: String,
+    },
+    PasteOverwrite {
+        sources: Vec<String>,
+        dest_dir: String,
+        conflicts: Vec<String>,
     },
 }
 
@@ -286,6 +294,8 @@ pub struct BrowserWindow {
     pub show_hidden: bool,
     pub trash: TrashConfig,
     pub selection: Option<usize>,
+    pub picked: BTreeSet<String>,
+    pub selection_anchor: Option<String>,
     pub hover_row: Option<usize>,
     pub hover_segment: Option<usize>,
     pub hover_column: Option<SortKey>,
@@ -382,6 +392,8 @@ impl BrowserWindow {
             show_hidden: options.show_hidden,
             trash: options.trash,
             selection: None,
+            picked: BTreeSet::new(),
+            selection_anchor: None,
             hover_row: None,
             hover_segment: None,
             hover_column: None,
@@ -995,6 +1007,12 @@ impl BrowserWindow {
             next = Some(0);
         }
         self.selection = next;
+        self.picked.clear();
+        self.selection_anchor = None;
+        if let Some(entry) = next.and_then(|index| self.rows.get(index)) {
+            self.picked.insert(entry.path.clone());
+            self.selection_anchor = Some(entry.path.clone());
+        }
         self.hover_row = None;
         self.update_scroll_bounds();
         if consume_restore {
@@ -1080,6 +1098,50 @@ impl BrowserWindow {
         self.selected().map(|entry| entry.path.as_str())
     }
 
+    /// True when `index` is part of the current selection.
+    pub fn is_row_selected(&self, index: usize) -> bool {
+        let Some(entry) = self.rows.get(index) else {
+            return false;
+        };
+        if self.selection == Some(index) {
+            return true;
+        }
+        let Some(primary) = self.selected_path() else {
+            return false;
+        };
+        let multi =
+            self.picked.len() > 1 || (self.picked.len() == 1 && self.picked.contains(primary));
+        multi && self.picked.contains(&entry.path)
+    }
+
+    /// Selected entries in listing order.
+    pub fn selected_entries(&self) -> Vec<&DirEntry> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| self.is_row_selected(*index))
+            .map(|(_, entry)| entry)
+            .collect()
+    }
+
+    /// Select every visible row, keeping the current row as primary when set.
+    pub fn select_all(&mut self) -> bool {
+        if self.rows.is_empty() {
+            return false;
+        }
+        let primary = self
+            .selection
+            .filter(|index| *index < self.rows.len())
+            .unwrap_or(0);
+        self.picked = self.rows.iter().map(|entry| entry.path.clone()).collect();
+        self.selection = Some(primary);
+        self.selection_anchor = Some(self.rows[primary].path.clone());
+        self.scroll.ensure_visible(primary, ROW_HEIGHT);
+        self.follow_preview();
+        self.update_status();
+        true
+    }
+
     /// Select one row by index and move the preview to it.
     pub fn select(&mut self, index: Option<usize>) {
         let next = index.and_then(|candidate| {
@@ -1090,9 +1152,45 @@ impl BrowserWindow {
             }
         });
         self.selection = next;
+        self.picked.clear();
+        self.selection_anchor = None;
+        if let Some(entry) = next.and_then(|index| self.rows.get(index)) {
+            self.picked.insert(entry.path.clone());
+            self.selection_anchor = Some(entry.path.clone());
+        }
         if let Some(index) = next {
             self.scroll.ensure_visible(index, ROW_HEIGHT);
         }
+        self.follow_preview();
+        self.update_status();
+    }
+
+    /// Extend the selection from its anchor to `index`.
+    pub fn extend_selection_to(&mut self, index: usize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let target = index.min(self.rows.len() - 1);
+        let anchor = self
+            .selection_anchor
+            .as_deref()
+            .and_then(|path| self.rows.iter().position(|entry| entry.path == path))
+            .or(self.selection)
+            .unwrap_or(target);
+        let (low, high) = if anchor <= target {
+            (anchor, target)
+        } else {
+            (target, anchor)
+        };
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = self.rows.get(anchor).map(|entry| entry.path.clone());
+        }
+        self.picked = self.rows[low..=high]
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        self.selection = Some(target);
+        self.scroll.ensure_visible(target, ROW_HEIGHT);
         self.follow_preview();
         self.update_status();
     }
@@ -1109,6 +1207,17 @@ impl BrowserWindow {
         let current = self.selection.unwrap_or(0) as isize;
         let next = (current + delta).clamp(0, self.rows.len() as isize - 1);
         self.select(Some(next as usize));
+        true
+    }
+
+    /// Extend selection by `delta`, keeping the selection anchor fixed.
+    pub fn step_selection_extend(&mut self, delta: isize) -> bool {
+        if self.rows.is_empty() {
+            return false;
+        }
+        let current = self.selection.unwrap_or(0) as isize;
+        let next = (current + delta).clamp(0, self.rows.len() as isize - 1);
+        self.extend_selection_to(next as usize);
         true
     }
 
@@ -1167,7 +1276,11 @@ impl BrowserWindow {
         if self.error.is_some() {
             return None;
         }
-        let selected = self.selected()?;
+        let selected = self.selected_entries();
+        if selected.len() > 1 {
+            return Some(format!("{} selected", selected.len()));
+        }
+        let selected = *selected.first()?;
         let mut label = selected.display_name.clone();
         if selected.is_dir {
             label.push('/');
@@ -1497,7 +1610,110 @@ impl BrowserWindow {
                 self.reload(hub);
                 Ok(())
             }
+            PendingConfirmationKind::PasteOverwrite {
+                sources,
+                dest_dir,
+                conflicts,
+            } => self.perform_paste(&sources, &dest_dir, &conflicts, hub),
         }
+    }
+
+    /// Copy the selected entries to the app clipboard.
+    pub fn copy_selected(&mut self) -> Result<Vec<String>, String> {
+        let paths: Vec<String> = self
+            .selected_entries()
+            .into_iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        if paths.is_empty() {
+            return Err("nothing selected".to_string());
+        }
+        self.error = None;
+        self.update_status();
+        Ok(paths)
+    }
+
+    /// Paste copied paths into this window's directory. Existing top-level
+    /// names open the shared confirmation instead of overwriting silently.
+    pub fn paste_from_clipboard(
+        &mut self,
+        sources: &[String],
+        hub: &ListingHub,
+    ) -> Result<(), String> {
+        if sources.is_empty() {
+            return Err("nothing to paste".to_string());
+        }
+        let mut conflicts = Vec::new();
+        let mut names = Vec::new();
+        for source in sources {
+            if std::fs::symlink_metadata(source).is_err() {
+                return Err(format!(
+                    "cannot paste: {} no longer exists",
+                    basename(source)
+                ));
+            }
+            let name = basename(source);
+            let target = crate::fs::join(&self.path, &name);
+            if target == *source {
+                return Err(format!("cannot copy \"{name}\" onto itself"));
+            }
+            let prefix = if source.ends_with('/') {
+                source.clone()
+            } else {
+                format!("{source}/")
+            };
+            if target.starts_with(&prefix) {
+                return Err(format!("cannot copy \"{name}\" into itself"));
+            }
+            if std::fs::symlink_metadata(&target).is_ok() {
+                conflicts.push(target);
+                names.push(name);
+            }
+        }
+        if conflicts.is_empty() {
+            return self.perform_paste(sources, &self.path.clone(), &[], hub);
+        }
+        let body = if names.len() == 1 {
+            format!("\"{}\" already exists. Overwrite it?", names[0])
+        } else {
+            format!(
+                "{} items already exist ({}). Overwrite them?",
+                names.len(),
+                names.join(", ")
+            )
+        };
+        self.confirm_fade = Some(PopupFade::opening(self.now_ms));
+        self.closing_confirmation = None;
+        self.confirm_frost_cache.borrow_mut().take();
+        self.pending_confirmation = Some(PendingConfirmation {
+            popup: ConfirmPopup::new("File already exists", Some(body)),
+            kind: PendingConfirmationKind::PasteOverwrite {
+                sources: sources.to_vec(),
+                dest_dir: self.path.clone(),
+                conflicts,
+            },
+        });
+        Ok(())
+    }
+
+    fn perform_paste(
+        &mut self,
+        sources: &[String],
+        dest_dir: &str,
+        conflicts: &[String],
+        hub: &ListingHub,
+    ) -> Result<(), String> {
+        let mut first_target = None;
+        for source in sources {
+            let target = crate::fs::join(dest_dir, &basename(source));
+            let overwrite = conflicts.iter().any(|conflict| conflict == &target);
+            copy_path(source, &target, overwrite)?;
+            first_target.get_or_insert(target);
+        }
+        self.pending_reveal = first_target;
+        self.set_error(None);
+        self.reload(hub);
+        Ok(())
     }
 
     /// Move or delete one path and reload on success.
@@ -1653,6 +1869,16 @@ impl BrowserWindow {
             self.reload(hub);
             return BrowserKeyOutcome::Handled;
         }
+        if modifiers.ctrl && !modifiers.alt && !modifiers.shift && key == Key::Character('c') {
+            return BrowserKeyOutcome::CopySelected;
+        }
+        if modifiers.ctrl && !modifiers.alt && !modifiers.shift && key == Key::Character('v') {
+            return BrowserKeyOutcome::PasteClipboard;
+        }
+        if modifiers.ctrl && !modifiers.alt && key == Key::Character('a') {
+            self.select_all();
+            return BrowserKeyOutcome::Handled;
+        }
         if modifiers.ctrl && key == Key::Character('l') {
             self.status_rename = None;
             self.rename_autofill.reset();
@@ -1680,6 +1906,32 @@ impl BrowserWindow {
         }
         if !modifiers.ctrl && !modifiers.alt && key == Key::Delete {
             return BrowserKeyOutcome::TrashSelected;
+        }
+        if modifiers.shift && !modifiers.ctrl && !modifiers.alt && !modifiers.super_key {
+            let handled = match key {
+                Key::Down => self.step_selection_extend(1),
+                Key::Up => self.step_selection_extend(-1),
+                Key::Home => {
+                    self.extend_selection_to(0);
+                    true
+                }
+                Key::End if !self.rows.is_empty() => {
+                    self.extend_selection_to(self.rows.len() - 1);
+                    true
+                }
+                Key::PageDown => {
+                    let step = (self.viewport_height() / ROW_HEIGHT).floor().max(1.0) as isize;
+                    self.step_selection_extend(step)
+                }
+                Key::PageUp => {
+                    let step = (self.viewport_height() / ROW_HEIGHT).floor().max(1.0) as isize;
+                    self.step_selection_extend(-step)
+                }
+                _ => false,
+            };
+            if handled {
+                return BrowserKeyOutcome::Handled;
+            }
         }
         if modifiers.ctrl || modifiers.alt || modifiers.super_key {
             return BrowserKeyOutcome::None;
@@ -1861,6 +2113,8 @@ impl BrowserWindow {
         self.preview.clear();
         self.items.clear();
         self.rows.clear();
+        self.picked.clear();
+        self.selection_anchor = None;
         self.rows.shrink_to_fit();
         self.items.shrink_to_fit();
         self.frame.close();
@@ -2062,6 +2316,87 @@ mod tests {
         assert!(window.can_go_up());
         window.up(&hub);
         assert_eq!(window.path, "/tmp");
+    }
+
+    #[test]
+    fn keyboard_selection_collects_multiple_entries_for_copy() {
+        let hub = ListingHub::new();
+        let mut window = BrowserWindow::new(1, "/tmp/demo", options());
+        window.items = vec![
+            entry("alpha", true),
+            entry("beta.txt", false),
+            entry("gamma.txt", false),
+        ];
+        window.rerender();
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            window.handle_key(Key::Character('a'), ctrl, &hub),
+            BrowserKeyOutcome::Handled
+        );
+        assert_eq!(window.selected_entries().len(), 3);
+        assert_eq!(window.status_name_label().as_deref(), Some("3 selected"));
+        window.select(Some(0));
+        assert_eq!(window.selected_entries().len(), 1);
+        assert_eq!(
+            window.handle_key(Key::Down, shift, &hub),
+            BrowserKeyOutcome::Handled
+        );
+        assert_eq!(window.selected_entries().len(), 2);
+        assert!(window.is_row_selected(0));
+        assert!(window.is_row_selected(1));
+        assert!(!window.is_row_selected(2));
+        assert_eq!(
+            window.handle_key(Key::Character('c'), ctrl, &hub),
+            BrowserKeyOutcome::CopySelected
+        );
+        let copied = window.copy_selected().unwrap();
+        assert_eq!(copied.len(), 2);
+        assert_eq!(
+            window.handle_key(Key::Character('v'), ctrl, &hub),
+            BrowserKeyOutcome::PasteClipboard
+        );
+    }
+
+    #[test]
+    fn paste_conflict_waits_for_confirmation_before_overwriting() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-files-paste-confirm-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let source_dir = dir.join("source");
+        let dest_dir = dir.join("dest");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        let source = source_dir.join("draft.txt");
+        std::fs::write(&source, b"new").unwrap();
+        std::fs::write(dest_dir.join("draft.txt"), b"old").unwrap();
+        let hub = ListingHub::new();
+        let mut window = BrowserWindow::new(1, dest_dir.to_string_lossy(), options());
+        window
+            .paste_from_clipboard(&[source.to_string_lossy().into_owned()], &hub)
+            .unwrap();
+        assert!(window.pending_confirmation.is_some());
+        assert_eq!(std::fs::read(dest_dir.join("draft.txt")).unwrap(), b"old");
+        window.cancel_pending_confirmation();
+        assert_eq!(std::fs::read(dest_dir.join("draft.txt")).unwrap(), b"old");
+        window
+            .paste_from_clipboard(&[source.to_string_lossy().into_owned()], &hub)
+            .unwrap();
+        window.confirm_pending_confirmation(&hub).unwrap();
+        assert_eq!(std::fs::read(dest_dir.join("draft.txt")).unwrap(), b"new");
+        assert_eq!(
+            window.pending_reveal.as_deref(),
+            Some(dest_dir.join("draft.txt").to_string_lossy().as_ref())
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

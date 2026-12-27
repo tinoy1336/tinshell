@@ -1101,6 +1101,53 @@ pub fn trash_into(path: &str, trash_root: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Copy one entry to `target`. Existing targets are refused unless
+/// `overwrite` is set; existing directories merge when both sides are
+/// directories and symlinks are copied as links.
+pub fn copy_path(from: &str, target: &str, overwrite: bool) -> Result<(), String> {
+    let meta = fs::symlink_metadata(from).map_err(|error| friendly_error_for(&error))?;
+    let file_type = meta.file_type();
+    let existing = fs::symlink_metadata(target).ok();
+    if let Some(existing) = &existing {
+        if !overwrite {
+            return Err("File exists".to_string());
+        }
+        if existing.is_dir() && !file_type.is_dir() {
+            return Err("File exists".to_string());
+        }
+        if !existing.is_dir() && file_type.is_dir() {
+            return Err("File exists".to_string());
+        }
+        if !existing.is_dir() {
+            fs::remove_file(target).map_err(|error| friendly_error_for(&error))?;
+        }
+    }
+    if file_type.is_symlink() {
+        let link = fs::read_link(from).map_err(|error| friendly_error_for(&error))?;
+        std::os::unix::fs::symlink(link, target).map_err(|error| friendly_error_for(&error))?;
+        return Ok(());
+    }
+    if file_type.is_dir() {
+        if existing.is_none() {
+            fs::create_dir(target).map_err(|error| friendly_error_for(&error))?;
+        }
+        let read = fs::read_dir(from).map_err(|error| friendly_error_for(&error))?;
+        for entry in read {
+            let entry = entry.map_err(|error| friendly_error_for(&error))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            copy_path(&join(from, &name), &join(target, &name), overwrite)?;
+        }
+        fs::set_permissions(target, meta.permissions())
+            .map_err(|error| friendly_error_for(&error))?;
+        return Ok(());
+    }
+    if file_type.is_file() {
+        fs::copy(from, target).map_err(|error| friendly_error_for(&error))?;
+        return Ok(());
+    }
+    Err("unsupported file type".to_string())
+}
+
 /// Delete one entry permanently without following symlinks.
 pub fn delete_path(path: &str) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|error| friendly_error_for(&error))?;
@@ -1423,6 +1470,54 @@ mod tests {
         assert!(!Path::new(&join(&root, "b.txt")).exists());
         delete_path(&join(&root, "made")).unwrap();
         assert!(!Path::new(&join(&root, "made")).exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn copy_path_copies_files_directories_and_symlinks_without_silent_overwrite() {
+        let dir = scratch("copy");
+        let root = dir.to_string_lossy().into_owned();
+        let source = join(&root, "a.txt");
+        let target = join(&root, "b.txt");
+        fs::write(&source, b"one").unwrap();
+        fs::write(&target, b"keep").unwrap();
+        copy_path(&source, &target, false).unwrap_err();
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        fs::write(&source, b"two").unwrap();
+        copy_path(&source, &target, true).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"two");
+
+        let source_dir = join(&root, "tree");
+        fs::create_dir(&source_dir).unwrap();
+        fs::write(join(&source_dir, "nested.txt"), b"nested").unwrap();
+        let copied_dir = join(&root, "tree-copy");
+        copy_path(&source_dir, &copied_dir, false).unwrap();
+        assert_eq!(
+            fs::read(join(&copied_dir, "nested.txt")).unwrap(),
+            b"nested"
+        );
+        copy_path(&source_dir, &copied_dir, false).unwrap_err();
+        copy_path(&source, &copied_dir, true).unwrap_err();
+        copy_path(&source_dir, &target, true).unwrap_err();
+
+        let link = join(&root, "link.txt");
+        symlink("a.txt", &link).unwrap();
+        let copied_link = join(&root, "link-copy.txt");
+        copy_path(&link, &copied_link, false).unwrap();
+        assert!(
+            fs::symlink_metadata(&copied_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_link(&copied_link).unwrap(),
+            std::path::PathBuf::from("a.txt")
+        );
+        assert_eq!(
+            copy_path(&join(&root, "missing"), &join(&root, "x"), false).unwrap_err(),
+            "No such file or directory"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
