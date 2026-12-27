@@ -1200,7 +1200,7 @@ mod tests {
     #[test]
     fn breadcrumb_segment_lookup_includes_separator_chevrons() {
         let style = UiStyle::builtin();
-        let bases = breadcrumb_bases_for_path(&style, "/home/user/docs");
+        let bases = breadcrumb_bases_for_path(&style, "/srv/docs");
         let area = Rect::new(20.0, 4.0, 700.0, 34.0);
         let layout = layout_path_navigator(area, None, &bases);
         let separator = layout
