@@ -272,6 +272,12 @@ paths, names or machine state.
   restore per-window state after Wayland output discovery. Launcher, clipboard
   picker, notification centre and popups, keyboard visibility, dock menus and
   panels, and promptd, polkit and portal dialogs restore no windows.
+- `tinshell_app::clipboard` encodes selected paths as percent-encoded `file://`
+  URIs in a CRLF `text/uri-list`, parses `text/uri-list` plus GNOME
+  `x-special/gnome-copied-files` copy/cut headers while recognizing KDE
+  URI-list offers, and drives bounded `wl-copy --type text/uri-list` and
+  `wl-paste` through `SystemClipboardTransport`; development deployments refuse
+  reads and writes without spawning.
 - `WindowApplication::window_content_extent` reports a content-derived logical
   extent for layer windows from layout computed without the current allocation.
   The bridge reconciles Some axes into the layer spec in place, keeps the old
@@ -938,13 +944,16 @@ Clipboard:
   deployments skip the restore and run no `wl-copy`. Clipboard picker layout
   consumes `OutputEvent` logical output dimensions (mode or physical divided by
   scale) for monitor width and max height, replacing the 1280x800 fallback
-  defaults. An empty filtered result list reserves `ROW_PADDING_V` in the rows
-  viewport so the search-only card keeps the same bottom spacing as a result
-  row's padding plus `CARD_PADDING`. The picker listing uses the shared
+  defaults. An empty filtered result list reserves no rows viewport height so
+  the search-only card keeps `CARD_PADDING` above and below the search entry.
+  The picker listing uses the shared
   thin-strip `Scrollbar` with
   interactive thumb drags and track clicks clamped above row hit regions;
   hover and scroll wake its fade deadlines, touchpad flick glides rows and
-  wheel stays discrete.
+  wheel stays discrete. File-list selections are probed before plain text,
+  stored as `files` history rows carrying canonical `text/uri-list` payloads,
+  re-claimed as file offers, restored at startup, and republished by picker
+  activation; text and image capture and restore behaviour is unchanged.
 
 Notifications:
 
@@ -1092,7 +1101,7 @@ Notes, files, annotate and media:
   navigation, paste, undo/redo and context edits autoscroll the least amount
   that keeps the caret inside the viewport; unfocused notes draw no caret. The
   note wheel uses the raw surface-local logical delta with no multiplier.
-  The text viewport keeps symmetric left and right padding and centres the
+  The text viewport keeps symmetric padding on all four sides and centres the
   retractable thin scrollbar strip inside the right padding gutter without
   overlapping the text edge or changing wrapping. Window movement stays with
   the compositor move binding. Up/Down move one wrapped visual line and
@@ -1101,13 +1110,17 @@ Notes, files, annotate and media:
   primary selection past the top or bottom of the text viewport auto-scrolls
   on frame deadlines in proportion to the pointer distance beyond the edge,
   extends the selection as content scrolls, clamps at the content bounds and
-  stops on release, leave, blur or returning inside. Selection fill is clipped
-  per line to the card rounded-rect path and a 4 px inset from the card edge,
-  keeping highlighted lines off the corners. A user-closed note records its
-  workspace and output identity with its geometry; the explicit reopen path
-  clamps that placement through the shared rules, maps the reopened window on
-  its resolved workspace and focuses that workspace while session restore
-  keeps other windows silent. Note windows restore persisted cursor,
+  stops on release, leave, blur or returning inside. Note content (text,
+  images, selection fill and caret) clips to the rounded inner viewport with
+  radius `panel_radius - padding`, keeping content corners concentric with the
+  card, and wrapped-line selection fill spans the full viewport width so right
+  padding matches left. A user-closed note records its workspace and output
+  identity with its geometry; the explicit reopen path clamps only the saved
+  output rectangle, keeps saved numeric or named workspace identity even when
+  empty or missing, seeds placement before tracking so the next poll keeps it
+  off the active workspace, maps the reopened window on its saved workspace and
+  focuses that workspace, while session restore keeps other windows silent and
+  keeps each note on its saved workspace. Note windows restore persisted cursor,
   selection endpoints, scroll offset and active note order; `NoteEditor::create`
   applies them instead of resetting to zero, and the restored active note is
   presented without stealing focus. A restored
@@ -1151,12 +1164,33 @@ Notes, files, annotate and media:
   it is never hidden, ignores hover and press, and the `/` breadcrumb segment
   tooltip reads Root; the deterministic render test
   `tinshell-files/src/render.rs::root_up_control_paints_disabled_colour_matching_back_and_forward`
-  proves its disabled colour matches Back and Forward. Two-finger touchpad
+  proves its disabled colour matches Back and Forward. Ctrl+A and Shift+arrow
+  collect multiple selected rows; Ctrl+C publishes selected files, directories
+  and symlinks to the system clipboard as a `text/uri-list` file offer and
+  keeps the internal path list as an unavailable-clipboard fallback; Ctrl+V
+  reads copied file lists from the system clipboard (`text/uri-list` or GNOME
+  `x-special/gnome-copied-files`), falls back to the internal list only when
+  the clipboard cannot be queried, and pastes into the active directory,
+  copying files, directories and symlinks without following links. Existing
+  destination names open the shared overwrite confirmation before any write,
+  cancelled or failed pastes leave targets unchanged, stale or missing paths
+  report an error, non-file text clipboards report nothing to paste, errors
+  report in the status bar, and a successful paste reloads and selects the
+  first pasted entry. Two-finger touchpad
   horizontal swipes on the body navigate history on the axis stop frame:
   rightward negative dx goes back, leftward positive dx goes forward, with a
   96 px threshold, horizontal dominance lock, and cancellation by press, key,
   wheel, leave, reversal or vertical scroll; header controls and popups keep
-  their own horizontal scrolling. The preview
+  their own horizontal scrolling. Touchpad horizontal swipes on the body glow
+  the matching Back or Forward header arrow while that direction can navigate,
+  switch or clear the glow when the active direction reverses before lift,
+  discard the aborted direction's travel, keep the 96 px threshold and
+  stop-frame commit unchanged, and clear glow on stop, cancel, press, key,
+  leave, focus loss or non-touchpad scroll. Regression tests:
+  `tinshell-files/src/app.rs::touchpad_swipe_glow_tracks_direction_reversal_and_clears_on_stop`,
+  `tinshell-files/src/app.rs::non_swipe_inputs_do_not_glow_history_arrows`, and
+  `tinshell-files/src/render.rs::swipe_glow_lights_only_corresponding_history_arrow`.
+  The preview
   stores the decoded `Rc<ImageSurface>` keyed on
   the entry's path, size and modification time, so frames reuse it without a
   PNG encode or decode and a changed entry replaces it. Files windows snapshot
@@ -1466,7 +1500,20 @@ Dock and applets:
   deliberately. The menu layer stays a fixed centred
   `MenuShellGeometry` shell; open menus paint their measured panel inside it
   and sync the panel input region, and closed or empty menus clear the input
-  region. Panel sync updates the input region and `window_content_generation`
+  region. Dock menus fade in from transparent to full and fade out before their
+  layer clears, over `timing.menuFade` with the dock ease-out curve and
+  frame-deadline scheduling; reopening or switching mid-fade starts from the
+  current opacity, logical close state and the input region clear immediately
+  when closing starts while the closing ghost stays painted, and the fade
+  settles idle when complete. Regression tests:
+  `tinshell-dock/src/host.rs::menu_fade_in_and_out_follow_configured_timing`,
+  `tinshell-dock/src/host.rs::menu_fade_reopen_and_switch_keep_current_opacity`,
+  `tinshell-dock/src/host.rs::menu_fade_schedules_frame_deadlines_and_settles_idle`,
+  `tinshell-dock/src/host.rs::menu_fade_input_region_and_pointer_clicks_follow_open_and_close`,
+  `tinshell-dock/src/host.rs::all_menu_kinds_render_fade_opacity_and_settle_blank`,
+  and
+  `tinshell-dock/src/menu.rs::menu_render_scales_alpha_with_opacity_and_suppresses_zero`.
+  Panel sync updates the input region and `window_content_generation`
   together.
 - The screengrab disc follows option selection like Wi-Fi and Bluetooth: a click
   or drag snaps the disc to the selected option briefly and then glides back to
