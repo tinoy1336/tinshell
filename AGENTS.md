@@ -412,6 +412,9 @@ paths, names or machine state.
   rename and Portal path/save-name fields; carets pulse on the shared GTK
   blink timeline with re-armed deadlines, host fingerprints include caret
   opacity, and TextInput Up/Down move to line start/end with Shift selection.
+  Pointer clicks preserve the current horizontal scroll so the clicked glyph
+  boundary stays under the pointer after the cursor moves, including padded
+  fields, scrolled long values, proportional fonts and scaled surfaces.
   `footer_flash` owns the shared footer error and timed flash state
   (`FooterFlash`, `FooterMessageKind`, `format_status`) and normalizes
   messages to the lowercase no-punctuation house convention; Files and Portal
@@ -421,7 +424,11 @@ paths, names or machine state.
   breadcrumb path strip used by Files and Portal: root and segment geometry,
   edge overflow indicators, thin overflow scrollbar, hover/drop glow, clipped
   hit boxes and tail box, with `breadcrumb_bases_for_path`, `layout_path_navigator`,
-  `draw_path_navigator` and `breadcrumb_hit_boxes`. It also owns the shared
+  `draw_path_navigator`, `breadcrumb_hit_boxes`, `breadcrumb_segment_at`,
+  `breadcrumb_arrow_at`, `breadcrumb_separator_rect` and
+  `BreadcrumbSegment::is_separator`. Separator chevrons paint through the same
+  shared strip and glow neutral white on hover with no rectangular fill in
+  both Files and Portal. It also owns the shared
   sibling-directory popup for breadcrumb separator arrows: sorted directory
   discovery (`open_breadcrumb_popup`), frosted popup layout and paint with
   active/hover/drop glow and overflow scrollbar (`layout_breadcrumb_popup`,
@@ -1172,7 +1179,9 @@ Portal:
   glyph/text with blue glow, Files-style selected/hover row text glow instead
   of rectangular selection fills, shared status-bar typography in the thin
   footer strip with glyph-only cancel/accept actions, shared text input fields
-  and lowercase tooltips. Validation warnings and errors (no file selected, missing
+  and lowercase tooltips. Portal uses the shared breadcrumb segment/arrow
+  lookup and hover state for its separator chevrons with no local path paint.
+  Validation warnings and errors (no file selected, missing
   name, slash in name, directory errors) render in the footer status strip
   through the shared `FooterFlash` instead of opening a modal, always lowercase
   and without trailing punctuation; the only remaining chooser modal is the
