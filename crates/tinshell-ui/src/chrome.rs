@@ -276,8 +276,60 @@ pub fn draw_header_button(
     selection: Paint,
     state: HeaderButtonState,
 ) {
+    draw_header_button_impl(
+        canvas,
+        font_family,
+        rect,
+        glyph,
+        ink,
+        dim,
+        selection,
+        state,
+        false,
+    );
+}
+
+/// Paint a glyph-only header button that never paints a rectangular fill:
+/// pressed states keep only the glyph and optional hover glow, while active
+/// controls keep the selection-colour glyph and glow.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_header_button_flat(
+    canvas: &Canvas,
+    font_family: &str,
+    rect: Rect,
+    glyph: &str,
+    ink: Paint,
+    dim: Paint,
+    selection: Paint,
+    state: HeaderButtonState,
+) {
+    draw_header_button_impl(
+        canvas,
+        font_family,
+        rect,
+        glyph,
+        ink,
+        dim,
+        selection,
+        state,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_header_button_impl(
+    canvas: &Canvas,
+    font_family: &str,
+    rect: Rect,
+    glyph: &str,
+    ink: Paint,
+    dim: Paint,
+    selection: Paint,
+    state: HeaderButtonState,
+    flat: bool,
+) {
     let active = state.enabled && state.active;
-    if !active {
+    if !flat && !active {
         draw_header_button_background(canvas, rect, selection, state);
     }
     if state.enabled {
@@ -763,6 +815,38 @@ mod tests {
             0,
             "pressed non-active controls keep the selection fill"
         );
+
+        let flat = HeadlessSurface::render(target, |canvas| {
+            draw_header_button_flat(
+                canvas,
+                "Sans",
+                rect,
+                "A",
+                Paint::new(1.0, 1.0, 1.0, 1.0),
+                Paint::new(1.0, 1.0, 1.0, 0.4),
+                selection,
+                HeaderButtonState {
+                    enabled: true,
+                    pressed: true,
+                    ..HeaderButtonState::default()
+                },
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            read(&flat, 10, 9)[3],
+            0,
+            "flat controls paint no pressed selection fill"
+        );
+        let mut flat_ink = 0;
+        for y in 0..48 {
+            for x in 0..48 {
+                if read(&flat, x, y)[3] > 0 {
+                    flat_ink += 1;
+                }
+            }
+        }
+        assert!(flat_ink > 0, "flat pressed control still paints its glyph");
     }
 
     #[test]
