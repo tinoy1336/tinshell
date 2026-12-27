@@ -73,11 +73,21 @@ pub use menu::{Menu, MenuItem};
 pub use pango;
 pub use pangocairo;
 pub use path_navigator::{
-    BreadcrumbBase, BreadcrumbSegment, PATH_BAR_HEIGHT, PATH_BAR_SCROLLBAR_SPEC, PATH_CHEVRON,
-    PATH_FONT_SIZE, PATH_INDICATOR_HEIGHT, PATH_INDICATOR_WIDTH, PATH_PAD_X, PATH_PAD_Y,
-    PathNavigatorLayout, PathNavigatorPalette, PathNavigatorState, PathScrollLayout,
+    BREADCRUMB_H_SCROLLBAR_SPEC, BREADCRUMB_MENU_FONT_SIZE, BREADCRUMB_MENU_GAP,
+    BREADCRUMB_MENU_GLOW_PAD_Y, BREADCRUMB_MENU_MAX_HEIGHT, BREADCRUMB_MENU_MAX_WIDTH,
+    BREADCRUMB_MENU_MIN_WIDTH, BREADCRUMB_MENU_OUTER_PAD, BREADCRUMB_MENU_PAD_X,
+    BREADCRUMB_MENU_ROW_HEIGHT, BreadcrumbBase, BreadcrumbPopupKeyOutcome, BreadcrumbPopupLayout,
+    BreadcrumbPopupMenu, BreadcrumbPopupRowLayout, BreadcrumbPopupState, BreadcrumbSegment,
+    BreadcrumbSiblingEntry, ClosingBreadcrumbPopup, PATH_BAR_HEIGHT, PATH_BAR_SCROLLBAR_SPEC,
+    PATH_CHEVRON, PATH_FONT_SIZE, PATH_INDICATOR_HEIGHT, PATH_INDICATOR_WIDTH, PATH_PAD_X,
+    PATH_PAD_Y, PathNavigatorLayout, PathNavigatorPalette, PathNavigatorState, PathScrollLayout,
     breadcrumb_bases, breadcrumb_bases_for_path, breadcrumb_content_width, breadcrumb_hit_boxes,
-    breadcrumb_tail_rect, draw_path_navigator, layout_path_navigator,
+    breadcrumb_popup_contains, breadcrumb_popup_deadline_ms, breadcrumb_popup_hit_rows,
+    breadcrumb_popup_interactive, breadcrumb_popup_row_at, breadcrumb_popup_scrollbar_hit,
+    breadcrumb_tail_rect, closing_breadcrumb_popup, drag_breadcrumb_popup_scrollbar,
+    draw_breadcrumb_popup, draw_path_navigator, layout_breadcrumb_popup, layout_path_navigator,
+    open_breadcrumb_popup, open_breadcrumb_popup_for_path, reveal_breadcrumb_popup_current,
+    route_breadcrumb_popup_key, scroll_breadcrumb_popup, tick_breadcrumb_popup_fade,
 };
 pub use popup::{PopupPlacement, PopupSide};
 pub use popup_surface::{
