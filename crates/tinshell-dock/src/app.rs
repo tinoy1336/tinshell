@@ -78,6 +78,8 @@ pub struct MenuState {
     pub capture_video: bool,
     pub edit: Option<crate::menu::MenuEdit>,
     pub text_drag: Option<crate::menu::MenuTextDrag>,
+    pub closing: Option<MenuKind>,
+    pub fade: Fade,
 }
 
 impl Default for MenuState {
@@ -97,11 +99,37 @@ impl Default for MenuState {
             capture_video: false,
             edit: None,
             text_drag: None,
+            closing: None,
+            fade: Fade::fade_in(1.0, 0.0, 0.0),
         }
     }
 }
 
 impl MenuState {
+    /// Kinds still attached to the menu layer, including a closing fade.
+    pub fn active_kind(&self) -> Option<MenuKind> {
+        self.open.or(self.closing)
+    }
+
+    /// Menu layer opacity at `now_ms`; closed menus paint nothing.
+    pub fn opacity(&self, now_ms: f64) -> f64 {
+        if self.active_kind().is_none() {
+            return 0.0;
+        }
+        self.fade.sample(now_ms).clamp(0.0, 1.0)
+    }
+
+    /// True while the menu layer is fading in or out.
+    pub fn is_fading(&self, now_ms: f64) -> bool {
+        self.active_kind().is_some() && !self.fade.is_done(now_ms)
+    }
+
+    /// Next frame deadline while the menu layer fade runs.
+    pub fn next_frame_ms(&self, now_ms: f64, framerate: f64) -> Option<f64> {
+        self.active_kind()?;
+        self.fade.next_frame_ms(now_ms, framerate)
+    }
+
     pub fn toggle(
         &mut self,
         kind: MenuKind,
@@ -109,24 +137,71 @@ impl MenuState {
         rows: usize,
         max_natural_width: f64,
     ) -> bool {
+        self.toggle_at(kind, config, rows, max_natural_width, 0.0)
+    }
+
+    pub fn toggle_at(
+        &mut self,
+        kind: MenuKind,
+        config: &DockConfig,
+        rows: usize,
+        max_natural_width: f64,
+        now_ms: f64,
+    ) -> bool {
         if self.open == Some(kind) {
-            self.close();
+            let _ = self.begin_close(now_ms, config.timing.menu_fade.max(0.0));
             return false;
         }
+        let from = self.opacity(now_ms);
         self.open = Some(kind);
+        self.closing = None;
         self.panel_rect = Some(menu_panel_rect(config, rows, max_natural_width));
         self.hovered_row = None;
         self.hovered_eye_row = None;
         self.reset_transient_state();
+        self.fade = Fade::fade_in(from, now_ms, config.timing.menu_fade.max(0.0));
         true
     }
 
+    /// Start the close fade and hide logical menu state immediately.
+    pub fn begin_close(&mut self, now_ms: f64, duration_ms: f64) -> Option<MenuKind> {
+        let was = self.open.take()?;
+        let from = self.fade.sample(now_ms).clamp(0.0, 1.0);
+        self.closing = Some(was);
+        self.fade = Fade::fade_out(from, now_ms, duration_ms.max(0.0));
+        if self.fade.is_done(now_ms) {
+            self.finish_close();
+        }
+        Some(was)
+    }
+
+    /// Clear the displayed menu and all transient state.
     pub fn close(&mut self) {
         self.open = None;
+        self.finish_close();
+    }
+
+    fn finish_close(&mut self) {
+        self.closing = None;
         self.panel_rect = None;
         self.hovered_row = None;
         self.hovered_eye_row = None;
         self.reset_transient_state();
+        self.fade = Fade::fade_out(0.0, 0.0, 0.0);
+    }
+
+    /// Advance fade settling; true while fading or when the close fade ends.
+    pub fn tick(&mut self, now_ms: f64) -> bool {
+        if self.active_kind().is_none() {
+            return false;
+        }
+        let was_fading = !self.fade.is_done(now_ms);
+        let settled_now = self.fade.settle(now_ms);
+        if self.closing.is_some() && self.fade.is_done(now_ms) {
+            self.finish_close();
+            return true;
+        }
+        was_fading || settled_now
     }
 
     fn reset_transient_state(&mut self) {
@@ -399,7 +474,7 @@ impl DockApp {
                 self.router.band_len,
                 panel_open,
             ),
-            match self.menus.open {
+            match self.menus.active_kind() {
                 Some(MenuKind::ScreengrabCapture) => {
                     let overlay = self.capture_overlay_geometry();
                     crate::surface::capture_overlay_spec(&self.env.identity, overlay)
@@ -1215,18 +1290,19 @@ impl DockApp {
     }
 
     fn menu_fingerprint(&self) -> u64 {
-        let Some(kind) = self.menus.open else {
+        let Some(kind) = self.menus.active_kind() else {
             return MENU_CLOSED_FINGERPRINT;
         };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         "open".hash(&mut hasher);
         kind.label().hash(&mut hasher);
         self.config_generation.hash(&mut hasher);
+        hash_f64(&mut hasher, self.menus.opacity(self.host_now_ms as f64));
         if kind != MenuKind::ScreengrabCapture {
             hash_f64(&mut hasher, self.menus.scroll);
             hash_f64(&mut hasher, self.menus.scrollbar.factor());
             hash_f64(&mut hasher, self.menus.scrollbar.opacity());
-            if let Some(model) = self.live_menu_model() {
+            if let Some(model) = self.menu_model_for(kind) {
                 model.painted_fingerprint().hash(&mut hasher);
             }
         }
@@ -1766,7 +1842,11 @@ impl DockApp {
     /// Production menu model for the open menu, or none for the capture
     /// overlay and closed shell.
     pub(crate) fn live_menu_model(&self) -> Option<crate::menu::MenuModel> {
-        match self.menus.open? {
+        self.menu_model_for(self.menus.open?)
+    }
+
+    pub(crate) fn menu_model_for(&self, kind: MenuKind) -> Option<crate::menu::MenuModel> {
+        match kind {
             MenuKind::Wifi => Some(crate::menu::wifi_menu_model_at(
                 &self.typed_config,
                 &self.models.wifi.menu_view(),
@@ -1861,7 +1941,9 @@ impl DockApp {
         }
         self.backend_poll_deadlines.remove("wifiMenu");
         self.backend_poll_deadlines.remove("bluetoothMenu");
-        self.menus.close();
+        let _ = self
+            .menus
+            .begin_close(now_ms as f64, self.typed_config.timing.menu_fade.max(0.0));
         self.update_menu_spinner(now_ms);
         self.menu_content_generation = self.menu_content_generation.wrapping_add(1);
         self.router.clear_hover_target();

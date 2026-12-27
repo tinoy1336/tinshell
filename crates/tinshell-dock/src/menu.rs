@@ -1282,10 +1282,21 @@ pub(crate) fn render_capture_overlay_surface(
     width: f64,
     height: f64,
     scale: f64,
+    opacity: f64,
 ) -> Result<cairo::ImageSurface, UiError> {
     let target = RenderTarget::new(width.max(1.0), height.max(1.0), scale);
     HeadlessSurface::render(target, |canvas| {
-        draw_capture_overlay_oriented(canvas, config, width, height);
+        let opacity = opacity.clamp(0.0, 1.0);
+        if opacity <= 0.001 {
+            return;
+        }
+        if opacity < 0.999 {
+            canvas.paint_group(opacity, |group| {
+                draw_capture_overlay_oriented(group, config, width, height);
+            });
+        } else {
+            draw_capture_overlay_oriented(canvas, config, width, height);
+        }
     })
 }
 
@@ -2238,6 +2249,7 @@ pub(crate) fn screengrab_settings_model(
 }
 
 /// Render a menu panel into a surface sized to the live layer extent.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_menu_surface_in(
     config: &DockConfig,
     rows: &[Row],
@@ -2246,19 +2258,31 @@ pub(crate) fn render_menu_surface_in(
     scale: f64,
     spinner_angle: f64,
     scrollbar: &Scrollbar,
+    opacity: f64,
 ) -> Result<cairo::ImageSurface, UiError> {
     let target = RenderTarget::new(SHELL_WIDTH, SHELL_HEIGHT, scale);
     HeadlessSurface::render(target, |canvas| {
-        draw_shell_menu_content_rotated(
-            canvas,
-            config,
-            rows,
-            panel,
-            scroll,
-            false,
-            spinner_angle,
-            scrollbar,
-        );
+        let opacity = opacity.clamp(0.0, 1.0);
+        if opacity <= 0.001 {
+            return;
+        }
+        let draw = |group: &Canvas| {
+            draw_shell_menu_content_rotated(
+                group,
+                config,
+                rows,
+                panel,
+                scroll,
+                false,
+                spinner_angle,
+                scrollbar,
+            );
+        };
+        if opacity < 0.999 {
+            canvas.paint_group(opacity, draw);
+        } else {
+            draw(canvas);
+        }
     })
 }
 
@@ -2281,6 +2305,7 @@ pub(crate) fn render_menu_surface_rotated(
         scale,
         spinner_angle,
         &scrollbar,
+        1.0,
     )
 }
 
@@ -2795,6 +2820,43 @@ mod tests {
     }
 
     #[test]
+    fn menu_render_scales_alpha_with_opacity_and_suppresses_zero() {
+        let config = DockConfig::default();
+        let model = screengrab_settings_model(&config, None, None);
+        let panel = shell_menu_panel(&config, &model.rows).unwrap();
+        let scrollbar = Scrollbar::new(tinshell_ui::scroll::ScrollbarSpec::dock_menu());
+        let render = |opacity: f64| {
+            let surface = render_menu_surface_in(
+                &config,
+                &model.rows,
+                panel,
+                0.0,
+                1.0,
+                0.0,
+                &scrollbar,
+                opacity,
+            )
+            .unwrap();
+            surface_rgba(&surface)
+                .2
+                .chunks_exact(4)
+                .map(|pixel| u64::from(pixel[3]))
+                .sum::<u64>()
+        };
+        let full = render(1.0);
+        let half = render(0.5);
+        let zero = render(0.0);
+        assert!(full > 0);
+        assert_eq!(zero, 0);
+        assert!(half > 0 && half < full);
+        let difference = (half * 2).abs_diff(full);
+        assert!(
+            difference <= full / 50 + 1_024,
+            "half opacity alpha sum {half} should track half of {full}"
+        );
+    }
+
+    #[test]
     fn capture_overlay_vertical_hits_and_render_dimensions() {
         let config = DockConfig::default();
         assert_eq!(
@@ -2814,7 +2876,7 @@ mod tests {
             capture_overlay_button_at_in(20.0, 138.0, 40.0, 142.0),
             Some(3)
         );
-        let surface = render_capture_overlay_surface(&config, 40.0, 142.0, 2.0).unwrap();
+        let surface = render_capture_overlay_surface(&config, 40.0, 142.0, 2.0, 1.0).unwrap();
         assert_eq!((surface.width(), surface.height()), (80, 284));
     }
 

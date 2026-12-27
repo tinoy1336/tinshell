@@ -59,6 +59,15 @@ impl Fade {
         self.done || now_ms - self.start_ms >= self.duration_ms
     }
 
+    /// Mark a timed fade settled once its end has been reached.
+    pub fn settle(&mut self, now_ms: f64) -> bool {
+        if self.done || now_ms - self.start_ms < self.duration_ms {
+            return false;
+        }
+        self.done = true;
+        true
+    }
+
     pub fn target(&self) -> f64 {
         self.to
     }
@@ -114,5 +123,20 @@ mod tests {
         assert!(instant.is_done(0.0));
         assert_eq!(instant.sample(0.0), 0.0);
         assert_eq!(Fade::fade_in(1.0, 0.0, 200.0).sample(0.0), 1.0);
+    }
+
+    #[test]
+    fn settle_marks_a_timed_fade_done_once_at_its_end() {
+        let mut fade = Fade::fade_in(0.0, 100.0, FADE_MS);
+        assert!(!fade.settle(299.0));
+        assert!(fade.deadline_ms().is_some());
+        assert!(fade.settle(300.0));
+        assert!(!fade.settle(300.0));
+        assert!(fade.deadline_ms().is_none());
+        assert_eq!(fade.sample(300.0), 1.0);
+
+        let mut running = Fade::fade_out(1.0, 100.0, FADE_MS);
+        assert!(!running.settle(299.0));
+        assert!(running.deadline_ms().is_some());
     }
 }

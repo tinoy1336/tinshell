@@ -629,7 +629,13 @@ fn command_debug_focus(app: &mut DockApp, _args: &[String]) -> Reply {
 }
 
 fn toggle_menu(app: &mut DockApp, kind: MenuKind, rows: usize, natural: f64) -> Reply {
-    let opened = app.menus.toggle(kind, &app.typed_config, rows, natural);
+    let opened = app.menus.toggle_at(
+        kind,
+        &app.typed_config,
+        rows,
+        natural,
+        app.host_now_ms as f64,
+    );
     if opened {
         app.prepare_menu(kind, app.host_now_ms);
         match kind {
@@ -668,7 +674,7 @@ fn command_menu_close(app: &mut DockApp, _args: &[String]) -> Reply {
 
 fn command_menu_screengrab_capture(app: &mut DockApp, _args: &[String]) -> Reply {
     if app.menus.open == Some(MenuKind::ScreengrabCapture) {
-        app.close_menu(0);
+        app.close_menu(app.host_now_ms);
         return Reply::text("closed");
     }
     if !app.typed_config.screengrab.show_dock {

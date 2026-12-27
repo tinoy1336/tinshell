@@ -278,18 +278,22 @@ impl WindowApplication for DockApp {
             return crate::render::render_scene_surface(&scene, scale)
                 .map_err(|error| error.to_string());
         }
-        if _key == "menu" {
-            if self.menus.open == Some(crate::app::MenuKind::ScreengrabCapture) {
+        if _key == "menu"
+            && let Some(kind) = self.menus.active_kind()
+        {
+            let opacity = self.menus.opacity(self.host_now_ms as f64);
+            if kind == crate::app::MenuKind::ScreengrabCapture {
                 let overlay = self.capture_overlay_geometry();
                 return crate::menu::render_capture_overlay_surface(
                     &self.typed_config,
                     overlay.width,
                     overlay.height,
                     scale,
+                    opacity,
                 )
                 .map_err(|error| error.to_string());
             }
-            if let Some(model) = self.live_menu_model()
+            if let Some(model) = self.menu_model_for(kind)
                 && !model.rows.is_empty()
             {
                 let panel = crate::menu::shell_menu_panel(&self.typed_config, &model.rows)
@@ -309,6 +313,7 @@ impl WindowApplication for DockApp {
                     scale,
                     model.spinner_angle,
                     &self.menus.scrollbar,
+                    opacity,
                 )
                 .map_err(|error| error.to_string());
             }
@@ -1062,11 +1067,12 @@ impl DockApp {
                     if self.menus.open == Some(crate::app::MenuKind::Wifi) {
                         self.close_menu(now_ms);
                     } else {
-                        let opened = self.menus.toggle(
+                        let opened = self.menus.toggle_at(
                             crate::app::MenuKind::Wifi,
                             &config,
                             1,
                             config.appearance.menu.width,
+                            now,
                         );
                         if opened {
                             self.prepare_menu(crate::app::MenuKind::Wifi, now_ms);
@@ -1087,11 +1093,12 @@ impl DockApp {
                     if self.menus.open == Some(crate::app::MenuKind::Bluetooth) {
                         self.close_menu(now_ms);
                     } else {
-                        let opened = self.menus.toggle(
+                        let opened = self.menus.toggle_at(
                             crate::app::MenuKind::Bluetooth,
                             &config,
                             1,
                             config.appearance.menu.width,
+                            now,
                         );
                         if opened {
                             self.prepare_menu(crate::app::MenuKind::Bluetooth, now_ms);
@@ -1129,11 +1136,12 @@ impl DockApp {
                     if self.menus.open == Some(crate::app::MenuKind::ScreengrabSettings) {
                         self.close_menu(now_ms);
                     } else {
-                        self.menus.toggle(
+                        self.menus.toggle_at(
                             crate::app::MenuKind::ScreengrabSettings,
                             &config,
                             1,
                             320.0,
+                            now,
                         );
                         self.sync_open_menu_panel();
                     }
@@ -1185,11 +1193,12 @@ impl DockApp {
             }
             return;
         }
-        let opened = self.menus.toggle(
+        let opened = self.menus.toggle_at(
             crate::app::MenuKind::ScreengrabCapture,
             &self.typed_config,
             1,
             142.0,
+            now_ms as f64,
         );
         if opened {
             self.menus.capture_video = video;
@@ -2454,6 +2463,12 @@ impl DockApp {
         {
             push(deadline.ceil().max(0.0) as u64);
         }
+        if let Some(deadline) = self
+            .menus
+            .next_frame_ms(now, self.typed_config.timing.framerate)
+        {
+            push(deadline.ceil().max(0.0) as u64);
+        }
         for deadline in [
             self.router.next_deadline_ms(),
             self.panel_auto_close.deadline_ms(),
@@ -2665,6 +2680,7 @@ impl DockApp {
         self.update_clock_readouts(now_ms);
         let settled = self.sync_model_visibility();
         self.apply_route_events(settled, now);
+        let menu_fade_changed = self.menus.tick(now);
         let clock_changed = clock_before != self.clock_hash();
         if had_due_deadline
             || self.scene_dirty
@@ -2672,6 +2688,7 @@ impl DockApp {
             || menu_changed
             || menu_flick_changed
             || menu_scrollbar_changed
+            || menu_fade_changed
             || capture_changed
             || live_commits_changed
             || actions_changed
@@ -10803,9 +10820,352 @@ mod tests {
         assert_ne!(open[1].1, closed[1].1);
         assert_eq!(open[2], closed[2]);
         app.close_menu(100);
+        app.menus.tick(100.0 + app.typed_config.timing.menu_fade);
         app.refresh_live_samples();
         let closed_again = app.scene_window_fingerprints();
         assert_eq!(closed_again, closed);
+    }
+
+    #[test]
+    fn menu_fade_in_and_out_follow_configured_timing() {
+        let mut app = app("menu-fade-timeline");
+        app.backend = tinshell_applets::Backend::empty();
+        let duration = app.typed_config.timing.menu_fade;
+        assert_eq!(duration, 180.0);
+        let opened = app.menus.toggle_at(
+            MenuKind::ScreengrabSettings,
+            &app.typed_config,
+            1,
+            320.0,
+            1_000.0,
+        );
+        assert!(opened);
+        assert_eq!(app.menus.open, Some(MenuKind::ScreengrabSettings));
+        assert_eq!(app.menus.closing, None);
+        assert!(app.menus.panel_rect.is_some());
+        assert_eq!(app.menus.opacity(1_000.0), 0.0);
+        let mid = 1_000.0 + duration / 2.0;
+        assert!((app.menus.opacity(mid) - crate::fade::ease_out_cubic(0.5)).abs() < 1e-12);
+        let end = 1_000.0 + duration;
+        assert_eq!(app.menus.opacity(end), 1.0);
+        assert!(!app.menus.is_fading(end));
+
+        app.menus.scroll = 32.0;
+        app.close_menu(end as u64);
+        assert_eq!(app.menus.open, None);
+        assert_eq!(app.menus.closing, Some(MenuKind::ScreengrabSettings));
+        assert_eq!(app.menus.opacity(end), 1.0);
+        assert_eq!(app.menus.scroll, 32.0);
+        let close_mid = end + duration / 2.0;
+        assert!(
+            (app.menus.opacity(close_mid) - (1.0 - crate::fade::ease_out_cubic(0.5))).abs() < 1e-12
+        );
+        assert_eq!(app.menus.opacity(end + duration), 0.0);
+        assert!(app.menus.panel_rect.is_some());
+        app.tick((end + duration) as u64);
+        assert_eq!(app.menus.active_kind(), None);
+        assert_eq!(app.menus.closing, None);
+        assert_eq!(app.menus.panel_rect, None);
+        assert_eq!(app.menus.scroll, 0.0);
+        assert_eq!(app.menus.opacity(end + duration), 0.0);
+        assert!(!app.menus.is_fading(end + duration));
+    }
+
+    #[test]
+    fn menu_fade_reopen_and_switch_keep_current_opacity() {
+        let mut app = app("menu-fade-reopen");
+        app.backend = tinshell_applets::Backend::empty();
+        let duration = app.typed_config.timing.menu_fade;
+        let open_at = 1_000.0;
+        assert!(app.menus.toggle_at(
+            MenuKind::ScreengrabSettings,
+            &app.typed_config,
+            1,
+            320.0,
+            open_at,
+        ));
+        let mid = open_at + duration / 2.0;
+        let before_close = app.menus.opacity(mid);
+        assert!((before_close - crate::fade::ease_out_cubic(0.5)).abs() < 1e-12);
+        app.close_menu(mid as u64);
+        assert_eq!(app.menus.closing, Some(MenuKind::ScreengrabSettings));
+
+        let close_mid = mid + duration / 2.0;
+        let before_reopen = app.menus.opacity(close_mid);
+        assert!((before_reopen - before_close * 0.125).abs() < 1e-12);
+        assert!(app.menus.toggle_at(
+            MenuKind::ScreengrabSettings,
+            &app.typed_config,
+            1,
+            320.0,
+            close_mid,
+        ));
+        assert_eq!(app.menus.open, Some(MenuKind::ScreengrabSettings));
+        assert_eq!(app.menus.closing, None);
+        assert_eq!(
+            app.menus.opacity(close_mid),
+            before_reopen,
+            "reopen must not snap opacity to zero"
+        );
+        let reopen_mid = close_mid + duration / 2.0;
+        let expected = before_reopen + (1.0 - before_reopen) * crate::fade::ease_out_cubic(0.5);
+        assert!((app.menus.opacity(reopen_mid) - expected).abs() < 1e-12);
+        assert_eq!(app.menus.opacity(close_mid + duration), 1.0);
+
+        let close_at = close_mid + duration;
+        app.close_menu(close_at as u64);
+        let switch_mid = close_at + duration / 2.0;
+        let before_switch = app.menus.opacity(switch_mid);
+        assert!((before_switch - 0.125).abs() < 1e-12);
+        assert!(app.menus.toggle_at(
+            MenuKind::Bluetooth,
+            &app.typed_config,
+            1,
+            app.typed_config.appearance.menu.width,
+            switch_mid,
+        ));
+        assert_eq!(app.menus.open, Some(MenuKind::Bluetooth));
+        assert_eq!(app.menus.closing, None);
+        assert_eq!(app.menus.opacity(switch_mid), before_switch);
+        let switched_mid = switch_mid + duration / 2.0;
+        let switched_expected =
+            before_switch + (1.0 - before_switch) * crate::fade::ease_out_cubic(0.5);
+        assert!((app.menus.opacity(switched_mid) - switched_expected).abs() < 1e-12);
+        assert_eq!(app.menus.opacity(switch_mid + duration), 1.0);
+
+        let settled_at = switch_mid + duration;
+        assert!(app.menus.toggle_at(
+            MenuKind::ScreengrabSettings,
+            &app.typed_config,
+            1,
+            320.0,
+            settled_at,
+        ));
+        assert_eq!(app.menus.open, Some(MenuKind::ScreengrabSettings));
+        assert_eq!(app.menus.opacity(settled_at), 1.0);
+        assert!(!app.menus.is_fading(settled_at));
+        assert!(
+            app.menus
+                .next_frame_ms(settled_at, app.typed_config.timing.framerate)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn menu_fade_schedules_frame_deadlines_and_settles_idle() {
+        let mut app = app("menu-fade-deadlines");
+        app.backend = tinshell_applets::Backend::empty();
+        let duration = app.typed_config.timing.menu_fade;
+        let start = 1_000u64;
+        app.tick_with_clock(start, Some(DialTime::fixed(8, 0, 0)));
+        assert!(app.menus.toggle_at(
+            MenuKind::ScreengrabSettings,
+            &app.typed_config,
+            1,
+            320.0,
+            start as f64,
+        ));
+        let first = app.next_deadline_ms().expect("open fade deadline");
+        assert!(first > start && first <= start + 17, "unexpected {first}");
+        let open_end = start + duration as u64;
+        let mut now = start;
+        let mut frames = 0usize;
+        while now < open_end {
+            let next = app.next_deadline_ms().expect("open fade frame deadline");
+            assert!(
+                next > now,
+                "open deadline {next} did not advance past {now}"
+            );
+            now = next.min(open_end);
+            app.tick(now);
+            frames += 1;
+        }
+        assert!(frames >= 8, "expected frame-paced open fade, got {frames}");
+        assert_eq!(app.menus.opacity(open_end as f64), 1.0);
+        assert!(!app.menus.is_fading(open_end as f64));
+        assert!(
+            app.menus
+                .next_frame_ms(open_end as f64, app.typed_config.timing.framerate)
+                .is_none()
+        );
+
+        app.close_menu(open_end);
+        let first_close = app.next_deadline_ms().expect("close fade deadline");
+        assert!(
+            first_close > open_end && first_close <= open_end + 17,
+            "unexpected {first_close}"
+        );
+        let close_end = open_end + duration as u64;
+        let mut now = open_end;
+        let mut close_frames = 0usize;
+        while now < close_end {
+            let next = app.next_deadline_ms().expect("close fade frame deadline");
+            assert!(
+                next > now,
+                "close deadline {next} did not advance past {now}"
+            );
+            now = next.min(close_end);
+            app.tick(now);
+            close_frames += 1;
+        }
+        assert!(
+            close_frames >= 8,
+            "expected frame-paced close fade, got {close_frames}"
+        );
+        assert_eq!(app.menus.active_kind(), None);
+        assert_eq!(app.menus.closing, None);
+        assert!(!app.menus.is_fading(close_end as f64));
+        assert!(
+            app.menus
+                .next_frame_ms(close_end as f64, app.typed_config.timing.framerate)
+                .is_none()
+        );
+        assert!(
+            app.next_deadline_ms()
+                .is_none_or(|deadline| deadline > close_end),
+            "menu fade must leave no running deadline"
+        );
+    }
+
+    #[test]
+    fn menu_fade_input_region_and_pointer_clicks_follow_open_and_close() {
+        let mut app = app("menu-fade-input");
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        app.backend = fake_menu_backend(&calls);
+        app.register_window(WindowId(9), DockWindowRole::Menu);
+        app.tick(0);
+        assert!(app.menus.toggle_at(
+            MenuKind::ScreengrabSettings,
+            &app.typed_config,
+            1,
+            320.0,
+            0.0,
+        ));
+        app.sync_open_menu_panel();
+        let panel = app.menus.panel_rect.expect("open menu panel");
+        let bindings = <DockApp as WindowApplication>::window_bindings(&app);
+        let region = bindings[1].input_region.as_ref().unwrap();
+        assert!(
+            region.contains(panel.x.round() as i32 + 1, panel.y.round() as i32 + 1),
+            "open fade menu keeps its panel input region"
+        );
+        let save_folder = app
+            .live_menu_model()
+            .unwrap()
+            .rows
+            .iter()
+            .position(|row| matches!(row.kind, crate::menu::RowKind::Entry { .. }))
+            .expect("save folder entry row");
+        let option = save_folder + 1;
+        let (x, y) = menu_row_point(&app, save_folder);
+        menu_motion(&mut app, x, y, 90);
+        assert_eq!(app.menus.hovered_row, Some(save_folder));
+        menu_press(&mut app, x, y, 90);
+        assert!(
+            app.menus.edit.is_some(),
+            "open fade menu accepts pointer clicks"
+        );
+        let (option_x, option_y) = menu_row_point(&app, option);
+        app.menus.edit = None;
+
+        app.close_menu(90);
+        assert_eq!(app.menus.open, None);
+        assert_eq!(app.menus.closing, Some(MenuKind::ScreengrabSettings));
+        assert!(app.menus.opacity(90.0) > 0.0);
+        let bindings = <DockApp as WindowApplication>::window_bindings(&app);
+        assert!(
+            bindings[1]
+                .input_region
+                .as_ref()
+                .is_some_and(InputRegion::is_empty),
+            "closing ghost clears the menu input region"
+        );
+        let hovered = app.menus.hovered_row;
+        menu_press(&mut app, x, y, 100);
+        assert!(
+            app.menus.edit.is_none(),
+            "closing fade menu ignores pointer clicks"
+        );
+        menu_motion(&mut app, option_x, option_y, 100);
+        assert_eq!(
+            app.menus.hovered_row, hovered,
+            "closing fade menu ignores pointer hover"
+        );
+        app.tick(90 + app.typed_config.timing.menu_fade as u64);
+        assert_eq!(app.menus.active_kind(), None);
+        let bindings = <DockApp as WindowApplication>::window_bindings(&app);
+        assert!(
+            bindings[1]
+                .input_region
+                .as_ref()
+                .is_some_and(InputRegion::is_empty)
+        );
+    }
+
+    #[test]
+    fn all_menu_kinds_render_fade_opacity_and_settle_blank() {
+        for kind in [
+            MenuKind::Wifi,
+            MenuKind::Bluetooth,
+            MenuKind::ScreengrabCapture,
+            MenuKind::ScreengrabSettings,
+        ] {
+            let mut app = app(&format!("menu-fade-render-{}", kind.label()));
+            let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            app.backend = fake_menu_backend(&calls);
+            let duration = app.typed_config.timing.menu_fade;
+            app.tick(1_000);
+            let natural = if kind == MenuKind::ScreengrabCapture {
+                142.0
+            } else if kind == MenuKind::ScreengrabSettings {
+                320.0
+            } else {
+                app.typed_config.appearance.menu.width
+            };
+            assert!(
+                app.menus
+                    .toggle_at(kind, &app.typed_config, 1, natural, 1_000.0,)
+            );
+            app.sync_open_menu_panel();
+            let (width, height) = if kind == MenuKind::ScreengrabCapture {
+                (142u32, 40u32)
+            } else {
+                menu_extent(&app)
+            };
+            let render_alpha = |app: &mut DockApp| {
+                let mut surface = app
+                    .render_window("menu", width.max(1), height.max(1), 1.0)
+                    .unwrap();
+                rendered_alpha_sum(&mut surface)
+            };
+            assert_eq!(
+                render_alpha(&mut app),
+                0,
+                "{kind:?} paints nothing at fade start"
+            );
+            app.tick(1_000 + (duration / 2.0) as u64);
+            let mid = render_alpha(&mut app);
+            assert!(mid > 0, "{kind:?} paints during fade-in");
+            app.tick(1_000 + duration as u64);
+            let full = render_alpha(&mut app);
+            assert!(full > mid, "{kind:?} reaches full opacity");
+
+            app.close_menu(1_000 + duration as u64);
+            assert_eq!(app.menus.open, None);
+            app.tick(1_000 + duration as u64 + (duration / 2.0) as u64);
+            let closing = render_alpha(&mut app);
+            assert!(
+                closing > 0 && closing < full,
+                "{kind:?} fades out while visible"
+            );
+            app.tick(1_000 + (2.0 * duration) as u64);
+            assert_eq!(app.menus.active_kind(), None);
+            assert_eq!(
+                render_alpha(&mut app),
+                0,
+                "{kind:?} settles to blank after close fade"
+            );
+        }
     }
 
     fn assert_pill_frame_opaque(app: &mut DockApp, label: &str) -> (u32, u32) {
