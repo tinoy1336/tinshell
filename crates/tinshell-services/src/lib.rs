@@ -11,6 +11,7 @@
 
 pub mod auth;
 pub mod dbus;
+pub mod fs_watch;
 pub mod greetd;
 pub mod hyprland;
 pub mod media_preview;

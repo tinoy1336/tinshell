@@ -13,8 +13,12 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tinshell_paths::Paths;
 
-/// How often each store checks the shared file for a foreign write.
-const WATCH_POLL_MS: u64 = 25;
+/// Safety poll interval while event delivery is unavailable or missed.
+const WATCH_SAFETY_POLL: Duration = Duration::from_secs(5);
+/// Wait slice for re-checking whether the store still exists between events.
+const WATCH_WAIT_SLICE: Duration = Duration::from_secs(1);
+/// Bounded fallback poll while the parent directory cannot be watched yet.
+const WATCH_FALLBACK_POLL: Duration = Duration::from_millis(200);
 
 /// State store app id.
 pub const STATE_APP: &str = "media-preview";
@@ -231,6 +235,14 @@ impl PreviewInner {
                 return;
             }
         }
+        let mut stored = self.stored.lock().unwrap();
+        let signature = file_signature(&self.path);
+        {
+            let watch = self.watch.lock().unwrap();
+            if watch.initialized && watch.signature == signature {
+                return;
+            }
+        }
         #[cfg(test)]
         self.file_reads.fetch_add(1, Ordering::SeqCst);
         let Some(disk) = StoredPreview::try_read(&self.path) else {
@@ -241,7 +253,6 @@ impl PreviewInner {
             watch.signature = signature;
             watch.initialized = true;
         }
-        let mut stored = self.stored.lock().unwrap();
         if *stored != disk {
             *stored = disk;
         }
@@ -293,12 +304,31 @@ impl PreviewStore {
         let _ = thread::Builder::new()
             .name("tinshell-preview-watch".to_string())
             .spawn(move || {
+                let mut watch = weak
+                    .upgrade()
+                    .and_then(|inner| crate::fs_watch::PathWatch::new(&inner.path));
+                let mut next_safety = std::time::Instant::now() + WATCH_SAFETY_POLL;
+                let mut next_retry = std::time::Instant::now() + WATCH_FALLBACK_POLL;
                 loop {
-                    thread::sleep(Duration::from_millis(WATCH_POLL_MS));
                     let Some(inner) = weak.upgrade() else {
                         break;
                     };
-                    inner.poll_file();
+                    let now = std::time::Instant::now();
+                    if watch.is_none() && now >= next_retry {
+                        watch = crate::fs_watch::PathWatch::new(&inner.path);
+                        next_retry = now + WATCH_FALLBACK_POLL;
+                    }
+                    let until_safety = next_safety.saturating_duration_since(now);
+                    let changed = if let Some(path_watch) = &watch {
+                        path_watch.wait(Some(WATCH_WAIT_SLICE.min(until_safety)))
+                    } else {
+                        thread::sleep(WATCH_FALLBACK_POLL.min(until_safety));
+                        false
+                    };
+                    if changed || std::time::Instant::now() >= next_safety {
+                        inner.poll_file();
+                        next_safety = std::time::Instant::now() + WATCH_SAFETY_POLL;
+                    }
                 }
             });
         Self { inner }
