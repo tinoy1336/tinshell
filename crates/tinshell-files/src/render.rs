@@ -5,15 +5,19 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
-use std::sync::OnceLock;
 
 use cairo::ImageSurface;
 
 use tinshell_draw::{
-    Canvas, CornerRadii, Frost, GskShadow, LayoutMetrics, Paint, Rect, TextStyle, TextStyleWeight,
+    Canvas, CornerRadii, Frost, LayoutMetrics, Paint, Rect, TextStyle, TextStyleWeight,
 };
 use tinshell_media::animated::AnimationFrame;
 use tinshell_ui::confirm_popup::ConfirmPopupLayout;
+use tinshell_ui::file_browser::{
+    ColumnHeaderCell, ColumnHeaderState, ColumnKey, column_header_title_width,
+    column_indicator_rect, draw_card_window_chrome, draw_card_window_outline, draw_column_headers,
+    draw_column_separators, draw_row_glow,
+};
 use tinshell_ui::glow::{self, HOVER_GLOW_BLUR, HOVER_GLOW_COLOUR};
 use tinshell_ui::headless::{HeadlessSurface, RenderTarget, UiError};
 use tinshell_ui::image::{fit_rect, paint_image, try_paint_rgba_gpu};
@@ -56,27 +60,17 @@ const SEPARATOR_FONT_SIZE: f64 = 13.0;
 const ENTRY_PAD_X: f64 = 8.0;
 const ENTRY_PAD_Y: f64 = 3.0;
 const HEADER_TITLE_FONT_SIZE: f64 = LIVE_INHERITED_FONT_SIZE * 0.9;
-const HEADER_BASELINE_NUDGE: f64 = 0.25;
-const COLUMN_TITLE_HEIGHT: f64 = 30.0;
-const COLUMN_TITLE_PAD_Y: f64 = 3.0;
-const COLUMN_TITLE_PAD_X: f64 = 6.0;
-const COLUMN_INDICATOR_WIDTH: f64 = 12.0;
-const COLUMN_INDICATOR_GAP: f64 = 3.0;
 const FILES_CARET_INK: Paint = Paint::new(166.0 / 255.0, 166.0 / 255.0, 166.0 / 255.0, 1.0);
-const SORT_CARET_HALF_WIDTH: f64 = 4.0;
-const SORT_CARET_HALF_HEIGHT: f64 = 2.5;
 const HEADER_BUTTON_EXTRA: f64 = 35.0;
 const META_CELL_PAD_LEFT: f64 = 7.0;
 const META_CELL_PAD_RIGHT: f64 = 18.0;
 const META_CELL_EXTRA: f64 = META_CELL_PAD_LEFT + META_CELL_PAD_RIGHT;
 const CELL_PAD_X: f64 = 6.0;
 const CELL_PAD_Y: f64 = 8.0;
-const CELL_BORDER_LEFT: f64 = 1.0;
 const GRAB_RESERVE: f64 = 8.0;
 const PANED_HANDLE_STRIP: f64 = 9.0;
 const DIVIDER_HIT_WIDTH: f64 = 12.0;
 const COLUMN_SEPARATOR_HIT_WIDTH: f64 = 10.0;
-const COLUMN_SEPARATOR_INK: Paint = Paint::new(1.0, 1.0, 1.0, 0.12);
 const TOOLTIP_FONT_SIZE: f64 = 11.0;
 const TOOLTIP_PAD_X: f64 = 6.0;
 const TOOLTIP_PAD_Y: f64 = 3.0;
@@ -181,7 +175,6 @@ const PANE_BUTTON_PAD_X: f64 = 10.0;
 const PANE_BUTTON_PAD_Y: f64 = 3.0;
 const ACTION_FONT_SIZE: f64 = LIVE_INHERITED_FONT_SIZE;
 const PANE_BUTTON_MIN_HEIGHT: f64 = 30.0;
-const WINDOW_RADIUS: f64 = 12.0;
 const PREVIEW_GLYPH_BACK: &str = "\u{f004d}";
 const PREVIEW_GLYPH_FWD: &str = "\u{f0054}";
 const PREVIEW_GLYPH_UP: &str = "\u{f005d}";
@@ -608,56 +601,6 @@ pub struct ColumnLayout {
     pub name_indicator: Rect,
     pub size_indicator: Option<Rect>,
     pub modified_indicator: Option<Rect>,
-}
-
-fn column_indicator_rect(cell: Rect, first: bool, title_width: f64) -> Rect {
-    let title_x = column_title_x(cell, first, title_width);
-    Rect::new(
-        title_x + title_width + COLUMN_INDICATOR_GAP,
-        cell.y + COLUMN_TITLE_PAD_Y,
-        COLUMN_INDICATOR_WIDTH,
-        (COLUMN_TITLE_HEIGHT - 2.0 * COLUMN_TITLE_PAD_Y).max(0.0),
-    )
-}
-
-pub(crate) fn column_header_title_width(title: &str) -> f64 {
-    static WIDTHS: OnceLock<(f64, f64, f64)> = OnceLock::new();
-    let widths = WIDTHS.get_or_init(|| {
-        let style = UiStyle::builtin();
-        (
-            text_width(
-                &style,
-                HEADER_TITLE_FONT_SIZE,
-                "name",
-                TextStyleWeight::Bold,
-            ),
-            text_width(
-                &style,
-                HEADER_TITLE_FONT_SIZE,
-                "size",
-                TextStyleWeight::Bold,
-            ),
-            text_width(
-                &style,
-                HEADER_TITLE_FONT_SIZE,
-                "modified",
-                TextStyleWeight::Bold,
-            ),
-        )
-    });
-    match title {
-        "name" => widths.0,
-        "size" => widths.1,
-        _ => widths.2,
-    }
-}
-
-pub(crate) fn column_title_x(cell: Rect, first: bool, text_width: f64) -> f64 {
-    let border = if first { 0.0 } else { CELL_BORDER_LEFT };
-    let min_x = cell.x + border + COLUMN_TITLE_PAD_X;
-    let max_x = (cell.right() - COLUMN_TITLE_PAD_X - text_width).max(min_x);
-    let centered = (cell.x + (cell.width - text_width) / 2.0).floor();
-    centered.clamp(min_x, max_x)
 }
 
 /// Preview pane geometry.
@@ -2174,7 +2117,7 @@ pub fn draw_browser(canvas: &Canvas, window: &BrowserWindow) {
 pub fn draw_browser_with_corners(canvas: &Canvas, window: &BrowserWindow, square_corners: bool) {
     let layout = compute_layout(window);
     let ui_style = UiStyle::builtin();
-    draw_window_chrome(canvas, layout.surface, window.style.card, square_corners);
+    draw_card_window_chrome(canvas, layout.surface, window.style.card, square_corners);
     draw_header(canvas, window, &layout, &ui_style);
     if let Some(list) = layout.list {
         draw_listing(canvas, window, list, &ui_style);
@@ -2228,7 +2171,7 @@ pub fn draw_browser_with_corners(canvas: &Canvas, window: &BrowserWindow, square
     if let Some(ghost) = &window.drag_ghost {
         draw_drag_ghost(canvas, ghost, &ui_style);
     }
-    draw_window_outline(canvas, layout.surface, square_corners);
+    draw_card_window_outline(canvas, layout.surface, square_corners);
 }
 
 /// Frost fill requested by the breadcrumb sibling-directory popup.
@@ -2700,58 +2643,6 @@ fn draw_tooltip(
     draw_aligned(canvas, label, &text_layout, &metrics, 0.5, 0.5);
 }
 
-fn draw_window_chrome(canvas: &Canvas, rect: Rect, card: Paint, square_corners: bool) {
-    if square_corners {
-        canvas.fill_rect(rect, card);
-        return;
-    }
-    let radii = CornerRadii::uniform(WINDOW_RADIUS);
-    let shadows = [
-        GskShadow {
-            offset_x: 0.0,
-            offset_y: 2.0,
-            spread: 2.0,
-            blur_radius: 8.0,
-            colour: Paint::new(0.0, 0.0, 0.0, 0.13),
-        },
-        GskShadow {
-            offset_x: 0.0,
-            offset_y: 3.0,
-            spread: 10.0,
-            blur_radius: 20.0,
-            colour: Paint::new(0.0, 0.0, 0.0, 0.09),
-        },
-        GskShadow {
-            offset_x: 0.0,
-            offset_y: 6.0,
-            spread: 16.0,
-            blur_radius: 32.0,
-            colour: Paint::new(0.0, 0.0, 0.0, 0.04),
-        },
-        GskShadow {
-            offset_x: 0.0,
-            offset_y: 0.0,
-            spread: 1.0,
-            blur_radius: 0.0,
-            colour: Paint::new(0.0, 0.0, 0.0, 0.05),
-        },
-    ];
-    for shadow in shadows {
-        canvas.fill_gsk_outset_shadow(rect, radii, &shadow);
-    }
-    canvas.fill_rounded_rect_masked(rect, radii, card);
-}
-
-fn draw_window_outline(canvas: &Canvas, rect: Rect, square_corners: bool) {
-    let radius = if square_corners { 0.0 } else { WINDOW_RADIUS };
-    canvas.fill_gsk_border(
-        rect,
-        CornerRadii::uniform(radius),
-        1.0,
-        Paint::new(1.0, 1.0, 1.0, 0.07),
-    );
-}
-
 fn draw_header(
     canvas: &Canvas,
     window: &BrowserWindow,
@@ -3065,7 +2956,45 @@ fn draw_listing(canvas: &Canvas, window: &BrowserWindow, list: Rect, ui_style: &
         return;
     }
     let columns = compute_columns(list, window);
-    draw_column_titles(canvas, window, &columns, ui_style);
+    let mut headers = vec![ColumnHeaderCell {
+        key: ColumnKey::Name,
+        title: "name",
+        cell: columns.name_header,
+        first: true,
+    }];
+    if let Some(cell) = columns.size_header {
+        headers.push(ColumnHeaderCell {
+            key: ColumnKey::Size,
+            title: "size",
+            cell,
+            first: false,
+        });
+    }
+    if let Some(cell) = columns.modified_header {
+        headers.push(ColumnHeaderCell {
+            key: ColumnKey::Modified,
+            title: "modified",
+            cell,
+            first: false,
+        });
+    }
+    let sort_key = |key: SortKey| match key {
+        SortKey::Name => ColumnKey::Name,
+        SortKey::Size => ColumnKey::Size,
+        SortKey::Modified => ColumnKey::Modified,
+    };
+    draw_column_headers(
+        canvas,
+        ui_style,
+        &headers,
+        ColumnHeaderState {
+            sorted: Some(sort_key(window.order.key)),
+            ascending: window.order.ascending,
+            hovered: window.hover_column.map(sort_key),
+        },
+        HEADER_INK,
+        window.style.ink,
+    );
     let cr = canvas.context();
     let _ = cr.save();
     cr.rectangle(
@@ -3097,7 +3026,19 @@ fn draw_listing(canvas: &Canvas, window: &BrowserWindow, list: Rect, ui_style: &
         draw_row_content(canvas, window, entry, row, &columns, ui_style, highlight);
     }
     let _ = cr.restore();
-    draw_column_separators(canvas, &columns);
+    let mut boundaries = Vec::new();
+    if let Some(size) = columns.size_column {
+        boundaries.push(size.x);
+    }
+    if let Some(modified) = columns.modified_column {
+        boundaries.push(modified.x);
+    }
+    draw_column_separators(
+        canvas,
+        columns.header,
+        columns.name_column.height,
+        &boundaries,
+    );
     if window.scroll.offset > 0.0 {
         draw_undershoot_top(canvas, list);
     }
@@ -3143,162 +3084,6 @@ fn draw_drop_background_glow(canvas: &Canvas, list: Rect, pulse: f64) {
         let _ = cr.fill();
     }
     let _ = cr.restore();
-}
-
-fn draw_column_separators(canvas: &Canvas, columns: &ColumnLayout) {
-    let top = columns.header.y + 4.0;
-    let bottom = columns.header.bottom() + columns.name_column.height - 4.0;
-    if bottom <= top {
-        return;
-    }
-    let mut boundaries = Vec::new();
-    if let Some(size) = columns.size_column {
-        boundaries.push(size.x);
-    }
-    if let Some(modified) = columns.modified_column {
-        boundaries.push(modified.x);
-    }
-    for x in boundaries {
-        canvas.fill_rect(
-            Rect::new(x.floor(), top, 1.0, bottom - top),
-            COLUMN_SEPARATOR_INK,
-        );
-    }
-}
-
-fn draw_column_titles(
-    canvas: &Canvas,
-    window: &BrowserWindow,
-    columns: &ColumnLayout,
-    ui_style: &UiStyle,
-) {
-    let header_cr = canvas.context();
-    let _ = header_cr.save();
-    let header_clip = glow::glow_clip_rect(columns.header, HOVER_GLOW_BLUR);
-    header_cr.rectangle(
-        header_clip.x,
-        header_clip.y,
-        header_clip.width.max(0.0),
-        header_clip.height.max(0.0),
-    );
-    header_cr.clip();
-    let draw_title =
-        |cell: Rect, indicator: Rect, title: &str, first: bool, sorted: bool, key: SortKey| {
-            let border = if first { 0.0 } else { CELL_BORDER_LEFT };
-            let label = Rect::new(
-                cell.x + border + COLUMN_TITLE_PAD_X,
-                cell.y + COLUMN_TITLE_PAD_Y,
-                (cell.width - border - 2.0 * COLUMN_TITLE_PAD_X).max(0.0),
-                (COLUMN_TITLE_HEIGHT - 2.0 * COLUMN_TITLE_PAD_Y).max(0.0),
-            );
-            let hovered = window.hover_column == Some(key);
-            let colour = if hovered || sorted {
-                window.style.ink
-            } else {
-                HEADER_INK
-            };
-            let (layout, metrics) = text_layout(
-                canvas,
-                ui_style,
-                HEADER_TITLE_FONT_SIZE,
-                colour,
-                TextStyleWeight::Bold,
-                title,
-            );
-            let y = label.y + ((label.height - natural_height(&metrics)) * 0.5).floor()
-                - HEADER_BASELINE_NUDGE;
-            let title_width = column_header_title_width(title);
-            let title_x = column_title_x(cell, first, title_width);
-            if hovered {
-                let (glow_layout, glow_metrics) = text_layout(
-                    canvas,
-                    ui_style,
-                    HEADER_TITLE_FONT_SIZE,
-                    HOVER_GLOW_COLOUR,
-                    TextStyleWeight::Bold,
-                    title,
-                );
-                draw_text_shadow(
-                    canvas,
-                    &glow_layout,
-                    title_x,
-                    y,
-                    &glow_metrics,
-                    HOVER_GLOW_COLOUR,
-                    HOVER_GLOW_BLUR,
-                );
-            }
-            let cr = canvas.context();
-            let _ = cr.save();
-            cr.rectangle(cell.x, cell.y, cell.width.max(0.0), cell.height.max(0.0));
-            cr.clip();
-            draw_layout_hclip(canvas, title_x, y, &layout);
-            if sorted {
-                draw_sort_indicator(canvas, indicator, window.order.ascending);
-            }
-            let _ = cr.restore();
-        };
-    draw_title(
-        columns.name_header,
-        columns.name_indicator,
-        "name",
-        true,
-        window.order.key == SortKey::Name,
-        SortKey::Name,
-    );
-    if let (Some(rect), Some(indicator)) = (columns.size_header, columns.size_indicator) {
-        draw_title(
-            rect,
-            indicator,
-            "size",
-            false,
-            window.order.key == SortKey::Size,
-            SortKey::Size,
-        );
-    }
-    if let (Some(rect), Some(indicator)) = (columns.modified_header, columns.modified_indicator) {
-        draw_title(
-            rect,
-            indicator,
-            "modified",
-            false,
-            window.order.key == SortKey::Modified,
-            SortKey::Modified,
-        );
-    }
-    let _ = header_cr.restore();
-}
-
-fn draw_sort_indicator(canvas: &Canvas, rect: Rect, ascending: bool) {
-    let cx = rect.x + rect.width / 2.0;
-    let cy = rect.y + rect.height / 2.0 - 0.5;
-    let (half_width, half_height) = (SORT_CARET_HALF_WIDTH, SORT_CARET_HALF_HEIGHT);
-    let cr = canvas.context();
-    let _ = cr.save();
-    cr.new_path();
-    if ascending {
-        cr.move_to(cx, cy - half_height);
-        cr.line_to(cx + half_width, cy + half_height);
-        cr.line_to(cx - half_width, cy + half_height);
-    } else {
-        cr.move_to(cx, cy + half_height);
-        cr.line_to(cx + half_width, cy - half_height);
-        cr.line_to(cx - half_width, cy - half_height);
-    }
-    cr.close_path();
-    FILES_CARET_INK.apply_for_render(cr);
-    let _ = cr.fill();
-    let _ = cr.restore();
-}
-
-trait PaintApply {
-    fn apply_for_render(self, cr: &cairo::Context);
-}
-
-impl PaintApply for Paint {
-    fn apply_for_render(self, cr: &cairo::Context) {
-        cr.set_source_rgba(self.r, self.g, self.b, self.a);
-    }
 }
 
 fn right_aligned_meta_label(
@@ -3527,39 +3312,6 @@ impl RowHighlight {
             Self::None | Self::Hovered | Self::DropHover => window.style.text,
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_row_glow(
-    canvas: &Canvas,
-    row: Rect,
-    name_box: Rect,
-    name_metrics: &LayoutMetrics,
-    name_glow: (&Layout, &LayoutMetrics),
-    size_glow: Option<(Rect, &Layout, &LayoutMetrics)>,
-    modified_glow: Option<(Rect, &Layout, &LayoutMetrics)>,
-    colour: Paint,
-) {
-    let cr = canvas.context();
-    let _ = cr.save();
-    cr.rectangle(row.x, row.y, row.width.max(0.0), row.height.max(0.0));
-    cr.clip();
-    let (glow_layout, glow_metrics) = name_glow;
-    let (x, y) = aligned_text_xy(name_box, name_metrics, 0.0, 0.5);
-    draw_text_shadow(
-        canvas,
-        glow_layout,
-        x,
-        y,
-        glow_metrics,
-        colour,
-        HOVER_GLOW_BLUR,
-    );
-    for (label, layout, metrics) in [size_glow, modified_glow].into_iter().flatten() {
-        let (x, y) = aligned_text_xy(label, metrics, 1.0, 0.5);
-        draw_text_shadow(canvas, layout, x, y, metrics, colour, HOVER_GLOW_BLUR);
-    }
-    let _ = cr.restore();
 }
 
 fn draw_row_content(
@@ -4627,6 +4379,9 @@ mod tests {
     use crate::browser::BrowserOptions;
     use crate::fs::SortPolicy;
     use crate::preview::{PreviewSession, PreviewSettings};
+    use tinshell_ui::file_browser::{
+        COLUMN_INDICATOR_GAP, SORT_CARET_HALF_HEIGHT, SORT_CARET_HALF_WIDTH, column_title_x,
+    };
 
     fn wait_preview(window: &mut BrowserWindow) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);

@@ -8071,8 +8071,8 @@ mod tests {
                 ),
             ];
             for (cell, indicator, title, first) in cases {
-                let title_width = crate::render::column_header_title_width(title);
-                let title_x = crate::render::column_title_x(cell, first, title_width);
+                let title_width = tinshell_ui::file_browser::column_header_title_width(title);
+                let title_x = tinshell_ui::file_browser::column_title_x(cell, first, title_width);
                 assert!(
                     (title_x + title_width / 2.0 - (cell.x + cell.width / 2.0)).abs() <= 1.0,
                     "{title} title stays centered after sort click"
@@ -8573,8 +8573,9 @@ mod tests {
                             false,
                         ),
                     };
-                    let title_width = crate::render::column_header_title_width(title);
-                    let title_x = crate::render::column_title_x(cell, first, title_width);
+                    let title_width = tinshell_ui::file_browser::column_header_title_width(title);
+                    let title_x =
+                        tinshell_ui::file_browser::column_title_x(cell, first, title_width);
                     match click_index % 3 {
                         0 => (title_x + title_width / 2.0, cell.y + cell.height / 2.0),
                         1 => (
