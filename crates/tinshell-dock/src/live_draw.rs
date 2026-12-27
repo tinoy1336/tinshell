@@ -1097,21 +1097,32 @@ pub fn draw_step_panel(
         Axis::X => (icon_top, slot),
     };
     let settled_overflow = key == "overflow" && growth >= 0.999;
+    let (disc_icon, draw_glyph) = if settled_overflow {
+        (&crate::live::StepIcon::None, false)
+    } else {
+        (icon, glyph_fill > 0.001)
+    };
     crate::render::paint_widget(canvas, ix, iy, icon_size, icon_size, |local| {
-        if settled_overflow {
-            draw_step_icon(
-                local,
-                config,
-                key,
-                &crate::live::StepIcon::None,
-                icon_size / 2.0,
-                icon_size / 2.0,
-                icon_size,
-                ring_fill,
-                glyph_fill,
-                false,
-            );
-        } else {
+        draw_step_icon(
+            local,
+            config,
+            key,
+            disc_icon,
+            icon_size / 2.0,
+            icon_size / 2.0,
+            icon_size,
+            ring_fill,
+            0.0,
+            false,
+        );
+    });
+    if draw_glyph {
+        let glyph_top = dock_icon_top;
+        let (gx, gy) = match geometry.grow_axis {
+            Axis::Y => (slot, glyph_top),
+            Axis::X => (glyph_top, slot),
+        };
+        crate::render::paint_widget(canvas, gx, gy, icon_size, icon_size, |local| {
             draw_step_icon(
                 local,
                 config,
@@ -1120,12 +1131,12 @@ pub fn draw_step_panel(
                 icon_size / 2.0,
                 icon_size / 2.0,
                 icon_size,
-                ring_fill,
+                0.0,
                 glyph_fill,
-                false,
+                true,
             );
-        }
-    });
+        });
+    }
     let (pill_x, pill_y, pill_w, pill_h) = match geometry.grow_axis {
         Axis::Y => (slot, 0.0, icon_size, pill_height),
         Axis::X => (0.0, slot, pill_height, icon_size),
@@ -1451,6 +1462,89 @@ mod tests {
             assert!(
                 glyph0 > 0 && glyph_full == 0,
                 "{position}: moving selection keeps v1 glyph fade"
+            );
+        }
+    }
+
+    #[test]
+    fn applet_glyph_stays_anchored_while_step_disc_animates() {
+        let config = DockConfig::default();
+        let geometry = dock_geometry("bottom-middle", &config.layout);
+        let w = config.layout.icon_size as i32;
+        let h = config.layout.pill_height as i32;
+        let centroid =
+            |key: &str, icon: &crate::live::StepIcon, display: f64, growth: f64| -> f64 {
+                let (surface, cr) = Canvas::new_surface(w, h).unwrap();
+                let canvas = Canvas::new(&cr);
+                canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+                let colour = crate::config::ConfigColour {
+                    rgb: [1.0, 1.0, 1.0],
+                    alpha: 1.0,
+                };
+                let options = vec![(String::new(), colour); 4];
+                draw_step_panel(
+                    &canvas,
+                    &config,
+                    &geometry,
+                    0.0,
+                    display,
+                    options.len(),
+                    growth,
+                    &options,
+                    matches!(key, "media"),
+                    icon,
+                    key,
+                    None,
+                    0.0,
+                    StepGlyphReveal::Curved,
+                );
+                surface.flush();
+                let mut sum = 0.0;
+                let mut count = 0usize;
+                surface
+                    .with_data(|data| {
+                        let stride = surface.stride() as usize;
+                        for y in 0..h as usize {
+                            for x in 0..w as usize {
+                                let i = y * stride + x * 4;
+                                let b = u32::from(data[i]);
+                                let g = u32::from(data[i + 1]);
+                                let r = u32::from(data[i + 2]);
+                                let a = u32::from(data[i + 3]);
+                                if a > 60 && r > 60 && g > 60 && b > 60 {
+                                    sum += y as f64;
+                                    count += 1;
+                                }
+                            }
+                        }
+                    })
+                    .unwrap();
+                assert!(
+                    count > 0,
+                    "glyph missing for {key} display={display} growth={growth}"
+                );
+                sum / count as f64
+            };
+        let media = crate::live::StepIcon::Media {
+            progress: 0.0,
+            player: String::new(),
+            playing: true,
+        };
+        let baseline = centroid("media", &media, 0.0, 1.0);
+        for display in [0.15, 0.3, 0.45] {
+            let y = centroid("media", &media, display, 1.0);
+            assert!(
+                (y - baseline).abs() < 0.5,
+                "media play glyph dragged with the disc at display={display}: {baseline} -> {y}"
+            );
+        }
+        let keyboard = crate::live::StepIcon::Keyboard;
+        let baseline = centroid("keyboard", &keyboard, 0.0, 0.5);
+        for display in [0.3, 0.6, 0.9] {
+            let y = centroid("keyboard", &keyboard, display, 0.5);
+            assert!(
+                (y - baseline).abs() < 0.5,
+                "applet glyph dragged with the disc at display={display}: {baseline} -> {y}"
             );
         }
     }
