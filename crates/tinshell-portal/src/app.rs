@@ -237,6 +237,20 @@ impl PortalApp {
                 if let Some(window) = self.backend.window(&handle) {
                     window.scroll_offset.to_bits().hash(&mut hasher);
                     window.places_scroll.to_bits().hash(&mut hasher);
+                    window.hover_breadcrumb_row.hash(&mut hasher);
+                    if let Some(menu) = &window.breadcrumb_popup {
+                        menu.arrow_index.hash(&mut hasher);
+                        menu.entries.len().hash(&mut hasher);
+                        menu.scroll_offset.to_bits().hash(&mut hasher);
+                        menu.horizontal_scroll_offset.to_bits().hash(&mut hasher);
+                    }
+                    if let Some(fade) = &window.breadcrumb_fade {
+                        ((fade.opacity(window.now_ms) * 1000.0).round() as u64).hash(&mut hasher);
+                    }
+                    if let Some(closing) = &window.closing_breadcrumb_popup {
+                        ((closing.fade.opacity(window.now_ms) * 1000.0).round() as u64)
+                            .hash(&mut hasher);
+                    }
                 }
             }
         }

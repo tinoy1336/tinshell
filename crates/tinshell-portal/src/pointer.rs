@@ -3,9 +3,13 @@
 use std::time::{Duration, Instant};
 
 use tinshell_app::{AxisSource, PointerKind, TouchPhase, WindowEvent};
-use tinshell_draw::Rect;
+use tinshell_draw::{Point, Rect};
 use tinshell_ui::file_browser::{
     COLUMN_HEADER_HEIGHT, ROW_HEIGHT, place_row_rect, places_max_scroll,
+};
+use tinshell_ui::path_navigator::{
+    breadcrumb_hit_boxes, breadcrumb_popup_contains, breadcrumb_popup_row_at,
+    breadcrumb_popup_scrollbar_hit, drag_breadcrumb_popup_scrollbar, scroll_breadcrumb_popup,
 };
 use tinshell_ui::preview_divider::{DIVIDER_HIT_WIDTH, PreviewDividerDrag};
 use tinshell_ui::scroll::ScrollSource;
@@ -32,6 +36,7 @@ pub enum ChooserHit {
     Hidden,
     Reload,
     Crumb(String),
+    CrumbArrow(usize),
     PathBar,
     PathEntry,
     Place(usize),
@@ -63,6 +68,7 @@ pub struct PortalPointerState {
     pub hover: ChooserHover,
     pub modifiers: Modifiers,
     preview_drag: Option<PreviewDividerDrag>,
+    breadcrumb_scroll_drag: Option<f64>,
     text_drag: Option<(TextDragField, usize)>,
     last_row_click: Option<(usize, Instant)>,
     epoch: Option<Instant>,
@@ -102,9 +108,14 @@ pub fn hit_test(window: &ChooserWindow, _filter_open: bool, x: f64, y: f64) -> C
             return ChooserHit::PathEntry;
         }
     } else if inside(layout.path_area, x, y) {
-        for (rect, target) in breadcrumb_boxes(window, &layout) {
-            if !target.is_empty() && inside(rect, x, y) {
-                return ChooserHit::Crumb(target);
+        for (rect, index) in breadcrumb_hit_boxes(&layout.path_nav) {
+            if inside(rect, x, y)
+                && let Some(segment) = layout.path_nav.segments.get(index)
+            {
+                if segment.target.is_empty() {
+                    return ChooserHit::CrumbArrow(index);
+                }
+                return ChooserHit::Crumb(segment.target.to_string());
             }
         }
         return ChooserHit::PathBar;
@@ -268,8 +279,19 @@ fn update_hover(
     x: f64,
     y: f64,
 ) {
-    state.hover = hover_for(&hit);
     let layout = ChooserLayout::compute(window);
+    if window.breadcrumb_popup_interactive() {
+        window.hover_breadcrumb_row = layout
+            .breadcrumb_popup
+            .as_ref()
+            .and_then(|popup| breadcrumb_popup_row_at(popup, x, y));
+        state.hover = ChooserHover::default();
+        window.hover_segment = None;
+        window.tooltip_state.clear();
+        return;
+    }
+    state.hover = hover_for(&hit);
+    window.hover_breadcrumb_row = None;
     window.hover_segment = if !window.path_editing && inside(layout.path_area, x, y) {
         breadcrumb_boxes(window, &layout)
             .into_iter()
@@ -297,6 +319,19 @@ pub fn cursor_role(
     x: f64,
     y: f64,
 ) -> CursorRole {
+    let layout = ChooserLayout::compute(window);
+    if let Some(popup) = layout.breadcrumb_popup.as_ref()
+        && window.breadcrumb_popup_interactive()
+    {
+        if state.breadcrumb_scroll_drag.is_some()
+            || breadcrumb_popup_scrollbar_hit(popup).is_some_and(|rect| inside(rect, x, y))
+        {
+            return CursorRole::Grab;
+        }
+        if breadcrumb_popup_contains(popup, x, y) {
+            return CursorRole::Default;
+        }
+    }
     let hit = hit_test(window, false, x, y);
     if state.preview_drag.is_some() || matches!(hit, ChooserHit::PreviewDivider) {
         CursorRole::EwResize
@@ -329,6 +364,9 @@ pub fn handle_pointer(
     let now = Instant::now();
     match kind {
         PointerKind::Enter | PointerKind::Motion => {
+            if state.breadcrumb_scroll_drag.is_some() {
+                return drag_breadcrumb_scrollbar(window, state, *x, *y);
+            }
             if state.preview_drag.is_some() {
                 drag_preview(window, state, *x);
                 return true;
@@ -352,8 +390,10 @@ pub fn handle_pointer(
         PointerKind::Leave => {
             state.hover = ChooserHover::default();
             state.preview_drag = None;
+            state.breadcrumb_scroll_drag = None;
             state.text_drag = None;
             window.hover_segment = None;
+            window.hover_breadcrumb_row = None;
             window.tooltip_state.clear();
             true
         }
@@ -361,19 +401,29 @@ pub fn handle_pointer(
             window.cancel_flicks();
             window.tooltip_state.clear();
             let hit = hit_test(window, false, *x, *y);
-            begin_press(window, state, hit, now, *x)
+            begin_press(window, state, hit, now, *x, *y)
         }
         PointerKind::Release(button) if *button == 0x110 => {
             if state.preview_drag.is_some() {
                 drag_preview(window, state, *x);
             }
             state.preview_drag = None;
+            state.breadcrumb_scroll_drag = None;
             state.text_drag = None;
             false
         }
         PointerKind::Axis { dx, dy, .. } if *dy != 0.0 || *dx != 0.0 => {
             window.cancel_flicks();
             let layout = ChooserLayout::compute(window);
+            if window.breadcrumb_popup_interactive()
+                && let Some(popup_layout) = layout.breadcrumb_popup.as_ref()
+                && breadcrumb_popup_contains(popup_layout, *x, *y)
+            {
+                if let Some(menu) = window.breadcrumb_popup.as_mut() {
+                    scroll_breadcrumb_popup(menu, popup_layout, *dx, *dy);
+                }
+                return true;
+            }
             if inside(layout.path_area, *x, *y) {
                 let delta = if *dx != 0.0 { *dx } else { *dy };
                 return window.scroll_path_by(delta);
@@ -395,6 +445,15 @@ pub fn handle_pointer(
         } => {
             let source = map_axis_source(*source);
             let layout = ChooserLayout::compute(window);
+            if window.breadcrumb_popup_interactive()
+                && let Some(popup_layout) = layout.breadcrumb_popup.as_ref()
+                && breadcrumb_popup_contains(popup_layout, *x, *y)
+            {
+                if let Some(menu) = window.breadcrumb_popup.as_mut() {
+                    scroll_breadcrumb_popup(menu, popup_layout, *dx, *dy);
+                }
+                return true;
+            }
             if inside(layout.path_area, *x, *y) {
                 let delta = if *dx != 0.0 { *dx } else { *dy };
                 return window.scroll_path_by(delta);
@@ -439,10 +498,12 @@ pub fn handle_touch(
             window.cancel_flicks();
             window.tooltip_state.clear();
             let hit = hit_test(window, false, *x, *y);
-            begin_press(window, state, hit, now, *x)
+            begin_press(window, state, hit, now, *x, *y)
         }
         TouchPhase::Motion => {
-            if state.preview_drag.is_some() {
+            if state.breadcrumb_scroll_drag.is_some() {
+                drag_breadcrumb_scrollbar(window, state, *x, *y)
+            } else if state.preview_drag.is_some() {
                 drag_preview(window, state, *x)
             } else if let Some((field, anchor)) = state.text_drag {
                 let layout = ChooserLayout::compute(window);
@@ -464,14 +525,17 @@ pub fn handle_touch(
                 drag_preview(window, state, *x);
             }
             state.preview_drag = None;
+            state.breadcrumb_scroll_drag = None;
             state.text_drag = None;
             false
         }
         TouchPhase::Cancel => {
             state.hover = ChooserHover::default();
             state.preview_drag = None;
+            state.breadcrumb_scroll_drag = None;
             state.text_drag = None;
             window.hover_segment = None;
+            window.hover_breadcrumb_row = None;
             window.tooltip_state.clear();
             true
         }
@@ -493,13 +557,84 @@ fn drag_preview(window: &mut ChooserWindow, state: &mut PortalPointerState, x: f
     true
 }
 
+fn drag_breadcrumb_scrollbar(
+    window: &mut ChooserWindow,
+    state: &mut PortalPointerState,
+    x: f64,
+    y: f64,
+) -> bool {
+    let Some(grab) = state.breadcrumb_scroll_drag else {
+        return false;
+    };
+    let layout = ChooserLayout::compute(window);
+    let Some(popup_layout) = layout.breadcrumb_popup.as_ref() else {
+        return false;
+    };
+    let offset = drag_breadcrumb_popup_scrollbar(popup_layout, Point::new(x, y), grab);
+    let Some(menu) = window.breadcrumb_popup.as_mut() else {
+        return false;
+    };
+    if let Some(offset) = offset {
+        menu.horizontal_scroll_offset = offset;
+    }
+    true
+}
+
 fn begin_press(
     window: &mut ChooserWindow,
     state: &mut PortalPointerState,
     hit: ChooserHit,
     now: Instant,
     x: f64,
+    y: f64,
 ) -> bool {
+    if window.breadcrumb_popup_interactive() {
+        let layout = ChooserLayout::compute(window);
+        if let Some(popup_layout) = layout.breadcrumb_popup.as_ref() {
+            if let Some(hit_rect) = breadcrumb_popup_scrollbar_hit(popup_layout)
+                && inside(hit_rect, x, y)
+            {
+                let grab = popup_layout
+                    .horizontal_scrollbar
+                    .map(|thumb| x - thumb.x)
+                    .unwrap_or(0.0);
+                state.breadcrumb_scroll_drag = Some(grab);
+                state.hover = ChooserHover::default();
+                return true;
+            }
+            if let Some(row) = breadcrumb_popup_row_at(popup_layout, x, y) {
+                let target = window
+                    .breadcrumb_popup
+                    .as_ref()
+                    .and_then(|menu| menu.entries.get(row))
+                    .map(|entry| entry.path.clone());
+                window.close_breadcrumb_popup();
+                if let Some(target) = target {
+                    window.navigate(&target, true);
+                }
+                state.hover = ChooserHover::default();
+                state.last_row_click = None;
+                return true;
+            }
+            if breadcrumb_popup_contains(popup_layout, x, y) {
+                return true;
+            }
+            if let ChooserHit::CrumbArrow(index) = hit {
+                let same = window
+                    .breadcrumb_popup
+                    .as_ref()
+                    .is_some_and(|menu| menu.arrow_index == index);
+                window.close_breadcrumb_popup();
+                if !same {
+                    window.open_breadcrumb_popup(index);
+                }
+            } else {
+                window.close_breadcrumb_popup();
+            }
+            state.hover = ChooserHover::default();
+            return true;
+        }
+    }
     state.hover = hover_for(&hit);
     press(window, state, hit, now, x)
 }
@@ -550,6 +685,11 @@ fn press(
         }
         ChooserHit::Crumb(target) => {
             window.navigate(&target, true);
+            state.last_row_click = None;
+            true
+        }
+        ChooserHit::CrumbArrow(index) => {
+            window.open_breadcrumb_popup(index);
             state.last_row_click = None;
             true
         }

@@ -5,8 +5,14 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use tinshell_paths::Paths;
+use tinshell_ui::path_navigator::{
+    BreadcrumbPopupLayout, BreadcrumbPopupMenu, ClosingBreadcrumbPopup,
+    breadcrumb_popup_deadline_ms, breadcrumb_popup_interactive, closing_breadcrumb_popup,
+    open_breadcrumb_popup_for_path, reveal_breadcrumb_popup_current, route_breadcrumb_popup_key,
+    tick_breadcrumb_popup_fade,
+};
 use tinshell_ui::text_input::TextInput;
-use tinshell_ui::{Key, Modifiers};
+use tinshell_ui::{Key, Modifiers, PopupFade};
 
 use crate::chooser::{ChooserMode, ChooserOptions};
 use crate::config::PortalSettings;
@@ -100,6 +106,13 @@ pub struct ChooserWindow {
     pub hover_segment: Option<usize>,
     /// Shared delayed lowercase tooltip state for header, places and footer actions.
     pub tooltip_state: tinshell_ui::TooltipState,
+    /// Open breadcrumb sibling-directory popup and its shared fade timeline.
+    pub breadcrumb_popup: Option<BreadcrumbPopupMenu>,
+    pub breadcrumb_fade: Option<PopupFade>,
+    pub closing_breadcrumb_popup: Option<ClosingBreadcrumbPopup>,
+    pub hover_breadcrumb_row: Option<usize>,
+    pub menu_frost_cache: std::cell::RefCell<Option<tinshell_ui::PopupSurfaceCache>>,
+    pub now_ms: u64,
     pub flick_listing: tinshell_ui::scroll::FlickScroll,
     pub flick_places: tinshell_ui::scroll::FlickScroll,
     configured_size: Option<(f64, f64)>,
@@ -213,6 +226,12 @@ impl ChooserWindow {
             path_scroll: None,
             hover_segment: None,
             tooltip_state: tinshell_ui::TooltipState::default(),
+            breadcrumb_popup: None,
+            breadcrumb_fade: None,
+            closing_breadcrumb_popup: None,
+            hover_breadcrumb_row: None,
+            menu_frost_cache: std::cell::RefCell::new(None),
+            now_ms: 0,
             flick_listing: tinshell_ui::scroll::FlickScroll::new(),
             flick_places: tinshell_ui::scroll::FlickScroll::new(),
             configured_size: None,
@@ -343,6 +362,9 @@ impl ChooserWindow {
 
     /// Show a directory and re-list it.
     pub fn show_dir(&mut self, target: &str) {
+        if self.breadcrumb_popup.is_some() {
+            self.close_breadcrumb_popup();
+        }
         let changed = self.path != target;
         self.path = target.to_string();
         if changed {
@@ -484,6 +506,9 @@ impl ChooserWindow {
     }
 
     pub fn begin_path_edit(&mut self) {
+        if self.breadcrumb_popup.is_some() {
+            self.close_breadcrumb_popup();
+        }
         self.path_editing = true;
         self.path_input.set_text(self.path.clone());
         self.path_input.select_all();
@@ -788,9 +813,9 @@ impl ChooserWindow {
         self.flick_places.cancel();
     }
 
-    /// Advance kinetic glides for the listing and places rail.
+    /// Advance kinetic glides and popup fade deadlines.
     pub fn advance_flicks(&mut self, now_ms: u64) -> bool {
-        let mut changed = false;
+        let mut changed = self.tick_breadcrumb_popup(now_ms);
         if self.flick_listing.is_active() {
             let layout = crate::render::ChooserLayout::compute(self);
             let viewport =
@@ -833,7 +858,7 @@ impl ChooserWindow {
         changed
     }
 
-    /// Next kinetic frame or gesture-release deadline.
+    /// Next kinetic frame, popup fade or gesture-release deadline.
     pub fn flick_deadline_ms(&self, now_ms: u64) -> Option<u64> {
         [
             self.flick_listing.next_deadline_ms(now_ms as f64, 60.0),
@@ -842,6 +867,11 @@ impl ChooserWindow {
         .into_iter()
         .flatten()
         .map(|deadline| deadline.ceil().max(now_ms as f64) as u64)
+        .chain(breadcrumb_popup_deadline_ms(
+            self.breadcrumb_fade.as_ref(),
+            self.closing_breadcrumb_popup.as_ref(),
+            now_ms,
+        ))
         .min()
     }
 
@@ -1021,8 +1051,110 @@ impl ChooserWindow {
         false
     }
 
+    /// Open the sibling-directory popup for one breadcrumb separator arrow.
+    pub fn open_breadcrumb_popup(&mut self, arrow_index: usize) {
+        let display = self.display_path.as_deref().unwrap_or(&self.path);
+        let Some(menu) = open_breadcrumb_popup_for_path(display, arrow_index) else {
+            return;
+        };
+        self.hover_breadcrumb_row = None;
+        self.closing_breadcrumb_popup = None;
+        self.menu_frost_cache.borrow_mut().take();
+        self.breadcrumb_fade = Some(PopupFade::opening(self.now_ms));
+        self.breadcrumb_popup = Some(menu);
+        let layout = crate::render::ChooserLayout::compute(self).breadcrumb_popup;
+        if let (Some(menu), Some(layout)) = (self.breadcrumb_popup.as_mut(), layout) {
+            reveal_breadcrumb_popup_current(menu, &layout);
+        }
+    }
+
+    /// Close the sibling popup, retaining a closing copy for the fade timeline.
+    pub fn close_breadcrumb_popup(&mut self) {
+        let layout = crate::render::ChooserLayout::compute(self).breadcrumb_popup;
+        let Some(menu) = self.breadcrumb_popup.take() else {
+            self.breadcrumb_fade = None;
+            self.hover_breadcrumb_row = None;
+            return;
+        };
+        if let Some(layout) = layout {
+            self.closing_breadcrumb_popup =
+                Some(closing_breadcrumb_popup(menu, layout, self.now_ms));
+        }
+        self.breadcrumb_fade = None;
+        self.hover_breadcrumb_row = None;
+    }
+
+    pub fn breadcrumb_popup_interactive(&self) -> bool {
+        breadcrumb_popup_interactive(
+            self.breadcrumb_popup.as_ref(),
+            self.breadcrumb_fade.as_ref(),
+        )
+    }
+
+    pub fn breadcrumb_popup_layout(&self) -> Option<BreadcrumbPopupLayout> {
+        crate::render::ChooserLayout::compute(self).breadcrumb_popup
+    }
+
+    pub fn tick_breadcrumb_popup(&mut self, now_ms: u64) -> bool {
+        self.now_ms = now_ms;
+        let phase_before = self.breadcrumb_fade.map(|fade| fade.phase);
+        let closing_before = self
+            .closing_breadcrumb_popup
+            .as_ref()
+            .map(|closing| closing.fade.phase);
+        let dismissed = tick_breadcrumb_popup_fade(
+            &mut self.breadcrumb_fade,
+            &mut self.closing_breadcrumb_popup,
+            now_ms,
+        );
+        let phase_changed = self.breadcrumb_fade.map(|fade| fade.phase) != phase_before
+            || self
+                .closing_breadcrumb_popup
+                .as_ref()
+                .map(|closing| closing.fade.phase)
+                != closing_before;
+        if dismissed && self.breadcrumb_popup.is_none() {
+            self.menu_frost_cache.borrow_mut().take();
+        }
+        phase_changed || dismissed
+    }
+
     /// Route one key press through the dialog.
     pub fn handle_key(&mut self, key: Key, modifiers: Modifiers) -> KeyOutcome {
+        if self.breadcrumb_popup_interactive()
+            && let Some(layout) = self.breadcrumb_popup_layout()
+        {
+            let mut hover = self.hover_breadcrumb_row;
+            let outcome = if let Some(menu) = self.breadcrumb_popup.as_mut() {
+                route_breadcrumb_popup_key(key, modifiers, menu, &layout, &mut hover)
+            } else {
+                tinshell_ui::path_navigator::BreadcrumbPopupKeyOutcome::None
+            };
+            self.hover_breadcrumb_row = hover;
+            match outcome {
+                tinshell_ui::path_navigator::BreadcrumbPopupKeyOutcome::Close => {
+                    self.close_breadcrumb_popup();
+                    return KeyOutcome::Handled;
+                }
+                tinshell_ui::path_navigator::BreadcrumbPopupKeyOutcome::Activate(index) => {
+                    let target = self
+                        .breadcrumb_popup
+                        .as_ref()
+                        .and_then(|menu| menu.entries.get(index))
+                        .map(|entry| entry.path.clone());
+                    self.close_breadcrumb_popup();
+                    if let Some(target) = target {
+                        self.navigate(&target, true);
+                    }
+                    return KeyOutcome::Handled;
+                }
+                tinshell_ui::path_navigator::BreadcrumbPopupKeyOutcome::None => {
+                    if matches!(key, Key::Up | Key::Down) {
+                        return KeyOutcome::Handled;
+                    }
+                }
+            }
+        }
         if self.modal.is_some() {
             match key {
                 Key::Escape => {

@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight};
 use tinshell_theme::{Colour, FONT_FAMILY};
@@ -18,9 +19,11 @@ use tinshell_ui::file_browser::{
 use tinshell_ui::glow::{self, HOVER_GLOW_BLUR, HOVER_GLOW_COLOUR};
 use tinshell_ui::image::{fit_rect, paint_image};
 use tinshell_ui::path_navigator::{
-    self, BreadcrumbSegment, PathNavigatorLayout, PathNavigatorPalette, PathNavigatorState,
-    breadcrumb_hit_boxes,
+    self, BreadcrumbPopupLayout, BreadcrumbPopupState, BreadcrumbSegment, PathNavigatorLayout,
+    PathNavigatorPalette, PathNavigatorState, breadcrumb_hit_boxes, draw_breadcrumb_popup,
+    layout_breadcrumb_popup,
 };
+use tinshell_ui::popup_surface::{PopupFadePhase, frosted_popup_cache_key};
 use tinshell_ui::preview_divider;
 use tinshell_ui::scroll::draw_overlay_scrollbar;
 use tinshell_ui::text::{TextAlign, style_text};
@@ -178,6 +181,7 @@ pub struct ChooserLayout {
     pub up_button: Rect,
     pub path_area: Rect,
     pub path_nav: PathNavigatorLayout,
+    pub breadcrumb_popup: Option<BreadcrumbPopupLayout>,
     pub hidden_button: Rect,
     pub preview_toggle: Rect,
     pub reload_button: Rect,
@@ -293,6 +297,10 @@ impl ChooserLayout {
         let display = window.display_path.as_deref().unwrap_or(&window.path);
         let bases = path_navigator::breadcrumb_bases_for_path(&style, display);
         let path_nav = path_navigator::layout_path_navigator(path_area, window.path_scroll, &bases);
+        let breadcrumb_popup = window.breadcrumb_popup.as_ref().and_then(|menu| {
+            let arrow = path_nav.segments.get(menu.arrow_index)?.rect;
+            Some(layout_breadcrumb_popup(menu, arrow, surface, &style))
+        });
         let status = tinshell_ui::chrome::status_bar_rect(width, height);
         let body = Rect::new(
             0.0,
@@ -363,6 +371,7 @@ impl ChooserLayout {
             up_button,
             path_area,
             path_nav,
+            breadcrumb_popup,
             hidden_button,
             preview_toggle,
             reload_button,
@@ -769,6 +778,7 @@ pub fn draw_chooser(canvas: &Canvas, window: &ChooserWindow, hover: &ChooserHove
     }
     draw_status(canvas, window, &layout, &mut ui_style, palette, hover);
     draw_chooser_tooltip(canvas, window, &layout, &ui_style);
+    draw_chooser_breadcrumb_popup(canvas, window, &layout, &ui_style, palette);
     if let Some(modal) = &window.modal {
         draw_modal(canvas, &layout, modal, &mut ui_style, palette, hover);
     }
@@ -1500,6 +1510,100 @@ fn tooltip_anchor(
             Some((segment.rect, label))
         }
         _ => None,
+    }
+}
+
+fn breadcrumb_popup_cache_key(
+    window: &ChooserWindow,
+    layout: &ChooserLayout,
+    popup_rect: Rect,
+    scale_x: f64,
+    scale_y: f64,
+) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    window.path.hash(&mut hasher);
+    window.display_path.hash(&mut hasher);
+    window.hidden.hash(&mut hasher);
+    window.entries.len().hash(&mut hasher);
+    for entry in &window.entries {
+        entry.name.hash(&mut hasher);
+        entry.path.hash(&mut hasher);
+        entry.hidden.hash(&mut hasher);
+    }
+    window.scroll_offset.to_bits().hash(&mut hasher);
+    window.places_scroll.to_bits().hash(&mut hasher);
+    window
+        .breadcrumb_popup
+        .as_ref()
+        .map(|menu| menu.arrow_index)
+        .hash(&mut hasher);
+    frosted_popup_cache_key(
+        popup_rect,
+        layout.surface,
+        scale_x,
+        scale_y,
+        hasher.finish(),
+    )
+}
+
+fn draw_chooser_breadcrumb_popup(
+    canvas: &Canvas,
+    window: &ChooserWindow,
+    layout: &ChooserLayout,
+    ui_style: &UiStyle,
+    palette: ChooserPalette,
+) {
+    let (scale_x, scale_y) = canvas
+        .context()
+        .user_to_device_distance(1.0, 1.0)
+        .map(|(sx, sy)| (sx.abs(), sy.abs()))
+        .unwrap_or((1.0, 1.0));
+    if let (Some(menu), Some(menu_layout)) = (&window.breadcrumb_popup, &layout.breadcrumb_popup) {
+        let opacity = window
+            .breadcrumb_fade
+            .as_ref()
+            .map(|fade| fade.opacity(window.now_ms))
+            .unwrap_or(1.0);
+        let key = breadcrumb_popup_cache_key(window, layout, menu_layout.rect, scale_x, scale_y);
+        let mut cache = window.menu_frost_cache.borrow_mut();
+        let _ = draw_breadcrumb_popup(
+            canvas,
+            ui_style,
+            palette.ink,
+            palette.accent,
+            menu,
+            menu_layout,
+            BreadcrumbPopupState {
+                hover_row: window.hover_breadcrumb_row,
+                drop_row: None,
+                drop_pulse: 1.0,
+            },
+            palette.card,
+            key,
+            &mut cache,
+            opacity,
+        );
+    }
+    if let Some(closing) = &window.closing_breadcrumb_popup {
+        let opacity = closing.fade.opacity(window.now_ms);
+        if closing.fade.phase != PopupFadePhase::Closed {
+            let key =
+                breadcrumb_popup_cache_key(window, layout, closing.layout.rect, scale_x, scale_y);
+            let mut cache = window.menu_frost_cache.borrow_mut();
+            let _ = draw_breadcrumb_popup(
+                canvas,
+                ui_style,
+                palette.ink,
+                palette.accent,
+                &closing.menu,
+                &closing.layout,
+                BreadcrumbPopupState::default(),
+                palette.card,
+                key,
+                &mut cache,
+                opacity,
+            );
+        }
     }
 }
 
@@ -3344,5 +3448,281 @@ mod tests {
             "dragging back across the threshold reopens the pane"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+    fn popup_arrow_index(window: &ChooserWindow, target: &str) -> (usize, Rect) {
+        let layout = ChooserLayout::compute(window);
+        layout
+            .path_nav
+            .segments
+            .iter()
+            .enumerate()
+            .find_map(|(index, segment)| {
+                (segment.target.is_empty()
+                    && layout
+                        .path_nav
+                        .segments
+                        .get(index + 1)
+                        .is_some_and(|next| next.target.as_ref() == target))
+                .then_some((index, segment.rect))
+            })
+            .expect("separator arrow before target")
+    }
+
+    fn pointer_press(x: f64, y: f64) -> WindowEvent {
+        WindowEvent::Pointer {
+            window: WindowId(0),
+            kind: PointerKind::Press(0x110),
+            source: InputSource::Pointer,
+            x,
+            y,
+            modifiers: Default::default(),
+            serial: None,
+        }
+    }
+
+    fn pointer_motion(x: f64, y: f64) -> WindowEvent {
+        WindowEvent::Pointer {
+            window: WindowId(0),
+            kind: PointerKind::Motion,
+            source: InputSource::Pointer,
+            x,
+            y,
+            modifiers: Default::default(),
+            serial: None,
+        }
+    }
+
+    fn popup_fixture(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("ts-pp-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        for sibling in ["alpha", "beta", "zeta"] {
+            std::fs::create_dir_all(root.join(sibling)).unwrap();
+        }
+        (root, work)
+    }
+
+    #[test]
+    fn portal_breadcrumb_arrow_opens_sibling_popup_glows_and_selects() {
+        let (paths, dir, _home) = fixture("popup-select");
+        let (root, work) = popup_fixture("select");
+        let work_text = work.to_string_lossy().into_owned();
+        let mut options = ChooserOptions::default();
+        options.current_folder = Some(work_text.clone());
+        let mut window = ChooserWindow::new(
+            ChooserMode::OpenFile,
+            options,
+            PortalSettings::defaults(),
+            &paths,
+        );
+        window.settings.window.default_width = 1200.0;
+        let base = render_pixels(&window, &ChooserHover::default(), 1200.0, 440.0);
+        let (arrow_index, arrow_rect) = popup_arrow_index(&window, &work_text);
+        let mut pointer = PortalPointerState::default();
+        assert!(handle_pointer(
+            &mut window,
+            &mut pointer,
+            &pointer_press(arrow_rect.x + 4.0, arrow_rect.y + arrow_rect.height / 2.0)
+        ));
+        let menu = window.breadcrumb_popup.as_ref().expect("popup opened");
+        assert_eq!(menu.arrow_index, arrow_index);
+        assert_eq!(menu.parent, root.to_string_lossy());
+        let labels: Vec<&str> = menu
+            .entries
+            .iter()
+            .map(|entry| entry.label.as_str())
+            .collect();
+        assert_eq!(labels, vec!["alpha", "beta", "work", "zeta"]);
+        assert!(
+            menu.entries
+                .iter()
+                .any(|entry| entry.label == "work" && entry.current)
+        );
+        assert!(window.breadcrumb_fade.is_some());
+        window.advance_flicks(140);
+        let full = render_pixels(&window, &ChooserHover::default(), 1200.0, 440.0);
+        assert_ne!(base.1, full.1, "open popup paints over the chooser");
+
+        let layout = ChooserLayout::compute(&window);
+        let popup = layout.breadcrumb_popup.as_ref().expect("popup layout");
+        let alpha_row = popup
+            .rows
+            .iter()
+            .find(|row| {
+                window.breadcrumb_popup.as_ref().unwrap().entries[row.index].label == "alpha"
+            })
+            .copied()
+            .expect("alpha row visible");
+        assert!(handle_pointer(
+            &mut window,
+            &mut pointer,
+            &pointer_motion(alpha_row.rect.x + 4.0, alpha_row.rect.y + 8.0)
+        ));
+        assert_eq!(window.hover_breadcrumb_row, Some(alpha_row.index));
+        let hovered = render_pixels(&window, &ChooserHover::default(), 1200.0, 440.0);
+        assert_ne!(full.1, hovered.1, "hover glow repaints the row");
+
+        assert!(handle_pointer(
+            &mut window,
+            &mut pointer,
+            &pointer_press(alpha_row.rect.x + 4.0, alpha_row.rect.y + 8.0)
+        ));
+        assert!(window.breadcrumb_popup.is_none());
+        assert_eq!(window.path, root.join("alpha").to_string_lossy());
+        assert!(window.closing_breadcrumb_popup.is_some());
+        window.advance_flicks(280);
+        assert!(window.closing_breadcrumb_popup.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn portal_breadcrumb_popup_closes_on_escape_outside_and_navigation() {
+        let (paths, dir, _home) = fixture("popup-close");
+        let (root, work) = popup_fixture("close");
+        let work_text = work.to_string_lossy().into_owned();
+        let mut options = ChooserOptions::default();
+        options.current_folder = Some(work_text.clone());
+        let mut window = ChooserWindow::new(
+            ChooserMode::OpenFile,
+            options,
+            PortalSettings::defaults(),
+            &paths,
+        );
+        window.settings.window.default_width = 1200.0;
+        let (_arrow_index, arrow_rect) = popup_arrow_index(&window, &work_text);
+        let mut pointer = PortalPointerState::default();
+        let open = |window: &mut ChooserWindow, pointer: &mut PortalPointerState| {
+            assert!(handle_pointer(
+                window,
+                pointer,
+                &pointer_press(arrow_rect.x + 4.0, arrow_rect.y + arrow_rect.height / 2.0)
+            ));
+            assert!(window.breadcrumb_popup.is_some());
+            window.advance_flicks(140);
+        };
+
+        open(&mut window, &mut pointer);
+        assert!(matches!(
+            window.handle_key(tinshell_ui::Key::Escape, tinshell_ui::Modifiers::default()),
+            crate::window::KeyOutcome::Handled
+        ));
+        assert!(window.breadcrumb_popup.is_none());
+        assert!(window.closing_breadcrumb_popup.is_some());
+
+        window.advance_flicks(140);
+        open(&mut window, &mut pointer);
+        let layout = ChooserLayout::compute(&window);
+        let outside_x = layout.listing.x + 20.0;
+        let outside_y = layout.listing.y + 80.0;
+        assert!(handle_pointer(
+            &mut window,
+            &mut pointer,
+            &pointer_press(outside_x, outside_y)
+        ));
+        assert!(window.breadcrumb_popup.is_none());
+
+        open(&mut window, &mut pointer);
+        window.navigate(&root.to_string_lossy(), true);
+        assert!(window.breadcrumb_popup.is_none());
+
+        window.navigate(&work_text, true);
+        let (_arrow_index2, arrow_rect2) = popup_arrow_index(&window, &work_text);
+        assert!(handle_pointer(
+            &mut window,
+            &mut pointer,
+            &pointer_press(
+                arrow_rect2.x + 4.0,
+                arrow_rect2.y + arrow_rect2.height / 2.0
+            )
+        ));
+        window.advance_flicks(140);
+        assert!(window.breadcrumb_popup.is_some());
+        assert_eq!(
+            window.handle_key(tinshell_ui::Key::Down, tinshell_ui::Modifiers::default()),
+            crate::window::KeyOutcome::Handled
+        );
+        let hovered = window.hover_breadcrumb_row.expect("Down hovers a row");
+        let target = window
+            .breadcrumb_popup
+            .as_ref()
+            .unwrap()
+            .entries
+            .get(hovered)
+            .map(|entry| entry.path.clone())
+            .unwrap();
+        assert_eq!(
+            window.handle_key(tinshell_ui::Key::Enter, tinshell_ui::Modifiers::default()),
+            crate::window::KeyOutcome::Handled
+        );
+        assert!(window.breadcrumb_popup.is_none());
+        assert_eq!(window.path, target);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn portal_breadcrumb_popup_wheel_routes_to_shared_vertical_and_horizontal_scroll() {
+        let (paths, dir, _home) = fixture("popup-wheel");
+        let (root, work) = popup_fixture("wheel");
+        for index in 0..20 {
+            std::fs::create_dir_all(root.join(format!("dir-{index:02}"))).unwrap();
+        }
+        std::fs::create_dir_all(root.join(
+            "a-very-long-sibling-directory-name-that-overflows-the-breadcrumb-popup-width-0123456789abcdefghijklmnopqrstuvwxyz",
+        ))
+        .unwrap();
+        let work_text = work.to_string_lossy().into_owned();
+        let mut options = ChooserOptions::default();
+        options.current_folder = Some(work_text.clone());
+        let mut window = ChooserWindow::new(
+            ChooserMode::OpenFile,
+            options,
+            PortalSettings::defaults(),
+            &paths,
+        );
+        window.settings.window.default_width = 1200.0;
+        let (_, arrow_rect) = popup_arrow_index(&window, &work_text);
+        let mut pointer = PortalPointerState::default();
+        assert!(handle_pointer(
+            &mut window,
+            &mut pointer,
+            &pointer_press(arrow_rect.x + 4.0, arrow_rect.y + arrow_rect.height / 2.0)
+        ));
+        window.advance_flicks(140);
+        let layout = ChooserLayout::compute(&window);
+        let popup = layout.breadcrumb_popup.as_ref().unwrap();
+        assert!(popup.max_scroll > 0.0);
+        assert!(popup.max_horizontal_scroll > 0.0);
+        let x = popup.rect.x + 20.0;
+        let y = popup.rect.y + 20.0;
+        let axis = |dx: f64, dy: f64| WindowEvent::Pointer {
+            window: WindowId(0),
+            kind: PointerKind::Axis { dx, dy },
+            source: InputSource::Pointer,
+            x,
+            y,
+            modifiers: Default::default(),
+            serial: None,
+        };
+        let initial_scroll = window.breadcrumb_popup.as_ref().unwrap().scroll_offset;
+        assert!(initial_scroll > 0.0, "current row revealed on open");
+        assert!(handle_pointer(&mut window, &mut pointer, &axis(10.0, 0.0)));
+        let menu = window.breadcrumb_popup.as_ref().unwrap();
+        assert!(menu.horizontal_scroll_offset > 0.0);
+        assert_eq!(menu.scroll_offset, initial_scroll);
+        assert!(handle_pointer(&mut window, &mut pointer, &axis(0.0, -20.0)));
+        assert!(window.breadcrumb_popup.as_ref().unwrap().scroll_offset < initial_scroll);
+        assert!(handle_pointer(
+            &mut window,
+            &mut pointer,
+            &axis(10_000.0, 10_000.0)
+        ));
+        let menu = window.breadcrumb_popup.as_ref().unwrap();
+        assert_eq!(menu.horizontal_scroll_offset, popup.max_horizontal_scroll);
+        assert_eq!(menu.scroll_offset, popup.max_scroll);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
