@@ -19,8 +19,9 @@ use tinshell_app::session::{
 };
 use tinshell_app::{
     AppEnv, AppError, CommandRegistry, ConfigApp, DragStartRequest, HyprlandBridge, OutputEvent,
-    OutputInfo, PointerKind, Service, ServiceError, ServiceHooks, SystemHyprland, TouchPhase,
-    WindowApplication, WindowBinding, WindowEvent, register_config_commands,
+    OutputInfo, PointerKind, RuntimeControl, RuntimeFdWatch, Service, ServiceError, ServiceHooks,
+    SystemHyprland, TouchPhase, WindowApplication, WindowBinding, WindowEvent,
+    register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_draw::Point;
@@ -35,7 +36,8 @@ use crate::gstreamer::default_backend;
 use crate::mpris::{MprisCommand, MprisServer};
 use crate::picker;
 use crate::pipeline::{
-    MediaEvent, Pipeline, PipelineConfig, PlaybackBackend, is_stream_url, title_from_path,
+    BackendEvent, MediaEvent, Pipeline, PipelineConfig, PlaybackBackend, is_stream_url,
+    title_from_path,
 };
 use crate::state::{
     CLOSED_STACK_MAX, ClosedMediaWindow, MediaState, MediaWindowPayload, MediaZoomPayload,
@@ -60,6 +62,92 @@ use crate::style::MediaStyle;
 /// Factory for one window's playback backend. A window owns its backend from
 /// creation until close.
 pub type BackendFactory = Box<dyn FnMut() -> Box<dyn PlaybackBackend>>;
+
+/// Backend wrapper that creates the real backend on first media load, so an
+/// empty media window never initializes GStreamer on the host loop.
+struct LazyBackend {
+    factory: Rc<RefCell<BackendFactory>>,
+    inner: Option<Box<dyn PlaybackBackend>>,
+}
+
+impl LazyBackend {
+    fn new(factory: Rc<RefCell<BackendFactory>>) -> Self {
+        Self {
+            factory,
+            inner: None,
+        }
+    }
+
+    fn ensure(&mut self) -> &mut dyn PlaybackBackend {
+        if self.inner.is_none() {
+            let mut factory = self.factory.borrow_mut();
+            self.inner = Some(factory());
+        }
+        self.inner
+            .as_deref_mut()
+            .expect("lazy backend initialized on load")
+    }
+}
+
+impl PlaybackBackend for LazyBackend {
+    fn load(&mut self, uri: &str) -> Result<(), String> {
+        self.ensure().load(uri)
+    }
+
+    fn load_paused(&mut self, uri: &str) -> Result<(), String> {
+        self.ensure().load_paused(uri)
+    }
+
+    fn set_playing(&mut self, playing: bool) {
+        if let Some(inner) = &mut self.inner {
+            inner.set_playing(playing);
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(inner) = &mut self.inner {
+            inner.stop();
+        }
+    }
+
+    fn seek(&mut self, position_ns: u64, rate: f64) {
+        if let Some(inner) = &mut self.inner {
+            inner.seek(position_ns, rate);
+        }
+    }
+
+    fn set_volume(&mut self, volume: f64) {
+        if let Some(inner) = &mut self.inner {
+            inner.set_volume(volume);
+        }
+    }
+
+    fn set_mute(&mut self, muted: bool) {
+        if let Some(inner) = &mut self.inner {
+            inner.set_mute(muted);
+        }
+    }
+
+    fn query_position_ns(&self) -> Option<u64> {
+        self.inner.as_ref()?.query_position_ns()
+    }
+
+    fn query_duration_ns(&self) -> Option<u64> {
+        self.inner.as_ref()?.query_duration_ns()
+    }
+
+    fn poll(&mut self) -> Vec<BackendEvent> {
+        self.inner
+            .as_mut()
+            .map_or_else(Vec::new, |inner| inner.poll())
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(inner) = &mut self.inner {
+            inner.shutdown();
+        }
+    }
+}
 
 const MEDIA_DRAG_THRESHOLD_PX: f64 = 8.0;
 /// Frame-pump cadence while a transport window plays video.
@@ -251,10 +339,12 @@ pub struct MediaApp {
     pub preview: PreviewStore,
     pub still_cache: StillCache,
     pub mpris: Option<MprisServer>,
+    mpris_watch: Option<RuntimeFdWatch>,
+    control: Option<RuntimeControl>,
     last_focused: Option<usize>,
     last_transport: Option<usize>,
     mpris_gate: bool,
-    factory: BackendFactory,
+    factory: Rc<RefCell<BackendFactory>>,
     next_id: usize,
     pub now_ms: f64,
     last_tick_ms: f64,
@@ -308,10 +398,12 @@ impl MediaApp {
             preview,
             still_cache: StillCache::new(),
             mpris: None,
+            mpris_watch: None,
+            control: None,
             last_focused: None,
             last_transport: None,
             mpris_gate: false,
-            factory,
+            factory: Rc::new(RefCell::new(factory)),
             next_id: 1,
             now_ms: 0.0,
             last_tick_ms: 0.0,
@@ -377,7 +469,7 @@ impl MediaApp {
     }
 
     pub fn set_backend_factory(&mut self, factory: BackendFactory) {
-        self.factory = factory;
+        self.factory = Rc::new(RefCell::new(factory));
     }
 
     pub fn set_hyprland(&mut self, hypr: Box<dyn HyprlandBridge>) {
@@ -738,7 +830,7 @@ impl MediaApp {
         let mut spec = MediaWindowSpec::new(plan.title_index, width, height);
         spec.mode = plan.payload.mode;
         let mut state = MediaWindowState::new(spec, self.env.paths.home.clone());
-        let backend = (self.factory)();
+        let backend = Box::new(LazyBackend::new(Rc::clone(&self.factory)));
         let events: Rc<RefCell<Vec<MediaEvent>>> = Rc::new(RefCell::new(Vec::new()));
         let queue = Rc::clone(&events);
         let mut pipeline = Pipeline::new(backend, self.env.paths.home.to_string_lossy());
@@ -1055,7 +1147,9 @@ impl MediaApp {
             .active_transport_index()
             .map(|index| self.windows[index].id);
         self.active.set_playing(transport);
-        let playable = self.last_transport.is_some();
+        let playable = self
+            .active_transport_index()
+            .is_some_and(|index| !self.windows[index].state.empty);
         if playable && !self.mpris_gate {
             self.mpris_gate = true;
             self.start_mpris();
@@ -1065,17 +1159,39 @@ impl MediaApp {
         }
     }
 
+    /// Attach the host loop readiness handle so D-Bus calls wake the media
+    /// MPRIS server immediately instead of waiting for the next poll tick.
+    pub fn attach_wake(&mut self, control: RuntimeControl) {
+        self.control = Some(control);
+        self.ensure_mpris_watch();
+    }
+
+    fn ensure_mpris_watch(&mut self) {
+        if self.mpris_watch.is_some() {
+            return;
+        }
+        let (Some(control), Some(server)) = (&self.control, &self.mpris) else {
+            return;
+        };
+        if let Ok(stream) = server.try_clone_stream() {
+            self.mpris_watch = control.watch_readable(stream).ok();
+        }
+    }
+
     fn start_mpris(&mut self) {
         if self.mpris.is_some() {
+            self.ensure_mpris_watch();
             return;
         }
         let bus_name = self.env.identity.service_names().mpris_bus.clone();
         if let Ok(server) = MprisServer::start(&bus_name) {
             self.mpris = Some(server);
+            self.ensure_mpris_watch();
         }
     }
 
     fn stop_mpris(&mut self) {
+        self.mpris_watch = None;
         self.mpris = None;
     }
 
@@ -1116,7 +1232,7 @@ impl MediaApp {
         let mut spec = MediaWindowSpec::new(index, width, height);
         spec.mode = MediaWindowMode::Transport;
         let mut state = MediaWindowState::new(spec, self.env.paths.home.clone());
-        let backend = (self.factory)();
+        let backend = Box::new(LazyBackend::new(Rc::clone(&self.factory)));
         let events: Rc<RefCell<Vec<MediaEvent>>> = Rc::new(RefCell::new(Vec::new()));
         let queue = Rc::clone(&events);
         let mut pipeline = Pipeline::new(backend, self.env.paths.home.to_string_lossy());
@@ -2518,7 +2634,7 @@ mod tests {
         dir
     }
 
-    fn app(dir: &Path) -> MediaApp {
+    fn env(dir: &Path) -> AppEnv {
         let map = MapEnv::new()
             .with("HOME", dir.join("home").to_string_lossy())
             .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
@@ -2539,12 +2655,15 @@ mod tests {
                 dir.join("crash.log").to_string_lossy(),
             );
         let paths = Paths::resolve(&map).unwrap();
-        let env = AppEnv {
+        AppEnv {
             identity: AppIdentity::development("media", "media"),
             paths,
-        };
+        }
+    }
+
+    fn app(dir: &Path) -> MediaApp {
         let mut app = MediaApp::mount_with_factory(
-            env,
+            env(dir),
             &[],
             Box::new(|| Box::new(SimulatedBackend::new(Some(60_000_000_000)))),
         )
@@ -4281,6 +4400,50 @@ mod tests {
             &window_pointer_serial(PointerKind::Motion, x + 16.0, y + 16.0, 43),
         );
         assert!(state.take_drag_start().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn empty_window_defers_backend_factory_and_mpris_gate() {
+        use std::rc::Rc as TestRc;
+        let dir = scratch("lazy-backend");
+        let calls = TestRc::new(std::cell::Cell::new(0usize));
+        let counter = TestRc::clone(&calls);
+        let mut state = MediaApp::mount_with_factory(
+            env(&dir),
+            &[],
+            Box::new(move || {
+                counter.set(counter.get() + 1);
+                Box::new(SimulatedBackend::new(Some(60_000_000_000)))
+            }),
+        )
+        .unwrap();
+        state.set_hyprland(Box::new(NoopHyprland));
+        state.new_surface(None).unwrap();
+        assert!(
+            state
+                .window_state(state.active_window_id().unwrap())
+                .unwrap()
+                .empty
+        );
+        assert_eq!(
+            calls.get(),
+            0,
+            "empty media window must not create a backend"
+        );
+        assert!(
+            state.mpris.is_none(),
+            "empty media window must not claim MPRIS"
+        );
+        assert!(!state.mpris_gate);
+        let track = audio(&dir, "a.mp3");
+        state.open_path(Some(&track)).unwrap();
+        assert_eq!(
+            calls.get(),
+            1,
+            "loading media creates the backend on demand"
+        );
+        assert!(state.mpris_gate);
         let _ = std::fs::remove_dir_all(dir);
     }
 

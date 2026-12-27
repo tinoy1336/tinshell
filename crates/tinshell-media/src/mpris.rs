@@ -580,6 +580,11 @@ impl MprisServer {
         &self.bus_name
     }
 
+    /// Clone the bus socket for a host loop readiness watch.
+    pub fn try_clone_stream(&self) -> Result<std::os::unix::net::UnixStream, DbusError> {
+        self.bus.try_clone_stream()
+    }
+
     fn serial(&mut self) -> u32 {
         let serial = self.next_serial.max(1);
         self.next_serial = self.next_serial.wrapping_add(1).max(1);
