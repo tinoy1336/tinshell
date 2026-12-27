@@ -2889,6 +2889,55 @@ mod tests {
     }
 
     #[test]
+    fn pressing_and_holding_header_action_paints_no_rectangular_fill() {
+        let dir = scratch("action-press-flat");
+        let image = fixture(&dir, "shot.png");
+        let mut app = test_app(&dir);
+        let id = app.open_resolved(&image);
+        let key = format!("annotate-{id}");
+        app.editor_mut(id).unwrap().push_stroke(Stroke::Rect {
+            colour: "#ff0000".into(),
+            width: 2.0,
+            from: [0.0, 0.0],
+            to: [5.0, 5.0],
+            ellipse: false,
+        });
+        assert!(app.editor(id).unwrap().can_undo());
+        let undo = header_rect(&app, id, ids::UNDO);
+        let (ux, uy) = center(undo);
+        let pixel = |surface: &ImageSurface, x: i32, y: i32| {
+            let stride = surface.stride() as usize;
+            let mut out = (0u8, 0u8, 0u8, 0u8);
+            let _ = surface.with_data(|data| {
+                let offset = y as usize * stride + x as usize * 4;
+                out = (
+                    data[offset + 2],
+                    data[offset + 1],
+                    data[offset],
+                    data[offset + 3],
+                );
+            });
+            out
+        };
+        let rest = app.render_window(&key, 630, 450, 1.0).unwrap();
+        app.window_event(&key, &pointer(PointerKind::Press(0x110), ux, uy));
+        assert_eq!(app.editor(id).unwrap().pressed, Some(ids::UNDO));
+        let held = app.render_window(&key, 630, 450, 1.0).unwrap();
+        assert_eq!(
+            pixel(&held, (undo.x + 3.0) as i32, (undo.y + 3.0) as i32),
+            pixel(&rest, (undo.x + 3.0) as i32, (undo.y + 3.0) as i32),
+            "held action button paints no rectangular pressed fill"
+        );
+        assert_ne!(
+            pixel(&held, (undo.x + 16.0) as i32, (undo.y + 8.0) as i32),
+            pixel(&rest, (undo.x + 16.0) as i32, (undo.y + 8.0) as i32),
+            "pressed action button keeps glyph glow only"
+        );
+        app.window_event(&key, &pointer(PointerKind::Release(0x110), ux, uy));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn header_tooltips_show_after_delay_and_clear_on_leave_press_focus_and_close() {
         let dir = scratch("tooltip-hover");
         let image = fixture(&dir, "shot.png");

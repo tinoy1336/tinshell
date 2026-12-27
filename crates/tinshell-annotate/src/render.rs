@@ -3,13 +3,13 @@
 use cairo::ImageSurface;
 use tinshell_config::ConfigStore;
 use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle};
-use tinshell_ui::card::{CARD_BTN_RADIUS, parse_colour};
+use tinshell_ui::card::parse_colour;
 use tinshell_ui::chrome::{
     self as shared_header, CONTROL_CONTENT_HEIGHT, CONTROL_CONTENT_WIDTH, CONTROL_GLYPH_SIZE,
     CONTROL_PAD_X, CONTROL_PAD_Y, HeaderButtonState,
 };
 use tinshell_ui::file_picker_footer::draw_file_picker_footer;
-use tinshell_ui::popup_surface::glass_fill;
+use tinshell_ui::glow::{HOVER_GLOW_BLUR, HOVER_GLOW_COLOUR, draw_text_glow};
 use tinshell_ui::{
     FrostedPopup, HeadlessSurface, POPUP_MENU_BLUR_RADIUS, RenderTarget, TextAlign, UiError,
     UiStyle, draw_text, frosted_popup_cache_key,
@@ -19,8 +19,8 @@ use crate::canvas::{paint_circle_ring, paint_round_glow, paint_swatch, render_ca
 use crate::editor::EditorWindow;
 use crate::layout::{
     CHIP_BOX, CHIP_GAP, CHIP_SWATCH, CUSTOM_BUTTON_HEIGHT, ControlKind, ControlPlacement,
-    EditorLayout, POPOVER_ARROW, POPOVER_BORDER, POPOVER_PAD, POPOVER_RADIUS, POPOVER_WIDTH,
-    PopoverBox, PopoverLayout, WELL_SWATCH, ids, slider_x_for_width,
+    EditorLayout, POPOVER_BORDER, POPOVER_PAD, POPOVER_RADIUS, POPOVER_WIDTH, PopoverBox,
+    PopoverLayout, WELL_SWATCH, ids, slider_x_for_width,
 };
 use crate::style::AnnotateStyle;
 
@@ -373,13 +373,14 @@ fn draw_control(
     };
     let active = match placement.kind {
         ControlKind::Tool(mode) => mode == editor.mode,
+        ControlKind::Width => editor.width_popover_open,
         _ => false,
     };
     let hovered = editor.hovered == Some(placement.id) && enabled;
     let pressed = editor.pressed == Some(placement.id) && enabled;
     let state = HeaderButtonState {
         enabled,
-        hovered,
+        hovered: hovered || pressed,
         pressed,
         active,
         focused: false,
@@ -406,17 +407,7 @@ fn draw_control(
             }
             paint_swatch(canvas, swatch, &editor.colour);
         }
-        ControlKind::Tool(_) => shared_header::draw_header_button_flat(
-            canvas,
-            font_family,
-            placement.rect,
-            placement.glyph,
-            palette.ink,
-            palette.ink_dim,
-            palette.selection,
-            state,
-        ),
-        _ => shared_header::draw_header_button(
+        _ => shared_header::draw_header_button_flat(
             canvas,
             font_family,
             placement.rect,
@@ -539,44 +530,69 @@ fn draw_colour_popover_contents(
     let custom_hovered = interactive
         && (editor.hovered == Some(ids::CUSTOM_COLOUR)
             || editor.pressed == Some(ids::CUSTOM_COLOUR));
-    if custom_hovered {
-        canvas.fill_rounded_rect(custom, CornerRadii::uniform(CARD_BTN_RADIUS), palette.hover);
-    }
     let mut style = TextStyle::new(CONTROL_GLYPH_SIZE, palette.ink);
     style.family = font_family.to_string();
-    let _ = draw_text(canvas, custom, "Custom…", &style, TextAlign::Center);
+    let layout = canvas.pango_layout_logical("Custom…", &style);
+    let metrics = canvas.layout_metrics(&layout);
+    let x = custom.x + ((custom.width - metrics.logical_width.ceil()) * 0.5).floor();
+    let y = custom.y + ((custom.height - metrics.logical_height.ceil()) * 0.5).floor();
+    if custom_hovered {
+        let mut glow_style = style.clone();
+        glow_style.colour = HOVER_GLOW_COLOUR;
+        let glow_layout = canvas.pango_layout_logical("Custom…", &glow_style);
+        let glow_metrics = canvas.layout_metrics(&glow_layout);
+        let _ = draw_text_glow(
+            canvas,
+            &glow_layout,
+            x,
+            y,
+            &glow_metrics,
+            HOVER_GLOW_COLOUR,
+            HOVER_GLOW_BLUR,
+        );
+    }
+    canvas.draw_layout(x, y, &layout);
 }
 
-fn draw_colour_popover_arrow(
+fn popup_canvas_scale(canvas: &Canvas) -> (f64, f64) {
+    let scale_x = canvas
+        .context()
+        .user_to_device_distance(1.0, 0.0)
+        .map(|(sx, _)| sx.abs())
+        .unwrap_or(1.0);
+    let scale_y = canvas
+        .context()
+        .user_to_device_distance(0.0, 1.0)
+        .map(|(_, sy)| sy.abs())
+        .unwrap_or(1.0);
+    (scale_x, scale_y)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_frosted_popover(
     canvas: &Canvas,
-    colour: PopoverBox,
-    spec: &tinshell_ui::PopupSurfaceSpec,
+    frost: &mut Option<FrostedPopup>,
+    rect: Rect,
+    surface: Rect,
+    palette: &Palette,
     opacity: f64,
+    fingerprint: u64,
+    content: impl FnOnce(&Canvas),
 ) {
-    let mut fill = glass_fill(spec.fill, spec.underlay);
-    fill.a *= opacity;
-    let mut border = spec.border;
-    border.a *= opacity;
-    let rect = colour.rect;
-    let cr = canvas.context();
-    let _ = cr.save();
-    cr.set_source_rgba(fill.r, fill.g, fill.b, fill.a);
-    cr.new_path();
-    if colour.arrow_below {
-        cr.move_to(colour.arrow_x - 5.0, rect.bottom() - 1.0);
-        cr.line_to(colour.arrow_x + 5.0, rect.bottom() - 1.0);
-        cr.line_to(colour.arrow_x, rect.bottom() + POPOVER_ARROW);
-    } else {
-        cr.move_to(colour.arrow_x - 5.0, rect.y + 1.0);
-        cr.line_to(colour.arrow_x + 5.0, rect.y + 1.0);
-        cr.line_to(colour.arrow_x, rect.y - POPOVER_ARROW);
-    }
-    cr.close_path();
-    let _ = cr.fill();
-    cr.set_source_rgba(border.r, border.g, border.b, border.a);
-    cr.set_line_width(1.0);
-    let _ = cr.stroke();
-    let _ = cr.restore();
+    let ui_style = UiStyle::builtin();
+    let mut popup = frost.take().unwrap_or_else(|| {
+        FrostedPopup::new(
+            &ui_style,
+            palette.card,
+            POPOVER_RADIUS,
+            POPUP_MENU_BLUR_RADIUS,
+        )
+    });
+    popup.spec.underlay = palette.card;
+    let (scale_x, scale_y) = popup_canvas_scale(canvas);
+    popup.key = frosted_popup_cache_key(rect, surface, scale_x, scale_y, fingerprint);
+    popup.paint(canvas, rect, opacity, content);
+    *frost = Some(popup);
 }
 
 fn draw_popovers(
@@ -588,93 +604,94 @@ fn draw_popovers(
     font_family: &str,
     frost: &mut Option<FrostedPopup>,
 ) {
-    let width = layout.width;
-    let height = layout.height;
+    let surface = layout.surface;
+    let fingerprint = colour_popover_cache_fingerprint(editor, layout.width, layout.height);
     if let Some(colour) = popovers.colour
         && let Some((opacity, chips, interactive)) = colour_popover_visual(editor)
     {
-        let ui_style = UiStyle::builtin();
-        let mut popup = frost.take().unwrap_or_else(|| {
-            FrostedPopup::new(
-                &ui_style,
-                palette.card,
-                POPOVER_RADIUS,
-                POPUP_MENU_BLUR_RADIUS,
-            )
-        });
-        popup.spec.underlay = palette.card;
-        let scale_x = canvas
-            .context()
-            .user_to_device_distance(1.0, 0.0)
-            .map(|(sx, _)| sx.abs())
-            .unwrap_or(1.0);
-        let scale_y = canvas
-            .context()
-            .user_to_device_distance(0.0, 1.0)
-            .map(|(_, sy)| sy.abs())
-            .unwrap_or(1.0);
-        let surface = Rect::new(0.0, 0.0, width, height);
-        let fingerprint = colour_popover_cache_fingerprint(editor, width, height);
-        popup.key = frosted_popup_cache_key(colour.rect, surface, scale_x, scale_y, fingerprint);
-        let spec = popup.spec;
-        popup.paint(canvas, colour.rect, opacity, |group| {
-            draw_colour_popover_contents(
-                group,
-                editor,
-                palette,
-                font_family,
-                colour,
-                &chips,
-                interactive,
-            );
-        });
-        draw_colour_popover_arrow(canvas, colour, &spec, opacity);
-        *frost = Some(popup);
+        paint_frosted_popover(
+            canvas,
+            frost,
+            colour.rect,
+            surface,
+            palette,
+            opacity,
+            fingerprint,
+            |group| {
+                draw_colour_popover_contents(
+                    group,
+                    editor,
+                    palette,
+                    font_family,
+                    colour,
+                    &chips,
+                    interactive,
+                );
+            },
+        );
     }
     if let Some(width_box) = popovers.width {
-        draw_popover_box(canvas, width_box, palette);
-        let inner_x = width_box.rect.x + POPOVER_BORDER + POPOVER_PAD;
-        let inner_y = width_box.rect.y + POPOVER_BORDER + POPOVER_PAD;
-        let scale_width = POPOVER_WIDTH - 30.0;
-        let centre_y = inner_y + 8.0;
-        canvas.fill_rounded_rect(
-            Rect::new(inner_x, centre_y - 2.0, scale_width, 4.0),
-            CornerRadii::uniform(2.0),
-            Paint::from_rgb8(255, 255, 255, 0.14),
-        );
-        let slider_x = slider_x_for_width(inner_x, scale_width, editor.width_live);
-        let highlight_width = (slider_x - inner_x).max(0.0);
-        if highlight_width > 0.0 {
-            canvas.fill_rounded_rect(
-                Rect::new(inner_x, centre_y - 2.0, highlight_width, 4.0),
-                CornerRadii::uniform(2.0),
-                palette.accent,
-            );
-        }
-        canvas.fill_circle(slider_x, centre_y, 5.0, palette.ink);
-        let label = Rect::new(inner_x + scale_width + POPOVER_PAD, inner_y, 24.0, 16.0);
-        let mut style = TextStyle::new(shared_header::STATUS_FONT_SIZE, palette.ink_muted);
-        style.family = font_family.to_string();
-        let _ = draw_text(
+        paint_frosted_popover(
             canvas,
-            label,
-            &editor.width_live.to_string(),
-            &style,
-            TextAlign::Right,
+            frost,
+            width_box.rect,
+            surface,
+            palette,
+            1.0,
+            fingerprint,
+            |group| {
+                let inner_x = width_box.rect.x + POPOVER_BORDER + POPOVER_PAD;
+                let inner_y = width_box.rect.y + POPOVER_BORDER + POPOVER_PAD;
+                let scale_width = POPOVER_WIDTH - 30.0;
+                let centre_y = inner_y + 8.0;
+                group.fill_rounded_rect(
+                    Rect::new(inner_x, centre_y - 2.0, scale_width, 4.0),
+                    CornerRadii::uniform(2.0),
+                    Paint::from_rgb8(255, 255, 255, 0.14),
+                );
+                let slider_x = slider_x_for_width(inner_x, scale_width, editor.width_live);
+                let highlight_width = (slider_x - inner_x).max(0.0);
+                if highlight_width > 0.0 {
+                    group.fill_rounded_rect(
+                        Rect::new(inner_x, centre_y - 2.0, highlight_width, 4.0),
+                        CornerRadii::uniform(2.0),
+                        palette.accent,
+                    );
+                }
+                group.fill_circle(slider_x, centre_y, 5.0, palette.ink);
+                let label = Rect::new(inner_x + scale_width + POPOVER_PAD, inner_y, 24.0, 16.0);
+                let mut style = TextStyle::new(shared_header::STATUS_FONT_SIZE, palette.ink_muted);
+                style.family = font_family.to_string();
+                let _ = draw_text(
+                    group,
+                    label,
+                    &editor.width_live.to_string(),
+                    &style,
+                    TextAlign::Right,
+                );
+            },
         );
     }
     if let Some(text_box) = popovers.text {
-        draw_popover_box(canvas, text_box, palette);
-        let inner = Rect::new(
-            text_box.rect.x + POPOVER_BORDER + POPOVER_PAD,
-            text_box.rect.y + POPOVER_BORDER + POPOVER_PAD,
-            180.0,
-            24.0,
+        paint_frosted_popover(
+            canvas,
+            frost,
+            text_box.rect,
+            surface,
+            palette,
+            1.0,
+            fingerprint,
+            |group| {
+                let inner = Rect::new(
+                    text_box.rect.x + POPOVER_BORDER + POPOVER_PAD,
+                    text_box.rect.y + POPOVER_BORDER + POPOVER_PAD,
+                    180.0,
+                    24.0,
+                );
+                draw_text_popover(group, editor, inner, palette, font_family);
+            },
         );
-        draw_text_popover(canvas, editor, inner, palette, font_family);
     }
-    let _ = width;
-    let _ = height;
 }
 
 fn draw_text_popover(
@@ -759,43 +776,6 @@ fn draw_text_popover(
     let _ = cr.restore();
 }
 
-fn draw_popover_box(canvas: &Canvas, box_: PopoverBox, palette: &Palette) {
-    let rect = box_.rect;
-    let cr = canvas.context();
-    let _ = cr.save();
-    cr.set_source_rgba(
-        palette.card.r,
-        palette.card.g,
-        palette.card.b,
-        palette.card.a,
-    );
-    cr.new_path();
-    if box_.arrow_below {
-        cr.move_to(box_.arrow_x - 5.0, rect.bottom());
-        cr.line_to(box_.arrow_x + 5.0, rect.bottom());
-        cr.line_to(box_.arrow_x, rect.bottom() + POPOVER_ARROW);
-    } else {
-        cr.move_to(box_.arrow_x - 5.0, rect.y);
-        cr.line_to(box_.arrow_x + 5.0, rect.y);
-        cr.line_to(box_.arrow_x, rect.y - POPOVER_ARROW);
-    }
-    cr.close_path();
-    let _ = cr.fill();
-    let _ = cr.restore();
-    canvas.fill_rounded_rect(rect, CornerRadii::uniform(POPOVER_RADIUS), palette.card);
-    canvas.stroke_rounded_rect(
-        Rect::new(
-            rect.x + 0.5,
-            rect.y + 0.5,
-            rect.width - 1.0,
-            rect.height - 1.0,
-        ),
-        CornerRadii::uniform(POPOVER_RADIUS - 0.5),
-        palette.hairline,
-        POPOVER_BORDER,
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -864,6 +844,20 @@ mod tests {
             );
         });
         out
+    }
+
+    fn surfaces_differ(left: &ImageSurface, right: &ImageSurface) -> bool {
+        if left.width() != right.width() || left.height() != right.height() {
+            return true;
+        }
+        let len = (left.stride() as usize) * (left.height() as usize);
+        let mut differs = false;
+        let _ = left.with_data(|left_data| {
+            let _ = right.with_data(|right_data| {
+                differs = left_data[..len] != right_data[..len];
+            });
+        });
+        differs
     }
 
     #[test]
@@ -1009,6 +1003,187 @@ mod tests {
                 );
             }
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn all_header_controls_paint_no_rectangular_fill_and_use_glow_only() {
+        use crate::tools::ToolMode;
+
+        let dir = scratch("header-flat-all");
+        let paths = env_paths(&dir);
+        let config = crate::config::open(&paths);
+        let mut state = crate::state::AnnotateState::for_paths(&paths);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        let fixture = write_fixture(&dir);
+        editor.load(Some(&fixture));
+        editor.push_stroke(Stroke::Rect {
+            colour: "#ff0000".into(),
+            width: 2.0,
+            from: [0.0, 0.0],
+            to: [5.0, 5.0],
+            ellipse: false,
+        });
+        let layout = editor.layout(630.0, 450.0);
+        let controls: Vec<ControlPlacement> = layout
+            .header
+            .leading
+            .iter()
+            .chain(layout.header.trailing.iter())
+            .cloned()
+            .collect();
+        let render = |editor: &mut EditorWindow| editor.render(630.0, 450.0, 1.0, &config).unwrap();
+        editor.mode = ToolMode::Cursor;
+        editor.hovered = None;
+        editor.pressed = None;
+        let rest = render(&mut editor);
+        let card = pixel(&rest, 300, 20);
+        let corner = |surface: &ImageSurface, rect: Rect| {
+            pixel(surface, (rect.x + 3.0) as i32, (rect.y + 3.0) as i32)
+        };
+        let corner_is_card = |surface: &ImageSurface, placement: &ControlPlacement| {
+            let sample = corner(surface, placement.rect);
+            sample.0.abs_diff(card.0) <= 12
+                && sample.1.abs_diff(card.1) <= 12
+                && sample.2.abs_diff(card.2) <= 12
+                && sample.3.abs_diff(card.3) <= 12
+        };
+        let blue_pixels = |surface: &ImageSurface, rect: Rect| -> usize {
+            let mut count = 0;
+            for y in rect.y as i32..rect.bottom() as i32 {
+                for x in rect.x as i32..rect.right() as i32 {
+                    let (r, g, b, a) = pixel(surface, x, y);
+                    if a > 0 && b > r.saturating_add(20) && b > g {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+
+        for placement in &controls {
+            let enabled = match placement.kind {
+                ControlKind::Undo => editor.can_undo(),
+                ControlKind::Redo => editor.can_redo(),
+                _ => true,
+            };
+            editor.hovered = Some(placement.id);
+            editor.pressed = None;
+            let hovered = render(&mut editor);
+            assert!(
+                corner_is_card(&hovered, placement),
+                "hover paints no rectangular fill on {:?}",
+                placement.id
+            );
+            if enabled {
+                assert!(
+                    surfaces_differ(&rest, &hovered),
+                    "hover paints glyph glow on {:?}",
+                    placement.id
+                );
+            }
+            editor.hovered = None;
+            editor.pressed = Some(placement.id);
+            let pressed = render(&mut editor);
+            assert!(
+                corner_is_card(&pressed, placement),
+                "press paints no rectangular fill on {:?}",
+                placement.id
+            );
+            if enabled {
+                assert!(
+                    surfaces_differ(&rest, &pressed),
+                    "press paints glyph glow on {:?}",
+                    placement.id
+                );
+            }
+            editor.hovered = None;
+            editor.pressed = None;
+        }
+
+        for placement in &controls {
+            match placement.kind {
+                ControlKind::Tool(mode) => {
+                    editor.mode = mode;
+                    let active = render(&mut editor);
+                    assert!(
+                        corner_is_card(&active, placement),
+                        "selected tool paints no rectangular fill on {:?}",
+                        placement.id
+                    );
+                    assert!(
+                        blue_pixels(&active, placement.rect) > 20,
+                        "selected tool paints blue glyph glow on {:?}",
+                        placement.id
+                    );
+                }
+                ControlKind::Width => {
+                    editor.width_popover_open = true;
+                    let active = render(&mut editor);
+                    assert!(corner_is_card(&active, placement));
+                    assert!(blue_pixels(&active, placement.rect) > 20);
+                    editor.width_popover_open = false;
+                }
+                ControlKind::ColourWell => {
+                    editor.pressed = Some(placement.id);
+                    let active = render(&mut editor);
+                    assert!(corner_is_card(&active, placement));
+                    assert!(blue_pixels(&active, placement.rect) > 20);
+                    editor.pressed = None;
+                }
+                _ => {}
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn colour_blob_and_picker_swatches_are_compact_circles() {
+        let dir = scratch("compact-colour");
+        let paths = env_paths(&dir);
+        let config = crate::config::open(&paths);
+        let mut state = crate::state::AnnotateState::for_paths(&paths);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        let surface = editor.render(630.0, 450.0, 1.0, &config).unwrap();
+        let layout = editor.layout(630.0, 450.0);
+        let well = layout
+            .header
+            .leading
+            .iter()
+            .find(|placement| placement.id == ids::COLOUR_WELL)
+            .unwrap()
+            .rect;
+        let content = Rect::new(
+            well.x + CONTROL_PAD_X,
+            well.y + CONTROL_PAD_Y,
+            CONTROL_CONTENT_WIDTH,
+            CONTROL_CONTENT_HEIGHT,
+        );
+        let swatch = Rect::new(
+            content.x + ((content.width - WELL_SWATCH) / 2.0).floor(),
+            content.y + ((content.height - WELL_SWATCH) / 2.0).floor(),
+            WELL_SWATCH,
+            WELL_SWATCH,
+        );
+        let [r, g, b] = crate::tools::hex_to_rgb(&editor.colour);
+        let expected = (
+            (r * 255.0).round() as u8,
+            (g * 255.0).round() as u8,
+            (b * 255.0).round() as u8,
+            255,
+        );
+        assert_eq!(
+            pixel(
+                &surface,
+                (swatch.x + swatch.width / 2.0) as i32,
+                (swatch.y + swatch.height / 2.0) as i32
+            ),
+            expected
+        );
+        assert!(
+            pixel(&surface, swatch.x as i32, swatch.y as i32).3 < 220,
+            "compact swatch keeps circular corners"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1355,11 +1530,11 @@ mod tests {
         editor.clock_ms = 1_000;
         editor.click_control(ids::COLOUR_WELL, &mut config, &mut state);
         assert!(editor.colour_popover_open);
-        let rect = editor
+        let colour_box = editor
             .popover_layout(630.0, 450.0)
             .colour
-            .expect("colour popover box")
-            .rect;
+            .expect("colour popover box");
+        let rect = colour_box.rect;
         let sample = |surface: &ImageSurface| {
             pixel(
                 surface,
@@ -1378,6 +1553,13 @@ mod tests {
         assert_eq!(base_px, sample(&base), "opening starts fully transparent");
         assert_ne!(mid_px, base_px, "mid fade paints the popover");
         assert_ne!(full_px, mid_px, "full fade settles at final opacity");
+        let notch_x = colour_box.arrow_x as i32;
+        let notch_y = (rect.y - 2.0) as i32;
+        assert_eq!(
+            pixel(&full, notch_x, notch_y),
+            pixel(&base, notch_x, notch_y),
+            "colour popover has no protruding arrow notch"
+        );
         assert!(
             editor
                 .colour_popover_frost
@@ -1409,7 +1591,7 @@ mod tests {
         editor.colour_popover_open = true;
         editor.recent_chips = vec!["#8ab5f7".into(); 6];
         let with_chips = editor.popover_layout(630.0, 450.0).colour.unwrap();
-        assert_eq!(with_chips.rect.height, 74.0);
+        assert_eq!(with_chips.rect.height, 72.0);
         editor.recent_chips.clear();
         let empty = editor.popover_layout(630.0, 450.0).colour.unwrap();
         assert_eq!(empty.rect.height, 48.0);

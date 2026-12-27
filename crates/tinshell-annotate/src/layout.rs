@@ -26,7 +26,7 @@ pub const STATUS_PAD_SIDE: f64 = shared_header::STATUS_PAD_SIDE;
 /// Status bar font size.
 pub const STATUS_FONT_SIZE: f64 = shared_header::STATUS_FONT_SIZE;
 
-/// Popover content width (six 20px chips with 4px gaps).
+/// Popover content width (six 18px chips with 4px gaps, room for Custom…).
 pub const POPOVER_WIDTH: f64 = 140.0;
 /// Popover content padding.
 pub const POPOVER_PAD: f64 = 6.0;
@@ -37,13 +37,13 @@ pub const POPOVER_RADIUS: f64 = 14.0;
 /// Gap between anchor and popover body.
 pub const POPOVER_ARROW: f64 = 6.0;
 /// Swatch chip box size.
-pub const CHIP_BOX: f64 = 20.0;
+pub const CHIP_BOX: f64 = 18.0;
 /// Swatch ink size inside a chip.
-pub const CHIP_SWATCH: f64 = 16.0;
+pub const CHIP_SWATCH: f64 = 14.0;
 /// Gap between chips.
 pub const CHIP_GAP: f64 = 4.0;
 /// Colour well swatch size.
-pub const WELL_SWATCH: f64 = 18.0;
+pub const WELL_SWATCH: f64 = 12.0;
 /// Height of the custom colour card button inside the popover.
 pub const CUSTOM_BUTTON_HEIGHT: f64 = 34.0;
 
@@ -710,7 +710,7 @@ mod tests {
         let pops = layout_popovers(630.0, 450.0, 0.0, true, 6, true, Some([100.0, 120.0]));
         let colour = pops.colour.unwrap();
         assert_eq!(colour.rect.width, 154.0);
-        assert_eq!(colour.rect.height, 74.0);
+        assert_eq!(colour.rect.height, 72.0);
         assert!(!colour.arrow_below);
         let width = pops.width.unwrap();
         assert_eq!(width.rect.width, 154.0);
