@@ -959,6 +959,7 @@ struct HostServiceBox<A> {
     last_fingerprint_revision: Option<u64>,
     last_window_fingerprints: BTreeMap<String, u64>,
     dirty_windows: BTreeSet<String>,
+    fallback_bindings_revision: u64,
     redraw_on_deadline: bool,
     redraw_pending: bool,
     cached_deadline: Cell<Option<u64>>,
@@ -994,6 +995,7 @@ impl<A: 'static> HostServiceBox<A> {
             last_fingerprint_revision: None,
             last_window_fingerprints: BTreeMap::new(),
             dirty_windows: BTreeSet::new(),
+            fallback_bindings_revision: 1,
             redraw_on_deadline: false,
             redraw_pending: false,
             cached_deadline: Cell::new(None),
@@ -1129,6 +1131,10 @@ impl<A: 'static> HostServiceBox<A> {
         self
     }
 
+    fn bump_fallback_bindings(&mut self) {
+        self.fallback_bindings_revision = self.fallback_bindings_revision.wrapping_add(1);
+    }
+
     fn on_unload(mut self, callback: impl FnMut(&mut A) -> bool + 'static) -> Self {
         self.take_unload = Some(Box::new(callback));
         self
@@ -1209,10 +1215,14 @@ impl<A: 'static> HostService for HostServiceBox<A> {
     }
 
     fn serve(&mut self, request: Request, responder: CommandResponder) {
+        let invoke = matches!(&request.call, Call::Invoke { .. });
         if let Some(callback) = &mut self.command {
             callback(&mut self.service.state);
         }
         self.service.serve_ipc(IpcRequest { request, responder });
+        if invoke {
+            self.bump_fallback_bindings();
+        }
         if self.window_fingerprints.is_none() {
             self.redraw_pending = true;
         }
@@ -1263,12 +1273,14 @@ impl<A: 'static> HostService for HostServiceBox<A> {
             .window_fingerprints
             .as_ref()
             .map(|callback| callback(&self.service.state));
+        let mut dirty_changed = false;
         if let Some(current) = window_fingerprints {
             for (key, fingerprint) in current {
                 if self.last_window_fingerprints.get(key) != Some(&fingerprint) {
                     self.last_window_fingerprints
                         .insert(key.to_string(), fingerprint);
                     self.dirty_windows.insert(key.to_string());
+                    dirty_changed = true;
                 }
             }
         }
@@ -1302,6 +1314,9 @@ impl<A: 'static> HostService for HostServiceBox<A> {
             && (due || deadline_after.is_some_and(|deadline| deadline <= now_ms))
         {
             self.redraw_pending = true;
+        }
+        if state_changed || dirty_changed {
+            self.bump_fallback_bindings();
         }
     }
 
@@ -1368,6 +1383,7 @@ impl<A: 'static> HostService for HostServiceBox<A> {
         if let Some(callback) = self.restore.take() {
             callback(&mut self.service.state);
         }
+        self.bump_fallback_bindings();
     }
 
     fn window_bindings(&self) -> Vec<WindowBinding> {
@@ -1378,15 +1394,17 @@ impl<A: 'static> HostService for HostServiceBox<A> {
     }
 
     fn window_bindings_revision(&self) -> Option<u64> {
-        self.bindings_revision
-            .as_ref()
-            .and_then(|callback| callback(&self.service.state))
+        match &self.bindings_revision {
+            Some(callback) => callback(&self.service.state),
+            None => Some(self.fallback_bindings_revision),
+        }
     }
 
     fn window_event(&mut self, key: &str, event: &WindowEvent) {
         if let Some(callback) = &mut self.window_event {
             callback(&mut self.service.state, key, event);
         }
+        self.bump_fallback_bindings();
     }
 
     fn render_window(
@@ -1406,6 +1424,7 @@ impl<A: 'static> HostService for HostServiceBox<A> {
         if let Some(callback) = &mut self.output {
             callback(&mut self.service.state, event);
         }
+        self.bump_fallback_bindings();
     }
 
     fn pointer_cursor(&self, key: &str, x: f64, y: f64) -> CursorRole {
@@ -2089,6 +2108,7 @@ fn build_app_service(
             let boxed = HostServiceBox::new_windowed(service)
                 .on_deadline(|app: &FilesApp| app.next_deadline_ms())
                 .on_fingerprint(|app: &FilesApp| app.render_fingerprint())
+                .on_window_bindings_revision(|app: &FilesApp| app.window_bindings_revision())
                 .on_unload(|app: &mut FilesApp| app.take_unload_request())
                 .on_restore(|app: &mut FilesApp| {
                     let _ = app.mount_lazy();
@@ -2929,6 +2949,66 @@ mod tests {
             service: &mut boxed,
         };
         assert_eq!(app.window_bindings_revision(), Some(7));
+    }
+
+    #[test]
+    fn host_service_fallback_bindings_revision_tracks_window_changes() {
+        struct FallbackApp;
+        impl WindowApplication for FallbackApp {
+            fn window_bindings(&self) -> Vec<WindowBinding> {
+                Vec::new()
+            }
+            fn window_event(&mut self, _key: &str, _event: &WindowEvent) {}
+            fn render_window(
+                &mut self,
+                _key: &str,
+                _width: u32,
+                _height: u32,
+                _scale: f64,
+            ) -> Result<ImageSurface, String> {
+                Err("no windows".to_string())
+            }
+        }
+        let service =
+            Service::new(FallbackApp, tinshell_app::CommandRegistry::new("fallback")).unwrap();
+        let mut boxed = HostServiceBox::new_windowed(service);
+        let initial = boxed
+            .window_bindings_revision()
+            .expect("apps without a revision callback get a host revision");
+        boxed.poll();
+        assert_eq!(
+            boxed.window_bindings_revision(),
+            Some(initial),
+            "idle poll keeps the fallback revision stable"
+        );
+        boxed.window_event(
+            "main",
+            &WindowEvent::Focus {
+                window: WindowId(1),
+                focused: true,
+            },
+        );
+        let after_event = boxed.window_bindings_revision().unwrap();
+        assert_ne!(after_event, initial);
+        boxed.output_event(&OutputEvent {
+            output: tinshell_app::event::OutputInfo::default(),
+            change: Default::default(),
+        });
+        let after_output = boxed.window_bindings_revision().unwrap();
+        assert_ne!(after_output, after_event);
+        boxed.restore_session();
+        let after_restore = boxed.window_bindings_revision().unwrap();
+        assert_ne!(after_restore, after_output);
+
+        let explicit =
+            Service::new(FallbackApp, tinshell_app::CommandRegistry::new("explicit")).unwrap();
+        let boxed = HostServiceBox::new_windowed(explicit)
+            .on_window_bindings_revision(|_app: &FallbackApp| None);
+        assert_eq!(
+            boxed.window_bindings_revision(),
+            None,
+            "explicit None keeps always-sync semantics"
+        );
     }
 
     #[test]
