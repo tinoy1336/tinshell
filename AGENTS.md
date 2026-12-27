@@ -1084,6 +1084,11 @@ Launcher:
 - Query sources are apps, path, URL, time, units, calculator, bangs and emoji,
   with about 60 bangs. Pending async work is cancelled before early returns;
   debounce reads the current query when it fires.
+- Query history is deduplicated and recent-query rows suppress entries echoing
+  the current query. A history query that resolves to an app renders that
+  app's normal row (icon, display name, launch action) and is dropped when the
+  app result is already present; non-app history rows keep the set-query
+  action.
 - Debounced python, calculator and bang preview work runs on a worker thread
   and wakes the host loop through the runtime wake handle when finished.
   Dropping a job cancels its token between requests, stale sequences are
@@ -1168,6 +1173,17 @@ Notes, files, annotate and media:
   image block selection; mixed or text selections copy markdown text. Save-as
   and Ctrl+S to a named target copy referenced assets beside the target and
   rewrite links.
+- Notes drag-and-drop: dropping files on a note embeds image files by copying
+  them into the note's sibling `<stem>.assets/` directory with the content-hash
+  atomic write and inserting an image block at the drop or caret position
+  through the existing pasted-image pipeline; non-image regular files insert a
+  percent-encoded markdown link to the dropped path. Empty, relative,
+  `..`-escaping, missing, symlink, non-file and corrupt-image drops are refused
+  before any edit so note text and assets stay unchanged. Dragging from a
+  selected text range in the note viewport starts a shared drag offering the
+  note file's `file://` URI as `text/uri-list` and the selection as
+  `text/plain;charset=utf-8` when non-empty; drags that leave the text viewport
+  fall back to text-selection autoscroll.
 - Files: older async enumeration cannot overwrite a newer view; directory
   monitors are cancelled on destroy; reveal selects after listing. The monitor
   polls on a bounded interval, snapshots directory and child metadata to catch
@@ -1322,13 +1338,23 @@ Notes, files, annotate and media:
   when valid, and restored windows keep stable unique titles and keys.
   Explicit close removes the record; lazy unmount, restart and teardown
   preserve it.
+- Media drag-and-drop: media windows act as drag sources and drop targets
+  through the shared window DnD events. Dragging from loaded media content
+  requests the host drag with the current local file path, offered as a
+  `text/uri-list` `file://` URI; stream URLs start no drag. Dropping a local
+  media file replaces the file in the target window through the open-path
+  transition, cancelling filename editing and clearing stale transport
+  playlist and title state when replacing with a still; non-media, missing or
+  empty drops leave state unchanged. A drop with no open media window opens
+  one for the first valid media path.
 - Annotate: every open maps one window and registers one editor; every close
   path restores the registry and window list; invalid paths mount nothing.
   Editor windows adopt `WindowEvent::Configure` width and height in place for
   rendering, layout, hit testing and popovers while keeping the pinned card
   window spec stable. Save-as and custom colour dialogs are custom Cairo
   windows. Annotate windows persist source/working image paths, strokes, redo
-  stack, active tool, colour, line width, dirty flag, tool scroll and live size
+  stack, unified undo/redo history steps (strokes and image replacements),
+  active tool, colour, line width, dirty flag, tool scroll and live size
   with geometry/output/workspace through the shared session and placement
   tracker. Restored unsaved editors keep strokes and redo intact and dirty;
   transient save-as and custom-colour dialogs never restore. Restore falls back
@@ -1347,7 +1373,18 @@ Notes, files, annotate and media:
   on the loading frame deadline, applies the decoded surface on a later tick,
   refreshes the unique title, and surfaces decode failures as the editor error
   without dropping the window. `open_resolved` stays synchronous for restore
-  and direct callers.
+  and direct callers. Ctrl+drag on the canvas starts the shared Wayland drag
+  source for the current file-backed image (working path, else source path),
+  carrying its `text/uri-list` path and no plain-text payload; plain drags stay
+  stroke drawing, and in-memory, empty or loading documents start no drag.
+  Dropping an image file onto an editor replaces that window's image as one
+  undoable history step: undo restores the previous image, strokes, working
+  path, source path, in-memory flag and dirty state, and redo returns to the
+  dropped clean file-backed image. Non-image or missing drops are refused with
+  a flash without changing the document. Image-replacement steps and the
+  surrounding strokes share one ordered history and persist for file-backed
+  snapshots, with a strokes-only fallback when a snapshot is in-memory or
+  undecodable.
 
 Greeter:
 
