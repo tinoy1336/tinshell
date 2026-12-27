@@ -29,12 +29,12 @@ fn clamp_zoom(zoom: f64) -> f64 {
     zoom.clamp(ZOOM_MIN, ZOOM_MAX)
 }
 
-/// Largest scale that contains the whole image in the viewport.
+/// Smallest scale that fills the viewport edge to edge without distortion.
 pub fn fit_scale(img_w: f64, img_h: f64, view_w: f64, view_h: f64) -> Option<f64> {
     if img_w <= 0.0 || img_h <= 0.0 || view_w <= 0.0 || view_h <= 0.0 {
         return None;
     }
-    Some((view_w / img_w).min(view_h / img_h))
+    Some((view_w / img_w).max(view_h / img_h))
 }
 
 /// One zoom step. Stepping out of fit continues below the fit scale; a step
@@ -110,14 +110,16 @@ mod tests {
     #[test]
     fn fit_and_steps_follow_the_old_model() {
         assert_eq!(fit_scale(0.0, 100.0, 100.0, 100.0), None);
-        assert_eq!(fit_scale(200.0, 100.0, 100.0, 100.0), Some(0.5));
+        assert_eq!(fit_scale(200.0, 100.0, 100.0, 100.0), Some(1.0));
+        assert_eq!(fit_scale(100.0, 200.0, 100.0, 100.0), Some(1.0));
+        assert_eq!(fit_scale(200.0, 100.0, 100.0, 200.0), Some(2.0));
         assert_eq!(
-            stepped_zoom(Zoom::Fit, Some(0.5), ZoomDirection::In),
-            Zoom::Scaled(0.625)
+            stepped_zoom(Zoom::Fit, Some(1.0), ZoomDirection::In),
+            Zoom::Scaled(1.25)
         );
         assert_eq!(
-            stepped_zoom(Zoom::Fit, Some(0.5), ZoomDirection::Out),
-            Zoom::Scaled(0.4)
+            stepped_zoom(Zoom::Fit, Some(1.0), ZoomDirection::Out),
+            Zoom::Scaled(0.8)
         );
         assert_eq!(
             stepped_zoom(Zoom::Fit, Some(0.1), ZoomDirection::Out),
