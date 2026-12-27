@@ -217,6 +217,34 @@ pub enum PendingConfirmationKind {
         dest_dir: String,
         conflicts: Vec<String>,
     },
+    DropOverwrite {
+        sources: Vec<String>,
+        dest_dir: String,
+        conflicts: Vec<String>,
+        action: DropAction,
+    },
+}
+
+/// How a drop transfers its source entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropAction {
+    Move,
+    Copy,
+}
+
+/// In-window drag ghost painted while a Files drag is active.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DragGhostVisual {
+    pub x: f64,
+    pub y: f64,
+    pub emoji: &'static str,
+    pub count: usize,
+}
+
+/// True for directories and symlinks that resolve to directories.
+pub fn is_directory_entry(entry: &DirEntry) -> bool {
+    entry.is_dir
+        || (entry.is_symlink && std::fs::metadata(&entry.path).is_ok_and(|meta| meta.is_dir()))
 }
 
 /// Pending content-sized confirmation popup and its deferred action.
@@ -310,6 +338,7 @@ pub struct BrowserWindow {
     pub column_widths: ColumnWidths,
     pub status_rename: Option<StatusRename>,
     pub pending_confirmation: Option<PendingConfirmation>,
+    pub drag_ghost: Option<DragGhostVisual>,
     pub free_space: Option<FreeSpace>,
     pub back_stack: Vec<String>,
     pub forward_stack: Vec<String>,
@@ -408,6 +437,7 @@ impl BrowserWindow {
             column_widths: ColumnWidths::default(),
             status_rename: None,
             pending_confirmation: None,
+            drag_ghost: None,
             free_space: None,
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
@@ -600,6 +630,7 @@ impl BrowserWindow {
         self.generation += 1;
         self.debounce.cancel();
         self.path = path.to_string();
+        self.drag_ghost = None;
         let _ = self.take_pending_confirmation_for_fade();
         self.path_autofill.reset();
         self.rename_autofill
@@ -1623,6 +1654,12 @@ impl BrowserWindow {
                 dest_dir,
                 conflicts,
             } => self.perform_paste(&sources, &dest_dir, &conflicts, hub),
+            PendingConfirmationKind::DropOverwrite {
+                sources,
+                dest_dir,
+                conflicts,
+                action,
+            } => self.perform_drop(&sources, &dest_dir, &conflicts, action, hub),
         }
     }
 
@@ -1719,6 +1756,100 @@ impl BrowserWindow {
             first_target.get_or_insert(target);
         }
         self.pending_reveal = first_target;
+        self.set_error(None);
+        self.reload(hub);
+        Ok(())
+    }
+
+    /// Drop source paths into `dest_dir`, refusing self/descendant moves and
+    /// guarding name collisions with the shared confirmation popup.
+    pub fn drop_paths(
+        &mut self,
+        sources: &[String],
+        dest_dir: &str,
+        action: DropAction,
+        hub: &ListingHub,
+    ) -> Result<(), String> {
+        if sources.is_empty() {
+            return Err("nothing to drop".to_string());
+        }
+        if !std::path::Path::new(dest_dir).is_dir() {
+            return Err(format!("not a directory: {dest_dir}"));
+        }
+        let mut conflicts = Vec::new();
+        let mut names = Vec::new();
+        for source in sources {
+            if std::fs::symlink_metadata(source).is_err() {
+                return Err(format!(
+                    "cannot drop: {} no longer exists",
+                    basename(source)
+                ));
+            }
+            let name = basename(source);
+            let target = crate::fs::join(dest_dir, &name);
+            if target == *source {
+                return Err(format!("cannot drop \"{name}\" onto itself"));
+            }
+            let prefix = if source.ends_with('/') {
+                source.clone()
+            } else {
+                format!("{source}/")
+            };
+            if target.starts_with(&prefix) {
+                return Err(format!("cannot drop \"{name}\" into itself"));
+            }
+            if std::fs::symlink_metadata(&target).is_ok() {
+                conflicts.push(target);
+                names.push(name);
+            }
+        }
+        if conflicts.is_empty() {
+            return self.perform_drop(sources, dest_dir, &[], action, hub);
+        }
+        let body = if names.len() == 1 {
+            format!("\"{}\" already exists. Overwrite it?", names[0])
+        } else {
+            format!(
+                "{} items already exist ({}). Overwrite them?",
+                names.len(),
+                names.join(", ")
+            )
+        };
+        self.confirm_fade = Some(PopupFade::opening(self.now_ms));
+        self.closing_confirmation = None;
+        self.confirm_frost_cache.borrow_mut().take();
+        self.pending_confirmation = Some(PendingConfirmation {
+            popup: ConfirmPopup::new("File already exists", Some(body)),
+            kind: PendingConfirmationKind::DropOverwrite {
+                sources: sources.to_vec(),
+                dest_dir: dest_dir.to_string(),
+                conflicts,
+                action,
+            },
+        });
+        Ok(())
+    }
+
+    fn perform_drop(
+        &mut self,
+        sources: &[String],
+        dest_dir: &str,
+        conflicts: &[String],
+        action: DropAction,
+        hub: &ListingHub,
+    ) -> Result<(), String> {
+        let mut first_target = None;
+        for source in sources {
+            let target = crate::fs::join(dest_dir, &basename(source));
+            let overwrite = conflicts.iter().any(|conflict| conflict == &target);
+            match action {
+                DropAction::Move => crate::fs::move_path(source, &target, overwrite)?,
+                DropAction::Copy => copy_path(source, &target, overwrite)?,
+            }
+            first_target.get_or_insert(target);
+        }
+        self.pending_reveal = first_target;
+        self.drag_ghost = None;
         self.set_error(None);
         self.reload(hub);
         Ok(())
@@ -2132,6 +2263,7 @@ impl BrowserWindow {
         self.menu_frost_cache.borrow_mut().take();
         self.confirm_frost_cache.borrow_mut().take();
         self.pending_confirmation = None;
+        self.drag_ghost = None;
         self.breadcrumb_menu = None;
         self.breadcrumb_fade = None;
         self.closing_breadcrumb_menu = None;

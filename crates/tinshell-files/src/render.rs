@@ -20,7 +20,9 @@ use tinshell_ui::scroll::{
     SCROLLBAR_MIN_THUMB, SCROLLBAR_RIGHT_INSET, SCROLLBAR_THIN_ALPHA, SCROLLBAR_THIN_WIDTH,
     ScrollState, Scrollbar, ScrollbarOrientation, ScrollbarSpec, ScrollbarVisibility,
 };
-use tinshell_ui::{CursorRole, HitMap, HitRegion, LIVE_INHERITED_FONT_SIZE, UiStyle, WidgetId};
+use tinshell_ui::{
+    CursorRole, HitMap, HitRegion, LIVE_INHERITED_FONT_SIZE, UiStyle, WidgetId, draw_text_centered,
+};
 
 use crate::browser::{
     BreadcrumbMenu, BrowserControl, BrowserWindow, COLUMN_HEADER_HEIGHT, HEADER_HEIGHT, ROW_HEIGHT,
@@ -2128,6 +2130,9 @@ pub fn draw_browser(canvas: &Canvas, window: &BrowserWindow) {
                 .paint_frosted(canvas, &closing.layout, key, &mut cache, opacity);
         }
     }
+    if let Some(ghost) = &window.drag_ghost {
+        draw_drag_ghost(canvas, ghost, &ui_style);
+    }
     draw_window_outline(canvas, layout.surface);
 }
 
@@ -4009,6 +4014,67 @@ fn draw_status_rename(
         canvas.fill_rect(Rect::new(caret, area.y, 1.5, area.height), FILES_CARET_INK);
     }
     let _ = cr.restore();
+}
+
+fn draw_drag_ghost(canvas: &Canvas, ghost: &crate::browser::DragGhostVisual, ui_style: &UiStyle) {
+    let box_rect = Rect::new(ghost.x + 10.0, ghost.y + 10.0, 42.0, 42.0);
+    canvas.fill_rounded_rect(
+        box_rect,
+        CornerRadii::uniform(12.0),
+        Paint::new(15.0 / 255.0, 18.0 / 255.0, 24.0 / 255.0, 0.88),
+    );
+    canvas.stroke_rounded_rect(
+        box_rect_inset(box_rect),
+        CornerRadii::uniform(11.5),
+        Paint::new(1.0, 1.0, 1.0, 0.2),
+        1.0,
+    );
+    let mut style = TextStyle::new(24.0, Paint::new(1.0, 1.0, 1.0, 1.0));
+    style.family = ui_style.font_family.clone();
+    draw_text_centered(
+        canvas,
+        box_rect.x + box_rect.width / 2.0,
+        box_rect.y + box_rect.height / 2.0,
+        ghost.emoji,
+        &style,
+    );
+    if ghost.count > 1 {
+        let mut badge = TextStyle::new(11.0, Paint::new(1.0, 1.0, 1.0, 1.0));
+        badge.family = ui_style.font_family.clone();
+        draw_text_centered(
+            canvas,
+            box_rect.right() - 7.0,
+            box_rect.bottom() - 7.0,
+            &ghost.count.to_string(),
+            &badge,
+        );
+    }
+}
+
+fn box_rect_inset(rect: Rect) -> Rect {
+    Rect::new(
+        rect.x + 0.5,
+        rect.y + 0.5,
+        rect.width - 1.0,
+        rect.height - 1.0,
+    )
+}
+
+/// Render the drag icon surface with the same emoji and optional count badge.
+pub fn render_drag_icon(emoji: &'static str, count: usize) -> Result<cairo::ImageSurface, UiError> {
+    let ui_style = UiStyle::builtin();
+    HeadlessSurface::render(RenderTarget::new(42.0, 42.0, 1.0), |canvas| {
+        draw_drag_ghost(
+            canvas,
+            &crate::browser::DragGhostVisual {
+                x: -10.0,
+                y: -10.0,
+                emoji,
+                count,
+            },
+            &ui_style,
+        );
+    })
 }
 
 /// Render one browser frame into a Cairo surface.
@@ -8506,5 +8572,27 @@ mod tests {
         }
         glow::blur_argb32(&mut buffer, width, height, radius, 1);
         assert_eq!(buffer, reference);
+    }
+
+    #[test]
+    fn drag_icon_surface_renders_emoji_and_count_badge_at_logical_size() {
+        let single = render_drag_icon("📄", 1).unwrap();
+        assert_eq!((single.width(), single.height()), (42, 42));
+        let mut single_bytes = Vec::new();
+        single
+            .with_data(|data| single_bytes.extend_from_slice(data))
+            .unwrap();
+        assert_eq!(single_bytes[3], 0, "rounded icon corner stays transparent");
+        assert!(
+            single_bytes.chunks_exact(4).any(|pixel| pixel[3] > 0),
+            "drag icon paints visible content"
+        );
+        let multi = render_drag_icon("📄", 3).unwrap();
+        let mut multi_bytes = Vec::new();
+        multi
+            .with_data(|data| multi_bytes.extend_from_slice(data))
+            .unwrap();
+        assert_eq!((multi.width(), multi.height()), (42, 42));
+        assert_ne!(single_bytes, multi_bytes, "count badge changes the icon");
     }
 }

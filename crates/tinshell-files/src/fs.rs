@@ -608,6 +608,40 @@ pub fn glyph_for(entry: &DirEntry) -> &'static str {
     }
 }
 
+/// Single emoji representing one entry's file type for drag ghosts.
+pub fn file_emoji(entry: &DirEntry) -> &'static str {
+    if entry.is_dir {
+        return "📁";
+    }
+    if entry.is_symlink {
+        return "🔗";
+    }
+    if entry.is_executable {
+        return "⚙";
+    }
+    let Some(dot) = entry.name.rfind('.') else {
+        return "❔";
+    };
+    if dot == 0 {
+        return "❔";
+    }
+    match entry.name[dot + 1..].to_ascii_lowercase().as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "tif" | "tiff" | "ico"
+        | "heic" | "avif" => "🖼",
+        "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "opus" => "🎵",
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "wmv" | "flv" => "🎬",
+        "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "bz2" | "zst" | "tgz" => "📦",
+        "pdf" => "📕",
+        "md" | "txt" | "log" | "rtf" | "doc" | "docx" | "odt" | "xls" | "xlsx" | "ods" | "csv"
+        | "ppt" | "pptx" | "odp" => "📄",
+        "html" | "htm" | "css" | "scss" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "py"
+        | "pyw" | "c" | "h" | "cpp" | "hpp" | "cc" | "cxx" | "go" | "rs" | "zig" | "json"
+        | "yaml" | "yml" | "toml" | "xml" | "sh" | "bash" | "zsh" | "fish" | "lua" | "pl"
+        | "rb" | "php" | "java" | "kt" | "swift" => "💻",
+        _ => "❔",
+    }
+}
+
 /// Media kind a path names, from its extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
@@ -1148,6 +1182,37 @@ pub fn copy_path(from: &str, target: &str, overwrite: bool) -> Result<(), String
     Err("unsupported file type".to_string())
 }
 
+/// Move one entry to `target`, falling back to copy and delete on a
+/// cross-device rename. Existing targets are replaced when `overwrite` is set.
+pub fn move_path(from: &str, target: &str, overwrite: bool) -> Result<(), String> {
+    move_path_with(from, target, overwrite, |source, destination| {
+        fs::rename(source, destination)
+    })
+}
+
+fn move_path_with(
+    from: &str,
+    target: &str,
+    overwrite: bool,
+    rename: impl Fn(&str, &str) -> std::io::Result<()>,
+) -> Result<(), String> {
+    if from == target {
+        return Ok(());
+    }
+    if overwrite && fs::symlink_metadata(target).is_ok() {
+        delete_path(target)?;
+    }
+    match rename(from, target) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+            copy_path(from, target, overwrite)?;
+            delete_path(from)?;
+            Ok(())
+        }
+        Err(error) => Err(friendly_error_for(&error)),
+    }
+}
+
 /// Delete one entry permanently without following symlinks.
 pub fn delete_path(path: &str) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|error| friendly_error_for(&error))?;
@@ -1562,6 +1627,72 @@ mod tests {
             );
             assert!(file.exists());
         }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_emoji_maps_categories_for_drag_ghosts() {
+        let item = |name: &str| entry(name, EntryKind::File);
+        assert_eq!(file_emoji(&entry("folder", EntryKind::Directory)), "📁");
+        assert_eq!(file_emoji(&entry("link", EntryKind::Symlink)), "🔗");
+        let mut executable = item("run");
+        executable.is_executable = true;
+        assert_eq!(file_emoji(&executable), "⚙");
+        for (name, expected) in [
+            ("shot.png", "🖼"),
+            ("clip.mp4", "🎬"),
+            ("song.flac", "🎵"),
+            ("bundle.zip", "📦"),
+            ("paper.pdf", "📕"),
+            ("notes.md", "📄"),
+            ("main.rs", "💻"),
+            ("mystery.bin", "❔"),
+            ("README", "❔"),
+        ] {
+            assert_eq!(file_emoji(&item(name)), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn move_path_renames_copies_overwrites_and_falls_back_across_devices() {
+        let dir = scratch("move");
+        let source = dir.join("draft.txt");
+        fs::write(&source, b"new").unwrap();
+        let target = dir.join("moved.txt");
+        move_path(&source.to_string_lossy(), &target.to_string_lossy(), false).unwrap();
+        assert!(!source.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+
+        let replace = dir.join("replace.txt");
+        fs::write(&replace, b"second").unwrap();
+        let existing = dir.join("existing.txt");
+        fs::write(&existing, b"old").unwrap();
+        move_path(
+            &replace.to_string_lossy(),
+            &existing.to_string_lossy(),
+            true,
+        )
+        .unwrap();
+        assert!(!replace.exists());
+        assert_eq!(fs::read(&existing).unwrap(), b"second");
+
+        let cross = dir.join("cross.txt");
+        fs::write(&cross, b"cross-device").unwrap();
+        let fallback = dir.join("fallback.txt");
+        move_path_with(
+            &cross.to_string_lossy(),
+            &fallback.to_string_lossy(),
+            false,
+            |_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::CrossesDevices,
+                    "exdev",
+                ))
+            },
+        )
+        .unwrap();
+        assert!(!cross.exists(), "cross-device fallback removes the source");
+        assert_eq!(fs::read(&fallback).unwrap(), b"cross-device");
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -1200,7 +1200,23 @@ Notes, files, annotate and media:
   report in the status bar, and a successful paste reloads and selects the
   first pasted entry. Shift-click extends a contiguous range from the existing
   selection anchor, keeping the anchor fixed for subsequent Shift-clicks.
-  Two-finger touchpad
+  Dragging a row already in a multi-selection carries the whole selection;
+  dragging an unselected row selects and drags only it, and a plain click on a
+  selected row collapses to that row when released without motion. Drops move
+  within a filesystem and fall back to copy plus delete across devices, or copy
+  for the copy drop action; self and descendant targets are refused, valid
+  targets are folder rows, breadcrumb segments/popups and the listing
+  background for the current directory, and existing names use the shared
+  overwrite confirmation before overwriting. Dragged entries paint a
+  type-emoji ghost with a count badge for multiple entries as an in-window
+  fallback only when Wayland drag start is unavailable; otherwise the shell
+  host forwards the app's drag-start request and the compositor moves a 42x42
+  drag icon surface (buffer scale 1, attached and committed after start_drag so
+  the compositor maps the role, and destroyed on finish, cancel, replacement or
+  host teardown) across and outside Files. If the presenter cannot start the Wayland drag, the CLI host
+  forwards `drag_start_failed` back to the app, which restores the in-window
+  ghost and local drop at the last pointer position. `file_emoji` classifies folder, image, video, audio, archive,
+  pdf, text, code, executable, symlink and unknown entries. Two-finger touchpad
   horizontal swipes on the body navigate history on the axis stop frame:
   rightward negative dx goes back, leftward positive dx goes forward, with a
   100 px threshold, horizontal dominance lock, and cancellation by press, key,

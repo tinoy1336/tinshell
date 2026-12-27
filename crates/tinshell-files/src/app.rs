@@ -16,9 +16,10 @@ use tinshell_app::session::{
     WindowSession, resolve_placement,
 };
 use tinshell_app::{
-    AppEnv, AppError, AxisSource, CommandRegistry, ConfigApp, FileClipboard, KeyModifiers,
-    OutputEvent, OutputInfo, PointerKind, Service, ServiceError, ServiceHooks, SystemFileClipboard,
-    TouchPhase, WindowApplication, WindowBinding, WindowEvent, register_config_commands,
+    AppEnv, AppError, AxisSource, CommandRegistry, ConfigApp, DragAction, DragStartRequest,
+    FileClipboard, KeyModifiers, OutputEvent, OutputInfo, PointerKind, Service, ServiceError,
+    ServiceHooks, SystemFileClipboard, TouchPhase, WindowApplication, WindowBinding, WindowEvent,
+    register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_draw::{Point, Rect};
@@ -33,7 +34,7 @@ use crate::actions::{
 };
 use crate::browser::{
     BrowserControl, BrowserKeyOutcome, BrowserOptions, BrowserRegistry, BrowserWindow,
-    ControlOutcome, SwipeDirection, TrashConfig,
+    ControlOutcome, DragGhostVisual, DropAction, SwipeDirection, TrashConfig, is_directory_entry,
 };
 use crate::commands;
 use crate::config;
@@ -96,6 +97,25 @@ struct PathScrollDrag {
     start_x: f64,
     start_offset: f64,
     moved: bool,
+}
+
+const DRAG_THRESHOLD_PX: f64 = 8.0;
+
+#[derive(Debug, Clone)]
+struct InternalDrag {
+    window_id: u64,
+    press_index: usize,
+    start_x: f64,
+    start_y: f64,
+    last_x: f64,
+    last_y: f64,
+    paths: Vec<String>,
+    emoji: &'static str,
+    count: usize,
+    started: bool,
+    wayland_requested: bool,
+    serial: u32,
+    pressed_selected: bool,
 }
 
 /// Positive touchpad dx scrolls right, so it maps to forward and negative dx
@@ -175,6 +195,8 @@ pub struct FilesApp {
     status_rename_drag: Option<(u64, usize)>,
     path_edit_drag: Option<(u64, usize)>,
     last_row_press: Option<(u64, usize, Instant)>,
+    drag: Option<InternalDrag>,
+    pending_drag_start: Option<DragStartRequest>,
     prompt_inflight: Option<(PendingPrompt, Receiver<Result<RunResult, String>>)>,
 }
 
@@ -276,6 +298,8 @@ impl FilesApp {
             status_rename_drag: None,
             path_edit_drag: None,
             last_row_press: None,
+            drag: None,
+            pending_drag_start: None,
             prompt_inflight: None,
         };
         if !args.is_empty() {
@@ -987,6 +1011,18 @@ impl FilesApp {
                 })
                 .hash(&mut hasher);
             window
+                .drag_ghost
+                .as_ref()
+                .map(|ghost| {
+                    (
+                        ghost.x.to_bits(),
+                        ghost.y.to_bits(),
+                        ghost.emoji,
+                        ghost.count,
+                    )
+                })
+                .hash(&mut hasher);
+            window
                 .pending_confirmation
                 .as_ref()
                 .map(|pending| {
@@ -1020,6 +1056,15 @@ impl FilesApp {
                                 2u8,
                                 sources.first().map(String::as_str).unwrap_or(""),
                                 !dest_dir.is_empty(),
+                            ),
+                            crate::browser::PendingConfirmationKind::DropOverwrite {
+                                sources,
+                                action,
+                                ..
+                            } => (
+                                3u8,
+                                sources.first().map(String::as_str).unwrap_or(""),
+                                matches!(action, DropAction::Move),
                             ),
                         },
                     )
@@ -1532,10 +1577,27 @@ impl FilesApp {
         x: f64,
         y: f64,
         modifiers: KeyModifiers,
-        _serial: Option<u32>,
+        serial: Option<u32>,
     ) -> bool {
         if self.registry.get(window_id).is_none() {
             return false;
+        }
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|drag| drag.window_id == window_id)
+        {
+            match kind {
+                PointerKind::Motion | PointerKind::Enter => {
+                    self.update_drag_motion(window_id, x, y);
+                    return true;
+                }
+                PointerKind::Release(button) if button == POINTER_PRIMARY => {
+                    self.finish_drag_pointer(window_id, x, y);
+                    return true;
+                }
+                _ => {}
+            }
         }
         if matches!(kind, PointerKind::Press(_)) {
             self.cancel_swipe();
@@ -1922,8 +1984,10 @@ impl FilesApp {
                     let index = (id.0 - HIT_ROW_BASE) as usize;
                     if modifiers.shift {
                         self.last_row_press = None;
+                        self.drag = None;
                         let now_ms = self.now;
                         if let Some(window) = self.registry.get_mut(window_id) {
+                            window.drag_ghost = None;
                             let before = window.scroll.offset;
                             window.extend_selection_to(index);
                             if window.scroll.offset != before {
@@ -1942,17 +2006,54 @@ impl FilesApp {
                     );
                     if double {
                         self.last_row_press = None;
+                        self.drag = None;
                         let _ = self.activate_row(window_id, index);
                     } else {
                         self.last_row_press = Some((window_id, index, now));
                         let now_ms = self.now;
+                        let mut preserve = false;
+                        let mut paths = Vec::new();
+                        let mut emoji = "\u{2754}";
                         if let Some(window) = self.registry.get_mut(window_id) {
-                            let before = window.scroll.offset;
-                            window.click_row(index);
-                            if window.scroll.offset != before {
-                                window.note_listing_scrollbar_activity(now_ms);
+                            let selected = window.selected_entries();
+                            let row_selected = window.is_row_selected(index);
+                            preserve = row_selected && selected.len() > 1;
+                            if preserve {
+                                paths = selected.iter().map(|entry| entry.path.clone()).collect();
+                                emoji = selected
+                                    .first()
+                                    .map(|entry| crate::fs::file_emoji(entry))
+                                    .unwrap_or(emoji);
+                                window.drag_ghost = None;
+                            } else {
+                                let row = window.rows.get(index);
+                                emoji = row.map(crate::fs::file_emoji).unwrap_or(emoji);
+                                paths = row
+                                    .map(|entry| vec![entry.path.clone()])
+                                    .unwrap_or_default();
+                                let before = window.scroll.offset;
+                                window.click_row(index);
+                                if window.scroll.offset != before {
+                                    window.note_listing_scrollbar_activity(now_ms);
+                                }
                             }
                         }
+                        let count = paths.len();
+                        self.drag = Some(InternalDrag {
+                            window_id,
+                            press_index: index,
+                            start_x: x,
+                            start_y: y,
+                            last_x: x,
+                            last_y: y,
+                            paths,
+                            emoji,
+                            count,
+                            started: false,
+                            wayland_requested: false,
+                            serial: serial.unwrap_or(0),
+                            pressed_selected: preserve,
+                        });
                     }
                     return true;
                 }
@@ -1960,6 +2061,7 @@ impl FilesApp {
                     self.column_drag = None;
                     self.pointer_pressed_control = None;
                     self.last_row_press = None;
+                    self.drag = None;
                     let key = self
                         .registry
                         .get(window_id)
@@ -2601,6 +2703,119 @@ impl FilesApp {
     }
 
     /// Activate a row by pointer index; directories navigate in place.
+    fn update_drag_motion(&mut self, window_id: u64, x: f64, y: f64) {
+        let Some(drag) = self.drag.as_mut() else {
+            return;
+        };
+        if drag.window_id != window_id {
+            return;
+        }
+        drag.last_x = x;
+        drag.last_y = y;
+        if !drag.started {
+            let dx = x - drag.start_x;
+            let dy = y - drag.start_y;
+            if dx * dx + dy * dy >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX {
+                drag.started = true;
+                if let Ok(icon) = crate::render::render_drag_icon(drag.emoji, drag.count) {
+                    self.pending_drag_start = Some(DragStartRequest {
+                        serial: drag.serial,
+                        paths: drag.paths.clone(),
+                        text: None,
+                        icon,
+                    });
+                }
+                self.last_row_press = None;
+            }
+        }
+        if drag.started && !drag.wayland_requested {
+            let ghost = DragGhostVisual {
+                x,
+                y,
+                emoji: drag.emoji,
+                count: drag.count,
+            };
+            if let Some(window) = self.registry.get_mut(window_id) {
+                window.drag_ghost = Some(ghost);
+            }
+        }
+    }
+
+    fn finish_drag_pointer(&mut self, window_id: u64, x: f64, y: f64) {
+        self.pending_drag_start = None;
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        if let Some(window) = self.registry.get_mut(window_id) {
+            window.drag_ghost = None;
+        }
+        if !drag.started {
+            if drag.pressed_selected
+                && let Some(window) = self.registry.get_mut(window_id)
+            {
+                window.click_row(drag.press_index);
+            }
+            return;
+        }
+        if drag.wayland_requested {
+            return;
+        }
+        let Some(dest_dir) = self.drop_target_at(window_id, x, y) else {
+            return;
+        };
+        let result = if let Some(window) = self.registry.get_mut(window_id) {
+            window.drop_paths(&drag.paths, &dest_dir, DropAction::Move, &self.hub)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = result
+            && let Some(window) = self.registry.get_mut(window_id)
+        {
+            window.set_error(Some(error));
+        }
+    }
+
+    fn drop_target_at(&self, window_id: u64, x: f64, y: f64) -> Option<String> {
+        let window = self.registry.get(window_id)?;
+        let layout = crate::render::compute_layout(window);
+        let point = Point::new(x, y);
+        if window.breadcrumb_menu_interactive()
+            && let Some(hit) = layout.hit_map(window).hit(point)
+            && hit.0 >= HIT_BREADCRUMB_ROW_BASE
+            && let Some(menu) = &window.breadcrumb_menu
+        {
+            let index = (hit.0 - HIT_BREADCRUMB_ROW_BASE) as usize;
+            if let Some(entry) = menu.entries.get(index) {
+                return Some(entry.path.clone());
+            }
+        }
+        if let Some(hit) = layout.hit_map(window).hit(point) {
+            let row_count = window.rows.len() as u64;
+            if hit.0 >= HIT_ROW_BASE && hit.0 < HIT_ROW_BASE + row_count {
+                let entry = &window.rows[(hit.0 - HIT_ROW_BASE) as usize];
+                return is_directory_entry(entry).then(|| entry.path.clone());
+            }
+            if (HIT_SEGMENT_BASE..=HIT_SEGMENT_END).contains(&hit.0) {
+                let index = (hit.0 - HIT_SEGMENT_BASE) as usize;
+                if let Some(segment) = layout.segments.get(index)
+                    && !segment.target.is_empty()
+                {
+                    return Some(segment.target.to_string());
+                }
+                return None;
+            }
+        }
+        if let Some(list) = layout.list
+            && x >= list.x
+            && x < list.right()
+            && y >= list.y
+            && y < list.bottom()
+        {
+            return Some(window.path.clone());
+        }
+        None
+    }
+
     pub fn activate_row(&mut self, window_id: u64, index: usize) -> Option<RowAction> {
         let action = {
             let hub = &self.hub;
@@ -3070,8 +3285,12 @@ impl WindowApplication for FilesApp {
             }
             WindowEvent::Focus { focused: false, .. } => {
                 self.cancel_swipe_for_window(id);
+                if self.drag.as_ref().is_some_and(|drag| drag.window_id == id) {
+                    self.drag = None;
+                }
                 if let Some(window) = self.registry.get_mut(id) {
                     window.blur_text_inputs();
+                    window.drag_ghost = None;
                 }
             }
             WindowEvent::Key {
@@ -3131,6 +3350,50 @@ impl WindowApplication for FilesApp {
             } => {
                 self.handle_pointer_with_modifiers(id, *kind, *x, *y, *modifiers, *serial);
             }
+            WindowEvent::DndEnter { x, y, .. } | WindowEvent::DndMotion { x, y, .. } => {
+                let _ = (x, y);
+            }
+            WindowEvent::DndLeave { .. } => {
+                self.drag = None;
+                if let Some(window) = self.registry.get_mut(id) {
+                    window.drag_ghost = None;
+                }
+            }
+            WindowEvent::DndDrop {
+                x,
+                y,
+                paths,
+                action,
+                ..
+            } => {
+                let drop_action = if *action == DragAction::Copy {
+                    DropAction::Copy
+                } else {
+                    DropAction::Move
+                };
+                if let Some(dest_dir) = self.drop_target_at(id, *x, *y) {
+                    let result = if let Some(window) = self.registry.get_mut(id) {
+                        window.drop_paths(paths, &dest_dir, drop_action, &self.hub)
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(error) = result
+                        && let Some(window) = self.registry.get_mut(id)
+                    {
+                        window.set_error(Some(error));
+                    }
+                }
+                self.drag = None;
+                if let Some(window) = self.registry.get_mut(id) {
+                    window.drag_ghost = None;
+                }
+            }
+            WindowEvent::DragSourceFinished { .. } => {
+                self.drag = None;
+                if let Some(window) = self.registry.get_mut(id) {
+                    window.drag_ghost = None;
+                }
+            }
             WindowEvent::Touch { phase, x, y, .. } => {
                 self.handle_touch(id, *phase, *x, *y);
             }
@@ -3150,7 +3413,36 @@ impl WindowApplication for FilesApp {
                     let _ = self.handle_key_release(id, key);
                 }
             }
-            _ => {}
+        }
+    }
+
+    fn take_drag_start(&mut self) -> Option<DragStartRequest> {
+        let request = self.pending_drag_start.take()?;
+        if let Some(drag) = self.drag.as_mut() {
+            drag.wayland_requested = true;
+            if let Some(window) = self.registry.get_mut(drag.window_id) {
+                window.drag_ghost = None;
+            }
+        }
+        Some(request)
+    }
+
+    fn drag_start_failed(&mut self) {
+        let Some(drag) = self.drag.as_mut() else {
+            return;
+        };
+        if !drag.started {
+            return;
+        }
+        drag.wayland_requested = false;
+        let ghost = DragGhostVisual {
+            x: drag.last_x,
+            y: drag.last_y,
+            emoji: drag.emoji,
+            count: drag.count,
+        };
+        if let Some(window) = self.registry.get_mut(drag.window_id) {
+            window.drag_ghost = Some(ghost);
         }
     }
 
@@ -3260,12 +3552,16 @@ mod tests {
         }
     }
 
+    type RecordedDrag = (WindowId, u32, Vec<String>, (i32, i32));
+
     #[derive(Default)]
     struct FakePresenter {
         next: u32,
         created: Vec<WindowSpec>,
         destroyed: Vec<WindowId>,
         presented: Vec<(WindowId, u32, u32)>,
+        drag_starts: Vec<RecordedDrag>,
+        fail_drag: bool,
     }
 
     impl WindowPresenter for FakePresenter {
@@ -3295,6 +3591,28 @@ mod tests {
         fn destroy_window(&mut self, w: WindowId) -> Result<(), HostError> {
             self.destroyed.push(w);
             Ok(())
+        }
+        fn start_drag(
+            &mut self,
+            origin: WindowId,
+            serial: u32,
+            paths: &[String],
+            _text: Option<&str>,
+            icon: &ImageSurface,
+        ) -> Result<(), HostError> {
+            self.drag_starts.push((
+                origin,
+                serial,
+                paths.to_vec(),
+                (icon.width(), icon.height()),
+            ));
+            if self.fail_drag {
+                Err(HostError::Global(
+                    "wl_data_device_manager unavailable".to_string(),
+                ))
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -9644,6 +9962,409 @@ mod tests {
             .map(|entry| entry.name.clone())
             .collect();
         assert_eq!(names, vec![first, second]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dragging_selected_row_moves_whole_selection_with_emoji_ghost() {
+        let dir = scratch("drag-selection");
+        let work = dir.join("work");
+        let dest = work.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        for name in ["alpha.txt", "beta.txt", "gamma.txt"] {
+            std::fs::write(work.join(name), b"x").unwrap();
+        }
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let files: Vec<String> = app
+            .registry
+            .get(id)
+            .unwrap()
+            .rows
+            .iter()
+            .filter(|row| row.name != "dest")
+            .map(|row| row.name.clone())
+            .collect();
+        let first = files[0].clone();
+        let second = files[1].clone();
+        let third = files[2].clone();
+        let (ax, ay) = row_point_for(&app, id, &first);
+        app.handle_pointer_with_modifiers(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            ax,
+            ay,
+            KeyModifiers::default(),
+            Some(1),
+        );
+        app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), ax, ay);
+        let (bx, by) = row_point_for(&app, id, &second);
+        app.handle_pointer_with_modifiers(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            bx,
+            by,
+            KeyModifiers {
+                shift: true,
+                ..KeyModifiers::default()
+            },
+            Some(2),
+        );
+        app.handle_pointer_with_modifiers(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            bx,
+            by,
+            KeyModifiers::default(),
+            Some(3),
+        );
+        let before = crate::render::render_browser_png(app.registry.get(id).unwrap(), 1.0).unwrap();
+        app.handle_pointer_with_modifiers(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            bx,
+            by,
+            KeyModifiers::default(),
+            Some(11),
+        );
+        assert_eq!(
+            app.registry.get(id).unwrap().selected_entries().len(),
+            2,
+            "pressing a selected row preserves the multi-selection"
+        );
+        let (dx, dy) = row_point_for(&app, id, "dest");
+        app.handle_pointer_with_modifiers(
+            id,
+            PointerKind::Motion,
+            dx,
+            dy,
+            KeyModifiers::default(),
+            None,
+        );
+        {
+            let window = app.registry.get(id).unwrap();
+            let ghost = window.drag_ghost.as_ref().expect("in-window ghost");
+            assert_eq!((ghost.x, ghost.y), (dx, dy));
+            assert_eq!(
+                ghost.emoji,
+                crate::fs::file_emoji(window.rows.iter().find(|r| r.name == first).unwrap())
+            );
+            assert_eq!(ghost.count, 2);
+            let request = app.pending_drag_start.as_ref().expect("drag request");
+            assert_eq!(request.serial, 11);
+            assert_eq!(request.paths.len(), 2);
+            assert_eq!((request.icon.width(), request.icon.height()), (42, 42));
+        }
+        let after = crate::render::render_browser_png(app.registry.get(id).unwrap(), 1.0).unwrap();
+        assert_ne!(before, after, "drag ghost paints inside the Files window");
+        app.handle_pointer_with_modifiers(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            dx,
+            dy,
+            KeyModifiers::default(),
+            Some(12),
+        );
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert!(!work.join(&first).exists());
+        assert!(!work.join(&second).exists());
+        assert!(dest.join(&first).exists());
+        assert!(dest.join(&second).exists());
+        assert!(work.join(&third).exists());
+        let window = app.registry.get(id).unwrap();
+        assert!(window.drag_ghost.is_none());
+        assert!(
+            window
+                .selected_entries()
+                .iter()
+                .all(|entry| entry.name != first && entry.name != second)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn external_drag_start_hides_window_ghost_and_failed_start_restores_fallback() {
+        for (case, fail_drag) in [("ok", false), ("fallback", true)] {
+            let dir = scratch(&format!("external-ghost-{case}"));
+            let work = dir.join("work");
+            let dest = work.join("dest");
+            std::fs::create_dir_all(&dest).unwrap();
+            std::fs::write(work.join("alpha.txt"), b"a").unwrap();
+            std::fs::write(work.join("beta.txt"), b"b").unwrap();
+            let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+            let id = app.create_window(&work.to_string_lossy());
+            assert!(app.wait_for_listings(Duration::from_secs(2)));
+            let key = format!("files-{id}");
+            let (ax, ay) = row_point_for(&app, id, "alpha.txt");
+            let (dx, dy) = row_point_for(&app, id, "dest");
+            let mut presenter = FakePresenter {
+                fail_drag,
+                ..FakePresenter::default()
+            };
+            let mut bridge = WindowBridge::new(1.0);
+            bridge.sync(&mut presenter, &app).unwrap();
+            let window_id = bridge.window_id(&key).unwrap();
+            bridge
+                .handle_event(
+                    &mut presenter,
+                    &mut app,
+                    &WindowEvent::Configure {
+                        window: window_id,
+                        width: 620,
+                        height: 390,
+                    },
+                )
+                .unwrap();
+            bridge
+                .handle_event(
+                    &mut presenter,
+                    &mut app,
+                    &WindowEvent::Pointer {
+                        window: window_id,
+                        kind: PointerKind::Press(POINTER_PRIMARY),
+                        source: tinshell_app::InputSource::Pointer,
+                        x: ax,
+                        y: ay,
+                        modifiers: KeyModifiers::default(),
+                        serial: Some(7),
+                    },
+                )
+                .unwrap();
+            let motion = WindowEvent::Pointer {
+                window: window_id,
+                kind: PointerKind::Motion,
+                source: tinshell_app::InputSource::Pointer,
+                x: dx,
+                y: dy,
+                modifiers: KeyModifiers::default(),
+                serial: None,
+            };
+            let motion_result = bridge.handle_event(&mut presenter, &mut app, &motion);
+            assert_eq!(
+                presenter.drag_starts,
+                vec![(
+                    window_id,
+                    7,
+                    vec![work.join("alpha.txt").to_string_lossy().into_owned()],
+                    (42, 42),
+                )]
+            );
+            if fail_drag {
+                motion_result.unwrap();
+                let drag = app.drag.as_ref().expect("fallback drag state");
+                assert!(!drag.wayland_requested);
+                assert!(
+                    app.registry.get(id).unwrap().drag_ghost.is_some(),
+                    "in-window ghost restores when start_drag fails"
+                );
+                bridge
+                    .handle_event(
+                        &mut presenter,
+                        &mut app,
+                        &WindowEvent::Pointer {
+                            window: window_id,
+                            kind: PointerKind::Release(POINTER_PRIMARY),
+                            source: tinshell_app::InputSource::Pointer,
+                            x: dx,
+                            y: dy,
+                            modifiers: KeyModifiers::default(),
+                            serial: Some(8),
+                        },
+                    )
+                    .unwrap();
+                assert!(app.wait_for_listings(Duration::from_secs(2)));
+                assert!(dest.join("alpha.txt").exists());
+            } else {
+                motion_result.unwrap();
+                let drag = app.drag.as_ref().expect("Wayland drag state");
+                assert!(drag.wayland_requested);
+                assert!(
+                    app.registry.get(id).unwrap().drag_ghost.is_none(),
+                    "external Wayland icon replaces the in-window ghost"
+                );
+                bridge
+                    .handle_event(
+                        &mut presenter,
+                        &mut app,
+                        &WindowEvent::DragSourceFinished {
+                            window: window_id,
+                            action: DragAction::None,
+                            dropped: false,
+                        },
+                    )
+                    .unwrap();
+                assert!(app.drag.is_none());
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn dragging_unselected_row_drags_only_it_and_external_copy_drop_works() {
+        let dir = scratch("drag-unselected");
+        let work = dir.join("work");
+        let dest = work.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(work.join("alpha.txt"), b"a").unwrap();
+        std::fs::write(work.join("beta.txt"), b"b").unwrap();
+        let external = dir.join("external.txt");
+        std::fs::write(&external, b"external").unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let (ax, ay) = row_point_for(&app, id, "alpha.txt");
+        app.handle_pointer_with_modifiers(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            ax,
+            ay,
+            KeyModifiers::default(),
+            Some(1),
+        );
+        app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), ax, ay);
+        let (bx, by) = row_point_for(&app, id, "beta.txt");
+        app.handle_pointer_with_modifiers(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            bx,
+            by,
+            KeyModifiers::default(),
+            Some(2),
+        );
+        {
+            let window = app.registry.get(id).unwrap();
+            assert_eq!(window.selected_entries().len(), 1);
+            assert_eq!(window.selected().unwrap().name, "beta.txt");
+        }
+        let (dx, dy) = row_point_for(&app, id, "dest");
+        app.handle_pointer_with_modifiers(
+            id,
+            PointerKind::Motion,
+            dx,
+            dy,
+            KeyModifiers::default(),
+            None,
+        );
+        {
+            let ghost = app.registry.get(id).unwrap().drag_ghost.clone().unwrap();
+            assert_eq!(ghost.count, 1);
+            assert_eq!(ghost.emoji, "📄");
+        }
+        app.handle_pointer_with_modifiers(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            dx,
+            dy,
+            KeyModifiers::default(),
+            Some(3),
+        );
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert!(work.join("alpha.txt").exists());
+        assert!(!work.join("beta.txt").exists());
+        assert!(dest.join("beta.txt").exists());
+
+        let key = format!("files-{id}");
+        let list = crate::render::compute_layout(app.registry.get(id).unwrap())
+            .list
+            .unwrap();
+        let (lx, ly) = center(list);
+        app.window_event(
+            &key,
+            &WindowEvent::DndDrop {
+                window: WindowId(1),
+                x: lx,
+                y: ly,
+                paths: vec![external.to_string_lossy().into_owned()],
+                action: DragAction::Copy,
+            },
+        );
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert!(external.exists(), "copy drop keeps the external source");
+        assert_eq!(
+            std::fs::read(work.join("external.txt")).unwrap(),
+            b"external"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn drop_paths_validates_targets_and_guards_overwrites_through_confirmation() {
+        let dir = scratch("drop-validate");
+        let work = dir.join("work");
+        let folder = work.join("folder");
+        let nested = folder.join("nested");
+        let dest = work.join("dest");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(work.join("alpha.txt"), b"new").unwrap();
+        std::fs::write(dest.join("alpha.txt"), b"old").unwrap();
+        std::fs::write(work.join("copy.txt"), b"copy").unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let alpha = work.join("alpha.txt").to_string_lossy().into_owned();
+        let folder_path = folder.to_string_lossy().into_owned();
+        let nested_path = nested.to_string_lossy().into_owned();
+        let work_path = work.to_string_lossy().into_owned();
+        let dest_path = dest.to_string_lossy().into_owned();
+        let list = crate::render::compute_layout(app.registry.get(id).unwrap())
+            .list
+            .unwrap();
+        let (bx, by) = (list.x + 12.0, list.bottom() - 12.0);
+        let file_row = row_point_for(&app, id, "alpha.txt");
+        let folder_row = row_point_for(&app, id, "folder");
+        assert_eq!(app.drop_target_at(id, file_row.0, file_row.1), None);
+        assert_eq!(
+            app.drop_target_at(id, folder_row.0, folder_row.1),
+            Some(folder.to_string_lossy().into_owned())
+        );
+        assert_eq!(app.drop_target_at(id, bx, by), Some(work_path.clone()));
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            let self_err = window
+                .drop_paths(
+                    std::slice::from_ref(&alpha),
+                    &work_path,
+                    DropAction::Move,
+                    &app.hub,
+                )
+                .unwrap_err();
+            assert!(self_err.contains("onto itself"));
+            let descendant_err = window
+                .drop_paths(&[folder_path], &nested_path, DropAction::Move, &app.hub)
+                .unwrap_err();
+            assert!(descendant_err.contains("into itself"));
+            window
+                .drop_paths(
+                    std::slice::from_ref(&alpha),
+                    &dest_path,
+                    DropAction::Move,
+                    &app.hub,
+                )
+                .unwrap();
+            assert!(window.pending_confirmation.is_some());
+        }
+        assert_eq!(std::fs::read(work.join("alpha.txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read(dest.join("alpha.txt")).unwrap(), b"old");
+        app.registry
+            .get_mut(id)
+            .unwrap()
+            .confirm_pending_confirmation(&app.hub)
+            .unwrap();
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert!(!work.join("alpha.txt").exists());
+        assert_eq!(std::fs::read(dest.join("alpha.txt")).unwrap(), b"new");
+        let copy = work.join("copy.txt").to_string_lossy().into_owned();
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            window
+                .drop_paths(&[copy], &dest_path, DropAction::Copy, &app.hub)
+                .unwrap();
+        }
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert!(work.join("copy.txt").exists());
+        assert_eq!(std::fs::read(dest.join("copy.txt")).unwrap(), b"copy");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
