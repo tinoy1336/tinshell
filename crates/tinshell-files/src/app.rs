@@ -1996,6 +1996,20 @@ impl FilesApp {
                         }
                         return true;
                     }
+                    if modifiers.ctrl {
+                        self.last_row_press = None;
+                        self.drag = None;
+                        let now_ms = self.now;
+                        if let Some(window) = self.registry.get_mut(window_id) {
+                            window.drag_ghost = None;
+                            let before = window.scroll.offset;
+                            window.toggle_row(index);
+                            if window.scroll.offset != before {
+                                window.note_listing_scrollbar_activity(now_ms);
+                            }
+                        }
+                        return true;
+                    }
                     let now = Instant::now();
                     let double = matches!(
                         self.last_row_press,
@@ -9962,6 +9976,144 @@ mod tests {
             .map(|entry| entry.name.clone())
             .collect();
         assert_eq!(names, vec![first, second]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ctrl_click_toggles_selection_and_dragging_picked_row_moves_all() {
+        let dir = scratch("ctrl-click");
+        let work = dir.join("work");
+        let dest = work.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        for name in ["alpha.txt", "beta.txt", "gamma.txt"] {
+            std::fs::write(work.join(name), b"x").unwrap();
+        }
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let files: Vec<String> = app
+            .registry
+            .get(id)
+            .unwrap()
+            .rows
+            .iter()
+            .filter(|row| row.name != "dest")
+            .map(|row| row.name.clone())
+            .collect();
+        let first = files[0].clone();
+        let second = files[1].clone();
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..KeyModifiers::default()
+        };
+        let click = |app: &mut FilesApp, name: &str, modifiers: KeyModifiers| {
+            let (x, y) = row_point_for(app, id, name);
+            app.handle_pointer_with_modifiers(
+                id,
+                PointerKind::Press(POINTER_PRIMARY),
+                x,
+                y,
+                modifiers,
+                Some(1),
+            );
+            app.handle_pointer_with_modifiers(
+                id,
+                PointerKind::Release(POINTER_PRIMARY),
+                x,
+                y,
+                KeyModifiers::default(),
+                Some(2),
+            );
+        };
+        let selected_names = |app: &FilesApp| -> Vec<String> {
+            app.registry
+                .get(id)
+                .unwrap()
+                .selected_entries()
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect()
+        };
+
+        click(&mut app, &first, KeyModifiers::default());
+        click(&mut app, &second, ctrl);
+        assert_eq!(selected_names(&app), vec![first.clone(), second.clone()]);
+        {
+            let window = app.registry.get(id).unwrap();
+            assert_eq!(
+                window.selected_path(),
+                Some(work.join(&second).to_string_lossy().as_ref())
+            );
+            assert_eq!(
+                window.selection_anchor.as_deref(),
+                Some(work.join(&second).to_string_lossy().as_ref())
+            );
+        }
+
+        click(&mut app, &first, ctrl);
+        assert_eq!(selected_names(&app), vec![second.clone()]);
+        {
+            let window = app.registry.get(id).unwrap();
+            assert_eq!(
+                window.selected_path(),
+                Some(work.join(&second).to_string_lossy().as_ref())
+            );
+            assert_eq!(
+                window.selection_anchor.as_deref(),
+                Some(work.join(&second).to_string_lossy().as_ref())
+            );
+        }
+
+        click(&mut app, &second, ctrl);
+        assert!(selected_names(&app).is_empty());
+        {
+            let window = app.registry.get(id).unwrap();
+            assert_eq!(window.selected_path(), None);
+            assert_eq!(window.selection_anchor, None);
+        }
+
+        click(&mut app, &first, ctrl);
+        click(&mut app, &second, ctrl);
+        assert_eq!(selected_names(&app), vec![first.clone(), second.clone()]);
+        let (bx, by) = row_point_for(&app, id, &second);
+        app.handle_pointer_with_modifiers(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            bx,
+            by,
+            KeyModifiers::default(),
+            Some(11),
+        );
+        let (dx, dy) = row_point_for(&app, id, "dest");
+        app.handle_pointer_with_modifiers(
+            id,
+            PointerKind::Motion,
+            dx,
+            dy,
+            KeyModifiers::default(),
+            None,
+        );
+        assert_eq!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .drag_ghost
+                .as_ref()
+                .map(|ghost| ghost.count),
+            Some(2)
+        );
+        app.handle_pointer_with_modifiers(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            dx,
+            dy,
+            KeyModifiers::default(),
+            Some(12),
+        );
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert!(dest.join(&first).exists());
+        assert!(dest.join(&second).exists());
+        assert!(work.join(&files[2]).exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

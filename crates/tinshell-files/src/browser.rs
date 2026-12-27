@@ -1234,6 +1234,48 @@ impl BrowserWindow {
         self.select(Some(index));
     }
 
+    /// Toggle one row in the picked set for Ctrl-click selection.
+    pub fn toggle_row(&mut self, index: usize) -> bool {
+        let Some(path) = self.rows.get(index).map(|entry| entry.path.clone()) else {
+            return false;
+        };
+        if self.is_row_selected(index) {
+            self.picked.remove(&path);
+            let was_anchor = self.selection_anchor.as_deref() == Some(path.as_str());
+            if self.selection == Some(index) {
+                self.selection = self
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(row, entry)| *row != index && self.picked.contains(&entry.path))
+                    .min_by_key(|(row, _)| row.abs_diff(index))
+                    .map(|(row, _)| row);
+            }
+            if self.picked.is_empty() {
+                self.selection = None;
+                self.selection_anchor = None;
+            } else if was_anchor
+                || self
+                    .selection_anchor
+                    .as_deref()
+                    .is_some_and(|anchor| !self.picked.contains(anchor))
+            {
+                self.selection_anchor = self
+                    .selection
+                    .and_then(|row| self.rows.get(row))
+                    .map(|entry| entry.path.clone());
+            }
+        } else {
+            self.picked.insert(path.clone());
+            self.selection = Some(index);
+            self.selection_anchor = Some(path);
+            self.scroll.ensure_visible(index, ROW_HEIGHT);
+        }
+        self.follow_preview();
+        self.update_status();
+        true
+    }
+
     /// Step selection by `delta`, clamped to the rows.
     pub fn step_selection(&mut self, delta: isize) -> bool {
         if self.rows.is_empty() {

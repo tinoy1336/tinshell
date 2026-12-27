@@ -1200,7 +1200,10 @@ Notes, files, annotate and media:
   report in the status bar, and a successful paste reloads and selects the
   first pasted entry. Shift-click extends a contiguous range from the existing
   selection anchor, keeping the anchor fixed for subsequent Shift-clicks.
-  Dragging a row already in a multi-selection carries the whole selection;
+  Ctrl-click toggles the clicked row in the picked set: adding a row makes it
+  primary and moves the anchor there; removing the primary chooses the nearest
+  remaining picked row, and removing the anchor or the last row updates or clears
+  the anchor and primary accordingly. Dragging a row already in a multi-selection carries the whole selection;
   dragging an unselected row selects and drags only it, and a plain click on a
   selected row collapses to that row when released without motion. Drops move
   within a filesystem and fall back to copy plus delete across devices, or copy
