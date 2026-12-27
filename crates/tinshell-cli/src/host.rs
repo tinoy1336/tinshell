@@ -926,7 +926,7 @@ type WakeAttachCallback<A> = Box<dyn FnMut(&mut A, RuntimeControl)>;
 type ForceRedrawCallback<A> = Box<dyn Fn(&A) -> bool>;
 type WindowFingerprintsCallback<A> = Box<dyn Fn(&A) -> Vec<(&'static str, u64)>>;
 type BindingsRevisionCallback<A> = Box<dyn Fn(&A) -> Option<u64>>;
-type CommandCallback<A> = Box<dyn FnMut(&mut A)>;
+type CommandCallback<A> = Box<dyn FnMut(&mut A, u64)>;
 type PointerCursorCallback<A> = Box<dyn Fn(&A, &str, f64, f64) -> CursorRole>;
 type DragStartCallback<A> = Box<dyn FnMut(&mut A) -> Option<DragStartRequest>>;
 type DragFailedCallback<A> = Box<dyn FnMut(&mut A)>;
@@ -1116,7 +1116,7 @@ impl<A: 'static> HostServiceBox<A> {
         self
     }
 
-    fn on_command(mut self, callback: impl FnMut(&mut A) + 'static) -> Self {
+    fn on_command(mut self, callback: impl FnMut(&mut A, u64) + 'static) -> Self {
         self.command = Some(Box::new(callback));
         self
     }
@@ -1216,8 +1216,9 @@ impl<A: 'static> HostService for HostServiceBox<A> {
 
     fn serve(&mut self, request: Request, responder: CommandResponder) {
         let invoke = matches!(&request.call, Call::Invoke { .. });
+        let now_ms = self.service.runtime.now_ms();
         if let Some(callback) = &mut self.command {
-            callback(&mut self.service.state);
+            callback(&mut self.service.state, now_ms);
         }
         self.service.serve_ipc(IpcRequest { request, responder });
         if invoke {
@@ -1974,7 +1975,7 @@ fn build_app_service(
                 })
                 .on_window_bindings_revision(|app: &DockApp| app.window_bindings_revision())
                 .on_window_fingerprints(|app: &DockApp| app.scene_window_fingerprints())
-                .on_command(|app: &mut DockApp| app.mark_scene_dirty())
+                .on_command(|app: &mut DockApp, _now_ms| app.mark_scene_dirty())
                 .on_quit(|app: &mut DockApp| app.quit_requested)
                 .hook_deadline(false);
             Ok(boxed.into_host())
@@ -2011,7 +2012,7 @@ fn build_app_service(
                 .on_window_bindings_revision(move |_app: &NotificationsApp| {
                     Some(bindings_revision.get())
                 })
-                .on_command(move |_app: &mut NotificationsApp| {
+                .on_command(move |_app: &mut NotificationsApp, _now_ms| {
                     bump_notifications_dirty(&command_revision);
                 })
                 .redraw_at_deadline()
@@ -2141,14 +2142,15 @@ fn build_app_service(
             Ok(boxed.into_host())
         }
         "media" => {
-            let mut app = MediaApp::mount(env, args).map_err(|error| error.to_string())?;
-            let registry = app.register_commands();
-            let mut service = Service::new(app, registry).map_err(|error| error.to_string())?;
-            MediaApp::attach_service_hooks(&mut service);
+            let app = MediaApp::mount(env, args).map_err(|error| error.to_string())?;
+            let service = build_media_service(app).map_err(|error| error.to_string())?;
             let boxed = HostServiceBox::new_windowed(service)
                 .on_deadline(|app: &MediaApp| app.next_deadline_ms())
                 .on_fingerprint(|app: &MediaApp| app.render_fingerprint())
                 .on_wake_attach(|app: &mut MediaApp, wake: RuntimeControl| app.attach_wake(wake))
+                .on_command(|app: &mut MediaApp, now_ms| {
+                    app.now_ms = now_ms as f64;
+                })
                 .on_unload(|app: &mut MediaApp| app.take_unload_request())
                 .on_restore(|app: &mut MediaApp| {
                     let _ = app.mount_lazy();
@@ -2158,6 +2160,17 @@ fn build_app_service(
         }
         other => Err(format!("unknown app '{other}'")),
     }
+}
+
+/// Build the media service and seed its clock from the shared runtime.
+/// Without this, the first command creates a window at clock zero, putting the
+/// first placement poll deadline in the past before the first frame maps.
+fn build_media_service(mut app: MediaApp) -> Result<Service<MediaApp>, tinshell_app::ServiceError> {
+    let registry = app.register_commands();
+    let mut service = Service::new(app, registry)?;
+    service.state.now_ms = service.runtime.now_ms() as f64;
+    MediaApp::attach_service_hooks(&mut service);
+    Ok(service)
 }
 
 fn mount_lazy_notes(state: &mut HostState) -> Result<(), String> {
@@ -4618,6 +4631,112 @@ mod tests {
             "empty media first frame must render without backend or restore waits: {render_elapsed:?}"
         );
         state.services.get_mut("media").unwrap().shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_clock_is_seeded_before_first_window_tracking() {
+        struct CountingHypr {
+            clients_calls: Rc<Cell<usize>>,
+        }
+        impl tinshell_app::HyprlandBridge for CountingHypr {
+            fn eval(&mut self, _code: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clients(&mut self) -> Result<Vec<tinshell_app::HyprClient>, String> {
+                self.clients_calls.set(self.clients_calls.get() + 1);
+                Ok(Vec::new())
+            }
+            fn dispatch(&mut self, _lua: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-host-media-clock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = host_paths_at(&dir);
+        let env = AppEnv {
+            identity: AppIdentity::development("media", "media"),
+            paths: paths.clone(),
+        };
+        let mut app = MediaApp::mount_with_factory(
+            env,
+            &[],
+            Box::new(|| Box::new(tinshell_media::SimulatedBackend::new(None))),
+        )
+        .unwrap();
+        let calls = Rc::new(Cell::new(0));
+        app.set_hyprland(Box::new(CountingHypr {
+            clients_calls: Rc::clone(&calls),
+        }));
+        let clock = Runtime::new().unwrap();
+        while clock.now_ms() < 300 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(clock);
+        let mut service = build_media_service(app).unwrap();
+        let seeded = service.runtime.now_ms() as f64;
+        assert!((service.state.now_ms - seeded).abs() < 100.0);
+        service.state.new_surface_deferred(None).unwrap();
+        let tick_now = service.runtime.now_ms() as f64;
+        service.state.tick(tick_now);
+        assert_eq!(
+            calls.get(),
+            0,
+            "first empty window must not query Hyprland on its creation tick"
+        );
+        let later = service.state.now_ms + 250.0;
+        service.state.tick(later);
+        assert!(
+            calls.get() > 0,
+            "placement poll still runs once its deadline elapses"
+        );
+        service.state.unmount_lazy();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_callback_receives_the_current_runtime_clock() {
+        struct ClockApp;
+        fn clock_ping(_app: &mut ClockApp, _args: &[String]) -> Reply {
+            Reply::text("pong")
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-host-command-clock-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = host_paths_at(&dir);
+        let mut registry = tinshell_app::CommandRegistry::new("clock");
+        registry.register(&["ping"], clock_ping);
+        let service = Service::new(ClockApp, registry).unwrap();
+        let seen = Rc::new(Cell::new(0u64));
+        let stamp = Rc::clone(&seen);
+        let boxed = HostServiceBox::new(service).on_command(move |_app, now_ms| {
+            stamp.set(now_ms);
+        });
+        let mut state = empty_host_state(&paths);
+        state
+            .services
+            .insert("clock".to_string(), boxed.into_host());
+        let mut lazy = LazyHost::new();
+        let mut runtime = Runtime::new().unwrap();
+        let socket = paths.instance_socket_path("testhost");
+        runtime.attach_ipc(&socket).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let call_start = runtime.now_ms();
+        let reply = invoke_ipc(&mut runtime, &mut state, &mut lazy, &["clock", "ping"]);
+        let call_end = runtime.now_ms();
+        assert_eq!(reply, Reply::text("pong"));
+        assert!(
+            seen.get() >= call_start && seen.get() <= call_end,
+            "callback clock {} outside [{call_start}, {call_end}]",
+            seen.get()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
