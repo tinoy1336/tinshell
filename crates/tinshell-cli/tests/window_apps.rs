@@ -522,11 +522,13 @@ fn portal_pointer_clicks_header_toggle_and_cancel_button() {
     configure(&mut presenter, &mut bridge, &mut app, &handle, 630, 420);
     let id = bridge.window_id(&handle).unwrap();
 
+    // Hidden-files button is the first trailing header control, left of the
+    // preview toggle in the shared header slots.
     bridge
         .handle_event(
             &mut presenter,
             &mut app,
-            &pointer_event(id, PointerKind::Press(0x110), 571.0, 23.0),
+            &pointer_event(id, PointerKind::Press(0x110), 540.0, 23.0),
         )
         .unwrap();
     assert!(
@@ -538,7 +540,7 @@ fn portal_pointer_clicks_header_toggle_and_cancel_button() {
         .handle_event(
             &mut presenter,
             &mut app,
-            &pointer_event(id, PointerKind::Press(0x110), 571.0, 23.0),
+            &pointer_event(id, PointerKind::Press(0x110), 540.0, 23.0),
         )
         .unwrap();
     assert!(
@@ -547,12 +549,12 @@ fn portal_pointer_clicks_header_toggle_and_cancel_button() {
             .is_some_and(|window| window.hidden)
     );
 
-    // Cancel button sits left of Accept in the action bar.
+    // Cancel glyph sits left of Accept in the thin footer strip.
     bridge
         .handle_event(
             &mut presenter,
             &mut app,
-            &pointer_event(id, PointerKind::Press(0x110), 520.0, 395.0),
+            &pointer_event(id, PointerKind::Press(0x110), 582.0, 407.0),
         )
         .unwrap();
     let replies = app.backend.take_replies();
