@@ -2532,9 +2532,7 @@ impl DockApp {
         }
         let sg = self.typed_config.screengrab.clone();
         let dir = if let Some(rest) = sg.dir.strip_prefix("~/") {
-            std::env::var("HOME")
-                .map(|home| format!("{home}/{rest}"))
-                .unwrap_or_else(|_| sg.dir.clone())
+            self.env.paths.home.join(rest).to_string_lossy().to_string()
         } else {
             sg.dir.clone()
         };

@@ -1355,6 +1355,25 @@ mod tests {
     }
 
     #[test]
+    fn screengrab_capture_expands_home_under_app_env() {
+        let (mut app, _calls) = capture_app(Some("0,0 10x10"), true);
+        let expected = app.env.paths.home.join("Pictures/ScreenCaptures");
+        assert!(!expected.exists(), "capture fixture home must start clean");
+        assert_eq!(
+            invoke(
+                &mut app,
+                &["dock", "screengrab", "capture", "still", "fullscreen"]
+            ),
+            Reply::text("saved: /tmp/tinshell-capture-fixture.png")
+        );
+        assert!(
+            expected.is_dir(),
+            "capture directory must expand under the app env home: {}",
+            expected.display()
+        );
+    }
+
+    #[test]
     fn clock_debug_reports_reappear_and_reappear_stamps_the_dial_time() {
         let mut app = app();
         app.apply_overflow_mode(crate::state::OverflowMode::Hide);
