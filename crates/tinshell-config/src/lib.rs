@@ -235,20 +235,22 @@ impl ConfigStore {
 
     /// Remove a dotted path from the live tree.
     pub fn delete_live(&mut self, path: &str) -> bool {
-        let parts: Vec<&str> = path.split('.').collect();
-        let Some((last, parents)) = parts.split_last() else {
+        let mut parts = path.split('.').peekable();
+        let Some(first) = parts.next() else {
             return false;
         };
         let mut current = &mut self.live;
-        for part in parents {
-            let Some(next) = current.as_object_mut().and_then(|map| map.get_mut(*part)) else {
+        let mut part = first;
+        while parts.peek().is_some() {
+            let Some(next) = current.as_object_mut().and_then(|map| map.get_mut(part)) else {
                 return false;
             };
             current = next;
+            part = parts.next().expect("peeked segment");
         }
         current
             .as_object_mut()
-            .is_some_and(|map| map.remove(*last).is_some())
+            .is_some_and(|map| map.remove(part).is_some())
     }
 
     /// Replace the live tree in place.
@@ -313,8 +315,7 @@ impl ConfigStore {
                 "{path}: parent is not an object"
             )));
         }
-        let source = self.live.clone();
-        self.queue_write(&source, &[])?;
+        self.write_reconciled(&self.live)?;
         Ok(())
     }
 
@@ -328,6 +329,10 @@ impl ConfigStore {
         for path in set_paths {
             self.session_sets.insert(path.clone());
         }
+        self.write_reconciled(source)
+    }
+
+    fn write_reconciled(&self, source: &Value) -> Result<(), ConfigError> {
         let document = read_document(&self.path);
         let absent = matches!(document, DocumentState::Absent);
         let reconciled = match document {
@@ -402,18 +407,26 @@ pub fn dotted_get<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
 /// Dotted-path set creating intermediate objects. Returns false when an
 /// intermediate is a non-object value other than null.
 pub fn set_dotted_path(root: &mut Value, path: &str, value: Value) -> bool {
-    let parts: Vec<&str> = path.split('.').collect();
-    let Some((last, parents)) = parts.split_last() else {
+    let mut parts = path.split('.').peekable();
+    let Some(first) = parts.next() else {
         return false;
     };
     let mut current = root;
-    for part in parents {
+    let mut part = first;
+    loop {
+        if parts.peek().is_none() {
+            let Some(map) = current.as_object_mut() else {
+                return false;
+            };
+            map.insert(part.to_string(), value);
+            return true;
+        }
         if !current.is_object() {
             return false;
         }
         let map = current.as_object_mut().expect("object checked");
         let entry = map
-            .entry((*part).to_string())
+            .entry(part.to_string())
             .or_insert_with(|| Value::Object(Map::new()));
         if entry.is_null() {
             *entry = Value::Object(Map::new());
@@ -421,12 +434,8 @@ pub fn set_dotted_path(root: &mut Value, path: &str, value: Value) -> bool {
             return false;
         }
         current = entry;
+        part = parts.next().expect("peeked segment");
     }
-    let Some(map) = current.as_object_mut() else {
-        return false;
-    };
-    map.insert((*last).to_string(), value);
-    true
 }
 
 fn type_matches(ty: ValueType, value: &Value) -> bool {
