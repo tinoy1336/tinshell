@@ -352,8 +352,11 @@ paths, names or machine state.
   and annotate tools and save-as use the shared engine.
 - `tinshell_ui::glow` owns the shared blur and radial glyph glow painters and
   their painted extent and clip padding so glow surfaces expand clips and
-  popups without cutting hover glow. The shared confirmation popup uses the
-  glass panel fill, promptd-style outset shadows and compact padding with
+  popups without cutting hover glow. `tinshell_ui::loading` owns the shared
+  animated `...` loading placeholder, its ping-pong glow phases, frame timing
+  and call-site size scaling; call sites lay it out centred in a viewport and
+  paint it with their own base and glow ink. The shared confirmation popup uses
+  the glass panel fill, promptd-style outset shadows and compact padding with
   content-sized wrapped text and glyph-only glowing cancel and confirm actions.
 - `card` provides the shared floating card window framework: `CardFrameSpec`,
   `CardFrame` and `CardGeometry` split header, body, status line and action bar;

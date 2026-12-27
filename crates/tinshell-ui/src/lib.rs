@@ -19,6 +19,7 @@ pub mod icon;
 pub mod image;
 pub mod input;
 pub mod layout;
+pub mod loading;
 pub mod menu;
 pub mod path_autofill;
 pub mod popup;
@@ -53,6 +54,7 @@ pub use input::{
     UiInput,
 };
 pub use layout::{Column, Row};
+pub use loading::LoadingDots;
 pub use menu::{Menu, MenuItem};
 pub use pango;
 pub use pangocairo;

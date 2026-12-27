@@ -72,7 +72,6 @@ const GRAB_RESERVE: f64 = 8.0;
 const PANED_HANDLE_STRIP: f64 = 9.0;
 const DIVIDER_HIT_WIDTH: f64 = 12.0;
 const COLUMN_SEPARATOR_HIT_WIDTH: f64 = 10.0;
-const LOADING_GLOW_BLUR: f64 = 8.0;
 const COLUMN_SEPARATOR_INK: Paint = Paint::new(1.0, 1.0, 1.0, 0.12);
 const STATUS_FONT_SIZE: f64 = 12.0;
 const STATUS_PAD_SIDE: f64 = 10.0;
@@ -538,8 +537,7 @@ pub struct PreviewLayout {
     pub details_value_x: f64,
     pub placeholder_glyph_ink: Option<Rect>,
     pub placeholder_label_ink: Option<Rect>,
-    pub loading_dots: Option<[Rect; 3]>,
-    pub loading_glow_dot: Option<usize>,
+    pub loading_dots: Option<tinshell_ui::loading::LoadingDots>,
     pub open_button: Option<Rect>,
 }
 
@@ -1819,61 +1817,6 @@ fn placeholder_layout_metrics(
     (glyph_metrics, note_metrics)
 }
 
-fn loading_placeholder_geometry(style: &UiStyle, note_size: f64, view: Rect, note: &str) -> Rect {
-    let note_metrics = text_metrics(
-        style,
-        note_size,
-        Paint::new(1.0, 1.0, 1.0, 1.0),
-        TextStyleWeight::Normal,
-        note,
-    );
-    let width = note_metrics.ink_width.max(1.0);
-    let height = note_metrics.ink_height.max(1.0);
-    Rect::new(
-        (view.x + (view.width - width) / 2.0).round(),
-        (view.y + (view.height - height) / 2.0).round(),
-        width,
-        height,
-    )
-}
-
-fn loading_dot_rects(style: &UiStyle, note_size: f64, view: Rect, note: &str) -> [Rect; 3] {
-    let label = loading_placeholder_geometry(style, note_size, view, note);
-    let white = Paint::new(1.0, 1.0, 1.0, 1.0);
-    let cached = cached_text_layout(
-        &style.font_family,
-        note,
-        note_size,
-        white,
-        TextStyleWeight::Normal,
-        None,
-        false,
-        || {
-            measure_canvas(|canvas| {
-                let mut text_style = TextStyle::new(note_size, white);
-                text_style.family = style.font_family.clone();
-                let layout = canvas.pango_layout_logical(note, &text_style);
-                let metrics = canvas.layout_metrics(&layout);
-                (layout, metrics)
-            })
-        },
-    );
-    let dot_metrics = text_metrics(style, note_size, white, TextStyleWeight::Normal, ".");
-    let origin_x = (label.x - cached.metrics.ink_x).round();
-    let origin_y = (label.y - cached.metrics.ink_y).round();
-    let scale = f64::from(tinshell_ui::pango::SCALE);
-    [0i32, 1, 2].map(|byte_index| {
-        let pos = cached.layout.index_to_pos(byte_index);
-        let draw_x = (origin_x + f64::from(pos.x()) / scale).round();
-        Rect::new(
-            draw_x + dot_metrics.ink_x,
-            origin_y + dot_metrics.ink_y,
-            dot_metrics.ink_width,
-            dot_metrics.ink_height,
-        )
-    })
-}
-
 fn placeholder_geometry(
     style: &UiStyle,
     glyph_size: f64,
@@ -2061,30 +2004,24 @@ fn compute_preview_layout(
         }
         None => (0.0, 0.0),
     };
-    let (placeholder_glyph_ink, placeholder_label_ink, loading_dots, loading_glow_dot) =
-        match &preview.content {
-            PreviewContent::Loading { frame } => {
-                let label = loading_placeholder_geometry(style, note_size, view, placeholder_note);
-                (
-                    None,
-                    Some(label),
-                    Some(loading_dot_rects(style, note_size, view, placeholder_note)),
-                    Some(crate::preview::loading_glow_dot(*frame)),
-                )
-            }
-            _ if compact_view.is_some() => {
-                let (glyph_rect, note_rect) = placeholder_geometry(
-                    style,
-                    glyph_size,
-                    note_size,
-                    view,
-                    placeholder_glyph,
-                    placeholder_note,
-                );
-                (Some(glyph_rect), Some(note_rect), None, None)
-            }
-            _ => (None, None, None, None),
-        };
+    let (placeholder_glyph_ink, placeholder_label_ink, loading_dots) = match &preview.content {
+        PreviewContent::Loading { frame } => {
+            let dots = tinshell_ui::loading::layout(&style.font_family, note_size, view, *frame);
+            (None, Some(dots.bounds), Some(dots))
+        }
+        _ if compact_view.is_some() => {
+            let (glyph_rect, note_rect) = placeholder_geometry(
+                style,
+                glyph_size,
+                note_size,
+                view,
+                placeholder_glyph,
+                placeholder_note,
+            );
+            (Some(glyph_rect), Some(note_rect), None)
+        }
+        _ => (None, None, None),
+    };
     PreviewLayout {
         pane,
         inner: pane,
@@ -2101,7 +2038,6 @@ fn compute_preview_layout(
         placeholder_glyph_ink,
         placeholder_label_ink,
         loading_dots,
-        loading_glow_dot,
         open_button,
     }
 }
@@ -3672,45 +3608,16 @@ fn draw_preview_view(
             }
         }
         PreviewContent::Loading { .. } => {
-            let (Some(dots), Some(glow_dot)) =
-                (preview_layout.loading_dots, preview_layout.loading_glow_dot)
-            else {
+            let Some(dots) = preview_layout.loading_dots else {
                 return;
             };
-            let (base_layout, base_metrics) = text_layout(
+            dots.paint(
                 canvas,
-                ui_style,
+                &ui_style.font_family,
                 note_size,
                 window.style.ink.with_alpha(0.45),
-                TextStyleWeight::Normal,
-                ".",
-            );
-            let (glow_layout, glow_metrics) = text_layout(
-                canvas,
-                ui_style,
-                note_size,
                 window.style.ink,
-                TextStyleWeight::Normal,
-                ".",
             );
-            for rect in &dots {
-                let x = (rect.x - base_metrics.ink_x).round();
-                let y = (rect.y - base_metrics.ink_y).round();
-                draw_layout_at(canvas, x, y, &base_layout);
-            }
-            let rect = dots[glow_dot.min(dots.len() - 1)];
-            let x = (rect.x - glow_metrics.ink_x).round();
-            let y = (rect.y - glow_metrics.ink_y).round();
-            draw_text_shadow(
-                canvas,
-                &glow_layout,
-                x,
-                y,
-                &glow_metrics,
-                HOVER_GLOW_COLOUR,
-                LOADING_GLOW_BLUR,
-            );
-            draw_layout_at(canvas, x, y, &glow_layout);
         }
         PreviewContent::Placeholder { .. } => {
             let (glyph, note) = preview_placeholder_content(&window.preview);
@@ -5713,8 +5620,9 @@ mod tests {
                 (label.y + label.height / 2.0 - (view.y + view.height / 2.0)).abs() <= 0.51,
                 "loading dots vertically centered on image view"
             );
-            let dots = preview_layout.loading_dots.unwrap();
-            assert_eq!(preview_layout.loading_glow_dot, Some(2));
+            let loading = preview_layout.loading_dots.unwrap();
+            let dots = loading.rects;
+            assert_eq!(loading.glow_dot, 2);
             let min_x = dots.iter().map(|rect| rect.x).fold(f64::INFINITY, f64::min);
             let max_x = dots
                 .iter()
@@ -5792,10 +5700,10 @@ mod tests {
             window.preview.content = PreviewContent::Loading { frame: step as u8 };
             let layout = compute_layout(&window);
             let preview = layout.preview.as_ref().unwrap();
-            let dots = preview.loading_dots.expect("three loading dots");
+            let loading = preview.loading_dots.expect("three loading dots");
+            let dots = loading.rects;
             assert_eq!(
-                preview.loading_glow_dot,
-                Some(expected_dot),
+                loading.glow_dot, expected_dot,
                 "glow ping-pongs left-middle-right-middle-left-middle"
             );
             match first_dots {
