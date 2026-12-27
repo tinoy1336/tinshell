@@ -11,7 +11,6 @@ pub mod config;
 pub mod gstreamer;
 pub mod media_load;
 pub mod mpris;
-pub mod path;
 pub mod picker;
 pub mod pipeline;
 pub mod render;
@@ -49,8 +48,8 @@ pub use style::MediaStyle;
 pub use tinshell_services::media_preview::{PreviewMode, PreviewSettings, PreviewStore};
 pub use types::{MediaStatus, MediaTransport, PlaylistEntry};
 pub use window::{
-    ControlsState, EditOutcome, KeyOutcome, MediaWindowMode, MediaWindowSpec, MediaWindowState,
-    RingLoad, Target, resolve_target, ring_for, window_title,
+    ControlsState, KeyOutcome, MediaWindowMode, MediaWindowSpec, MediaWindowState, RingLoad,
+    Target, resolve_target, ring_for, window_title,
 };
 pub use zoom::{
     ZOOM_MAX, ZOOM_MIN, ZOOM_STEP, Zoom, ZoomAction, ZoomLabel, fit_scale, parse_zoom_action,

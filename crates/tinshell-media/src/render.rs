@@ -3,12 +3,15 @@
 
 use cairo::{Format, ImageSurface};
 use tinshell_draw::{Canvas, CornerRadii, GskShadow, Paint, Rect, TextStyle, TextStyleWeight};
-use tinshell_ui::chrome::{draw_status_fallback_line, status_bar_rect};
+use tinshell_ui::chrome::{
+    StatusBarLayout, StatusBarState, StatusSpan, draw_status_bar, layout_status,
+    measure_status_text, status_bar_rect, status_name_hit,
+};
 use tinshell_ui::loading;
 use tinshell_ui::text::style_text;
 use tinshell_ui::{
-    HeadlessSurface, HitMap, HitRegion, LayoutMetrics, RenderTarget, TextAlign, UiError, UiStyle,
-    WidgetId, fit_rect, paint_image, paint_image_with_matrix, try_paint_rgba_gpu,
+    CursorRole, HeadlessSurface, HitMap, HitRegion, LayoutMetrics, RenderTarget, TextAlign,
+    UiError, UiStyle, WidgetId, fit_rect, paint_image, paint_image_with_matrix, try_paint_rgba_gpu,
 };
 
 use crate::animated::AnimationFrame;
@@ -104,7 +107,7 @@ pub fn media_layout_for_state(
 pub fn media_hit_map(layout: &MediaLayout) -> HitMap {
     let mut hits = HitMap::new();
     if let Some(rect) = layout.name {
-        hits.push(HitRegion::new(NAME_BUTTON, rect).focusable());
+        hits.push(status_name_hit(NAME_BUTTON, rect).cursor(CursorRole::Grab));
     }
     if let Some(rect) = layout.zoom {
         hits.push(HitRegion::new(ZOOM_BUTTON, rect).focusable());
@@ -119,10 +122,6 @@ pub fn media_hit_map(layout: &MediaLayout) -> HitMap {
 pub const WINDOW_RADIUS: f64 = 12.0;
 /// Centred loading dots size in logical pixels.
 const LOADING_DOTS_SIZE: f64 = 18.0;
-/// Filename editor font size from the media stylesheet.
-const EDIT_FONT_SIZE: f64 = 12.0;
-/// Gtk.Entry selection fill from the Adwaita theme: accent at 0.3 alpha.
-const EDIT_SELECTION: Paint = Paint::new(53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.3);
 /// Hover text-shadow blur from `.media-name:hover label`.
 const HOVER_GLOW_BLUR: f64 = 10.0;
 /// Hover text-shadow colour from `.media-name:hover label`.
@@ -229,82 +228,15 @@ fn empty_footer_label(state: &MediaWindowState) -> Option<&'static str> {
     state.empty.then_some(EMPTY_FOOTER_LABEL)
 }
 
-/// Gtk entry content box inside the footer name slot.
-pub fn edit_inner_rect(name_rect: Rect) -> Rect {
-    Rect::new(
-        name_rect.x + 6.0,
-        name_rect.y,
-        (name_rect.width - 12.0).max(0.0),
-        name_rect.height,
-    )
-}
-
-fn edit_char_x(
-    layout: &tinshell_ui::pango::Layout,
-    text: &str,
-    _metrics: &LayoutMetrics,
-    index: usize,
-) -> f64 {
-    tinshell_ui::layout_caret_x(layout, text, index)
-}
-
-fn edit_scroll_offset(total_width: f64, inner_width: f64, cursor_x: f64) -> f64 {
-    if total_width <= inner_width || inner_width <= 0.0 {
-        return 0.0;
+/// Footer button text: `no media` on an empty window, else the loaded name.
+pub fn footer_label_text(state: &MediaWindowState) -> Option<String> {
+    if state.loading {
+        return None;
     }
-    // Gtk keeps the caret inside the content box, so the last pixel column
-    // stays reserved for the caret and the text scrolls one column past fit.
-    let cursor_box = (inner_width - 1.0).max(0.0);
-    (cursor_x - cursor_box)
-        .clamp(0.0, (total_width - cursor_box).max(0.0))
-        .round()
-}
-
-/// Character boundary under a logical x coordinate in the filename entry.
-pub fn media_edit_cursor_at_x(
-    state: &MediaWindowState,
-    style: &MediaStyle,
-    ui: &UiStyle,
-    layout: &MediaLayout,
-    x: f64,
-) -> usize {
-    let Some(name_rect) = layout.name else {
-        return state.edit_cursor;
-    };
-    let inner = edit_inner_rect(name_rect);
-    let entry_style = style_text(ui, EDIT_FONT_SIZE, style.text, TextStyleWeight::Normal);
-    let (_surface, cr) = Canvas::new_surface(1, 1).expect("measure surface should be creatable");
-    let canvas = Canvas::new(&cr);
-    let layout_text = canvas.pango_layout_logical(&state.edit_text, &entry_style);
-    let metrics = canvas.layout_metrics(&layout_text);
-    let chars = state.edit_text.chars().count();
-    let cursor = state.edit_cursor.min(chars);
-    let cursor_x = edit_char_x(&layout_text, &state.edit_text, &metrics, cursor);
-    let scroll = edit_scroll_offset(metrics.logical_width, inner.width, cursor_x);
-    let target = x - inner.x + scroll;
-    tinshell_ui::layout_index_at_x(&layout_text, &state.edit_text, target)
-}
-
-/// Surface x of one character boundary in the filename entry.
-pub fn media_edit_caret_x(
-    state: &MediaWindowState,
-    style: &MediaStyle,
-    ui: &UiStyle,
-    layout: &MediaLayout,
-    index: usize,
-) -> Option<f64> {
-    let name_rect = layout.name?;
-    let inner = edit_inner_rect(name_rect);
-    let entry_style = style_text(ui, EDIT_FONT_SIZE, style.text, TextStyleWeight::Normal);
-    let (_surface, cr) = Canvas::new_surface(1, 1).ok()?;
-    let canvas = Canvas::new(&cr);
-    let layout_text = canvas.pango_layout_logical(&state.edit_text, &entry_style);
-    let metrics = canvas.layout_metrics(&layout_text);
-    let chars = state.edit_text.chars().count();
-    let cursor = state.edit_cursor.min(chars);
-    let cursor_x = edit_char_x(&layout_text, &state.edit_text, &metrics, cursor);
-    let scroll = edit_scroll_offset(metrics.logical_width, inner.width, cursor_x);
-    Some(inner.x + edit_char_x(&layout_text, &state.edit_text, &metrics, index.min(chars)) - scroll)
+    if state.empty {
+        return Some(EMPTY_FOOTER_LABEL.to_string());
+    }
+    (state.mode == MediaWindowMode::Viewer && !state.path.is_empty()).then(|| state.name_label())
 }
 
 /// Gsk draws text shadows as a blurred logical-resolution glyph node.
@@ -493,7 +425,18 @@ pub fn draw_media_window(canvas: &Canvas, input: &MediaRenderInput<'_>) -> Media
     } else if let Some(label) = empty_footer_label(state) {
         if let Some(footer) = layout.footer {
             let muted = input.style.text.with_alpha(0.5);
-            draw_status_fallback_line(canvas, &input.ui.font_family, footer, label, muted);
+            let width = measure_status_text(canvas, &input.ui.font_family, label);
+            let status = layout_status(footer, Some((label.to_string(), width)), 0.0, &[]);
+            draw_status_bar(
+                canvas,
+                &input.ui.font_family,
+                &status,
+                muted,
+                input.ui.ink_emphasis,
+                StatusBarState {
+                    name_hovered: input.hover.name,
+                },
+            );
         }
     } else {
         match state.mode {
@@ -524,7 +467,9 @@ pub fn compute_media_layout(canvas: &Canvas, input: &MediaRenderInput<'_>) -> Me
         return layout;
     }
     if state.empty {
-        layout.footer = Some(status_bar_rect(input.width, input.height));
+        let footer = status_bar_rect(input.width, input.height);
+        layout.footer = Some(footer);
+        layout.name = Some(footer);
         return layout;
     }
     let muted = input.style.text.with_alpha(0.5);
@@ -550,22 +495,11 @@ pub fn compute_media_layout(canvas: &Canvas, input: &MediaRenderInput<'_>) -> Me
                 + 12.0;
             let zoom_rect = Rect::new(input.width - 6.0 - zoom_w, footer.y + 3.0, zoom_w, button_h);
             layout.zoom = Some(zoom_rect);
-            if state.editing {
-                let name_rect = Rect::new(
-                    6.0,
-                    footer.y + 3.0,
-                    (zoom_rect.x - 6.0 - 6.0).max(0.0),
-                    button_h,
-                );
-                layout.name = Some(name_rect);
-            } else {
-                let dims = state.dims_label();
-                let dims_w = logical_metrics(canvas, &dims, &body).logical_width.ceil();
-                let dims_x = zoom_rect.x - 6.0 - dims_w;
-                let name_rect =
-                    Rect::new(6.0, footer.y + 3.0, (dims_x - 6.0 - 6.0).max(0.0), button_h);
-                layout.name = Some(name_rect);
-            }
+            let dims = state.dims_label();
+            let dims_w = logical_metrics(canvas, &dims, &body).logical_width.ceil();
+            let dims_x = zoom_rect.x - 6.0 - dims_w;
+            let name_rect = Rect::new(6.0, footer.y + 3.0, (dims_x - 6.0 - 6.0).max(0.0), button_h);
+            layout.name = Some(name_rect);
         }
         MediaWindowMode::Transport => {
             // GtkScale: 16px minimum content height inside 12px vertical
@@ -650,69 +584,39 @@ fn draw_viewer(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut Media
     let emphasis = input.ui.ink_emphasis;
     let body = style_text(input.ui, input.ui.body_size, muted, TextStyleWeight::Normal);
 
-    if state.editing {
-        if let Some(name_rect) = layout.name {
-            let entry_style = style_text(
-                input.ui,
-                EDIT_FONT_SIZE,
-                input.style.text,
-                TextStyleWeight::Normal,
-            );
-            let inner = edit_inner_rect(name_rect);
-            let text = state.edit_text.as_str();
-            let text_layout = canvas.pango_layout_logical(text, &entry_style);
-            let metrics = canvas.layout_metrics(&text_layout);
-            let line_height = metrics.logical_height.ceil();
-            let y = inner.y + (inner.height - line_height) / 2.0;
-            let chars = text.chars().count();
-            let cursor = state.edit_cursor.min(chars);
-            let cursor_x = edit_char_x(&text_layout, text, &metrics, cursor);
-            let scroll = edit_scroll_offset(metrics.logical_width, inner.width, cursor_x);
-            let _ = canvas.context().save();
-            canvas
-                .context()
-                .rectangle(inner.x, inner.y, inner.width, inner.height);
-            canvas.context().clip();
-            canvas.draw_layout(inner.x - scroll, y, &text_layout);
-            let _ = (chars, cursor_x, line_height, y);
-            tinshell_ui::draw_text_caret_and_selection(
-                canvas,
-                &tinshell_ui::TextCaretSpec {
-                    text,
-                    style: &entry_style,
-                    inner,
-                    cursor,
-                    selection: state.edit_selection(),
-                    scroll,
-                    focused: true,
-                    caret_visible: true,
-                    caret_colour: entry_style.colour,
-                    selection_colour: EDIT_SELECTION,
-                },
-            );
-            let _ = canvas.context().restore();
-        }
-    } else {
-        if let Some(name_rect) = layout.name {
-            let colour = if input.hover.name { emphasis } else { muted };
-            let style = style_text(input.ui, input.ui.body_size, colour, TextStyleWeight::Bold);
-            let inner = Rect::new(
-                name_rect.x + 6.0,
-                name_rect.y,
-                (name_rect.width - 12.0).max(0.0),
-                name_rect.height,
-            );
-            let label = state.name_label();
-            let glow = input.hover.name.then_some(HOVER_GLOW_COLOUR);
-            draw_logical_text_with_glow(canvas, inner, &label, &style, TextAlign::Left, glow);
-        }
-        let dims = state.dims_label();
-        let dims_w = logical_metrics(canvas, &dims, &body).logical_width.ceil();
-        if let Some(zoom_rect) = layout.zoom {
-            let dims_x = zoom_rect.x - 6.0 - dims_w;
-            let dims_rect = Rect::new(dims_x, footer.y + 3.0, dims_w, footer.height - 6.0);
-            draw_logical_text(canvas, dims_rect, &dims, &body, TextAlign::Right);
-        }
+    if let Some(name_rect) = layout.name {
+        let status = StatusBarLayout {
+            rect: footer,
+            name: Some(StatusSpan {
+                rect: name_rect,
+                text: footer_label_text(state).unwrap_or_default(),
+            }),
+            separators: Vec::new(),
+            details: Vec::new(),
+        };
+        let _ = canvas.context().save();
+        canvas
+            .context()
+            .rectangle(0.0, -10_000.0, name_rect.right(), 20_000.0);
+        canvas.context().clip();
+        draw_status_bar(
+            canvas,
+            &input.ui.font_family,
+            &status,
+            muted,
+            emphasis,
+            StatusBarState {
+                name_hovered: input.hover.name,
+            },
+        );
+        let _ = canvas.context().restore();
+    }
+    let dims = state.dims_label();
+    let dims_w = logical_metrics(canvas, &dims, &body).logical_width.ceil();
+    if let Some(zoom_rect) = layout.zoom {
+        let dims_x = zoom_rect.x - 6.0 - dims_w;
+        let dims_rect = Rect::new(dims_x, footer.y + 3.0, dims_w, footer.height - 6.0);
+        draw_logical_text(canvas, dims_rect, &dims, &body, TextAlign::Right);
     }
     if let Some(zoom_rect) = layout.zoom {
         let colour = if input.hover.zoom { emphasis } else { muted };
@@ -1047,11 +951,23 @@ mod tests {
         assert_eq!(footer, status_bar_rect(670.0, 380.0));
         assert_eq!(footer.height, tinshell_ui::chrome::STATUS_HEIGHT);
         assert_eq!(layout.controls, None);
-        assert_eq!(layout.name, None);
+        assert_eq!(layout.name, Some(footer));
         assert_eq!(layout.zoom, None);
         assert_eq!(layout.seek, None);
         assert_eq!(layout.picture, None);
-        assert!(media_hit_map(&layout).regions().is_empty());
+        let hits = media_hit_map(&layout);
+        assert_eq!(hits.regions().len(), 1);
+        assert_eq!(
+            hits.hit(tinshell_draw::Point::new(
+                footer.x + footer.width / 2.0,
+                footer.y + footer.height / 2.0
+            )),
+            Some(NAME_BUTTON)
+        );
+        assert_eq!(
+            hits.cursor_at(tinshell_draw::Point::new(10.0, footer.y + 10.0)),
+            CursorRole::Grab
+        );
         let card = pixel(&surface, 300, 300);
         let (r, g, b, a) = card;
         assert_eq!((r, g, b), (5, 6, 8));
@@ -1062,6 +978,43 @@ mod tests {
             .count();
         assert!(painted > 0, "empty footer must paint the no media label");
         assert_eq!(empty_footer_label(&state), Some("no media"));
+        assert_eq!(footer_label_text(&state), Some("no media".to_string()));
+        let (_, hovered) = render(
+            &state,
+            MediaHover {
+                name: true,
+                ..MediaHover::default()
+            },
+        );
+        assert!(
+            diff_bounds(&surface, &hovered).is_some(),
+            "hovering the empty footer must paint a glow"
+        );
+    }
+
+    #[test]
+    fn loaded_footer_shows_the_file_name_and_is_interactive() {
+        let state = state_with_viewer();
+        assert_eq!(footer_label_text(&state), Some("photo.png".to_string()));
+        let (layout, rest) = render(&state, MediaHover::default());
+        let name = layout.name.expect("loaded footer name slot");
+        let hits = media_hit_map(&layout);
+        assert_eq!(
+            hits.hit(tinshell_draw::Point::new(name.x + 2.0, name.y + 2.0)),
+            Some(NAME_BUTTON)
+        );
+        assert_eq!(
+            hits.cursor_at(tinshell_draw::Point::new(name.x + 2.0, name.y + 2.0)),
+            CursorRole::Grab
+        );
+        let (_, hovered) = render(
+            &state,
+            MediaHover {
+                name: true,
+                ..MediaHover::default()
+            },
+        );
+        assert!(diff_bounds(&rest, &hovered).is_some());
     }
 
     #[test]
@@ -1550,86 +1503,6 @@ mod tests {
     }
 
     #[test]
-    fn filename_editor_paints_selection_and_caret_without_a_glow() {
-        let mut state = state_with_viewer();
-        state.path = "/tmp/fixtures/media/still.png".into();
-        let (_, rest) = render(&state, MediaHover::default());
-        assert!(state.begin_edit());
-        assert_eq!(
-            state.edit_selection(),
-            Some((0, state.edit_text.chars().count()))
-        );
-        let (edited_layout, edited) = render(&state, MediaHover::default());
-        let inner = edit_inner_rect(edited_layout.name.unwrap());
-        let selection_bounds = diff_bounds(&rest, &edited).expect("selection highlight paints");
-        assert_eq!(selection_bounds.0, inner.x as i32);
-        let selection_column = (inner.y as i32..(inner.y + inner.height) as i32)
-            .filter(|y| pixel(&edited, inner.x as i32, *y) == (230, 230, 230, 255))
-            .count();
-        assert_eq!(
-            selection_column, 0,
-            "the caret is hidden while the selection is active"
-        );
-        state.edit_move_home(false);
-        assert_eq!(state.edit_selection(), None);
-        let (_, careted) = render(&state, MediaHover::default());
-        let caret_column = (inner.y as i32..(inner.y + inner.height) as i32)
-            .filter(|y| pixel(&careted, inner.x as i32, *y) == (230, 230, 230, 255))
-            .count();
-        assert!(
-            caret_column >= 14,
-            "focused caret should paint at the cursor: {caret_column}"
-        );
-    }
-
-    #[test]
-    fn filename_editor_scrolls_a_long_path_to_the_caret() {
-        let mut state = state_with_viewer();
-        state.path = "/tmp/fixtures/media/a-very-long-media-file-name-for-footer-ellipsis-checks-that-scrolls-past-the-editor-slot-overflow.png".into();
-        assert!(state.begin_edit());
-        let (layout, _) = render(&state, MediaHover::default());
-        let inner = edit_inner_rect(layout.name.unwrap());
-        let ui = UiStyle::builtin();
-        let style = MediaStyle::default();
-        let entry_style = style_text(&ui, EDIT_FONT_SIZE, style.text, TextStyleWeight::Normal);
-        let (_surface, cr) =
-            Canvas::new_surface(1, 1).expect("measure surface should be creatable");
-        let canvas = Canvas::new(&cr);
-        let text_layout = canvas.pango_layout_logical(&state.edit_text, &entry_style);
-        let metrics = canvas.layout_metrics(&text_layout);
-        let chars = state.edit_text.chars().count();
-        let cursor_x = edit_char_x(&text_layout, &state.edit_text, &metrics, chars);
-        assert!(metrics.logical_width > inner.width);
-        let scroll = edit_scroll_offset(metrics.logical_width, inner.width, cursor_x);
-        assert!(scroll > 0.0);
-        assert_eq!(
-            cursor_x.round() - scroll,
-            inner.width - 1.0,
-            "the caret stays inside the reserved last column"
-        );
-        assert_eq!(
-            edit_scroll_offset(metrics.logical_width, inner.width, 0.0),
-            0.0
-        );
-        let selection_end =
-            edit_char_x(&text_layout, &state.edit_text, &metrics, chars).round() - scroll;
-        assert!(selection_end <= inner.width && selection_end >= inner.width - 1.0);
-    }
-
-    #[test]
-    fn editing_the_filename_swaps_the_footer_slot_and_keeps_height() {
-        let mut state = state_with_viewer();
-        let (layout, before) = render_with_still(&state, None);
-        let footer = layout.footer.unwrap();
-        assert!(state.begin_edit());
-        state.edit_input("/tmp/user/very-long-name.png");
-        let (edited_layout, after) = render_with_still(&state, None);
-        assert_eq!(edited_layout.footer.unwrap(), footer);
-        assert_ne!(rendered_bytes(&before), rendered_bytes(&after));
-        assert!(state.end_edit(false) == crate::window::EditOutcome::Unchanged);
-    }
-
-    #[test]
     fn transport_placeholder_paints_and_album_art_fills_the_frame() {
         let mut state =
             MediaWindowState::new(MediaWindowSpec::new(0, 670.0, 380.0), PathBuf::from("/tmp"));
@@ -1682,13 +1555,6 @@ mod tests {
         assert_ne!(full_px, hidden_px);
         assert_ne!(half_px, hidden_px);
         assert_ne!(full_px, half_px);
-    }
-
-    fn rendered_bytes(surface: &ImageSurface) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        let mut cursor = std::io::Cursor::new(&mut bytes);
-        surface.write_to_png(&mut cursor).unwrap();
-        bytes
     }
 
     #[test]
@@ -1823,71 +1689,5 @@ mod tests {
             bytes
         };
         assert_eq!(paint(true), paint(false));
-    }
-
-    fn bright_column_pixels(surface: &ImageSurface, x: i32, rect: Rect) -> usize {
-        let mut count = 0usize;
-        for y in rect.y.ceil() as i32..rect.bottom().floor() as i32 {
-            let (r, g, b, a) = pixel(surface, x, y);
-            if a > 120 && r > 80 && g > 80 && b > 80 {
-                count += 1;
-            }
-        }
-        count
-    }
-
-    #[test]
-    fn filename_editor_paints_caret_selection_and_clipped_scroll_caret() {
-        let style = MediaStyle::default();
-        let ui = UiStyle::builtin();
-        let mut state = state_with_viewer();
-        state.path = String::new();
-        state.editing = true;
-        state.edit_text = String::new();
-        state.edit_cursor = 0;
-        state.edit_anchor = None;
-        let (layout, focused) = render(&state, MediaHover::default());
-        let name = layout.name.unwrap();
-        let inner = edit_inner_rect(name);
-        let caret_x = media_edit_caret_x(&state, &style, &ui, &layout, 0).unwrap();
-        let focused_bright = bright_column_pixels(&focused, caret_x.floor() as i32, inner);
-        state.editing = false;
-        let (layout, unfocused) = render(&state, MediaHover::default());
-        let name = layout.name.unwrap();
-        let inner = edit_inner_rect(name);
-        let unfocused_bright = bright_column_pixels(&unfocused, caret_x.floor() as i32, inner);
-        assert!(focused_bright > unfocused_bright);
-        assert!(focused_bright > 0);
-
-        state.editing = true;
-        state.edit_text = "hello".into();
-        state.edit_cursor = 4;
-        state.edit_anchor = None;
-        let (layout, plain) = render(&state, MediaHover::default());
-        state.edit_anchor = Some(0);
-        state.edit_cursor = 4;
-        let (_, selected) = render(&state, MediaHover::default());
-        let name = layout.name.unwrap();
-        let inner = edit_inner_rect(name);
-        let mut diff = 0usize;
-        for y in inner.y.ceil() as i32..inner.bottom().floor() as i32 {
-            for x in inner.x.ceil() as i32..inner.right().floor() as i32 {
-                if pixel(&plain, x, y) != pixel(&selected, x, y) {
-                    diff += 1;
-                }
-            }
-        }
-        assert!(diff > 0, "selection paints over the filename entry");
-
-        let long = format!("/tmp/{}.png", "long-artwork-name-".repeat(8));
-        state.edit_text = long;
-        state.edit_cursor = state.edit_text.chars().count();
-        state.edit_anchor = None;
-        let (layout, scrolled) = render(&state, MediaHover::default());
-        let name = layout.name.unwrap();
-        let inner = edit_inner_rect(name);
-        let caret_x = media_edit_caret_x(&state, &style, &ui, &layout, state.edit_cursor).unwrap();
-        assert!(caret_x >= inner.x && caret_x <= inner.right());
-        assert!(bright_column_pixels(&scrolled, caret_x.floor() as i32, inner) > 0);
     }
 }

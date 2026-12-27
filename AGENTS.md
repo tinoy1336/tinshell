@@ -176,7 +176,7 @@ paths, names or machine state.
 | `tinshell-window` | Production and development layer namespaces and app ids, layer-surface descriptors, anchors, keyboard modes, margins, input and blur regions, floating size rules, session-lock and input-panel descriptors. |
 | `tinshell-log` | Tagged log lines with stderr, append-only file and tee sinks, best-effort `log_to`, and debug switch parsing. |
 | `tinshell-ipc` | Length-prefixed JSON request and reply frames, versioned calls, structured error categories, exit-code rules, typed applets frames and envelopes, route map parsing and routing decisions. |
-| `tinshell-services` | External service names for production and development, notification, portal file-chooser and polkit client traits, PAM authentication through system libpam, greetd framing and client, the `Authenticator` interface, Hyprland command and event socket protocols, the shared media preview store and systemd user unit command builders. |
+| `tinshell-services` | External service names for production and development, notification, portal file-chooser and polkit client traits, the XDG portal FileChooser frontend session-bus client, PAM authentication through system libpam, greetd framing and client, the `Authenticator` interface, Hyprland command and event socket protocols, the shared media preview store and systemd user unit command builders. |
 | `tinshell-slice` | Dock pill with the clock applet, dock menu, floating card shell and header, deterministic Cairo/Pango PNG renders and an isolated Wayland host entry for development. |
 | `tinshell-app` | Shared app runtime: calloop event loop, timer scheduling, service event channel, command registry over the IPC protocol, shared `config get\|set\|reload\|all` handlers, IPC listener and request bridge, deployment identity and paths, Wayland layer-shell, XDG card and session-lock window hosting through `tinshell-window`, the `bridge` window attach and present API, and the lazy app lifecycle. |
 | `tinshell-ui` | Shared Cairo/Pango widget toolkit: logical geometry and row/column layout, hit regions, hover/focus/press/scroll/key input routing, text and icon drawing, buttons, rows, scrolling lists, menus, text input editing, popup placement, the card window framework and deterministic headless PNG rendering. |
@@ -1441,9 +1441,20 @@ Notes, files, annotate and media:
 - Media: `open` loads exactly the named file; `ring` is the only folder ring;
   refused targets build no window and add no queue entry. Window titles stay
   `media` or `media-N` matching the cascade rule; natural artwork size does not
-  resize the window. A blank media window (`empty`) paints the shared bottom
-  card-chrome status bar with the muted label `no media`; loaded viewer and
-  transport footers, hit regions, cursor roles and window sizing are unchanged.
+  resize the window. A blank media window (`empty`) and a loaded viewer render
+  the bottom-left footer through `tinshell_ui::chrome` status primitives: `no
+  media` when empty and the loaded file name when a viewer has content. The
+  footer is focusable with a hover glow and grab cursor; clicking it opens one
+  XDG desktop portal `org.freedesktop.portal.FileChooser.OpenFile` request for
+  that window through the session-bus client in `tinshell-services::portal`,
+  with single-file selection, media MIME filters and no parent window id (the
+  stack has no xdg-foreign export handle). The worker wakes the host loop when
+  the response or failure arrives. The picked file loads through the normal
+  deferred load path: empty loads it, a loaded window replaces its content,
+  cancel and portal errors leave state unchanged, non-media files are refused,
+  and duplicate clicks while a request is open do not spawn another. No
+  bottom-left path entry field or inline filename editing remains; transport
+  controls, viewer zoom/dims and other window status stay unchanged.
   Video, album-art and animated frames try `try_paint_rgba_gpu` before the CPU
   premultiply path; CPU fallback caches one
   premultiplied ARGB32 surface per slot (video, art, current animation frame)

@@ -46,13 +46,11 @@ use crate::state::{
 };
 use crate::types::{MediaStatus, MediaTransport, PlaylistEntry};
 use crate::window::{
-    EditOutcome, KeyOutcome, MEDIA_TITLE_STEM, MediaWindowMode, MediaWindowSpec, MediaWindowState,
-    RingLoad, Target, resolve_target, ring_for, window_title,
+    KeyOutcome, MEDIA_TITLE_STEM, MediaWindowMode, MediaWindowSpec, MediaWindowState, RingLoad,
+    Target, resolve_target, ring_for, window_title,
 };
 use tinshell_services::media_preview::{PreviewMode, PreviewSettings, PreviewStore};
-use tinshell_ui::{
-    HeadlessSurface, Key, Modifiers, RenderTarget, SystemTextClipboard, TextClipboard, UiStyle,
-};
+use tinshell_ui::{HeadlessSurface, Key, Modifiers, RenderTarget, UiStyle};
 
 use crate::render::{
     MediaHover, MediaLayout, MediaRenderInput, NAME_BUTTON, SEEK_CATCHER, ZOOM_BUTTON,
@@ -866,7 +864,6 @@ impl MediaApp {
                 payload.muted,
                 payload.speed,
             );
-            state.prompted = false;
         } else if payload.mode == MediaWindowMode::Viewer {
             let mut loaded_ring = false;
             if let Some(ring_path) = payload
@@ -1019,11 +1016,6 @@ impl MediaApp {
             state.controls.opacity.to_bits().hash(&mut hasher);
             state.scrubbing.hash(&mut hasher);
             state.scrub_fraction.to_bits().hash(&mut hasher);
-            state.editing.hash(&mut hasher);
-            state.edit_text.hash(&mut hasher);
-            state.edit_committed_len.hash(&mut hasher);
-            state.edit_cursor.hash(&mut hasher);
-            state.edit_anchor.hash(&mut hasher);
             state.hover_name.hash(&mut hasher);
             state.hover_zoom.hash(&mut hasher);
             state.animation_frames().hash(&mut hasher);
@@ -1268,8 +1260,6 @@ impl MediaApp {
                 pipeline.open(&path);
             }
             state.show_controls(self.now_ms, self.auto_hide_ms());
-        } else {
-            state.prompted = false;
         }
         self.windows.push(MediaWindow {
             id,
@@ -1397,7 +1387,6 @@ impl MediaApp {
             return Err("media window is not open".to_string());
         };
         window.state.begin_loading();
-        window.state.prompted = true;
         window.still_surface = None;
         let gif_cap = self
             .window(id)
@@ -1576,7 +1565,6 @@ impl MediaApp {
             }
             self.cancel_picker(id);
             if let Some(window) = self.window_mut(id) {
-                let _ = window.state.end_edit(false);
                 window.state.scrubbing = false;
             }
             self.focus_id(id);
@@ -1809,17 +1797,6 @@ impl MediaApp {
         ))
     }
 
-    fn finish_edit_window(&mut self, id: usize, commit: bool) -> EditOutcome {
-        let Some(window) = self.window_mut(id) else {
-            return EditOutcome::Unchanged;
-        };
-        let outcome = window.state.end_edit(commit);
-        if let EditOutcome::Load(path) = &outcome {
-            let _ = self.begin_media_load(id, path.clone(), false);
-        }
-        outcome
-    }
-
     fn handle_media_pointer(
         &mut self,
         id: usize,
@@ -1839,30 +1816,12 @@ impl MediaApp {
         let auto_hide = self.auto_hide_ms();
         let now = self.now_ms;
         let seek = layout.seek;
-        let edit_index = self
-            .window(id)
-            .filter(|window| window.state.editing)
-            .map(|window| {
-                crate::render::media_edit_cursor_at_x(
-                    &window.state,
-                    &self.render_style,
-                    &self.ui_style,
-                    &layout,
-                    x,
-                )
-            });
         match kind {
             PointerKind::Motion | PointerKind::Enter => {
                 let mut seek_seconds = None;
                 let mut rate = None;
                 if let Some(window) = self.window_mut(id) {
-                    if window.state.editing
-                        && window.state.edit_dragging
-                        && let Some(index) = edit_index
-                    {
-                        window.state.edit_pointer_drag(index);
-                    }
-                    window.state.hover_name = !window.state.editing && hit == Some(NAME_BUTTON);
+                    window.state.hover_name = hit == Some(NAME_BUTTON);
                     window.state.hover_zoom = hit == Some(ZOOM_BUTTON);
                     window.state.on_motion(now, auto_hide);
                     if window.state.scrubbing
@@ -1902,15 +1861,7 @@ impl MediaApp {
             }
             PointerKind::Press(0x110) => {
                 if hit == Some(NAME_BUTTON) {
-                    if let Some(window) = self.window_mut(id) {
-                        if window.state.editing {
-                            if let Some(index) = edit_index {
-                                window.state.edit_pointer_press(index);
-                            }
-                        } else {
-                            window.state.begin_edit();
-                        }
-                    }
+                    self.request_picker(id);
                     return true;
                 }
                 if hit == Some(ZOOM_BUTTON) {
@@ -1956,13 +1907,10 @@ impl MediaApp {
             }
             PointerKind::Release(0x110) => {
                 let mut rate = None;
-                if let Some(window) = self.window_mut(id) {
-                    if window.state.editing {
-                        window.state.edit_pointer_release();
-                    }
-                    if window.state.scrubbing {
-                        rate = window.state.end_scrub();
-                    }
+                if let Some(window) = self.window_mut(id)
+                    && window.state.scrubbing
+                {
+                    rate = window.state.end_scrub();
                 }
                 if let Some(rate) = rate
                     && let Some(window) = self.window_mut(id)
@@ -2180,18 +2128,18 @@ impl MediaApp {
         None
     }
 
-    fn maybe_prompt_for_file(&mut self, id: usize) {
-        let Some(window) = self.window_mut(id) else {
+    fn request_picker(&mut self, id: usize) {
+        let Some(window) = self.window(id) else {
             return;
         };
-        if window.state.torn || window.state.prompted || !window.state.empty {
+        if window.state.torn || window.state.loading {
             return;
         }
-        window.state.prompted = true;
         if self.pickers.iter().any(|task| task.window_id == id) {
             return;
         }
-        let (receiver, cancel) = picker::spawn_picker(self.picker_bus_address.clone());
+        let wake = self.control.as_ref().map(|control| control.wake_handle());
+        let (receiver, cancel) = picker::spawn_picker(self.picker_bus_address.clone(), wake);
         self.pickers.push(PickerTask {
             window_id: id,
             receiver,
@@ -2202,8 +2150,7 @@ impl MediaApp {
     fn cancel_picker(&mut self, id: usize) {
         if let Some(index) = self.pickers.iter().position(|task| task.window_id == id) {
             let task = self.pickers.remove(index);
-            task.cancel
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            picker::cancel_picker(&task.cancel);
         }
     }
 
@@ -2222,9 +2169,14 @@ impl MediaApp {
         }
         self.pickers = remaining;
         for (id, path) in picked {
-            if self.window(id).is_some_and(|window| !window.state.torn) {
-                let _ = self.begin_media_load(id, path, false);
+            if self.window(id).is_none_or(|window| window.state.torn) {
+                continue;
             }
+            if media_kind(&path) == crate::classify::MediaKind::Other {
+                eprintln!("media: ignored non-media file prompt selection: {path}");
+                continue;
+            }
+            let _ = self.begin_media_load(id, path, false);
         }
     }
 
@@ -2248,9 +2200,6 @@ impl MediaApp {
     }
 
     fn begin_media_drag(&mut self, id: usize, x: f64, y: f64, serial: Option<u32>) {
-        if self.window(id).is_some_and(|window| window.state.editing) {
-            return;
-        }
         let Some(path) = self.current_media_path(id) else {
             return;
         };
@@ -2555,22 +2504,6 @@ impl MediaApp {
         handled
     }
 
-    /// Commit the filename editor on the active viewer.
-    pub fn finish_edit(&mut self, commit: bool) -> EditOutcome {
-        let Some(index) = self.active_viewer_index() else {
-            return EditOutcome::Unchanged;
-        };
-        let id = self.windows[index].id;
-        if self.windows[index].state.loading {
-            return EditOutcome::Unchanged;
-        }
-        let outcome = self.windows[index].state.end_edit(commit);
-        if let EditOutcome::Load(path) = &outcome {
-            let _ = self.begin_media_load(id, path.clone(), false);
-        }
-        outcome
-    }
-
     pub fn preview_settings(&self) -> PreviewSettings {
         self.preview.settings()
     }
@@ -2658,10 +2591,10 @@ impl WindowApplication for MediaApp {
         let Some(layout) = self.layout_for(id) else {
             return tinshell_ui::CursorRole::Default;
         };
-        let editing = self.window(id).is_some_and(|window| window.state.editing);
-        match layout.name {
-            Some(name) if editing => tinshell_ui::text_input_cursor_at(name, x, y),
-            _ => tinshell_ui::CursorRole::Default,
+        if media_hit_map(&layout).hit(Point::new(x, y)) == Some(NAME_BUTTON) {
+            tinshell_ui::CursorRole::Grab
+        } else {
+            tinshell_ui::CursorRole::Default
         }
     }
 
@@ -2688,7 +2621,6 @@ impl WindowApplication for MediaApp {
                         .configure(f64::from(*width), f64::from(*height), scale);
                 }
                 self.mark_state_changed();
-                self.maybe_prompt_for_file(id);
             }
             WindowEvent::Close(_) => {
                 self.close_window(id);
@@ -2722,108 +2654,6 @@ impl WindowApplication for MediaApp {
                     alt: modifiers.alt,
                     super_key: modifiers.super_key,
                 };
-                let editing = self.window(id).is_some_and(|window| window.state.editing);
-                if editing {
-                    let plain_text = !mods.ctrl
-                        && !mods.alt
-                        && !mods.super_key
-                        && utf8.as_deref().is_some_and(|text| {
-                            !text.is_empty() && text.chars().all(|ch| !ch.is_control())
-                        });
-                    let mut commit: Option<bool> = None;
-                    if let Some(window) = self.window_mut(id) {
-                        match key {
-                            Key::Escape => commit = Some(false),
-                            Key::Enter => commit = Some(true),
-                            Key::Tab => {
-                                let _ = window.state.edit_tab(mods.shift);
-                            }
-                            Key::Backspace if mods.ctrl && !mods.alt && !mods.super_key => {
-                                window.state.edit_delete_word_backward();
-                            }
-                            Key::Backspace => {
-                                window.state.edit_backspace();
-                            }
-                            Key::Delete if mods.ctrl && !mods.alt && !mods.super_key => {
-                                window.state.edit_delete_word_forward();
-                            }
-                            Key::Delete => {
-                                window.state.edit_delete();
-                            }
-                            Key::Left if mods.ctrl && !mods.alt && !mods.super_key => {
-                                window.state.edit_move_word_left(mods.shift);
-                            }
-                            Key::Left => window.state.edit_move_left(mods.shift),
-                            Key::Right if mods.ctrl && !mods.alt && !mods.super_key => {
-                                window.state.edit_move_word_right(mods.shift);
-                            }
-                            Key::Right if window.state.edit_accept().is_none() => {
-                                window.state.edit_move_right(mods.shift);
-                            }
-                            Key::Home => window.state.edit_move_home(mods.shift),
-                            Key::End => window.state.edit_move_end(mods.shift),
-                            Key::Character(ch)
-                                if mods.ctrl
-                                    && !mods.alt
-                                    && !mods.super_key
-                                    && ch.eq_ignore_ascii_case(&'a') =>
-                            {
-                                window.state.edit_select_all();
-                            }
-                            Key::Character(ch)
-                                if mods.ctrl
-                                    && !mods.alt
-                                    && !mods.super_key
-                                    && ch.eq_ignore_ascii_case(&'c') =>
-                            {
-                                if let Some(text) = window.state.edit_selected_text() {
-                                    SystemTextClipboard.write_text(&text);
-                                }
-                            }
-                            Key::Character(ch)
-                                if mods.ctrl
-                                    && !mods.alt
-                                    && !mods.super_key
-                                    && ch.eq_ignore_ascii_case(&'x') =>
-                            {
-                                if let Some(text) = window.state.edit_cut_selection() {
-                                    SystemTextClipboard.write_text(&text);
-                                }
-                            }
-                            Key::Character(ch)
-                                if mods.ctrl
-                                    && !mods.alt
-                                    && !mods.super_key
-                                    && ch.eq_ignore_ascii_case(&'v') =>
-                            {
-                                if let Some(text) = SystemTextClipboard.read_text()
-                                    && !text.is_empty()
-                                {
-                                    window.state.edit_push(&text);
-                                }
-                            }
-                            Key::Character(ch) if !mods.ctrl && !mods.alt && !mods.super_key => {
-                                if let Some(text) = utf8.as_deref().filter(|text| {
-                                    !text.is_empty() && text.chars().all(|ch| !ch.is_control())
-                                }) {
-                                    window.state.edit_push(text);
-                                } else {
-                                    window.state.edit_push(&ch.to_string());
-                                }
-                            }
-                            _ if plain_text => {
-                                if let Some(text) = utf8.as_deref() {
-                                    window.state.edit_push(text);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let Some(commit) = commit {
-                        let _ = self.finish_edit_window(id, commit);
-                    }
-                    return;
-                }
                 let outcome = self
                     .window_mut(id)
                     .map(|window| window.state.handle_key(key, mods));
@@ -3188,24 +3018,6 @@ mod tests {
     }
 
     #[test]
-    fn filename_edit_commit_loads_through_the_app() {
-        let dir = scratch("edit-app");
-        let image = photo(&dir);
-        let other = dir.join("other.png");
-        std::fs::write(&other, png_bytes()).unwrap();
-        let mut state = app(&dir);
-        state.open_path(Some(&image)).unwrap();
-        let id = state.active_window_id().unwrap();
-        assert!(state.window_state_mut(id).unwrap().begin_edit());
-        let edited = other.to_string_lossy().into_owned();
-        state.window_state_mut(id).unwrap().edit_input(&edited);
-        assert_eq!(state.finish_edit(true), EditOutcome::Load(edited.clone()));
-        settle_media_loads(&mut state);
-        assert_eq!(state.window_state(id).unwrap().path, edited);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
     fn closing_the_last_window_signals_unload_and_windows_render() {
         let dir = scratch("window-app");
         let image = photo(&dir);
@@ -3256,25 +3068,6 @@ mod tests {
         }
     }
 
-    fn window_key(utf8: &str, keysym: Option<u32>) -> WindowEvent {
-        window_key_mods(utf8, keysym, tinshell_app::KeyModifiers::default())
-    }
-
-    fn window_key_mods(
-        utf8: &str,
-        keysym: Option<u32>,
-        modifiers: tinshell_app::KeyModifiers,
-    ) -> WindowEvent {
-        WindowEvent::Key {
-            window: tinshell_app::WindowId(1),
-            keycode: 0,
-            keysym,
-            utf8: Some(utf8.to_string()),
-            pressed: true,
-            modifiers,
-        }
-    }
-
     fn center(rect: tinshell_draw::Rect) -> (f64, f64) {
         (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
     }
@@ -3307,27 +3100,10 @@ mod tests {
 
         let name = state.layout_for(viewer_id).unwrap().name.unwrap();
         let (nx, ny) = center(name);
-        state.window_event(
-            &viewer_key,
-            &window_pointer(PointerKind::Press(0x110), nx, ny),
-        );
-        state.window_event(
-            &viewer_key,
-            &window_pointer(PointerKind::Release(0x110), nx, ny),
-        );
-        assert!(state.window_state(viewer_id).unwrap().editing);
-        let before = state.window_state(viewer_id).unwrap().edit_text.clone();
-        let len = before.chars().count();
-        assert_eq!(
-            state.window_state(viewer_id).unwrap().edit_selection(),
-            Some((0, len))
-        );
-        state.window_event(&viewer_key, &window_key("", Some(0xff08)));
-        assert!(state.window_state(viewer_id).unwrap().edit_text.is_empty());
-        state.window_event(&viewer_key, &window_key("x", Some(u32::from('x'))));
-        assert_eq!(state.window_state(viewer_id).unwrap().edit_text, "x");
-        state.window_event(&viewer_key, &window_key("\u{1b}", Some(0xff1b)));
-        assert!(!state.window_state(viewer_id).unwrap().editing);
+        state.window_event(&viewer_key, &window_pointer(PointerKind::Motion, nx, ny));
+        assert!(state.window_state(viewer_id).unwrap().hover_name);
+        state.window_event(&viewer_key, &window_pointer(PointerKind::Leave, 0.0, 0.0));
+        assert!(!state.window_state(viewer_id).unwrap().hover_name);
 
         state.open_path(Some(&track)).unwrap();
         let audio_id = state.active_window_id().unwrap();
@@ -3351,115 +3127,6 @@ mod tests {
         assert!(!state.window_state(audio_id).unwrap().scrubbing);
         let position = state.active_status().unwrap().time_pos.unwrap();
         assert!((position - 45.0).abs() < 2.0, "position was {position}");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn filename_editor_pointer_drag_and_keyboard_selection() {
-        let dir = scratch("edit-pointer");
-        let image = photo(&dir);
-        let mut state = app(&dir);
-        state.open_path(Some(&image)).unwrap();
-        let id = state.active_window_id().unwrap();
-        let key = format!("media-{id}");
-        let name = state.layout_for(id).unwrap().name.unwrap();
-        let (nx, ny) = center(name);
-        state.window_event(&key, &window_pointer(PointerKind::Press(0x110), nx, ny));
-        state.window_event(&key, &window_pointer(PointerKind::Release(0x110), nx, ny));
-        let original = state.window_state(id).unwrap().edit_text.clone();
-        let len = original.chars().count();
-        assert_eq!(
-            state.window_state(id).unwrap().edit_selection(),
-            Some((0, len))
-        );
-
-        let inner = crate::render::edit_inner_rect(name);
-        let y = inner.y + inner.height / 2.0;
-        let start_x = inner.x + inner.width * 0.25;
-        let end_x = inner.x + inner.width * 0.75;
-        state.window_event(&key, &window_pointer(PointerKind::Press(0x110), start_x, y));
-        assert!(state.window_state(id).unwrap().edit_dragging);
-        state.window_event(&key, &window_pointer(PointerKind::Motion, end_x, y));
-        state.window_event(&key, &window_pointer(PointerKind::Release(0x110), end_x, y));
-        let edited = state.window_state(id).unwrap();
-        assert_eq!(edited.edit_text, original);
-        let (start, end) = edited.edit_selection().expect("drag selects text");
-        assert!(end > start && end <= len);
-        assert!(!edited.edit_dragging);
-
-        state.window_event(&key, &window_key("", Some(0xff50)));
-        assert_eq!(state.window_state(id).unwrap().edit_cursor, 0);
-        assert_eq!(state.window_state(id).unwrap().edit_selection(), None);
-        let shift = tinshell_app::KeyModifiers {
-            shift: true,
-            ..tinshell_app::KeyModifiers::default()
-        };
-        state.window_event(&key, &window_key_mods("", Some(0xff53), shift));
-        state.window_event(&key, &window_key_mods("", Some(0xff53), shift));
-        assert_eq!(
-            state.window_state(id).unwrap().edit_selection(),
-            Some((0, 2))
-        );
-        let ctrl = tinshell_app::KeyModifiers {
-            ctrl: true,
-            ..tinshell_app::KeyModifiers::default()
-        };
-        state.window_event(&key, &window_key_mods("a", Some(u32::from('a')), ctrl));
-        assert_eq!(
-            state.window_state(id).unwrap().edit_selection(),
-            Some((0, len))
-        );
-        state.window_event(&key, &window_key("q", Some(u32::from('q'))));
-        assert_eq!(state.window_state(id).unwrap().edit_text, "q");
-        state.window_event(&key, &window_key("\u{1b}", Some(0xff1b)));
-        assert!(!state.window_state(id).unwrap().editing);
-        assert_eq!(state.window_state(id).unwrap().path, original);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn filename_editor_ignores_modifier_keys_and_keeps_typing_and_shortcuts() {
-        let dir = scratch("edit-modifiers");
-        let image = photo(&dir);
-        let mut state = app(&dir);
-        state.open_path(Some(&image)).unwrap();
-        let id = state.active_window_id().unwrap();
-        let key = format!("media-{id}");
-        let name = state.layout_for(id).unwrap().name.unwrap();
-        let (nx, ny) = center(name);
-        state.window_event(&key, &window_pointer(PointerKind::Press(0x110), nx, ny));
-        state.window_event(&key, &window_pointer(PointerKind::Release(0x110), nx, ny));
-        let original = state.window_state(id).unwrap().edit_text.clone();
-        let len = original.chars().count();
-        for keysym in [0xffe1, 0xffe3, 0xffe5, 0xffe9, 0xffeb, 0xfe03, 0xff7e] {
-            state.window_event(&key, &window_key("", Some(keysym)));
-            state.window_event(
-                &key,
-                &WindowEvent::Key {
-                    window: tinshell_app::WindowId(1),
-                    keycode: 0,
-                    keysym: Some(keysym),
-                    utf8: None,
-                    pressed: false,
-                    modifiers: tinshell_app::KeyModifiers::default(),
-                },
-            );
-        }
-        assert!(state.window_state(id).unwrap().editing);
-        assert_eq!(state.window_state(id).unwrap().edit_text, original);
-        state.window_event(&key, &window_key("", Some(0xff51)));
-        assert_eq!(state.window_state(id).unwrap().edit_text, original);
-        let ctrl = tinshell_app::KeyModifiers {
-            ctrl: true,
-            ..tinshell_app::KeyModifiers::default()
-        };
-        state.window_event(&key, &window_key_mods("\u{1}", Some(u32::from('a')), ctrl));
-        assert_eq!(
-            state.window_state(id).unwrap().edit_selection(),
-            Some((0, len))
-        );
-        state.window_event(&key, &window_key("q", Some(u32::from('q'))));
-        assert_eq!(state.window_state(id).unwrap().edit_text, "q");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3748,7 +3415,19 @@ mod tests {
         }
     }
 
-    fn start_fake_portal(address: String, uri: String) -> mpsc::Receiver<String> {
+    #[derive(Clone)]
+    enum FakePortalResponse {
+        Selected(String),
+        Cancelled,
+        Code(u32),
+    }
+
+    fn start_fake_portal_response(
+        address: String,
+        response: FakePortalResponse,
+        release: Option<mpsc::Receiver<()>>,
+        opens: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> mpsc::Receiver<()> {
         use tinshell_services::dbus::{
             DbusValue, HEADER_DESTINATION, HEADER_MEMBER, HEADER_SENDER, Message, SessionBus,
             TYPE_METHOD_CALL,
@@ -3756,8 +3435,9 @@ mod tests {
         let (ready, ready_rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut bus = SessionBus::connect_address(&address).unwrap();
-            bus.request_name(crate::picker::PORTAL_BUS).unwrap();
-            let _ = ready.send(crate::picker::request_path(bus.unique_name(), "ready"));
+            bus.request_name(tinshell_services::portal::PORTAL_BUS)
+                .unwrap();
+            let _ = ready.send(());
             loop {
                 let message = match bus.read_message() {
                     Ok(Some(message)) => message,
@@ -3769,32 +3449,34 @@ mod tests {
                 {
                     continue;
                 }
+                if let Some(opens) = &opens {
+                    opens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                assert_eq!(message.body_signature, "ssa{sv}");
                 let sender = message
                     .header_string(HEADER_SENDER)
                     .unwrap_or_default()
                     .to_string();
                 let values = message.body_values().unwrap();
-                let token = match values.first() {
-                    Some(DbusValue::Struct(fields)) => match fields.get(2) {
-                        Some(DbusValue::Dict(entries)) => {
-                            entries.iter().find_map(|(key, value)| match (key, value) {
-                                (DbusValue::String(key), DbusValue::Variant(_, inner))
-                                    if key == "handle_token" =>
-                                {
-                                    match inner.as_ref() {
-                                        DbusValue::String(token) => Some(token.clone()),
-                                        _ => None,
-                                    }
+                assert_eq!(values.len(), 3);
+                let token = match values.get(2) {
+                    Some(DbusValue::Dict(entries)) => entries
+                        .iter()
+                        .find_map(|(key, value)| match (key, value) {
+                            (DbusValue::String(key), DbusValue::Variant(_, inner))
+                                if key == "handle_token" =>
+                            {
+                                match inner.as_ref() {
+                                    DbusValue::String(token) => Some(token.clone()),
+                                    _ => None,
                                 }
-                                _ => None,
-                            })
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                }
-                .unwrap_or_default();
-                let request = crate::picker::request_path(&sender, &token);
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let request = tinshell_services::portal::request_path(&sender, &token);
                 let serial = bus.allocate_serial();
                 let reply = Message::method_return(
                     serial,
@@ -3805,20 +3487,30 @@ mod tests {
                 .unwrap()
                 .set_header(HEADER_DESTINATION, DbusValue::String(sender));
                 bus.write_message(&reply).unwrap();
-                let results = DbusValue::Dict(vec![(
-                    DbusValue::String("uris".to_string()),
-                    DbusValue::Variant(
-                        "as".to_string(),
-                        Box::new(DbusValue::Array(vec![DbusValue::String(uri.clone())])),
+                if let Some(release) = &release {
+                    let _ = release.recv_timeout(std::time::Duration::from_secs(5));
+                }
+                let (code, results) = match &response {
+                    FakePortalResponse::Selected(uri) => (
+                        0,
+                        DbusValue::Dict(vec![(
+                            DbusValue::String("uris".to_string()),
+                            DbusValue::Variant(
+                                "as".to_string(),
+                                Box::new(DbusValue::Array(vec![DbusValue::String(uri.clone())])),
+                            ),
+                        )]),
                     ),
-                )]);
+                    FakePortalResponse::Cancelled => (1, DbusValue::Dict(Vec::new())),
+                    FakePortalResponse::Code(code) => (*code, DbusValue::Dict(Vec::new())),
+                };
                 let signal = Message::signal_message(
                     bus.allocate_serial(),
                     &request,
-                    crate::picker::REQUEST_IFACE,
+                    tinshell_services::portal::REQUEST_IFACE,
                     "Response",
                     "ua{sv}",
-                    &[DbusValue::UInt32(0), results],
+                    &[DbusValue::UInt32(code), results],
                 )
                 .unwrap();
                 bus.write_message(&signal).unwrap();
@@ -3828,13 +3520,38 @@ mod tests {
         ready_rx
     }
 
+    fn wait_for_picker_load(
+        state: &mut MediaApp,
+        id: usize,
+        done: impl Fn(&MediaWindowState) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !done(state.window_state(id).unwrap()) && std::time::Instant::now() < deadline {
+            state.tick(state.now_ms + 20.0);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn click_footer(state: &mut MediaApp, id: usize) {
+        let key = format!("media-{id}");
+        let name = state.layout_for(id).unwrap().name.unwrap();
+        let (x, y) = center(name);
+        state.window_event(&key, &window_pointer(PointerKind::Press(0x110), x, y));
+        state.window_event(&key, &window_pointer(PointerKind::Release(0x110), x, y));
+    }
+
     #[test]
-    fn empty_window_raises_portal_prompt_and_loads_the_picked_file() {
+    fn empty_footer_click_opens_portal_and_loads_the_picked_file() {
         let dir = scratch("portal-pick");
         let image = photo(&dir);
         let daemon = start_dbus_fixture("picker");
-        let ready = start_fake_portal(daemon.address.clone(), format!("file://{image}"));
-        let _ = ready
+        let ready = start_fake_portal_response(
+            daemon.address.clone(),
+            FakePortalResponse::Selected(format!("file://{image}")),
+            None,
+            None,
+        );
+        ready
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
         let mut state = app(&dir);
@@ -3842,25 +3559,161 @@ mod tests {
         state.open_path(None).unwrap();
         let id = state.active_window_id().unwrap();
         assert!(state.window_state(id).unwrap().empty);
-        assert!(!state.window_state(id).unwrap().prompted);
         let key = format!("media-{id}");
-        let configure = WindowEvent::Configure {
-            window: tinshell_app::WindowId(1),
-            width: 670,
-            height: 380,
-        };
-        state.window_event(&key, &configure);
-        assert!(state.window_state(id).unwrap().prompted);
-        state.window_event(&key, &configure);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while state.window_state(id).unwrap().empty && std::time::Instant::now() < deadline {
-            state.tick(state.now_ms + 20.0);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        state.window_event(
+            &key,
+            &WindowEvent::Configure {
+                window: tinshell_app::WindowId(1),
+                width: 670,
+                height: 380,
+            },
+        );
+        assert!(
+            state.pickers.is_empty(),
+            "configure must not open the chooser"
+        );
+        click_footer(&mut state, id);
+        assert_eq!(state.pickers.len(), 1);
+        wait_for_picker_load(&mut state, id, |window| !window.empty && !window.loading);
         assert!(
             !state.window_state(id).unwrap().empty,
             "picked file never loaded"
         );
+        assert_eq!(state.window_state(id).unwrap().path, image);
+        assert_eq!(
+            state.window_state(id).unwrap().mode,
+            MediaWindowMode::Viewer
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn loaded_footer_click_replaces_the_file_and_ignores_duplicate_clicks() {
+        let dir = scratch("portal-replace");
+        let first = photo(&dir);
+        let second = dir.join("second.png");
+        std::fs::write(&second, png_bytes()).unwrap();
+        let daemon = start_dbus_fixture("picker-replace");
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release, release_rx) = mpsc::channel();
+        let ready = start_fake_portal_response(
+            daemon.address.clone(),
+            FakePortalResponse::Selected(format!("file://{}", second.display())),
+            Some(release_rx),
+            Some(Arc::clone(&opens)),
+        );
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let mut state = app(&dir);
+        state.set_picker_bus_address(Some(daemon.address.clone()));
+        state.open_path(Some(&first)).unwrap();
+        let id = state.active_window_id().unwrap();
+        assert_eq!(state.window_state(id).unwrap().path, first);
+        click_footer(&mut state, id);
+        click_footer(&mut state, id);
+        assert_eq!(
+            state.pickers.len(),
+            1,
+            "duplicate clicks must not spawn twice"
+        );
+        state.window_event(
+            &format!("media-{id}"),
+            &WindowEvent::Key {
+                window: tinshell_app::WindowId(1),
+                keycode: 0,
+                keysym: Some(u32::from('x')),
+                utf8: Some("x".to_string()),
+                pressed: true,
+                modifiers: tinshell_app::KeyModifiers::default(),
+            },
+        );
+        assert_eq!(state.window_state(id).unwrap().path, first);
+        release.send(()).unwrap();
+        wait_for_picker_load(&mut state, id, |window| {
+            window.path == second && !window.loading
+        });
+        assert_eq!(state.window_state(id).unwrap().path, second);
+        assert_eq!(
+            state.window_state(id).unwrap().mode,
+            MediaWindowMode::Viewer
+        );
+        assert_eq!(opens.load(std::sync::atomic::Ordering::Relaxed), 1);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn portal_cancel_and_failure_leave_window_state_unchanged() {
+        let dir = scratch("portal-cancel");
+        let image = photo(&dir);
+        for (index, response) in [FakePortalResponse::Cancelled, FakePortalResponse::Code(2)]
+            .into_iter()
+            .enumerate()
+        {
+            let daemon = start_dbus_fixture(&format!("picker-fail-{index}"));
+            let ready = start_fake_portal_response(daemon.address.clone(), response, None, None);
+            ready
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let mut state = app(&dir);
+            state.set_picker_bus_address(Some(daemon.address.clone()));
+            state.open_path(Some(&image)).unwrap();
+            let id = state.active_window_id().unwrap();
+            click_footer(&mut state, id);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !state.pickers.is_empty() && std::time::Instant::now() < deadline {
+                state.tick(state.now_ms + 20.0);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(state.pickers.is_empty());
+            assert_eq!(state.window_state(id).unwrap().path, image);
+            assert!(!state.window_state(id).unwrap().loading);
+            drop(daemon);
+        }
+        let mut state = app(&dir);
+        state.set_picker_bus_address(Some("unix:path=/tmp/tinshell-no-such-bus".to_string()));
+        state.open_path(Some(&image)).unwrap();
+        let id = state.active_window_id().unwrap();
+        click_footer(&mut state, id);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !state.pickers.is_empty() && std::time::Instant::now() < deadline {
+            state.tick(state.now_ms + 20.0);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(state.window_state(id).unwrap().path, image);
+        assert!(!state.window_state(id).unwrap().loading);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn non_media_picker_selection_is_refused_without_changing_state() {
+        let dir = scratch("portal-nonmedia");
+        let image = photo(&dir);
+        let note = dir.join("notes.txt");
+        std::fs::write(&note, b"not media").unwrap();
+        let daemon = start_dbus_fixture("picker-nonmedia");
+        let ready = start_fake_portal_response(
+            daemon.address.clone(),
+            FakePortalResponse::Selected(format!("file://{}", note.display())),
+            None,
+            None,
+        );
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let mut state = app(&dir);
+        state.set_picker_bus_address(Some(daemon.address.clone()));
+        state.open_path(Some(&image)).unwrap();
+        let id = state.active_window_id().unwrap();
+        click_footer(&mut state, id);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !state.pickers.is_empty() && std::time::Instant::now() < deadline {
+            state.tick(state.now_ms + 20.0);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(state.pickers.is_empty());
         assert_eq!(state.window_state(id).unwrap().path, image);
         assert_eq!(
             state.window_state(id).unwrap().mode,
@@ -4455,106 +4308,32 @@ mod tests {
     }
 
     #[test]
-    fn filename_editor_clicks_place_caret_and_scroll_with_long_names() {
-        let dir = scratch("edit-click");
+    fn pointer_cursor_reports_grab_over_empty_and_loaded_footers() {
+        let dir = scratch("footer-cursor");
         let image = photo(&dir);
         let mut state = app(&dir);
-        state.open_path(Some(&image)).unwrap();
-        let id = state.active_window_id().unwrap();
-        let key = format!("media-{id}");
-        state.window_state_mut(id).unwrap().begin_edit();
-        let style = MediaStyle::from_store(&state.config);
-        let ui = UiStyle::builtin();
-        let layout = state.layout_for(id).unwrap();
-        let inner = crate::render::edit_inner_rect(layout.name.unwrap());
-        let y = inner.y + inner.height / 2.0;
-        let len = state.window_state(id).unwrap().edit_text.chars().count();
-        for target in [0usize, len / 2, len] {
-            state.window_state_mut(id).unwrap().edit_cursor = target;
-            let x = crate::render::media_edit_caret_x(
-                state.window_state(id).unwrap(),
-                &style,
-                &ui,
-                &layout,
-                target,
-            )
-            .unwrap();
-            let x = if target == 0 || x + 0.5 < inner.right() {
-                x + 0.5
-            } else {
-                x - 0.5
-            };
-            state.window_event(&key, &window_pointer(PointerKind::Press(0x110), x, y));
-            assert_eq!(state.window_state(id).unwrap().edit_cursor, target);
-            state.window_event(&key, &window_pointer(PointerKind::Release(0x110), x, y));
-        }
-        state.window_state_mut(id).unwrap().edit_cursor = 0;
-        state.window_state_mut(id).unwrap().edit_anchor = Some(0);
-        let start = crate::render::media_edit_caret_x(
-            state.window_state(id).unwrap(),
-            &style,
-            &ui,
-            &layout,
-            1,
-        )
-        .unwrap()
-            + 0.5;
-        let end = crate::render::media_edit_caret_x(
-            state.window_state(id).unwrap(),
-            &style,
-            &ui,
-            &layout,
-            5,
-        )
-        .unwrap()
-            + 0.5;
-        state.window_event(&key, &window_pointer(PointerKind::Press(0x110), start, y));
-        state.window_event(&key, &window_pointer(PointerKind::Motion, end, y));
+        state.open_path(None).unwrap();
+        let empty_id = state.active_window_id().unwrap();
+        let empty_key = format!("media-{empty_id}");
+        let footer = state.layout_for(empty_id).unwrap().name.unwrap();
         assert_eq!(
-            state.window_state(id).unwrap().edit_selection(),
-            Some((1, 5))
+            state.pointer_cursor(
+                &empty_key,
+                footer.x + footer.width / 2.0,
+                footer.y + footer.height / 2.0
+            ),
+            tinshell_ui::CursorRole::Grab
         );
-        state.window_event(&key, &window_pointer(PointerKind::Release(0x110), end, y));
-        let long = format!("/tmp/{}.png", "long-artwork-name-".repeat(8));
-        state.window_state_mut(id).unwrap().edit_input(&long);
-        let layout = state.layout_for(id).unwrap();
-        let inner = crate::render::edit_inner_rect(layout.name.unwrap());
-        state.window_event(
-            &key,
-            &window_pointer(PointerKind::Press(0x110), inner.right() - 0.5, y),
-        );
-        assert_eq!(
-            state.window_state(id).unwrap().edit_cursor,
-            long.chars().count()
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn pointer_cursor_marks_filename_editor_as_text_only_while_editing() {
-        let dir = scratch("edit-cursor");
-        let image = photo(&dir);
-        let mut state = app(&dir);
         state.open_path(Some(&image)).unwrap();
         let id = state.active_window_id().unwrap();
         let key = format!("media-{id}");
         let name = state.layout_for(id).unwrap().name.unwrap();
         assert_eq!(
-            state.pointer_cursor(&key, name.x + name.width / 2.0, name.y + name.height / 2.0),
-            tinshell_ui::CursorRole::Default
-        );
-        assert!(state.window_state_mut(id).unwrap().begin_edit());
-        assert_eq!(
-            state.pointer_cursor(&key, name.x + name.width / 2.0, name.y + name.height / 2.0),
-            tinshell_ui::CursorRole::Text
+            state.pointer_cursor(&key, name.x + 4.0, name.y + name.height / 2.0),
+            tinshell_ui::CursorRole::Grab
         );
         assert_eq!(
             state.pointer_cursor(&key, 1.0, 1.0),
-            tinshell_ui::CursorRole::Default
-        );
-        let _ = state.finish_edit(false);
-        assert_eq!(
-            state.pointer_cursor(&key, name.x + name.width / 2.0, name.y + name.height / 2.0),
             tinshell_ui::CursorRole::Default
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -4573,14 +4352,12 @@ mod tests {
         state.new_surface(Some(&image)).unwrap();
         let viewer_id = state.active_window_id().unwrap();
         assert_ne!(transport_id, viewer_id);
-        assert!(state.window_state_mut(transport_id).unwrap().begin_edit());
 
         state.window_event(&transport_key, &window_drop(vec![b.clone()]));
         settle_media_loads(&mut state);
 
         assert_eq!(state.window_count(), 2);
         let replaced = state.window_state(transport_id).unwrap();
-        assert!(!replaced.editing);
         assert_eq!(replaced.path, b);
         assert_eq!(replaced.mode, MediaWindowMode::Transport);
         assert_eq!(state.window_state(viewer_id).unwrap().path, image);
