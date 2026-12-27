@@ -271,6 +271,13 @@ impl FilesFlicks {
         self.details.cancel();
     }
 
+    pub fn is_active(&self) -> bool {
+        self.path.is_active()
+            || self.breadcrumb.is_active()
+            || self.listing.is_active()
+            || self.details.is_active()
+    }
+
     pub fn next_deadline_ms(&self, now_ms: u64, framerate: f64) -> Option<u64> {
         [
             self.path.next_deadline_ms(now_ms as f64, framerate),
@@ -883,7 +890,7 @@ impl BrowserWindow {
 
     /// Advance kinetic glides and return true when a scroll offset moved.
     pub fn advance_flicks(&mut self, now_ms: u64) -> bool {
-        if self.destroyed {
+        if self.destroyed || !self.flicks.is_active() {
             return false;
         }
         let layout = crate::render::compute_layout(self);
@@ -1242,17 +1249,27 @@ impl BrowserWindow {
         let Some(primary) = self.selected_path() else {
             return false;
         };
-        let multi =
-            self.picked.len() > 1 || (self.picked.len() == 1 && self.picked.contains(primary));
-        multi && self.picked.contains(&entry.path)
+        self.multi_selection_for(primary) && self.picked.contains(&entry.path)
+    }
+
+    fn multi_selection_for(&self, primary: &str) -> bool {
+        self.picked.len() > 1 || (self.picked.len() == 1 && self.picked.contains(primary))
     }
 
     /// Selected entries in listing order.
     pub fn selected_entries(&self) -> Vec<&DirEntry> {
+        let Some(primary) = self.selected_path() else {
+            return Vec::new();
+        };
+        if !self.multi_selection_for(primary) {
+            return self.selected().into_iter().collect();
+        }
         self.rows
             .iter()
             .enumerate()
-            .filter(|(index, _)| self.is_row_selected(*index))
+            .filter(|(index, entry)| {
+                self.selection == Some(*index) || self.picked.contains(&entry.path)
+            })
             .map(|(_, entry)| entry)
             .collect()
     }
@@ -1446,16 +1463,26 @@ impl BrowserWindow {
         self.update_status();
     }
 
+    fn selected_count(&self) -> usize {
+        let Some(primary) = self.selected_path() else {
+            return 0;
+        };
+        if !self.multi_selection_for(primary) {
+            return 1;
+        }
+        self.picked.len() + usize::from(!self.picked.contains(primary))
+    }
+
     /// Selected entry's display label shown at the start of the status bar.
     pub fn status_name_label(&self) -> Option<String> {
         if self.error.is_some() {
             return None;
         }
-        let selected = self.selected_entries();
-        if selected.len() > 1 {
-            return Some(format!("{} selected", selected.len()));
+        let count = self.selected_count();
+        if count > 1 {
+            return Some(format!("{count} selected"));
         }
-        let selected = *selected.first()?;
+        let selected = self.selected()?;
         let mut label = selected.display_name.clone();
         if selected.is_dir {
             label.push('/');
@@ -3027,5 +3054,23 @@ mod tests {
         assert_eq!(window.status_text(), "error: boom");
         window.set_error(None);
         assert!(window.status_text().contains("2 items"));
+    }
+
+    #[test]
+    fn large_multi_selection_status_label_uses_selection_count() {
+        let hub = ListingHub::new();
+        let mut window = BrowserWindow::new(1, "/tmp/demo", options());
+        window.items = (0..2500)
+            .map(|index| entry(&format!("file-{index:04}.txt"), false))
+            .collect();
+        window.rerender();
+        window.select_all();
+        assert_eq!(window.selected_count(), 2500);
+        assert_eq!(window.status_name_label().as_deref(), Some("2500 selected"));
+        assert_eq!(window.selected_entries().len(), 2500);
+        window.select(Some(17));
+        assert_eq!(window.selected_count(), 1);
+        assert_eq!(window.status_name_label().as_deref(), Some("file-0017.txt"));
+        let _ = hub;
     }
 }
