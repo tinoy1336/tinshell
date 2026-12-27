@@ -14,7 +14,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use cairo::ImageSurface;
 use tinshell_app::session::{
     CloseMode, PlacementConfig, PlacementContext, PlacementTracker, PlacementWindow,
-    STATE_WRITE_DEBOUNCE_MS, WindowGeometry, WindowRecord, WindowSession,
+    STATE_WRITE_DEBOUNCE_MS, WindowGeometry, WindowRecord, WindowSession, map_rule_code_named,
+    resolve_placement, unique_restore_rule_name,
 };
 use tinshell_app::{
     AppEnv, AppError, CommandRegistry, ConfigApp, DragStartRequest, HyprlandBridge, OutputEvent,
@@ -37,7 +38,8 @@ use crate::pipeline::{
     MediaEvent, Pipeline, PipelineConfig, PlaybackBackend, is_stream_url, title_from_path,
 };
 use crate::state::{
-    MediaState, MediaWindowPayload, MediaZoomPayload, ring_target_exists, target_is_restorable,
+    CLOSED_STACK_MAX, ClosedMediaWindow, MediaState, MediaWindowPayload, MediaZoomPayload,
+    ring_target_exists, target_is_restorable,
 };
 use crate::types::{MediaStatus, MediaTransport, PlaylistEntry};
 use crate::window::{
@@ -119,6 +121,80 @@ fn file_backed_path(path: &str) -> Option<String> {
         return None;
     }
     Some(path.to_string())
+}
+
+fn workspace_focus_dispatch(workspace: f64) -> String {
+    let number = if workspace.is_finite() && workspace.fract() == 0.0 {
+        format!("{}", workspace as i64)
+    } else {
+        format!("{workspace}")
+    };
+    format!("hl.dsp.focus({{ workspace = {number} }})")
+}
+
+fn saved_geometry_with_workspace_name(mut geometry: WindowGeometry) -> WindowGeometry {
+    if geometry.workspace_name.is_none()
+        && let Some(id) = geometry.workspace_id.filter(|id| id.is_finite())
+    {
+        geometry.workspace_name = Some(if id.fract() == 0.0 {
+            format!("{}", id as i64)
+        } else {
+            format!("{id}")
+        });
+    }
+    geometry
+}
+
+fn with_saved_workspaces(
+    mut context: PlacementContext,
+    geometries: &[WindowGeometry],
+) -> PlacementContext {
+    for geometry in geometries {
+        let Some(id) = geometry.workspace_id.filter(|id| id.is_finite()) else {
+            continue;
+        };
+        let Some(name) = geometry
+            .workspace_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        let known = context.workspaces.iter().any(|workspace| {
+            (workspace.id - id).abs() < f64::EPSILON || workspace.name.as_deref() == Some(name)
+        });
+        if !known {
+            context
+                .workspaces
+                .push(tinshell_app::session::PlacementWorkspace {
+                    id,
+                    name: Some(name.to_string()),
+                });
+        }
+    }
+    context
+}
+
+fn fill_output_identity(geometry: &mut WindowGeometry, context: &PlacementContext) {
+    let output = context
+        .outputs
+        .iter()
+        .find(|output| output.center_inside(geometry))
+        .or_else(|| {
+            context
+                .outputs
+                .iter()
+                .find(|output| output.contains(geometry))
+        });
+    let Some(output) = output else {
+        return;
+    };
+    if output.name.is_some() {
+        geometry.output_name = output.name.clone();
+    }
+    if output.description.is_some() {
+        geometry.output_description = output.description.clone();
+    }
 }
 
 fn restored_transport_playlist(
@@ -445,6 +521,87 @@ impl MediaApp {
         }
         let _ = self.state.set_session(&session);
         self.state_deadline_ms = None;
+    }
+
+    fn record_closed_window(&mut self, payload: MediaWindowPayload, geometry: WindowGeometry) {
+        let mut stack = self.state.closed();
+        stack.retain(|entry| entry.payload.path != payload.path);
+        stack.insert(0, ClosedMediaWindow { geometry, payload });
+        stack.truncate(CLOSED_STACK_MAX);
+        let _ = self.state.set_closed(&stack);
+    }
+
+    fn open_closed_window(&mut self, entry: ClosedMediaWindow, now_ms: u64) -> bool {
+        let ClosedMediaWindow { geometry, payload } = entry;
+        let geometry = saved_geometry_with_workspace_name(geometry);
+        let mut context = self.context.clone();
+        context.populate_from_hypr(self.hypr.as_mut());
+        let context = with_saved_workspaces(context, std::slice::from_ref(&geometry));
+        let resolved = resolve_placement(&geometry, &context);
+        let used_indices: BTreeSet<usize> = self
+            .windows
+            .iter()
+            .map(|window| window.state.spec.index)
+            .collect();
+        let mut title_index = 0usize;
+        while used_indices.contains(&title_index) {
+            title_index += 1;
+        }
+        let title = window_title(title_index);
+        let id = self.next_id;
+        self.next_id += 1;
+        let key = media_window_key(id);
+        let config = self.placement.config().clone();
+        let seq = self.placement.next_rule_seq();
+        let placement_window =
+            PlacementWindow::new(key.clone(), title.clone(), resolved.geometry.clone());
+        let rule_name = unique_restore_rule_name(&config.rule_prefix, seq);
+        let code = map_rule_code_named(&rule_name, &placement_window, &config);
+        let _ = self.hypr.eval(&code);
+        if let Some(workspace) = resolved.geometry.workspace_id {
+            let _ = self.hypr.dispatch(&workspace_focus_dispatch(workspace));
+        }
+        self.placement.set_geometry(&key, resolved.geometry.clone());
+        let plan = RestoredWindowPlan {
+            id,
+            key,
+            title_index,
+            title,
+            geometry: resolved.geometry,
+            payload,
+        };
+        self.restore_plan_window(plan, now_ms);
+        self.focus_id(id);
+        self.refresh_preload_schedule(id);
+        self.pump();
+        self.mark_state_changed();
+        true
+    }
+
+    /// Pop the newest restorable closed media window and place it on its saved
+    /// workspace and geometry.
+    pub fn reopen_last_closed(&mut self, now_ms: u64) -> bool {
+        let mut stack = self.state.closed();
+        while !stack.is_empty() {
+            let entry = stack.remove(0);
+            let _ = self.state.set_closed(&stack);
+            if !entry.is_restorable() {
+                continue;
+            }
+            if self.open_closed_window(entry, now_ms) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Reopen the newest restorable closed media window, or open a blank one.
+    pub fn reopen_or_open_window(&mut self, now_ms: u64) -> Result<(), String> {
+        if self.reopen_last_closed(now_ms) {
+            Ok(())
+        } else {
+            self.new_surface(None)
+        }
     }
 
     /// Restore recorded media windows once, paused at their saved positions.
@@ -1161,8 +1318,22 @@ impl MediaApp {
         };
         let key = media_window_key(id);
         if mode.removes_record() {
-            let hypr = self.hypr.as_mut();
-            let _ = self.placement.untrack_window(&key, hypr);
+            let payload = self.build_payload(&self.windows[index]);
+            let view_w = self.windows[index].state.view_w.max(1.0);
+            let view_h = self.windows[index].state.view_h.max(1.0);
+            let fallback = self
+                .placement
+                .geometry(&key)
+                .cloned()
+                .unwrap_or_else(|| WindowGeometry::new(0.0, 0.0, view_w, view_h));
+            let sampled = self.placement.untrack_window(&key, self.hypr.as_mut());
+            let mut geometry = sampled.unwrap_or(fallback);
+            geometry.w = view_w;
+            geometry.h = view_h;
+            let mut context = self.context.clone();
+            context.populate_from_hypr(self.hypr.as_mut());
+            fill_output_identity(&mut geometry, &context);
+            self.record_closed_window(payload, geometry);
         }
         let mut window = self.windows.remove(index);
         window.state.torn = true;
@@ -3377,6 +3548,225 @@ mod tests {
         restored.mount_lazy().unwrap();
         assert_eq!(restored.window_ids(), vec![1]);
         assert_eq!(restored.window_bindings()[0].key, "media-1");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn user_close_records_media_payload_geometry_and_unmount_keeps_stack() {
+        let dir = scratch("closed-record");
+        let a = audio(&dir, "a.mp3");
+        let b = audio(&dir, "b.mp3");
+        let mut state = app(&dir);
+        state.open_path(Some(&a)).unwrap();
+        state.append_to_active(&b).unwrap();
+        state.pipeline_set_volume(42.0);
+        state.active_pipeline_mut().unwrap().toggle_mute();
+        state.active_pipeline_mut().unwrap().set_speed(1.5);
+        state.active_pipeline_mut().unwrap().seek_seconds(12.5);
+        state.pump();
+        state.transport_pause();
+        let id = state.active_window_id().unwrap();
+        let mut geometry = WindowGeometry::new(120.0, 80.0, 670.0, 380.0);
+        geometry.workspace_id = Some(4.0);
+        geometry.workspace_name = Some("4".into());
+        geometry.output_name = Some("eDP-1".into());
+        state
+            .placement
+            .set_geometry(format!("media-{id}"), geometry);
+        state.close_active();
+
+        assert_eq!(state.window_count(), 0);
+        assert!(state.state.session().windows.is_empty());
+        let stack = state.state.closed();
+        assert_eq!(stack.len(), 1);
+        assert_eq!(stack[0].geometry.workspace_id, Some(4.0));
+        assert_eq!(stack[0].geometry.workspace_name.as_deref(), Some("4"));
+        assert_eq!(stack[0].geometry.output_name.as_deref(), Some("eDP-1"));
+        assert_eq!(stack[0].payload.path, b);
+        assert_eq!(stack[0].payload.playlist, vec![a, b]);
+        assert_eq!(stack[0].payload.playlist_pos, 1);
+        assert!((stack[0].payload.time_pos.unwrap() - 12.5).abs() < 1e-6);
+        assert!((stack[0].payload.volume - 42.0).abs() < 1e-6);
+        assert!(stack[0].payload.muted);
+        assert!((stack[0].payload.speed - 1.5).abs() < 1e-6);
+        assert!(stack[0].payload.paused);
+
+        state.unmount_lazy();
+        assert_eq!(state.state.closed().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reopen_last_closed_restores_payload_placement_and_focuses_workspace() {
+        use tinshell_app::session::{PlacementOutput, PlacementWorkspace};
+        let dir = scratch("closed-reopen");
+        let a = audio(&dir, "a.mp3");
+        let b = audio(&dir, "b.mp3");
+        let mut state = app(&dir);
+        state.open_path(Some(&a)).unwrap();
+        state.append_to_active(&b).unwrap();
+        state.pipeline_set_volume(35.0);
+        state.active_pipeline_mut().unwrap().seek_seconds(8.0);
+        state.pump();
+        state.transport_pause();
+        let id = state.active_window_id().unwrap();
+        let mut geometry = WindowGeometry::new(200.0, 100.0, 670.0, 380.0);
+        geometry.workspace_id = Some(4.0);
+        geometry.workspace_name = Some("4".into());
+        geometry.output_name = Some("eDP-1".into());
+        state
+            .placement
+            .set_geometry(format!("media-{id}"), geometry);
+        state.set_placement_context(PlacementContext {
+            outputs: vec![PlacementOutput {
+                name: Some("eDP-1".into()),
+                description: Some("builtin".into()),
+                x: 0.0,
+                y: 0.0,
+                w: 1000.0,
+                h: 800.0,
+                primary: true,
+            }],
+            workspaces: vec![
+                PlacementWorkspace {
+                    id: 1.0,
+                    name: Some("1".into()),
+                },
+                PlacementWorkspace {
+                    id: 4.0,
+                    name: Some("4".into()),
+                },
+            ],
+            current_workspace: Some(1.0),
+        });
+        let eval = Rc::new(RefCell::new(Vec::new()));
+        let dispatches = Rc::new(RefCell::new(Vec::new()));
+        state.set_hyprland(Box::new(RecordingHypr {
+            eval: Rc::clone(&eval),
+            dispatches: Rc::clone(&dispatches),
+        }));
+        state.close_active();
+
+        assert!(state.reopen_last_closed(500));
+        assert!(state.state.closed().is_empty());
+        assert_eq!(state.window_count(), 1);
+        let reopened = state.active_window_id().unwrap();
+        assert_ne!(reopened, id);
+        assert_eq!(state.last_focused, Some(reopened));
+        let window = state.window_state(reopened).unwrap();
+        assert_eq!(window.path, b);
+        assert_eq!(window.mode, MediaWindowMode::Transport);
+        assert_eq!(window.spec.title(), "media");
+        assert!((window.time_pos.unwrap() - 8.0).abs() < 1e-6);
+        assert_eq!(state.active_status().unwrap().title, "b");
+        assert!((state.active_status().unwrap().volume - 35.0).abs() < 1e-6);
+        assert!((state.active_status().unwrap().time_pos.unwrap() - 8.0).abs() < 1e-6);
+        let pipeline = &state.window(reopened).unwrap().pipeline;
+        assert!(!pipeline.is_playing());
+        assert_eq!(pipeline.playlist().len(), 2);
+        assert_eq!(pipeline.playlist()[0].filename, a);
+        assert_eq!(pipeline.playlist()[1].filename, b);
+        assert!(pipeline.playlist()[1].current);
+        assert_eq!(eval.borrow().len(), 1);
+        assert!(eval.borrow()[0].contains("workspace = \"4 silent\""));
+        assert!(eval.borrow()[0].contains("move = { 200, 100 }"));
+        assert!(eval.borrow()[0].contains("size = { 670, 380 }"));
+        assert_eq!(
+            *dispatches.borrow(),
+            vec!["hl.dsp.focus({ workspace = 4 })"]
+        );
+        let placed = state.placement.geometry("media-2").unwrap();
+        assert_eq!(placed.workspace_id, Some(4.0));
+        assert_eq!(placed.x, 200.0);
+        assert_eq!(placed.y, 100.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reopen_clamps_missing_output_and_keeps_missing_named_workspace() {
+        use tinshell_app::session::{PlacementOutput, PlacementWorkspace};
+        let dir = scratch("closed-clamp");
+        let image = photo(&dir);
+        let mut state = app(&dir);
+        state.open_path(Some(&image)).unwrap();
+        let id = state.active_window_id().unwrap();
+        state
+            .window_state_mut(id)
+            .unwrap()
+            .configure(300.0, 200.0, 1.0);
+        let mut geometry = WindowGeometry::new(3000.0, 100.0, 300.0, 200.0);
+        geometry.workspace_id = Some(9.0);
+        geometry.workspace_name = Some("gone".into());
+        geometry.output_name = Some("HDMI-A-9".into());
+        state
+            .placement
+            .set_geometry(format!("media-{id}"), geometry);
+        state.set_placement_context(PlacementContext {
+            outputs: vec![PlacementOutput {
+                name: Some("eDP-1".into()),
+                description: Some("builtin".into()),
+                x: 0.0,
+                y: 0.0,
+                w: 1000.0,
+                h: 800.0,
+                primary: true,
+            }],
+            workspaces: vec![PlacementWorkspace {
+                id: 1.0,
+                name: Some("1".into()),
+            }],
+            current_workspace: Some(1.0),
+        });
+        let eval = Rc::new(RefCell::new(Vec::new()));
+        let dispatches = Rc::new(RefCell::new(Vec::new()));
+        state.set_hyprland(Box::new(RecordingHypr {
+            eval: Rc::clone(&eval),
+            dispatches: Rc::clone(&dispatches),
+        }));
+        state.close_active();
+
+        assert!(state.reopen_last_closed(0));
+        let rule = &eval.borrow()[0];
+        assert!(
+            rule.contains("workspace = \"9 silent\", move = { 700, 100 }, size = { 300, 200 }"),
+            "rule: {rule}"
+        );
+        assert!(!rule.contains("workspace = \"1 silent\""));
+        assert_eq!(
+            *dispatches.borrow(),
+            vec!["hl.dsp.focus({ workspace = 9 })"]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reopen_skips_missing_closed_windows_and_falls_back_to_blank_window() {
+        let dir = scratch("closed-missing");
+        let a = audio(&dir, "a.mp3");
+        let b = audio(&dir, "b.mp3");
+        let mut state = app(&dir);
+        state.open_path(Some(&a)).unwrap();
+        state.close_active();
+        state.new_surface(Some(&b)).unwrap();
+        state.close_active();
+        assert_eq!(state.state.closed().len(), 2);
+        std::fs::remove_file(&b).unwrap();
+
+        assert!(state.reopen_last_closed(0));
+        assert_eq!(state.window_count(), 1);
+        let id = state.active_window_id().unwrap();
+        assert_eq!(state.window_state(id).unwrap().path, a);
+        assert!(state.state.closed().is_empty());
+
+        assert!(state.close_active());
+        std::fs::remove_file(&a).unwrap();
+        assert!(!state.reopen_last_closed(0));
+        assert_eq!(state.window_count(), 0);
+        assert!(state.state.closed().is_empty());
+        state.reopen_or_open_window(0).unwrap();
+        assert_eq!(state.window_count(), 1);
+        let id = state.active_window_id().unwrap();
+        assert!(state.window_state(id).unwrap().empty);
         let _ = std::fs::remove_dir_all(dir);
     }
 

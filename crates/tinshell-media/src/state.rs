@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tinshell_app::session::WindowSession;
+use tinshell_app::session::{WindowGeometry, WindowSession};
 use tinshell_paths::Paths;
 use tinshell_state::{StateKey, StateStore};
 
@@ -13,6 +13,8 @@ use crate::window::MediaWindowMode;
 use crate::zoom::{ZOOM_MAX, ZOOM_MIN, Zoom};
 
 pub const STATE_APP: &str = "media";
+/// Closed-window reopen stack cap.
+pub const CLOSED_STACK_MAX: usize = 20;
 
 fn default_ring_index() -> i64 {
     -1
@@ -165,6 +167,31 @@ impl MediaWindowPayload {
     }
 }
 
+/// One explicitly closed media window saved for `reopen-last`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClosedMediaWindow {
+    pub geometry: WindowGeometry,
+    pub payload: MediaWindowPayload,
+}
+
+impl ClosedMediaWindow {
+    pub fn validate(&self) -> Result<(), String> {
+        self.geometry.validate()?;
+        self.payload.validate()
+    }
+
+    pub fn is_restorable(&self) -> bool {
+        self.payload.is_restorable()
+    }
+
+    pub fn from_value(value: &Value) -> Option<Self> {
+        serde_json::from_value::<Self>(value.clone())
+            .ok()
+            .filter(|entry| entry.validate().is_ok())
+    }
+}
+
 /// True when a saved target is a URL, an existing local file or an empty path.
 pub fn target_is_restorable(path: &str) -> bool {
     if path.is_empty() {
@@ -194,6 +221,17 @@ pub fn media_window_session_key() -> StateKey {
     })
 }
 
+/// StateStore key for the validated closed-window reopen stack.
+pub fn media_closed_key() -> StateKey {
+    StateKey::new("closed", |value| {
+        value.as_array().is_some_and(|items| {
+            items
+                .iter()
+                .all(|item| ClosedMediaWindow::from_value(item).is_some())
+        })
+    })
+}
+
 /// Versioned media session store.
 pub struct MediaState {
     store: StateStore,
@@ -207,7 +245,7 @@ impl MediaState {
                 STATE_APP,
                 "state.json",
                 1,
-                vec![media_window_session_key()],
+                vec![media_window_session_key(), media_closed_key()],
             ),
         }
     }
@@ -229,6 +267,24 @@ impl MediaState {
 
     pub fn set_session(&mut self, session: &WindowSession) -> bool {
         self.store.set("windows", session.to_value())
+    }
+
+    pub fn closed(&self) -> Vec<ClosedMediaWindow> {
+        self.store
+            .get("closed")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| ClosedMediaWindow::from_value(item))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn set_closed(&mut self, closed: &[ClosedMediaWindow]) -> bool {
+        let value = serde_json::to_value(closed).unwrap_or_else(|_| serde_json::json!([]));
+        self.store.set("closed", value)
     }
 
     /// True when the durable state file records at least one restorable window.

@@ -15,6 +15,7 @@ pub const COMMAND_PATHS: &[&[&str]] = &[
     &["ping"],
     &["open"],
     &["new"],
+    &["reopen-last"],
     &["ring"],
     &["close"],
     &["append"],
@@ -50,6 +51,7 @@ pub fn register(registry: &mut CommandRegistry<MediaApp>) {
             ["ping"] => registry.register(path, ping),
             ["open"] => registry.register(path, open),
             ["new"] => registry.register(path, new_window),
+            ["reopen-last"] => registry.register(path, reopen_last),
             ["ring"] => registry.register(path, ring),
             ["close"] => registry.register(path, close),
             ["append"] => registry.register(path, append),
@@ -101,6 +103,17 @@ fn new_window(app: &mut MediaApp, args: &[String]) -> Reply {
     let joined = args.join(" ");
     let path = (!joined.is_empty()).then_some(joined.as_str());
     match app.new_surface(path) {
+        Ok(()) => Reply::text("ok"),
+        Err(reason) => Reply::error(ErrorKind::InvalidValue, reason),
+    }
+}
+
+fn reopen_last(app: &mut MediaApp, args: &[String]) -> Reply {
+    if !args.is_empty() {
+        return Reply::error(ErrorKind::Usage, "usage: media reopen-last");
+    }
+    let now = app.now_ms.max(0.0) as u64;
+    match app.reopen_or_open_window(now) {
         Ok(()) => Reply::text("ok"),
         Err(reason) => Reply::error(ErrorKind::InvalidValue, reason),
     }
