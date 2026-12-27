@@ -830,9 +830,14 @@ impl FilesApp {
         let Some(window) = self.registry.active_mut() else {
             return Err("no window".to_string());
         };
-        let Some(selected) = window.selected().cloned() else {
+        let paths: Vec<String> = window
+            .selected_entries()
+            .into_iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        if paths.is_empty() {
             return Ok(());
-        };
+        }
         let use_trash = window.trash.use_trash;
         if window.trash.confirm {
             window.request_trash_selected(use_trash)?;
@@ -841,7 +846,7 @@ impl FilesApp {
         let window_id = window.id;
         let hub = &self.hub;
         if let Some(window) = self.registry.get_mut(window_id) {
-            let _ = window.remove_entry(&selected.path, use_trash, hub);
+            window.remove_entries(&paths, use_trash, hub)?;
         }
         Ok(())
     }
@@ -850,9 +855,14 @@ impl FilesApp {
         let Some(window) = self.registry.get_mut(window_id) else {
             return;
         };
-        let Some(selected) = window.selected().cloned() else {
+        let paths: Vec<String> = window
+            .selected_entries()
+            .into_iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        if paths.is_empty() {
             return;
-        };
+        }
         let use_trash = window.trash.use_trash;
         if window.trash.confirm {
             let _ = window.request_trash_selected(use_trash);
@@ -860,7 +870,7 @@ impl FilesApp {
         }
         let hub = &self.hub;
         if let Some(window) = self.registry.get_mut(window_id) {
-            let _ = window.remove_entry(&selected.path, use_trash, hub);
+            let _ = window.remove_entries(&paths, use_trash, hub);
         }
     }
 
@@ -1040,8 +1050,12 @@ impl FilesApp {
                             matches!(action, tinshell_ui::confirm_popup::ConfirmAction::Confirm)
                         }),
                         match &pending.kind {
-                            crate::browser::PendingConfirmationKind::Trash { path, use_trash } => {
-                                (0u8, path.as_str(), *use_trash)
+                            crate::browser::PendingConfirmationKind::Trash { paths, use_trash } => {
+                                (
+                                    0u8,
+                                    paths.first().map(String::as_str).unwrap_or(""),
+                                    *use_trash,
+                                )
                             }
                             crate::browser::PendingConfirmationKind::RenameOverwrite {
                                 source_path,
@@ -9037,6 +9051,154 @@ mod tests {
         assert!(!work.join("source.txt").exists());
         assert_eq!(std::fs::read(work.join("target.txt")).unwrap(), b"new");
         let _ = confirm;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn multi_selection_trash_confirmation_removes_all_selected_paths() {
+        let dir = scratch("multi-trash");
+        let work = dir.join("work");
+        let folder = work.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("nested.txt"), b"nested").unwrap();
+        for name in ["alpha.txt", "beta.txt", "gamma.txt"] {
+            std::fs::write(work.join(name), b"x").unwrap();
+        }
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        app.config
+            .set_live("trash.confirm", serde_json::json!(true));
+        app.config
+            .set_live("trash.useTrash", serde_json::json!(false));
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+
+        let (ax, ay) = row_point_for(&app, id, "alpha.txt");
+        app.handle_pointer_with_modifiers(
+            id,
+            PointerKind::Press(POINTER_PRIMARY),
+            ax,
+            ay,
+            KeyModifiers::default(),
+            Some(1),
+        );
+        app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), ax, ay);
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..KeyModifiers::default()
+        };
+        for (serial, name) in [(2, "beta.txt"), (3, "folder")] {
+            let (x, y) = row_point_for(&app, id, name);
+            app.handle_pointer_with_modifiers(
+                id,
+                PointerKind::Press(POINTER_PRIMARY),
+                x,
+                y,
+                ctrl,
+                Some(serial),
+            );
+            app.handle_pointer_with_modifiers(
+                id,
+                PointerKind::Release(POINTER_PRIMARY),
+                x,
+                y,
+                KeyModifiers::default(),
+                Some(serial + 10),
+            );
+        }
+        assert_eq!(app.registry.get(id).unwrap().selected_entries().len(), 3);
+
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            window.request_trash_selected(true).unwrap();
+            let pending = window.pending_confirmation.as_ref().unwrap();
+            assert_eq!(pending.popup.title, "Move 3 items to trash?");
+            let body = pending.popup.body.as_deref().unwrap();
+            assert!(body.contains("alpha.txt"), "{body}");
+            assert!(body.contains("beta.txt"), "{body}");
+            assert!(body.contains("folder/"), "{body}");
+            window.cancel_pending_confirmation();
+        }
+
+        assert_eq!(
+            app.handle_key(id, Key::Delete, Modifiers::default()),
+            BrowserKeyOutcome::Handled
+        );
+        {
+            let window = app.registry.get(id).unwrap();
+            let pending = window.pending_confirmation.as_ref().unwrap();
+            assert_eq!(pending.popup.title, "Delete 3 items permanently?");
+        }
+        {
+            let hub = &app.hub;
+            app.registry
+                .get_mut(id)
+                .unwrap()
+                .confirm_pending_confirmation(hub)
+                .unwrap();
+        }
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert!(!work.join("alpha.txt").exists());
+        assert!(!work.join("beta.txt").exists());
+        assert!(!folder.exists());
+        assert!(work.join("gamma.txt").exists());
+        let window = app.registry.get(id).unwrap();
+        assert!(window.pending_confirmation.is_none());
+        assert!(window.error.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn trash_without_confirmation_removes_selection_and_skips_missing_paths() {
+        let dir = scratch("multi-trash-missing");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        for name in ["alpha.txt", "beta.txt", "gamma.txt"] {
+            std::fs::write(work.join(name), b"x").unwrap();
+        }
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        app.config
+            .set_live("trash.confirm", serde_json::json!(true));
+        app.config
+            .set_live("trash.useTrash", serde_json::json!(false));
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            window.select_all();
+            window.request_trash_selected(false).unwrap();
+        }
+        std::fs::remove_file(work.join("alpha.txt")).unwrap();
+        {
+            let hub = &app.hub;
+            let result = app
+                .registry
+                .get_mut(id)
+                .unwrap()
+                .confirm_pending_confirmation(hub);
+            assert!(result.is_ok(), "missing path should be skipped: {result:?}");
+        }
+        assert!(!work.join("beta.txt").exists());
+        assert!(!work.join("gamma.txt").exists());
+        assert!(app.registry.get(id).unwrap().error.is_none());
+
+        std::fs::write(work.join("delta.txt"), b"d").unwrap();
+        std::fs::write(work.join("epsilon.txt"), b"e").unwrap();
+        {
+            let hub = &app.hub;
+            let window = app.registry.get_mut(id).unwrap();
+            window.reload(hub);
+        }
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        app.config
+            .set_live("trash.confirm", serde_json::json!(false));
+        app.refresh_all();
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            window.select_all();
+        }
+        app.trash_active().unwrap();
+        assert!(!work.join("delta.txt").exists());
+        assert!(!work.join("epsilon.txt").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

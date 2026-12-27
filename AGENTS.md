@@ -1280,7 +1280,10 @@ Notes, files, annotate and media:
   cycling with Right acceptance and Enter navigation/commit. Confirmations
   (trash and rename collisions) use the shared content-sized confirmation
   popup with glowing glyph cancel/confirm actions and never overwrite existing
-  files until confirmed. The confirmation popup focuses Confirm by default:
+  files until confirmed. Delete and trash operate on the whole picked
+  selection: a multi-row confirmation shows the item count and up to three
+  names, confirmation attempts every selected path, missing paths are skipped,
+  and failures are reported after removing what succeeded. The confirmation popup focuses Confirm by default:
   holding Enter arms the focused action glow without committing, releasing
   Enter commits Confirm (or toggled Cancel) only when that press is still armed
   on the same popup, and Tab/Left/Right clears the armed glow while moving

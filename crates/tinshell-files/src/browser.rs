@@ -204,7 +204,7 @@ pub struct BreadcrumbMenu {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingConfirmationKind {
     Trash {
-        path: String,
+        paths: Vec<String>,
         use_trash: bool,
     },
     RenameOverwrite {
@@ -1610,23 +1610,48 @@ impl BrowserWindow {
         Ok(())
     }
 
-    /// Open the in-window trash confirmation for the selected entry.
+    /// Open the in-window trash confirmation for every selected entry.
     pub fn request_trash_selected(&mut self, use_trash: bool) -> Result<(), String> {
-        let Some(selected) = self.selected().cloned() else {
+        let selected: Vec<DirEntry> = self.selected_entries().into_iter().cloned().collect();
+        if selected.is_empty() {
             return Err("nothing selected".to_string());
+        }
+        let label = |entry: &DirEntry| {
+            if entry.is_dir {
+                format!("{}/", entry.display_name)
+            } else {
+                entry.display_name.clone()
+            }
         };
-        let title = if use_trash {
-            "Move to trash?"
+        let (title, body) = if selected.len() == 1 {
+            (
+                if use_trash {
+                    "Move to trash?".to_string()
+                } else {
+                    "Delete permanently?".to_string()
+                },
+                label(&selected[0]),
+            )
         } else {
-            "Delete permanently?"
+            let count = selected.len();
+            let title = if use_trash {
+                format!("Move {count} items to trash?")
+            } else {
+                format!("Delete {count} items permanently?")
+            };
+            let mut names: Vec<String> = selected.iter().take(3).map(label).collect();
+            if count > names.len() {
+                names.push(format!("and {} more", count - names.len()));
+            }
+            (title, names.join(", "))
         };
         self.confirm_fade = Some(PopupFade::opening(self.now_ms));
         self.closing_confirmation = None;
         self.confirm_frost_cache.borrow_mut().take();
         self.pending_confirmation = Some(PendingConfirmation {
-            popup: ConfirmPopup::new(title, Some(selected.display_name)),
+            popup: ConfirmPopup::new(title, Some(body)),
             kind: PendingConfirmationKind::Trash {
-                path: selected.path,
+                paths: selected.into_iter().map(|entry| entry.path).collect(),
                 use_trash,
             },
         });
@@ -1674,8 +1699,8 @@ impl BrowserWindow {
             kind,
         };
         match pending.kind {
-            PendingConfirmationKind::Trash { path, use_trash } => {
-                self.remove_entry(&path, use_trash, hub)
+            PendingConfirmationKind::Trash { paths, use_trash } => {
+                self.remove_entries(&paths, use_trash, hub)
             }
             PendingConfirmationKind::RenameOverwrite {
                 source_path,
@@ -1904,21 +1929,49 @@ impl BrowserWindow {
         use_trash: bool,
         hub: &ListingHub,
     ) -> Result<(), String> {
-        let result = if use_trash {
-            trash_path(path, &self.data_home)
-        } else {
-            delete_path(path)
-        };
-        match result {
-            Ok(()) => {
-                self.reload(hub);
-                Ok(())
+        self.remove_entries(&[path.to_string()], use_trash, hub)
+    }
+
+    /// Move or delete every path that still exists, reloading once afterwards.
+    pub fn remove_entries(
+        &mut self,
+        paths: &[String],
+        use_trash: bool,
+        hub: &ListingHub,
+    ) -> Result<(), String> {
+        if paths.is_empty() {
+            return Err("nothing selected".to_string());
+        }
+        let mut removed = 0usize;
+        let mut errors = Vec::new();
+        for path in paths {
+            if std::fs::symlink_metadata(path).is_err() {
+                continue;
             }
-            Err(error) => {
-                self.set_error(Some(error.clone()));
-                Err(error)
+            let result = if use_trash {
+                trash_path(path, &self.data_home)
+            } else {
+                delete_path(path)
+            };
+            match result {
+                Ok(()) => removed += 1,
+                Err(error) => errors.push(error),
             }
         }
+        if removed > 0 || errors.is_empty() {
+            self.reload(hub);
+        }
+        if errors.is_empty() {
+            self.set_error(None);
+            return Ok(());
+        }
+        let error = if errors.len() == 1 {
+            errors.remove(0)
+        } else {
+            format!("{} items failed: {}", errors.len(), errors.join("; "))
+        };
+        self.set_error(Some(error.clone()));
+        Err(error)
     }
 
     /// Navigate to a target's parent and select it after the listing lands.

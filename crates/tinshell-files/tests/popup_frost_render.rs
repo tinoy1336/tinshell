@@ -76,7 +76,7 @@ fn open_confirm(window: &mut tinshell_files::BrowserWindow) {
     window.pending_confirmation = Some(PendingConfirmation {
         popup: ConfirmPopup::new("Move to trash?", Some("alpha".into())),
         kind: PendingConfirmationKind::Trash {
-            path: "/tmp/demo/alpha".into(),
+            paths: vec!["/tmp/demo/alpha".into()],
             use_trash: true,
         },
     });
