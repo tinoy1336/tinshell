@@ -648,12 +648,19 @@ impl NotesApp {
                 }
             }
             TextEditCommand::Paste => {
-                if let Some(text) = self.clipboard.read_text() {
-                    changed = self.windows[index].editor.paste_text(&text, now_ms);
-                    handled = changed;
-                } else if let Some(image) = self.image_clipboard.read_image() {
-                    changed = self.windows[index].editor.paste_image(&image, now_ms);
-                    handled = changed;
+                let file_images = self.image_clipboard.read_file_images();
+                for image in &file_images {
+                    changed = self.windows[index].editor.paste_image(image, now_ms) || changed;
+                }
+                handled = changed;
+                if !handled {
+                    if let Some(text) = self.clipboard.read_text() {
+                        changed = self.windows[index].editor.paste_text(&text, now_ms);
+                        handled = changed;
+                    } else if let Some(image) = self.image_clipboard.read_image() {
+                        changed = self.windows[index].editor.paste_image(&image, now_ms);
+                        handled = changed;
+                    }
                 }
             }
             TextEditCommand::Delete => {
@@ -2741,6 +2748,100 @@ mod tests {
             "calls: {calls}"
         );
         assert!(!calls.contains("--type image/png"), "calls: {calls}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn production_file_uri_image_paste_embeds_image_not_path_text() {
+        use crate::clipboard::SystemClipboard;
+        use crate::clipboard::test_support::install;
+        use tinshell_app::clipboard::{URI_LIST_MIME, file_uri};
+        use tinshell_paths::Deployment;
+
+        for (case, types, with_plain_text) in [
+            ("uri-only", URI_LIST_MIME, false),
+            (
+                "uri-with-plain",
+                "text/plain;charset=utf-8\ntext/uri-list",
+                true,
+            ),
+        ] {
+            let dir = scratch(&format!("production-uri-image-paste-{case}"));
+            let png = fixture_png(9, 5);
+            let image_path = dir.join("Pasted Picture.png");
+            std::fs::write(&image_path, &png).unwrap();
+            let uri = file_uri(&image_path.to_string_lossy());
+            let payload = format!("{uri}\r\n");
+            let mut payloads: Vec<(&str, &[u8])> = vec![(URI_LIST_MIME, payload.as_bytes())];
+            if with_plain_text {
+                payloads.push(("text/plain;charset=utf-8", uri.as_bytes()));
+            }
+            let programs = install(&dir.join("fake"), types, &payloads);
+            let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+            app.set_clipboard(Box::new(SystemClipboard::with_programs(
+                Deployment::Production,
+                &programs.paste,
+                &programs.copy,
+            )));
+            app.set_image_clipboard(Box::new(SystemClipboard::with_programs(
+                Deployment::Production,
+                &programs.paste,
+                &programs.copy,
+            )));
+            app.open_fresh_note(0);
+            let path = app.windows[0].path.clone();
+
+            assert!(app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Paste, 10));
+            let text = app.editor_for(&path).unwrap().text().to_string();
+            assert!(text.starts_with("![image]("), "{case}: {text:?}");
+            assert!(!text.contains("file://"), "{case}: {text:?}");
+            let parsed = crate::images::parse_image_line(text.trim_end()).expect("markdown");
+            let asset = crate::images::resolve_image_path(Path::new(&path), &parsed.destination)
+                .expect("resolved asset");
+            assert_eq!(std::fs::read(&asset).unwrap(), png, "{case}");
+            let calls = std::fs::read_to_string(&programs.marker).unwrap();
+            assert!(calls.contains("--type text/uri-list"), "{case}: {calls}");
+            assert!(!calls.contains("--type text/plain"), "{case}: {calls}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn production_non_image_file_list_pastes_uri_text_fallback() {
+        use crate::clipboard::SystemClipboard;
+        use crate::clipboard::test_support::install;
+        use tinshell_app::clipboard::{URI_LIST_MIME, file_uri};
+        use tinshell_paths::Deployment;
+
+        let dir = scratch("production-uri-text-fallback");
+        let file_path = dir.join("notes.txt");
+        std::fs::write(&file_path, "plain file").unwrap();
+        let uri = file_uri(&file_path.to_string_lossy());
+        let payload = format!("{uri}\r\n");
+        let programs = install(
+            &dir.join("fake"),
+            URI_LIST_MIME,
+            &[(URI_LIST_MIME, payload.as_bytes())],
+        );
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.set_clipboard(Box::new(SystemClipboard::with_programs(
+            Deployment::Production,
+            &programs.paste,
+            &programs.copy,
+        )));
+        app.set_image_clipboard(Box::new(SystemClipboard::with_programs(
+            Deployment::Production,
+            &programs.paste,
+            &programs.copy,
+        )));
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+
+        assert!(app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Paste, 10));
+        assert_eq!(app.editor_for(&path).unwrap().text(), uri);
+        assert!(!crate::images::assets_dir_for_note(Path::new(&path)).exists());
+        let calls = std::fs::read_to_string(&programs.marker).unwrap();
+        assert!(calls.contains("--type text/uri-list"), "calls: {calls}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

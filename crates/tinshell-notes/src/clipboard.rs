@@ -1,11 +1,15 @@
 //! Production-only bounded clipboard adapters for notes.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use tinshell_app::clipboard::{
+    GNOME_COPIED_FILES_MIME, KDE_CUT_SELECTION_MIME, MAX_FILE_LIST_BYTES, URI_LIST_MIME,
+    parse_file_list,
+};
 use tinshell_paths::Deployment;
 use tinshell_ui::TextClipboard;
 
@@ -19,6 +23,9 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) trait ImageClipboard {
     fn has_image(&mut self) -> bool;
     fn read_image(&mut self) -> Option<ClipboardImage>;
+    fn read_file_images(&mut self) -> Vec<ClipboardImage> {
+        Vec::new()
+    }
     fn write_image(&mut self, image: &ClipboardImage) -> bool;
 }
 
@@ -93,6 +100,37 @@ impl SystemClipboard {
         Some(text)
     }
 
+    fn read_typed(&self, mime: &str, max_bytes: usize) -> Option<String> {
+        let output = run_bounded(&self.wl_paste, &["--type", mime], PROBE_TIMEOUT).ok()?;
+        if output.status != Some(0) || output.stdout.is_empty() || output.stdout.len() > max_bytes {
+            return None;
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        (!text.contains('\0')).then_some(text)
+    }
+
+    fn file_list_payload(&self, types: &[String]) -> Option<String> {
+        for mime in offered_file_list_types(types) {
+            let Some(payload) = self.read_typed(mime, MAX_FILE_LIST_BYTES) else {
+                continue;
+            };
+            if !payload.trim().is_empty() {
+                return Some(payload);
+            }
+        }
+        None
+    }
+
+    fn read_file_list_images(&self, types: &[String]) -> Vec<ClipboardImage> {
+        let Some(payload) = self.file_list_payload(types) else {
+            return Vec::new();
+        };
+        parse_file_list(&payload)
+            .into_iter()
+            .filter_map(|path| read_image_file(Path::new(&path)))
+            .collect()
+    }
+
     fn write_selection(&self, mime: &str, bytes: &[u8]) -> bool {
         let mut command = Command::new(&self.wl_copy);
         command
@@ -139,6 +177,39 @@ impl SystemClipboard {
     }
 }
 
+fn offered_file_list_types(types: &[String]) -> Vec<&'static str> {
+    let has = |mime: &str| types.iter().any(|kind| kind == mime);
+    let mut mimes = Vec::new();
+    if has(URI_LIST_MIME) || has(KDE_CUT_SELECTION_MIME) {
+        mimes.push(URI_LIST_MIME);
+    }
+    if has(GNOME_COPIED_FILES_MIME) {
+        mimes.push(GNOME_COPIED_FILES_MIME);
+    }
+    mimes
+}
+
+fn read_image_file(path: &Path) -> Option<ClipboardImage> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_PASTE_BYTES as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let format = images::validate_clipboard_image(&bytes).ok()?;
+    Some(ClipboardImage { bytes, format })
+}
+
+fn file_list_fallback_text(payload: &str) -> String {
+    payload
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty() && !line.starts_with('#') && !matches!(*line, "copy" | "cut")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Offered image kinds in paste precedence order. Returns none when plain text
 /// is offered (text wins) or no supported image type is available.
 fn offered_image_kinds(types: &[String]) -> Vec<ImageFormat> {
@@ -172,8 +243,12 @@ impl TextClipboard for SystemClipboard {
             return None;
         }
         let types = self.list_types();
-        let mime = offered_text_type(&types)?;
-        self.read_text_selection(mime)
+        if let Some(mime) = offered_text_type(&types) {
+            return self.read_text_selection(mime);
+        }
+        let payload = self.file_list_payload(&types)?;
+        let text = file_list_fallback_text(&payload);
+        (!text.is_empty()).then_some(text)
     }
 
     fn write_text(&mut self, text: &str) {
@@ -203,7 +278,19 @@ impl ImageClipboard for SystemClipboard {
         if !self.live_allowed() {
             return false;
         }
-        !offered_image_kinds(&self.list_types()).is_empty()
+        let types = self.list_types();
+        if !offered_image_kinds(&types).is_empty() {
+            return true;
+        }
+        !self.read_file_list_images(&types).is_empty()
+    }
+
+    fn read_file_images(&mut self) -> Vec<ClipboardImage> {
+        if !self.live_allowed() {
+            return Vec::new();
+        }
+        let types = self.list_types();
+        self.read_file_list_images(&types)
     }
 
     fn read_image(&mut self) -> Option<ClipboardImage> {
@@ -439,6 +526,52 @@ mod tests {
         assert_eq!(image.bytes, TINY_PNG_HEADER);
         let calls = std::fs::read_to_string(&programs.marker).unwrap();
         assert!(calls.contains("--type image/png"), "calls: {calls}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn production_adapter_reads_gnome_file_list_images_and_uri_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-notes-clipboard-file-list-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 4, 2).unwrap();
+        let mut png = Vec::new();
+        surface.write_to_png(&mut png).unwrap();
+        let image_path = dir.join("generated image.png");
+        std::fs::write(&image_path, &png).unwrap();
+        let text_path = dir.join("notes.txt");
+        std::fs::write(&text_path, "not an image").unwrap();
+        let image_uri = tinshell_app::clipboard::file_uri(&image_path.to_string_lossy());
+        let text_uri = tinshell_app::clipboard::file_uri(&text_path.to_string_lossy());
+        let gnome_payload = format!("copy\n{image_uri}\n");
+        let programs = install(
+            &dir.join("gnome"),
+            GNOME_COPIED_FILES_MIME,
+            &[(GNOME_COPIED_FILES_MIME, gnome_payload.as_bytes())],
+        );
+        let mut adapter =
+            SystemClipboard::with_programs(Deployment::Production, &programs.paste, &programs.copy);
+        assert!(adapter.has_image());
+        let images = adapter.read_file_images();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].format, ImageFormat::Png);
+        assert_eq!(images[0].bytes, png);
+        assert_eq!(adapter.read_text().as_deref(), Some(image_uri.as_str()));
+
+        let uri_payload = format!("{text_uri}\r\n");
+        let programs = install(
+            &dir.join("uri"),
+            URI_LIST_MIME,
+            &[(URI_LIST_MIME, uri_payload.as_bytes())],
+        );
+        let mut adapter =
+            SystemClipboard::with_programs(Deployment::Production, &programs.paste, &programs.copy);
+        assert!(!adapter.has_image());
+        assert!(adapter.read_file_images().is_empty());
+        assert_eq!(adapter.read_text().as_deref(), Some(text_uri.as_str()));
         let _ = std::fs::remove_dir_all(dir);
     }
 
