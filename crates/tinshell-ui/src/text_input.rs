@@ -189,6 +189,125 @@ pub struct TextCaretSpec<'a> {
     pub selection_colour: Paint,
 }
 
+/// Shared paint configuration for one single-line editable text field.
+/// Callers own the border/background chrome; this paints the placeholder or
+/// text, its scroll offset, selection fill and caret through the shared caret
+/// spec.
+pub struct TextFieldPaint<'a> {
+    pub text_style: &'a TextStyle,
+    pub inner: Rect,
+    pub placeholder: Option<&'a str>,
+    pub placeholder_colour: Paint,
+    pub focused: bool,
+    pub caret_visible: bool,
+    pub caret_colour: Paint,
+    pub selection_colour: Paint,
+}
+
+/// Paint one single-line text field's text, placeholder, selection and caret
+/// using the shared text input and caret primitives. Returns the scroll clamp.
+pub fn draw_text_input(canvas: &Canvas, input: &TextInput, paint: &TextFieldPaint<'_>) -> f64 {
+    let text = input.text();
+    let style = paint.text_style;
+    if text.is_empty() {
+        if let Some(hint) = paint.placeholder {
+            let mut hint_style = style.clone();
+            hint_style.colour = paint.placeholder_colour;
+            let hint_layout = canvas.pango_layout_logical(hint, &hint_style);
+            let hint_metrics = canvas.layout_metrics(&hint_layout);
+            let y = paint.inner.y
+                + ((paint.inner.height - hint_metrics.logical_height.ceil()) * 0.5).floor();
+            let cr = canvas.context();
+            let _ = cr.save();
+            cr.rectangle(
+                paint.inner.x,
+                paint.inner.y,
+                paint.inner.width,
+                paint.inner.height,
+            );
+            cr.clip();
+            if y.fract() == 0.0 {
+                canvas.draw_layout_clipped(
+                    paint.inner.x,
+                    y,
+                    -1000.0,
+                    y + hint_metrics.ink_y + 0.2,
+                    4000.0,
+                    4000.0,
+                    &hint_layout,
+                );
+            } else {
+                canvas.draw_layout(paint.inner.x, y, &hint_layout);
+            }
+            let _ = cr.restore();
+        }
+        draw_text_caret_and_selection(
+            canvas,
+            &TextCaretSpec {
+                text: "",
+                style,
+                inner: paint.inner,
+                cursor: 0,
+                selection: None,
+                scroll: 0.0,
+                focused: paint.focused,
+                caret_visible: paint.caret_visible,
+                caret_colour: paint.caret_colour,
+                selection_colour: paint.selection_colour,
+            },
+        );
+        return 0.0;
+    }
+    let layout = canvas.pango_layout_logical(text, style);
+    let metrics = canvas.layout_metrics(&layout);
+    let cursor = input.cursor();
+    let prefix: String = text.chars().take(cursor).collect();
+    let prefix_layout = canvas.pango_layout_logical(&prefix, style);
+    let cursor_x = canvas.layout_metrics(&prefix_layout).logical_width;
+    let scroll = entry_scroll_offset(metrics.logical_width, paint.inner.width, cursor_x);
+    let line_height = metrics.logical_height.ceil().max(1.0);
+    let y = paint.inner.y + ((paint.inner.height - line_height) * 0.5).floor();
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.rectangle(
+        paint.inner.x,
+        paint.inner.y,
+        paint.inner.width,
+        paint.inner.height,
+    );
+    cr.clip();
+    if y.fract() == 0.0 {
+        canvas.draw_layout_clipped(
+            paint.inner.x - scroll,
+            y,
+            -1000.0,
+            y + metrics.ink_y + 0.25,
+            4000.0,
+            4000.0,
+            &layout,
+        );
+    } else {
+        canvas.draw_layout(paint.inner.x - scroll, y, &layout);
+    }
+    draw_text_caret_and_selection(
+        canvas,
+        &TextCaretSpec {
+            text,
+            style,
+            inner: paint.inner,
+            cursor,
+            selection: input.selection(),
+            scroll,
+            focused: paint.focused,
+            caret_visible: paint.caret_visible,
+            caret_colour: paint.caret_colour,
+            selection_colour: paint.selection_colour,
+        },
+    );
+    let _ = cr.restore();
+    scroll
+}
+
 /// Draw the focused selection or caret for a single-line text field.
 /// Selection suppresses the caret; positions use the painted text layout,
 /// stay clipped to `inner`, and clamp so a scrolled caret stays fully visible.
@@ -242,10 +361,12 @@ pub fn draw_text_caret_and_selection(canvas: &Canvas, spec: &TextCaretSpec<'_>) 
     } else if spec.focused && spec.caret_visible {
         let boundary = layout_caret_x(&layout, spec.text, spec.cursor.min(count));
         let max_x = (spec.inner.right() - ENTRY_CARET_WIDTH).max(spec.inner.x);
-        let x = (text_x + boundary).clamp(spec.inner.x, max_x);
-        canvas.fill_rect(
+        let x = (text_x + boundary).round().clamp(spec.inner.x, max_x);
+        tinshell_draw::caret::draw(
+            canvas,
             Rect::new(x, y, ENTRY_CARET_WIDTH, line_height),
             spec.caret_colour,
+            1.0,
         );
     }
     let _ = cr.restore();
@@ -722,13 +843,13 @@ impl TextInput {
             Key::Delete => self.delete(),
             Key::Left => self.extend_left(extend),
             Key::Right => self.extend_right(extend),
-            Key::Home => {
+            Key::Home | Key::Up => {
                 let changed = self.cursor != 0;
                 self.set_anchor(extend);
                 self.cursor = 0;
                 changed
             }
-            Key::End => {
+            Key::End | Key::Down => {
                 let end = self.char_count();
                 let changed = self.cursor != end;
                 self.set_anchor(extend);

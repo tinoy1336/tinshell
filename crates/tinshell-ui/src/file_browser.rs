@@ -11,7 +11,7 @@ use crate::glow::{self, HOVER_GLOW_BLUR, HOVER_GLOW_COLOUR};
 use crate::pango::Layout;
 use crate::style::UiStyle;
 use crate::text::{TextAlign, style_text};
-use crate::{LIVE_INHERITED_FONT_SIZE, TextCaretSpec, TextInput, draw_text_caret_and_selection};
+use crate::{LIVE_INHERITED_FONT_SIZE, TextFieldPaint, TextInput, draw_text_input};
 
 /// Listing row height in logical pixels.
 pub const ROW_HEIGHT: f64 = 46.0;
@@ -115,6 +115,7 @@ pub struct PlacesPalette {
     pub ink: Paint,
     pub icon: Paint,
     pub hover: Paint,
+    pub selection: Paint,
     pub hairline: Paint,
     pub font_size: f64,
 }
@@ -489,16 +490,16 @@ fn draw_gtk_text(
     style: &TextStyle,
     align: TextAlign,
 ) -> LayoutMetrics {
-    draw_gtk_text_glow(canvas, rect, text, style, align, false).0
+    draw_gtk_text_glow_with_colour(canvas, rect, text, style, align, None).0
 }
 
-fn draw_gtk_text_glow(
+fn draw_gtk_text_glow_with_colour(
     canvas: &Canvas,
     rect: Rect,
     text: &str,
     style: &TextStyle,
     align: TextAlign,
-    glow: bool,
+    glow: Option<Paint>,
 ) -> (LayoutMetrics, Layout) {
     let plain = canvas.pango_layout_logical(text, style);
     let plain_metrics = canvas.layout_metrics(&plain);
@@ -522,14 +523,14 @@ fn draw_gtk_text_glow(
         TextAlign::Right => rect.x + rect.width - pixel_w,
     };
     let y = rect.y + ((rect.height - pixel_h) / 2.0).floor();
-    if glow {
+    if let Some(glow_colour) = glow {
         glow::draw_text_glow(
             canvas,
             &layout,
             x,
             y,
             &metrics,
-            HOVER_GLOW_COLOUR,
+            glow_colour,
             HOVER_GLOW_BLUR,
         );
     }
@@ -594,6 +595,22 @@ pub fn draw_places_rail(
     hovered: Option<usize>,
     palette: PlacesPalette,
 ) -> Vec<(Rect, usize)> {
+    draw_places_rail_active(canvas, style, rail, places, scroll, hovered, None, palette)
+}
+
+/// Paint a scrollable places rail with an optional current/active row rendered
+/// in selection-colour ink and glow, matching Files focused-row conventions.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_places_rail_active(
+    canvas: &Canvas,
+    style: &UiStyle,
+    rail: Rect,
+    places: &[PlaceRow],
+    scroll: f64,
+    hovered: Option<usize>,
+    active: Option<usize>,
+    palette: PlacesPalette,
+) -> Vec<(Rect, usize)> {
     let max_scroll = places_max_scroll(places.len(), rail.height);
     let scroll = scroll.clamp(0.0, max_scroll);
     let mut hits = Vec::new();
@@ -601,25 +618,33 @@ pub fn draw_places_rail(
     let _ = cr.save();
     cr.rectangle(rail.x, rail.y, rail.width.max(0.0), rail.height.max(0.0));
     cr.clip();
-    let label_style = style_text(
-        style,
-        palette.font_size,
-        palette.ink,
-        TextStyleWeight::Normal,
-    );
     for (index, place) in places.iter().enumerate() {
         let row = place_row_rect(rail, index, scroll);
         if row.bottom() < rail.y || row.y > rail.bottom() {
             continue;
         }
+        let is_active = active == Some(index);
         let is_hovered = hovered == Some(index);
-        if is_hovered {
-            let glyph_style = style_text(
-                style,
-                palette.font_size,
-                HOVER_GLOW_COLOUR,
-                TextStyleWeight::Bold,
-            );
+        let ink = if is_active {
+            palette.selection
+        } else {
+            palette.ink
+        };
+        let icon = if is_active {
+            palette.selection
+        } else {
+            palette.icon
+        };
+        let glow_colour = if is_active {
+            Some(palette.selection)
+        } else if is_hovered {
+            Some(HOVER_GLOW_COLOUR)
+        } else {
+            None
+        };
+        if let Some(glow_colour) = glow_colour {
+            let glyph_style =
+                style_text(style, palette.font_size, glow_colour, TextStyleWeight::Bold);
             let glyph_layout = canvas.pango_layout_logical(&place.glyph, &glyph_style);
             let glyph_metrics = canvas.layout_metrics(&glyph_layout);
             let glyph_x = ((row.x + 11.0) - glyph_metrics.ink_x).round();
@@ -631,7 +656,7 @@ pub fn draw_places_rail(
                 glyph_x,
                 glyph_y,
                 &glyph_metrics,
-                HOVER_GLOW_COLOUR,
+                glow_colour,
                 HOVER_GLOW_BLUR,
             );
         }
@@ -642,16 +667,17 @@ pub fn draw_places_rail(
             18.0,
             &place.glyph,
             palette.font_size,
-            palette.icon,
+            icon,
         );
         let label = Rect::new(row.x + 32.0, row.y + 4.0, 103.0, 18.0);
-        let _ = draw_gtk_text_glow(
+        let label_style = style_text(style, palette.font_size, ink, TextStyleWeight::Normal);
+        let _ = draw_gtk_text_glow_with_colour(
             canvas,
             label,
             &place.label,
             &label_style,
             TextAlign::Left,
-            is_hovered,
+            glow_colour,
         );
         hits.push((row, index));
     }
@@ -750,92 +776,21 @@ pub fn draw_text_field(
         (rect.width - 18.0).max(0.0),
         rect.height,
     );
-    let text = input.text();
     let text_style = style_text(style, font_size, ink, TextStyleWeight::Normal);
-    if text.is_empty() {
-        if let Some(hint) = placeholder {
-            let hint_style = style_text(
-                style,
-                font_size,
-                ink.with_alpha(0.55),
-                TextStyleWeight::Normal,
-            );
-            let hint_layout = canvas.pango_layout_logical(hint, &hint_style);
-            let hint_metrics = canvas.layout_metrics(&hint_layout);
-            let y = rect.y + ((rect.height - hint_metrics.logical_height.ceil()) * 0.5).floor();
-            if y.fract() == 0.0 {
-                canvas.draw_layout_clipped(
-                    inner.x,
-                    y,
-                    -1000.0,
-                    y + hint_metrics.ink_y + 0.2,
-                    4000.0,
-                    4000.0,
-                    &hint_layout,
-                );
-            } else {
-                canvas.draw_layout(inner.x, y, &hint_layout);
-            }
-        }
-        draw_text_caret_and_selection(
-            canvas,
-            &TextCaretSpec {
-                text: "",
-                style: &text_style,
-                inner,
-                cursor: 0,
-                selection: None,
-                scroll: 0.0,
-                focused,
-                caret_visible: true,
-                caret_colour: accent,
-                selection_colour,
-            },
-        );
-        return;
-    }
-    let layout = canvas.pango_layout_logical(text, &text_style);
-    let metrics = canvas.layout_metrics(&layout);
-    let cursor = input.cursor();
-    let prefix: String = text.chars().take(cursor).collect();
-    let prefix_layout = canvas.pango_layout_logical(&prefix, &text_style);
-    let cursor_x = canvas.layout_metrics(&prefix_layout).logical_width;
-    let scroll = crate::entry_scroll_offset(metrics.logical_width, inner.width, cursor_x);
-    let line_height = metrics.logical_height.ceil().max(1.0);
-    let y = rect.y + ((rect.height - line_height) * 0.5).floor();
-    let cr = canvas.context();
-    let _ = cr.save();
-    cr.rectangle(inner.x, rect.y, inner.width, rect.height);
-    cr.clip();
-    if y.fract() == 0.0 {
-        canvas.draw_layout_clipped(
-            inner.x - scroll,
-            y,
-            -1000.0,
-            y + metrics.ink_y + 0.25,
-            4000.0,
-            4000.0,
-            &layout,
-        );
-    } else {
-        canvas.draw_layout(inner.x - scroll, y, &layout);
-    }
-    draw_text_caret_and_selection(
+    let _ = draw_text_input(
         canvas,
-        &TextCaretSpec {
-            text,
-            style: &text_style,
+        input,
+        &TextFieldPaint {
+            text_style: &text_style,
             inner,
-            cursor,
-            selection: input.selection(),
-            scroll,
+            placeholder,
+            placeholder_colour: ink.with_alpha(0.55),
             focused,
             caret_visible: true,
             caret_colour: accent,
             selection_colour,
         },
     );
-    let _ = cr.restore();
 }
 
 #[cfg(test)]

@@ -111,9 +111,10 @@ pub use text_edit_menu::{
     TextEditMenuTheme, TextEditRow, TextEditRowKind, is_secondary, is_secondary_button,
 };
 pub use text_input::{
-    ENTRY_CARET_WIDTH, TextCaretSpec, TextInput, delete_word_forward_boundary,
-    draw_text_caret_and_selection, entry_scroll_offset, layout_caret_x, layout_index_at_x,
-    next_word_boundary, prev_word_boundary, text_input_cursor, text_input_cursor_at, word_range_at,
+    ENTRY_CARET_WIDTH, TextCaretSpec, TextFieldPaint, TextInput, delete_word_forward_boundary,
+    draw_text_caret_and_selection, draw_text_input, entry_scroll_offset, layout_caret_x,
+    layout_index_at_x, next_word_boundary, prev_word_boundary, text_input_cursor,
+    text_input_cursor_at, word_range_at,
 };
 pub use tinshell_draw::{
     Canvas, CornerRadii, Frost, GlyphExtents, GradientStop, GskShadow, LayoutMetrics, LineCapStyle,
