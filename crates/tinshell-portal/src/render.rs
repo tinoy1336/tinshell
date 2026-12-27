@@ -1,5 +1,8 @@
 //! Deterministic Cairo/Pango drawing for the chooser dialog.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use tinshell_draw::{
     Canvas, CornerRadii, GskShadow, Paint, Point, Rect, TextStyle, TextStyleWeight,
 };
@@ -489,14 +492,54 @@ fn compute_columns(listing: Rect, widths: (f64, f64, f64)) -> ColumnLayout {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TextWidthKey {
+    text: String,
+    family: String,
+    size_bits: u64,
+    weight: u8,
+    ellipsize: bool,
+    wrap_bits: Option<u64>,
+    letter_spacing_bits: u64,
+}
+
+const TEXT_WIDTH_CACHE_CAP: usize = 2048;
+
+thread_local! {
+    static TEXT_WIDTH_CACHE: RefCell<HashMap<TextWidthKey, f64>> = RefCell::new(HashMap::new());
+}
+
 fn measure_text_width(text: &str, style: &tinshell_draw::TextStyle) -> f64 {
-    let (surface, cr) = tinshell_draw::Canvas::new_surface(1, 1).expect("one pixel surface");
-    let canvas = tinshell_draw::Canvas::new(&cr);
-    let layout = canvas.pango_layout_logical(text, style);
-    let width = canvas.layout_metrics(&layout).logical_width.ceil();
-    drop(cr);
-    drop(surface);
-    width
+    let key = TextWidthKey {
+        text: text.to_string(),
+        family: style.family.clone(),
+        size_bits: style.size_px.to_bits(),
+        weight: match style.weight {
+            TextStyleWeight::Normal => 0,
+            TextStyleWeight::SemiBold => 1,
+            TextStyleWeight::Bold => 2,
+        },
+        ellipsize: style.ellipsize,
+        wrap_bits: style.wrap_width.map(f64::to_bits),
+        letter_spacing_bits: style.letter_spacing.to_bits(),
+    };
+    TEXT_WIDTH_CACHE.with(|cache| {
+        if let Some(width) = cache.borrow().get(&key) {
+            return *width;
+        }
+        let (surface, cr) = tinshell_draw::Canvas::new_surface(1, 1).expect("one pixel surface");
+        let canvas = tinshell_draw::Canvas::new(&cr);
+        let layout = canvas.pango_layout_logical(text, style);
+        let width = canvas.layout_metrics(&layout).logical_width.ceil();
+        drop(cr);
+        drop(surface);
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= TEXT_WIDTH_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(key, width);
+        width
+    })
 }
 
 fn action_text_style(weight: TextStyleWeight) -> tinshell_draw::TextStyle {
@@ -3322,6 +3365,20 @@ mod tests {
         assert!(extends_past_610, "status text is not clipped at 610 px");
         let _ = std::fs::remove_dir_all(dir);
     }
+    #[test]
+    fn chooser_text_width_measurements_reuse_cached_entries() {
+        TEXT_WIDTH_CACHE.with(|cache| cache.borrow_mut().clear());
+        let style = action_text_style(TextStyleWeight::Bold);
+        let first = measure_text_width("Open", &style);
+        assert_eq!(TEXT_WIDTH_CACHE.with(|cache| cache.borrow().len()), 1);
+        let second = measure_text_width("Open", &style);
+        assert_eq!(first, second);
+        assert_eq!(TEXT_WIDTH_CACHE.with(|cache| cache.borrow().len()), 1);
+        let other = measure_text_width("Cancel", &style);
+        assert!(other > 0.0);
+        assert_eq!(TEXT_WIDTH_CACHE.with(|cache| cache.borrow().len()), 2);
+    }
+
     #[test]
     fn live_96dpi_places_chrome_and_save_entry_metrics() {
         assert_eq!(DEFAULT_FONT_SIZE, LIVE_INHERITED_FONT_SIZE);
