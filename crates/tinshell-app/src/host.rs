@@ -423,6 +423,7 @@ fn cursor_shape_for(role: CursorRole) -> wp_cursor_shape_device_v1::Shape {
     use wp_cursor_shape_device_v1::Shape;
     match role {
         CursorRole::Default => Shape::Default,
+        CursorRole::Pointer => Shape::Pointer,
         CursorRole::Text => Shape::Text,
         CursorRole::EwResize => Shape::EwResize,
         CursorRole::NsResize => Shape::NsResize,
@@ -3722,6 +3723,10 @@ mod tests {
         assert_eq!(
             cursor_shape_for(CursorRole::Default),
             wp_cursor_shape_device_v1::Shape::Default
+        );
+        assert_eq!(
+            cursor_shape_for(CursorRole::Pointer),
+            wp_cursor_shape_device_v1::Shape::Pointer
         );
         assert_eq!(
             cursor_shape_for(CursorRole::Text),

@@ -108,6 +108,7 @@ pub const PROMPTD_FALLBACK_CLASS: &str = "yad";
 pub enum CursorRole {
     #[default]
     Default,
+    Pointer,
     Text,
     EwResize,
     NsResize,

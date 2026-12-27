@@ -1816,7 +1816,7 @@ impl WindowApplication for NotesApp {
             y,
         ) {
             Some(crate::render::NoteHit::Checkbox { .. })
-            | Some(crate::render::NoteHit::Link { .. }) => tinshell_ui::CursorRole::Default,
+            | Some(crate::render::NoteHit::Link { .. }) => tinshell_ui::CursorRole::Pointer,
             _ => tinshell_ui::CursorRole::Text,
         }
     }
@@ -2567,8 +2567,8 @@ mod tests {
         let (cx, cy) = checkbox.expect("checkbox hit point");
         assert_eq!(
             app.pointer_cursor(&path, cx, cy),
-            tinshell_ui::CursorRole::Default,
-            "checkbox interior shows pointer cursor"
+            tinshell_ui::CursorRole::Pointer,
+            "checkbox interior shows finger pointer cursor"
         );
         let edge_hit = crate::render::hit_test_point_in(
             &style,
@@ -2589,8 +2589,8 @@ mod tests {
         let (lx, ly) = link.expect("link hit point");
         assert_eq!(
             app.pointer_cursor(&path, lx, ly),
-            tinshell_ui::CursorRole::Default,
-            "link interior shows pointer cursor"
+            tinshell_ui::CursorRole::Pointer,
+            "link interior shows finger pointer cursor"
         );
         let link_edge_hit = crate::render::hit_test_point_in(
             &style,
