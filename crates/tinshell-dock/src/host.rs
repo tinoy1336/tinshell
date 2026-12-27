@@ -8120,6 +8120,110 @@ mod tests {
         assert!(app.panel_hub.current().is_none());
     }
 
+    fn settle_row_animations(app: &mut DockApp, mut t: u64) -> u64 {
+        for _ in 0..400 {
+            if !app.row.is_revealing() && !app.row.is_animating() {
+                break;
+            }
+            let Some(deadline) = app.next_deadline_ms() else {
+                break;
+            };
+            t = deadline.max(t + 1);
+            app.tick(t);
+        }
+        t
+    }
+
+    #[test]
+    fn tablet_mode_toggle_restores_distinct_overflow_slots() {
+        for (mode, expanded) in [
+            (OverflowMode::Auto, true),
+            (OverflowMode::Hide, true),
+            (OverflowMode::Auto, false),
+        ] {
+            let label = format!("{mode:?} expanded={expanded}");
+            let mut app = overflow_dock_app("tablet-overflow", "top-middle", mode);
+            app.models.tablet_seeded = true;
+            app.models.tablet = true;
+            app.sync_model_visibility();
+            let mut t = settle_row_animations(&mut app, 1_000);
+            if expanded {
+                pointer_enter(&mut app, "overflow", t + 100);
+                t = settle_row_animations(&mut app, t + 200);
+                assert!(app.row.is_revealed(), "{label}: overflow did not reveal");
+                assert!(
+                    app.row
+                        .entry("workspaces")
+                        .is_some_and(|entry| !entry.hidden),
+                    "{label}: workspaces hidden after reveal in tablet mode"
+                );
+            }
+            app.models.tablet = false;
+            app.sync_model_visibility();
+            t = settle_row_animations(&mut app, t + 100);
+            for name in ["workspaces", "keyboard"] {
+                assert!(
+                    app.row.entry(name).is_some_and(|entry| entry.hidden),
+                    "{label}: {name} stayed visible in laptop mode"
+                );
+            }
+            let overflow_slot = app.row.entry("overflow").unwrap().slot;
+            let mut seen: Vec<(f64, String)> = Vec::new();
+            for entry in app.row.entries() {
+                if entry.hidden || entry.name == "overflow" {
+                    continue;
+                }
+                assert!(
+                    (entry.slot - overflow_slot).abs() >= 0.5,
+                    "{label}: tablet->laptop {} stacked on overflow slot",
+                    entry.name
+                );
+                for (slot, other) in &seen {
+                    assert!(
+                        (entry.slot - *slot).abs() >= 0.5,
+                        "{label}: tablet->laptop {} stacked on {other} slot {slot}",
+                        entry.name
+                    );
+                }
+                seen.push((entry.slot, entry.name.clone()));
+            }
+
+            app.models.tablet = true;
+            app.sync_model_visibility();
+            t = settle_row_animations(&mut app, t + 100);
+            for name in ["workspaces", "keyboard"] {
+                let entry = app.row.entry(name).expect(name);
+                if expanded || !app.row.effective_hidden(name) {
+                    assert!(
+                        !entry.hidden,
+                        "{label}: {name} did not return after tablet mode"
+                    );
+                }
+            }
+            let overflow_slot = app.row.entry("overflow").unwrap().slot;
+            let mut seen: Vec<(f64, String)> = Vec::new();
+            for entry in app.row.entries() {
+                if entry.hidden || entry.name == "overflow" {
+                    continue;
+                }
+                assert!(
+                    (entry.slot - overflow_slot).abs() >= 0.5,
+                    "{label}: laptop->tablet {} returned on overflow slot",
+                    entry.name
+                );
+                for (slot, other) in &seen {
+                    assert!(
+                        (entry.slot - *slot).abs() >= 0.5,
+                        "{label}: laptop->tablet {} stacked on {other} slot {slot}",
+                        entry.name
+                    );
+                }
+                seen.push((entry.slot, entry.name.clone()));
+            }
+            let _ = t;
+        }
+    }
+
     fn overflow_dock_app(name: &str, position: &str, mode: OverflowMode) -> DockApp {
         let mut app = app(name);
         app.backend = tinshell_applets::Backend::empty();
