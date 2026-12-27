@@ -7119,6 +7119,59 @@ mod tests {
     }
 
     #[test]
+    fn media_applet_stays_visible_while_external_player_plays_past_idle_and_hides_on_no_player() {
+        let mut app = app("media-external");
+        app.backend = tinshell_applets::Backend::empty();
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(OverflowMode::Auto);
+        app.commit_position("top-right");
+        app.router.note_geometry_commit(-1000.0);
+        app.models.apply_media_update(
+            &serde_json::json!({"event": [{
+                "playing": true,
+                "noPlayer": false,
+                "positionUs": 0,
+                "lengthUs": 180_000_000,
+                "player": "chromium",
+                "title": "Song",
+                "artist": "Artist",
+                "sampledAtUs": 1_000_000
+            }]}),
+            &app.typed_config,
+            1_000.0,
+        );
+        app.sync_model_visibility();
+        app.row.settle_animations();
+        assert!(!app.models.media.hidden);
+        assert!(app.row.entry("media").is_some_and(|entry| !entry.hidden));
+        for now in [1_000, 10_000, 100_000, 400_000] {
+            app.host_now_ms = now;
+            app.models.tick(&mut app.backend, &app.typed_config, now);
+            let settled = app.sync_model_visibility();
+            app.apply_route_events(settled, now as f64);
+            assert!(!app.models.media.hidden);
+            assert!(app.row.entry("media").is_some_and(|entry| !entry.hidden));
+        }
+        app.models.apply_media_update(
+            &serde_json::json!({"event": [{
+                "playing": false,
+                "noPlayer": true,
+                "positionUs": 0,
+                "lengthUs": 0,
+                "player": "",
+                "title": "",
+                "artist": "",
+                "sampledAtUs": 401_000_000
+            }]}),
+            &app.typed_config,
+            401_000.0,
+        );
+        app.sync_model_visibility();
+        assert!(app.models.media.hidden);
+        assert!(app.row.entry("media").is_some_and(|entry| entry.hidden));
+    }
+
+    #[test]
     fn closed_media_progress_quantizes_pill_invalidations_and_hidden_skips_ticks() {
         let mut app = app("media-progress");
         app.backend = tinshell_applets::Backend::empty();
