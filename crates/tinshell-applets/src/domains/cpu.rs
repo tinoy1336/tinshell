@@ -1,10 +1,10 @@
 //! CPU, temperature and memory domain.
 
 use serde_json::{Value, json};
-use tinshell_ipc::applets::{AppletError, AppletErrorKind};
+use tinshell_ipc::applets::AppletError;
 
 use super::fs::{list_dir_entries, read_file_trimmed};
-use super::{Domain, unknown};
+use super::{Domain, bad_arg, unknown};
 
 /// Aggregate idle and total jiffy totals from `/proc/stat`.
 pub fn parse_cpu_stats(data: &str) -> (u64, u64) {
@@ -121,13 +121,6 @@ fn read_cpu_temperature() -> Option<f64> {
     parse_temperature(&read_file_trimmed(path))
 }
 
-fn bad_arg(message: &str) -> AppletError {
-    AppletError {
-        kind: AppletErrorKind::BadArg,
-        message: message.to_string(),
-    }
-}
-
 pub struct CpuDomain;
 
 impl Domain for CpuDomain {
@@ -178,6 +171,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use tinshell_ipc::applets::AppletErrorKind;
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 

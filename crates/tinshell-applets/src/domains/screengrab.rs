@@ -9,7 +9,7 @@ use tinshell_ipc::applets::{AppletError, AppletErrorKind};
 
 use super::fs::run_bounded;
 use super::screengrab_naming::expand_tilde;
-use super::{Domain, DomainEvent, unknown};
+use super::{Domain, DomainEvent, bad_arg, unknown};
 
 const DEFAULT_FRAMERATE: f64 = 60.0;
 const DEFAULT_VAAPI_DEVICE: &str = "/dev/dri/renderD128";
@@ -279,13 +279,6 @@ fn stop_recording() {
     if let Some(pid) = pid {
         let pid_text = pid.to_string();
         let _ = run_bounded("kill", &["-INT", pid_text.as_str()], 1000);
-    }
-}
-
-fn bad_arg(message: &str) -> AppletError {
-    AppletError {
-        kind: AppletErrorKind::BadArg,
-        message: message.to_string(),
     }
 }
 

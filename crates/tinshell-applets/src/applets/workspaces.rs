@@ -7,7 +7,7 @@
 use serde_json::Value;
 use tinshell_draw::{Canvas, Paint, TextStyleWeight};
 
-use crate::applet::{Applet, AppletIcon};
+use crate::applet::{Applet, AppletIcon, number_at, parse_paint, step_disc_paint, string_at};
 use crate::backend::BackendUpdate;
 use crate::domains::workspaces::event_workspace_id;
 
@@ -60,37 +60,6 @@ impl Default for WorkspacesConfig {
             text_shadow_offset: 1.0,
             workspace_poll_ms: DEFAULT_POLL_MS,
         }
-    }
-}
-
-fn number_at(value: Option<&Value>, fallback: f64) -> f64 {
-    value.and_then(Value::as_f64).unwrap_or(fallback)
-}
-
-fn string_at(value: Option<&Value>, fallback: &str) -> String {
-    value
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| fallback.to_string())
-}
-
-fn parse_paint(value: Option<&Value>, fallback: Paint) -> Paint {
-    let Some(object) = value.and_then(Value::as_object) else {
-        return fallback;
-    };
-    let items = object.get("rgb").and_then(Value::as_array);
-    let channels = items.and_then(|items| {
-        if items.len() == 3 {
-            Some((items[0].as_f64()?, items[1].as_f64()?, items[2].as_f64()?))
-        } else {
-            None
-        }
-    });
-    match channels {
-        Some((red, green, blue)) => {
-            Paint::new(red, green, blue, number_at(object.get("alpha"), fallback.a))
-        }
-        None => fallback,
     }
 }
 
@@ -150,18 +119,6 @@ impl WorkspacesConfig {
     /// Poll cadence with the old 200 ms floor.
     pub fn poll_interval_ms(&self) -> u64 {
         self.workspace_poll_ms.max(200)
-    }
-
-    fn effective_disc_alpha(&self) -> f64 {
-        if self.disc_over_backdrop {
-            (self.disc.a - self.backdrop_alpha).clamp(0.0, 1.0)
-        } else {
-            self.disc.a
-        }
-    }
-
-    fn disc_paint(&self) -> Paint {
-        self.disc.with_alpha(self.effective_disc_alpha())
     }
 
     fn shadow_paint(&self) -> Paint {
@@ -272,7 +229,16 @@ impl WorkspacesApplet {
         skip_disc: bool,
     ) {
         if !skip_disc {
-            canvas.fill_circle(cx, cy, size / 2.0, self.config.disc_paint());
+            canvas.fill_circle(
+                cx,
+                cy,
+                size / 2.0,
+                step_disc_paint(
+                    self.config.disc,
+                    self.config.backdrop_alpha,
+                    self.config.disc_over_backdrop,
+                ),
+            );
         }
         let number = displayed_workspace(value, text_value);
         let glyph = self.config.glyph_colour;
@@ -361,6 +327,7 @@ fn parse_event_bool(value: &Value) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::applet::step_disc_alpha;
     use tinshell_ui::headless::{HeadlessSurface, RenderTarget};
 
     #[test]
@@ -385,7 +352,15 @@ mod tests {
         assert_eq!(config.font_label_size, 11.0);
         assert_eq!(config.workspace_poll_ms, 30_000);
         assert_eq!(config.poll_interval_ms(), 30_000);
-        assert!((config.effective_disc_alpha() - 0.1).abs() < 1e-12);
+        assert!(
+            (step_disc_alpha(
+                config.disc,
+                config.backdrop_alpha,
+                config.disc_over_backdrop
+            ) - 0.1)
+                .abs()
+                < 1e-12
+        );
 
         let root = serde_json::json!({
             "layout": {"iconSize": 40},

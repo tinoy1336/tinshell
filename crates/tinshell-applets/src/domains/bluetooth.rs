@@ -4,24 +4,27 @@
 //! is persisted in the `bluetooth` state store and re-applied when the applet
 //! starts. Device enumeration lists the same rows in the same menu order.
 
-use std::collections::{BTreeSet, VecDeque};
-use std::os::fd::RawFd;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tinshell_ipc::applets::{AppletError, AppletErrorKind};
 use tinshell_paths::{Paths, SystemEnv};
-use tinshell_services::dbus::{
-    DbusValue, HEADER_DESTINATION, HEADER_INTERFACE, HEADER_MEMBER, HEADER_PATH, HEADER_SENDER,
-    Message, SessionBus, TYPE_METHOD_CALL,
-};
 use tinshell_state::{StateKey, StateStore};
 
+pub use super::bluetooth_agent::{
+    AGENT_CAPABILITY, AGENT_MANAGER, AGENT_PATH, AGENT_XML, AgentCall, AgentLink, BlueZAgent,
+    SystemAgentBus, agent_reply,
+};
+use super::bluetooth_rate::BluetoothRateSampler;
+pub use super::bluetooth_rate::{
+    BluetoothRateProvider, BluetoothRateState, BluetoothRateTracker, HciRateProvider,
+    RATE_DEFAULT_FLOOR, RATE_DEFAULT_WINDOW_SECONDS, RATE_POLL_INTERVAL_MS,
+};
 use super::fs::run_bounded;
-use super::network::{DEFAULT_FLOOR, DEFAULT_WINDOW_SECONDS, NetScale, POLL_INTERVAL_MS};
+use super::network::NetScale;
 use super::{Domain, DomainEvent, unknown};
 
 pub const BLUEZ: &str = "org.bluez";
@@ -29,28 +32,8 @@ pub const BLUEZ_ROOT: &str = "/org/bluez";
 pub const ADAPTER_PATH: &str = "/org/bluez/hci0";
 pub const ADAPTER_IFACE: &str = "org.bluez.Adapter1";
 pub const DEVICE_IFACE: &str = "org.bluez.Device1";
-pub const AGENT_PATH: &str = "/org/bluez/ags_agent";
-pub const AGENT_MANAGER: &str = "org.bluez.AgentManager1";
-pub const AGENT_CAPABILITY: &str = "NoInputNoOutput";
 pub const STORE_APP: &str = "bluetooth";
 pub const STORE_KEY: &str = "bluetoothEnabled";
-pub const RATE_POLL_INTERVAL_MS: u64 = POLL_INTERVAL_MS;
-pub const RATE_DEFAULT_FLOOR: f64 = DEFAULT_FLOOR;
-pub const RATE_DEFAULT_WINDOW_SECONDS: f64 = DEFAULT_WINDOW_SECONDS;
-
-pub const AGENT_XML: &str = r#"<node>
-  <interface name="org.bluez.Agent1">
-    <method name="Release"/>
-    <method name="Cancel"/>
-    <method name="RequestPinCode"><arg type="o" direction="in" name="device"/><arg type="s" direction="out"/></method>
-    <method name="DisplayPinCode"><arg type="o" direction="in" name="device"/><arg type="s" direction="in" name="pincode"/></method>
-    <method name="RequestPasskey"><arg type="o" direction="in" name="device"/><arg type="u" direction="out"/></method>
-    <method name="DisplayPasskey"><arg type="o" direction="in" name="device"/><arg type="u" direction="in" name="passkey"/><arg type="q" direction="in" name="entered"/></method>
-    <method name="RequestConfirmation"><arg type="o" direction="in" name="device"/><arg type="u" direction="in" name="passkey"/></method>
-    <method name="RequestAuthorization"><arg type="o" direction="in" name="device"/></method>
-    <method name="AuthorizeService"><arg type="o" direction="in" name="device"/><arg type="s" direction="in" name="uuid"/></method>
-  </interface>
-</node>"#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BluetoothStatus {
@@ -89,299 +72,6 @@ impl BluetoothActionResult {
             ok: false,
             error: Some(message.into()),
         }
-    }
-}
-
-/// Controller receive/transmit bit rates and their scaled ring values.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BluetoothRateState {
-    pub down: f64,
-    pub up: f64,
-    pub down_ring: f64,
-    pub up_ring: f64,
-}
-
-impl Default for BluetoothRateState {
-    fn default() -> Self {
-        Self {
-            down: 0.0,
-            up: 0.0,
-            down_ring: 0.0,
-            up_ring: 0.0,
-        }
-    }
-}
-
-/// Reads cumulative controller counters and supplies the current time.
-pub trait BluetoothRateProvider: Send {
-    fn read_counters(&mut self) -> Option<(u32, u32)>;
-    fn now_us(&mut self) -> f64;
-}
-
-const AF_BLUETOOTH: libc::c_int = 31;
-const BTPROTO_HCI: libc::c_int = 1;
-const HCIGETDEVINFO: libc::c_ulong = 0x8004_48d3;
-const HCI_MAX_SCAN_ID: u16 = 15;
-
-#[repr(C)]
-struct HciDevStats {
-    err_rx: u32,
-    err_tx: u32,
-    cmd_tx: u32,
-    evt_rx: u32,
-    acl_tx: u32,
-    acl_rx: u32,
-    sco_tx: u32,
-    sco_rx: u32,
-    byte_rx: u32,
-    byte_tx: u32,
-}
-
-#[repr(C)]
-struct HciDevInfo {
-    dev_id: u16,
-    name: [libc::c_char; 8],
-    bdaddr: [u8; 6],
-    flags: u32,
-    dev_type: u8,
-    features: [u8; 8],
-    pkt_type: u32,
-    link_policy: u32,
-    link_mode: u32,
-    acl_mtu: u16,
-    acl_pkts: u16,
-    sco_mtu: u16,
-    sco_pkts: u16,
-    stat: HciDevStats,
-}
-
-/// HCI controller counter provider backed by `HCIGETDEVINFO`.
-pub struct HciRateProvider {
-    fd: Option<RawFd>,
-    dev_id: Option<u16>,
-}
-
-impl HciRateProvider {
-    pub fn new() -> Self {
-        Self {
-            fd: None,
-            dev_id: None,
-        }
-    }
-
-    #[allow(unsafe_code)]
-    fn ensure_fd(&mut self) -> Option<RawFd> {
-        if self.fd.is_none() {
-            let fd = unsafe {
-                libc::socket(
-                    AF_BLUETOOTH,
-                    libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-                    BTPROTO_HCI,
-                )
-            };
-            if fd < 0 {
-                return None;
-            }
-            self.fd = Some(fd);
-        }
-        self.fd
-    }
-
-    #[allow(unsafe_code)]
-    fn query(fd: RawFd, dev_id: u16) -> Option<(u32, u32)> {
-        let mut info: HciDevInfo = unsafe { std::mem::zeroed() };
-        info.dev_id = dev_id;
-        let result = unsafe { libc::ioctl(fd, HCIGETDEVINFO, &mut info as *mut HciDevInfo) };
-        if result == 0 {
-            Some((info.stat.byte_rx, info.stat.byte_tx))
-        } else {
-            None
-        }
-    }
-}
-
-impl Default for HciRateProvider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Drop for HciRateProvider {
-    #[allow(unsafe_code)]
-    fn drop(&mut self) {
-        if let Some(fd) = self.fd.take() {
-            unsafe {
-                libc::close(fd);
-            }
-        }
-    }
-}
-
-impl BluetoothRateProvider for HciRateProvider {
-    fn read_counters(&mut self) -> Option<(u32, u32)> {
-        let fd = self.ensure_fd()?;
-        if let Some(id) = self.dev_id
-            && let Some(counters) = Self::query(fd, id)
-        {
-            return Some(counters);
-        }
-        self.dev_id = None;
-        for id in 0..=HCI_MAX_SCAN_ID {
-            if let Some(counters) = Self::query(fd, id) {
-                self.dev_id = Some(id);
-                return Some(counters);
-            }
-        }
-        None
-    }
-
-    fn now_us(&mut self) -> f64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_micros() as f64)
-            .unwrap_or(0.0)
-    }
-}
-
-enum CounterDelta {
-    Delta(u64),
-    Reset,
-}
-
-fn counter_delta(prev: u32, curr: u32) -> CounterDelta {
-    if curr >= prev {
-        return CounterDelta::Delta(u64::from(curr - prev));
-    }
-    // A drop in the upper half from near 2^32 is a wrap; a lower-half drop
-    // is a controller reset and only re-seeds the baseline.
-    if prev >= 1 << 31 && curr < 1 << 31 {
-        CounterDelta::Delta((1u64 << 32) - u64::from(prev) + u64::from(curr))
-    } else {
-        CounterDelta::Reset
-    }
-}
-
-/// Stateful 32-bit counter accumulator for one Bluetooth controller.
-#[derive(Debug)]
-pub struct BluetoothRateTracker {
-    prev_rx: u32,
-    prev_tx: u32,
-    prev_time_us: f64,
-    first_poll: bool,
-    down_window: VecDeque<f64>,
-    up_window: VecDeque<f64>,
-}
-
-impl Default for BluetoothRateTracker {
-    fn default() -> Self {
-        Self {
-            prev_rx: 0,
-            prev_tx: 0,
-            prev_time_us: 0.0,
-            first_poll: true,
-            down_window: VecDeque::new(),
-            up_window: VecDeque::new(),
-        }
-    }
-}
-
-impl BluetoothRateTracker {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn invalidate(&mut self) {
-        *self = Self::default();
-    }
-
-    pub fn tick(&mut self, rx: u32, tx: u32, now_us: f64, scale: NetScale) -> BluetoothRateState {
-        let elapsed = (now_us - self.prev_time_us) / 1_000_000.0;
-        if self.first_poll || !elapsed.is_finite() || elapsed <= 0.0 {
-            self.seed(rx, tx, now_us);
-            return BluetoothRateState::default();
-        }
-        let rx_delta = counter_delta(self.prev_rx, rx);
-        let tx_delta = counter_delta(self.prev_tx, tx);
-        let (CounterDelta::Delta(rx_bytes), CounterDelta::Delta(tx_bytes)) = (rx_delta, tx_delta)
-        else {
-            self.seed(rx, tx, now_us);
-            return self.record(0.0, 0.0, scale);
-        };
-        let down_bps = ((rx_bytes as f64 * 8.0) / elapsed).round();
-        let up_bps = ((tx_bytes as f64 * 8.0) / elapsed).round();
-        self.seed(rx, tx, now_us);
-        self.record(down_bps, up_bps, scale)
-    }
-
-    fn seed(&mut self, rx: u32, tx: u32, now_us: f64) {
-        self.prev_rx = rx;
-        self.prev_tx = tx;
-        self.prev_time_us = now_us;
-        self.first_poll = false;
-    }
-
-    fn record(&mut self, down_bps: f64, up_bps: f64, scale: NetScale) -> BluetoothRateState {
-        self.down_window.push_back(down_bps);
-        self.up_window.push_back(up_bps);
-        let max_len = scale.window_size().max(1);
-        while self.down_window.len() > max_len {
-            self.down_window.pop_front();
-        }
-        while self.up_window.len() > max_len {
-            self.up_window.pop_front();
-        }
-        let ceiling_down = window_max(&self.down_window).max(scale.floor);
-        let ceiling_up = window_max(&self.up_window).max(scale.floor);
-        let down_ring = if ceiling_down > 0.0 {
-            ((down_bps / ceiling_down) * 100.0)
-                .round()
-                .clamp(0.0, 100.0)
-        } else {
-            0.0
-        };
-        let up_ring = if ceiling_up > 0.0 {
-            ((up_bps / ceiling_up) * 100.0).round().clamp(0.0, 100.0)
-        } else {
-            0.0
-        };
-        BluetoothRateState {
-            down: down_bps,
-            up: up_bps,
-            down_ring,
-            up_ring,
-        }
-    }
-}
-
-fn window_max(window: &VecDeque<f64>) -> f64 {
-    window.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-}
-
-struct BluetoothRateSampler {
-    provider: Box<dyn BluetoothRateProvider>,
-    tracker: BluetoothRateTracker,
-    last: BluetoothRateState,
-}
-
-impl BluetoothRateSampler {
-    fn new(provider: Box<dyn BluetoothRateProvider>) -> Self {
-        Self {
-            provider,
-            tracker: BluetoothRateTracker::new(),
-            last: BluetoothRateState::default(),
-        }
-    }
-
-    fn poll(&mut self, scale: NetScale) -> BluetoothRateState {
-        let Some((rx, tx)) = self.provider.read_counters() else {
-            self.tracker.invalidate();
-            self.last = BluetoothRateState::default();
-            return self.last;
-        };
-        let now = self.provider.now_us();
-        self.last = self.tracker.tick(rx, tx, now, scale);
-        self.last
     }
 }
 
@@ -673,260 +363,6 @@ fn bluez_call(path: &str, iface: &str, method: &str, args: &[&str]) -> Bluetooth
     let mut argv: Vec<&str> = vec!["call", BLUEZ, path, iface, method];
     argv.extend_from_slice(args);
     busctl_action(run_bounded("busctl", &argv, 5000))
-}
-
-/// One incoming BlueZ agent method call.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AgentCall {
-    pub member: String,
-    pub values: Vec<DbusValue>,
-}
-
-/// Transport behind the BlueZ Agent1 object.
-pub trait AgentLink: Send {
-    fn call(
-        &mut self,
-        member: &str,
-        signature: &str,
-        values: &[DbusValue],
-    ) -> Result<Vec<DbusValue>, String>;
-    fn read_call(&mut self, timeout: Duration) -> Result<Option<AgentCall>, String>;
-    fn reply(
-        &mut self,
-        call: &AgentCall,
-        signature: &str,
-        values: &[DbusValue],
-    ) -> Result<(), String>;
-}
-
-/// Reply for one Agent1 method under the NoInputNoOutput capability.
-pub fn agent_reply(member: &str) -> Result<(&'static str, Vec<DbusValue>), String> {
-    match member {
-        "RequestPinCode" => Ok(("s", vec![DbusValue::String("0000".to_string())])),
-        "RequestPasskey" => Ok(("u", vec![DbusValue::UInt32(0)])),
-        "Release"
-        | "Cancel"
-        | "DisplayPinCode"
-        | "DisplayPasskey"
-        | "RequestConfirmation"
-        | "RequestAuthorization"
-        | "AuthorizeService" => Ok(("", Vec::new())),
-        other => Err(format!("unknown agent method {other}")),
-    }
-}
-
-struct AgentCallEnvelope {
-    reply_serial: u32,
-    sender: String,
-}
-
-/// System-bus link variant retaining call metadata for method returns.
-pub struct SystemAgentBus {
-    bus: SessionBus,
-    pending: Option<AgentCallEnvelope>,
-}
-
-impl SystemAgentBus {
-    pub fn connect() -> Result<Self, String> {
-        let bus = SessionBus::connect_system().map_err(|error| error.to_string())?;
-        Ok(Self { bus, pending: None })
-    }
-}
-
-impl AgentLink for SystemAgentBus {
-    fn call(
-        &mut self,
-        member: &str,
-        signature: &str,
-        values: &[DbusValue],
-    ) -> Result<Vec<DbusValue>, String> {
-        let serial = self.bus.allocate_serial();
-        let message = Message::method_call(
-            serial,
-            BLUEZ,
-            BLUEZ_ROOT,
-            AGENT_MANAGER,
-            member,
-            signature,
-            values,
-        )
-        .map_err(|error| error.to_string())?;
-        self.bus.set_read_timeout(Duration::from_millis(500));
-        let reply = self.bus.call(&message).map_err(|error| error.to_string())?;
-        reply.body_values().map_err(|error| error.to_string())
-    }
-
-    fn read_call(&mut self, timeout: Duration) -> Result<Option<AgentCall>, String> {
-        self.bus.set_read_timeout(timeout);
-        let Some(message) = self.bus.read_message().map_err(|error| error.to_string())? else {
-            return Ok(None);
-        };
-        if message.msg_type != TYPE_METHOD_CALL {
-            return Ok(None);
-        }
-        let path = message.header_string(HEADER_PATH).unwrap_or("");
-        let interface = message.header_string(HEADER_INTERFACE).unwrap_or("");
-        if path != AGENT_PATH || interface != "org.bluez.Agent1" {
-            return Ok(None);
-        }
-        let member = message
-            .header_string(HEADER_MEMBER)
-            .unwrap_or("")
-            .to_string();
-        let values = message.body_values().map_err(|error| error.to_string())?;
-        let sender = message
-            .header_string(HEADER_SENDER)
-            .unwrap_or("")
-            .to_string();
-        self.pending = Some(AgentCallEnvelope {
-            reply_serial: message.serial,
-            sender,
-        });
-        Ok(Some(AgentCall { member, values }))
-    }
-
-    fn reply(
-        &mut self,
-        call: &AgentCall,
-        signature: &str,
-        values: &[DbusValue],
-    ) -> Result<(), String> {
-        let Some(envelope) = self.pending.take() else {
-            return Ok(());
-        };
-        let _ = call;
-        let serial = self.bus.allocate_serial();
-        let mut message = Message::method_return(serial, envelope.reply_serial, signature, values)
-            .map_err(|error| error.to_string())?;
-        if !envelope.sender.is_empty() {
-            message = message.set_header(
-                HEADER_DESTINATION,
-                DbusValue::String(envelope.sender.clone()),
-            );
-        }
-        self.bus
-            .write_message(&message)
-            .map_err(|error| error.to_string())
-    }
-}
-
-enum AgentCommand {
-    Register,
-    Unregister,
-    Shutdown,
-}
-
-/// Background worker serving BlueZ AgentManager registration and callbacks.
-pub struct BlueZAgent {
-    sender: Sender<AgentCommand>,
-    join: Option<std::thread::JoinHandle<()>>,
-}
-
-impl BlueZAgent {
-    pub fn spawn(link: Box<dyn AgentLink>) -> Self {
-        Self::spawn_lazy(move || Ok(link))
-    }
-
-    pub fn spawn_system() -> Self {
-        Self::spawn_lazy(|| {
-            SystemAgentBus::connect().map(|bus| Box::new(bus) as Box<dyn AgentLink>)
-        })
-    }
-
-    fn spawn_lazy(
-        build: impl FnOnce() -> Result<Box<dyn AgentLink>, String> + Send + 'static,
-    ) -> Self {
-        let (sender, receiver) = channel();
-        let join = std::thread::Builder::new()
-            .name("tinshell-bluez-agent".to_string())
-            .spawn(move || {
-                let mut builder = Some(build);
-                let mut link: Option<Box<dyn AgentLink>> = None;
-                loop {
-                    // Without a bus link no callbacks can arrive, so block on
-                    // commands instead of waking every 25 ms to poll nothing.
-                    let command = if link.is_some() {
-                        match receiver.try_recv() {
-                            Ok(command) => Some(command),
-                            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                                Some(AgentCommand::Shutdown)
-                            }
-                        }
-                    } else {
-                        match receiver.recv() {
-                            Ok(command) => Some(command),
-                            Err(_) => Some(AgentCommand::Shutdown),
-                        }
-                    };
-                    match command {
-                        Some(AgentCommand::Register) => {
-                            if link.is_none()
-                                && let Some(build) = builder.take()
-                            {
-                                link = build().ok();
-                            }
-                            if let Some(link) = link.as_mut() {
-                                let _ = link.call(
-                                    "RegisterAgent",
-                                    "os",
-                                    &[
-                                        DbusValue::ObjectPath(AGENT_PATH.to_string()),
-                                        DbusValue::String(AGENT_CAPABILITY.to_string()),
-                                    ],
-                                );
-                                let _ = link.call(
-                                    "RequestDefaultAgent",
-                                    "o",
-                                    &[DbusValue::ObjectPath(AGENT_PATH.to_string())],
-                                );
-                            }
-                        }
-                        Some(AgentCommand::Unregister) => {
-                            if let Some(link) = link.as_mut() {
-                                let _ = link.call(
-                                    "UnregisterAgent",
-                                    "o",
-                                    &[DbusValue::ObjectPath(AGENT_PATH.to_string())],
-                                );
-                            }
-                        }
-                        Some(AgentCommand::Shutdown) => break,
-                        None => {}
-                    }
-                    if let Some(link) = link.as_mut() {
-                        match link.read_call(Duration::from_millis(100)) {
-                            Ok(Some(call)) => {
-                                if let Ok((signature, values)) = agent_reply(&call.member) {
-                                    let _ = link.reply(&call, signature, &values);
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(_) => std::thread::sleep(Duration::from_millis(50)),
-                        }
-                    }
-                }
-            })
-            .ok();
-        Self { sender, join }
-    }
-
-    pub fn register(&self) {
-        let _ = self.sender.send(AgentCommand::Register);
-    }
-
-    pub fn unregister(&self) {
-        let _ = self.sender.send(AgentCommand::Unregister);
-    }
-}
-
-impl Drop for BlueZAgent {
-    fn drop(&mut self) {
-        let _ = self.sender.send(AgentCommand::Shutdown);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
-    }
 }
 
 struct BluetoothState {
@@ -1427,44 +863,12 @@ impl Domain for BluetoothDomain {
 
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
         match member {
-            "bluetoothEnabledStore.path" => {
-                let path = if let Some(state) = self.inline() {
-                    state.store.path().to_string_lossy().to_string()
-                } else {
-                    self.background().store.path().to_string_lossy().to_string()
-                };
-                Ok(Value::String(path))
-            }
-            "bluetoothEnabledStore.get" => {
-                let key = string_arg(args, 0, "key")?;
-                let value = if key == STORE_KEY {
-                    self.store_mut()
-                        .get(STORE_KEY)
-                        .filter(|value| value.is_boolean())
-                        .cloned()
-                        .unwrap_or(Value::Null)
-                } else {
-                    Value::Null
-                };
-                Ok(value)
-            }
-            "bluetoothEnabledStore.ready" => Ok(Value::Bool(true)),
-            "bluetoothEnabledStore.set" => {
-                let key = string_arg(args, 0, "key")?;
-                let Some(value) = args.get(1).cloned() else {
-                    return Err(AppletError {
-                        kind: AppletErrorKind::BadArg,
-                        message: "bluetoothEnabledStore.set expects key and value".to_string(),
-                    });
-                };
-                let accepted = self.store_mut().set(&key, value);
-                Ok(Value::Bool(accepted))
-            }
-            "bluetoothEnabledStore.reload" => {
-                self.store_mut().reload();
-                Ok(Value::Null)
-            }
-            "bluetoothEnabledStore.dump" => Ok(Value::String(self.dump_store())),
+            "bluetoothEnabledStore.path"
+            | "bluetoothEnabledStore.get"
+            | "bluetoothEnabledStore.ready"
+            | "bluetoothEnabledStore.set"
+            | "bluetoothEnabledStore.reload"
+            | "bluetoothEnabledStore.dump" => self.store_member(member, args),
             "isBluetoothEnabled" => {
                 if let Some(state) = self.inline() {
                     return Ok(Value::Bool(state.provider.is_enabled()));
@@ -1589,6 +993,59 @@ impl Domain for BluetoothDomain {
                 self.background().queue("pairDevice", BtJob::Pair(path));
                 Ok(json!({"ok": true, "pending": true, "action": member}))
             }
+            "registerAgent" | "unregisterAgent" => self.agent_member(member),
+            other => unknown("bluetooth", other),
+        }
+    }
+}
+
+impl BluetoothDomain {
+    fn store_member(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
+        match member {
+            "bluetoothEnabledStore.path" => {
+                let path = if let Some(state) = self.inline() {
+                    state.store.path().to_string_lossy().to_string()
+                } else {
+                    self.background().store.path().to_string_lossy().to_string()
+                };
+                Ok(Value::String(path))
+            }
+            "bluetoothEnabledStore.get" => {
+                let key = string_arg(args, 0, "key")?;
+                let value = if key == STORE_KEY {
+                    self.store_mut()
+                        .get(STORE_KEY)
+                        .filter(|value| value.is_boolean())
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                };
+                Ok(value)
+            }
+            "bluetoothEnabledStore.ready" => Ok(Value::Bool(true)),
+            "bluetoothEnabledStore.set" => {
+                let key = string_arg(args, 0, "key")?;
+                let Some(value) = args.get(1).cloned() else {
+                    return Err(AppletError {
+                        kind: AppletErrorKind::BadArg,
+                        message: "bluetoothEnabledStore.set expects key and value".to_string(),
+                    });
+                };
+                let accepted = self.store_mut().set(&key, value);
+                Ok(Value::Bool(accepted))
+            }
+            "bluetoothEnabledStore.reload" => {
+                self.store_mut().reload();
+                Ok(Value::Null)
+            }
+            "bluetoothEnabledStore.dump" => Ok(Value::String(self.dump_store())),
+            _ => unknown("bluetooth", member),
+        }
+    }
+
+    fn agent_member(&mut self, member: &str) -> Result<Value, AppletError> {
+        match member {
             "registerAgent" => {
                 if let Some(state) = self.inline() {
                     if !state.agent_registered {
@@ -1623,7 +1080,7 @@ impl Domain for BluetoothDomain {
                 }
                 Ok(Value::Null)
             }
-            other => unknown("bluetooth", other),
+            _ => unknown("bluetooth", member),
         }
     }
 }
@@ -1631,7 +1088,10 @@ impl Domain for BluetoothDomain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domains::bluetooth_rate::{HciDevInfo, HciDevStats};
     use serde_json::json;
+    use std::time::Duration;
+    use tinshell_services::dbus::DbusValue;
 
     #[derive(Default)]
     struct FakeBluetooth {

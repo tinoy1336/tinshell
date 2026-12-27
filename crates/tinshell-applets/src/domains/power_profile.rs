@@ -11,7 +11,7 @@ use tinshell_state::{StateKey, StateStore};
 
 use super::fs::run_bounded;
 use super::probe::AsyncProbe;
-use super::{Domain, DomainEvent, unknown};
+use super::{Domain, DomainEvent, bad_arg, unknown};
 
 const SERVICE: &str = "org.freedesktop.UPower.PowerProfiles";
 const PATH: &str = "/org/freedesktop/UPower/PowerProfiles";
@@ -168,13 +168,6 @@ fn no_sample(member: &str) -> AppletError {
     AppletError {
         kind: AppletErrorKind::NoSample,
         message: format!("power-profile {member} is a stream member"),
-    }
-}
-
-fn bad_arg(message: &str) -> AppletError {
-    AppletError {
-        kind: AppletErrorKind::BadArg,
-        message: message.to_string(),
     }
 }
 

@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use tinshell_ipc::applets::{AppletError, AppletErrorKind};
+use tinshell_ipc::applets::AppletError;
 
 use super::commit::LatestCommit;
 use super::fs::run_bounded;
 use super::probe::AsyncProbe;
-use super::{Domain, DomainEvent, unknown};
+use super::{Domain, DomainEvent, bad_arg, unknown};
 
 /// Output device class used for the applet ring colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -363,13 +363,6 @@ pub fn sink_ready_from_value(value: Option<&Value>) -> bool {
     sink_ready(id as i64, channels)
 }
 
-fn bad_arg(message: &str) -> AppletError {
-    AppletError {
-        kind: AppletErrorKind::BadArg,
-        message: message.to_string(),
-    }
-}
-
 #[derive(Default)]
 pub struct VolumeDomain {
     state: VolumeDomainState,
@@ -488,6 +481,7 @@ impl Domain for VolumeDomain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tinshell_ipc::applets::AppletErrorKind;
 
     #[test]
     fn readiness_gate_rejects_unbound_endpoints() {

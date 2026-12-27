@@ -1,10 +1,10 @@
 //! GPU runtime status and uptime domain.
 
 use serde_json::{Value, json};
-use tinshell_ipc::applets::{AppletError, AppletErrorKind};
+use tinshell_ipc::applets::AppletError;
 
 use super::fs::{list_dir_entries, read_file_trimmed};
-use super::{Domain, unknown};
+use super::{Domain, bad_arg, unknown};
 
 const PCI_ROOT: &str = "/sys/bus/pci/devices";
 
@@ -43,13 +43,6 @@ fn read_gpu_status() -> Option<String> {
     let path = find_gpu_runtime_path_in(PCI_ROOT)?;
     let value = read_file_trimmed(path);
     if value.is_empty() { None } else { Some(value) }
-}
-
-fn bad_arg(message: &str) -> AppletError {
-    AppletError {
-        kind: AppletErrorKind::BadArg,
-        message: message.to_string(),
-    }
 }
 
 pub struct SystemDomain;
@@ -99,6 +92,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use tinshell_ipc::applets::AppletErrorKind;
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 

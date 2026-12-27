@@ -7,6 +7,8 @@ use tinshell_ipc::applets::{AppletError, AppletErrorKind};
 
 pub mod battery;
 pub mod bluetooth;
+mod bluetooth_agent;
+mod bluetooth_rate;
 pub mod brightness;
 pub mod commit;
 pub mod cpu;
@@ -233,6 +235,14 @@ pub fn unknown(domain: &str, member: &str) -> Result<Value, AppletError> {
         kind: AppletErrorKind::UnknownPath,
         message: format!("unknown member: {domain}.{member}"),
     })
+}
+
+/// Shared bad-argument reply for domain members.
+pub(super) fn bad_arg(message: &str) -> AppletError {
+    AppletError {
+        kind: AppletErrorKind::BadArg,
+        message: message.to_string(),
+    }
 }
 
 #[cfg(test)]

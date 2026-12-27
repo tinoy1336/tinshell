@@ -4,11 +4,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
-use tinshell_ipc::applets::{AppletError, AppletErrorKind};
+use tinshell_ipc::applets::AppletError;
 
 use super::fs::run_bounded;
 use super::probe::AsyncProbe;
-use super::{Domain, DomainEvent, unknown};
+use super::{Domain, DomainEvent, bad_arg, unknown};
 
 pub const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
 
@@ -164,13 +164,6 @@ fn command_name(member: &str) -> &'static str {
         "next" => "next",
         "previous" => "previous",
         _ => "",
-    }
-}
-
-fn bad_arg(message: &str) -> AppletError {
-    AppletError {
-        kind: AppletErrorKind::BadArg,
-        message: message.to_string(),
     }
 }
 
@@ -369,6 +362,7 @@ impl Domain for MprisDomain {
 mod tests {
     use super::*;
     use serde_json::json;
+    use tinshell_ipc::applets::AppletErrorKind;
 
     fn entry(name: &str, playing: bool, seen: i64) -> PlayerEntry {
         PlayerEntry {

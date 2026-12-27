@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
-use tinshell_ipc::applets::{AppletError, AppletErrorKind};
+use tinshell_ipc::applets::AppletError;
 
 use super::fs::{read_file_trimmed, write_file_with_fallback};
-use super::{Domain, DomainEvent, unknown};
+use super::{Domain, DomainEvent, bad_arg, unknown};
 
 pub const CHARGE_CAP_FILE: &str = "/var/lib/tinshell/charge-cap";
 pub const PLUGGED_SINCE_FILE: &str = "/var/lib/tinshell/plugged-since";
@@ -198,13 +198,6 @@ pub fn read_battery_state_in(root: &str) -> Option<BatteryState> {
     let power_now = read_file_trimmed(format!("{root}/power_now"));
     let status = read_file_trimmed(format!("{root}/status"));
     parse_battery_files(&capacity, &power_now, &status)
-}
-
-fn bad_arg(message: &str) -> AppletError {
-    AppletError {
-        kind: AppletErrorKind::BadArg,
-        message: message.to_string(),
-    }
 }
 
 fn arg_str(args: &[Value], index: usize) -> Result<&str, AppletError> {
@@ -558,6 +551,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use tinshell_ipc::applets::AppletErrorKind;
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 

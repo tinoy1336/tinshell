@@ -8,9 +8,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tinshell_ipc::applets::{AppletError, AppletErrorKind};
+use tinshell_ipc::applets::AppletError;
 
-use super::{Domain, unknown};
+use super::{Domain, bad_arg, unknown};
 
 /// Captured result of one bounded command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,13 +127,6 @@ pub fn read_user_file(path: impl AsRef<Path>) -> (bool, String) {
     }
 }
 
-fn bad_arg(message: &str) -> AppletError {
-    AppletError {
-        kind: AppletErrorKind::BadArg,
-        message: message.to_string(),
-    }
-}
-
 fn arg_str(args: &[Value], index: usize) -> Result<&str, AppletError> {
     args.get(index)
         .and_then(Value::as_str)
@@ -193,6 +186,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use tinshell_ipc::applets::AppletErrorKind;
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 

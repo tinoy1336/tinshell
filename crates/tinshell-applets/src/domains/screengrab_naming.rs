@@ -4,10 +4,10 @@ use std::env;
 use std::path::Path;
 
 use serde_json::Value;
-use tinshell_ipc::applets::{AppletError, AppletErrorKind};
+use tinshell_ipc::applets::AppletError;
 
 use super::fs::run_bounded;
-use super::{Domain, unknown};
+use super::{Domain, bad_arg, unknown};
 
 /// Expand a leading `~` to `$HOME`, leaving every other path untouched.
 pub fn expand_tilde(path: &str) -> String {
@@ -85,13 +85,6 @@ pub fn render_capture_path(dir: &str, template: &str, ext: &str) -> String {
     render_capture_path_with(dir, template, ext, &stem, |file| Path::new(file).exists())
 }
 
-fn bad_arg(message: &str) -> AppletError {
-    AppletError {
-        kind: AppletErrorKind::BadArg,
-        message: message.to_string(),
-    }
-}
-
 pub struct ScreengrabNamingDomain;
 
 impl Domain for ScreengrabNamingDomain {
@@ -134,6 +127,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use tinshell_ipc::applets::AppletErrorKind;
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 

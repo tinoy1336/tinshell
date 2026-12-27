@@ -8,7 +8,10 @@
 use serde_json::Value;
 use tinshell_draw::{Canvas, Paint, TextStyleWeight};
 
-use crate::applet::{Applet, AppletIcon};
+use crate::applet::{
+    Applet, AppletIcon, number_at, parse_paint, step_colour_at, step_disc_paint, step_shadow_paint,
+    string_at,
+};
 use crate::backend::BackendUpdate;
 use crate::domains::power::PowerAction;
 
@@ -76,37 +79,6 @@ impl Default for LockSessionConfig {
             ],
             danger: Paint::new(0.9, 0.3, 0.3, 0.9),
         }
-    }
-}
-
-fn number_at(value: Option<&Value>, fallback: f64) -> f64 {
-    value.and_then(Value::as_f64).unwrap_or(fallback)
-}
-
-fn string_at(value: Option<&Value>, fallback: &str) -> String {
-    value
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| fallback.to_string())
-}
-
-fn parse_paint(value: Option<&Value>, fallback: Paint) -> Paint {
-    let Some(object) = value.and_then(Value::as_object) else {
-        return fallback;
-    };
-    let items = object.get("rgb").and_then(Value::as_array);
-    let channels = items.and_then(|items| {
-        if items.len() == 3 {
-            Some((items[0].as_f64()?, items[1].as_f64()?, items[2].as_f64()?))
-        } else {
-            None
-        }
-    });
-    match channels {
-        Some((red, green, blue)) => {
-            Paint::new(red, green, blue, number_at(object.get("alpha"), fallback.a))
-        }
-        None => fallback,
     }
 }
 
@@ -195,22 +167,6 @@ impl LockSessionConfig {
                 defaults.danger,
             ),
         }
-    }
-
-    fn effective_disc_alpha(&self) -> f64 {
-        if self.disc_over_backdrop {
-            (self.disc.a - self.backdrop_alpha).clamp(0.0, 1.0)
-        } else {
-            self.disc.a
-        }
-    }
-
-    fn disc_paint(&self) -> Paint {
-        self.disc.with_alpha(self.effective_disc_alpha())
-    }
-
-    fn shadow_paint(&self, alpha: f64) -> Paint {
-        self.text_shadow.with_alpha(alpha)
     }
 }
 
@@ -399,11 +355,7 @@ impl LockSessionApplet {
         if alert {
             return self.config.danger;
         }
-        self.config
-            .step_colours
-            .get(index)
-            .copied()
-            .unwrap_or(self.config.step_colours[0])
+        step_colour_at(&self.config.step_colours, index)
     }
 
     /// Disc glyph colour: danger red for locked or blocked states, normal ink
@@ -502,12 +454,23 @@ impl LockSessionApplet {
 
     pub fn draw_at(&self, canvas: &Canvas, cx: f64, cy: f64, size: f64, ring_fill: f64) {
         let ring_fill = ring_fill.clamp(0.0, 1.0);
-        canvas.fill_circle(cx, cy, size / 2.0, self.config.disc_paint());
+        canvas.fill_circle(
+            cx,
+            cy,
+            size / 2.0,
+            step_disc_paint(
+                self.config.disc,
+                self.config.backdrop_alpha,
+                self.config.disc_over_backdrop,
+            ),
+        );
         let glyph = self.disc_glyph();
         let colour = self.disc_colour();
         let shadow = (
-            self.config
-                .shadow_paint(self.config.text_shadow.a * ring_fill),
+            step_shadow_paint(
+                self.config.text_shadow,
+                self.config.text_shadow.a * ring_fill,
+            ),
             self.config.text_shadow_offset,
         );
         let _ = canvas.draw_glyph(
@@ -568,6 +531,7 @@ impl Applet for LockSessionApplet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::applet::step_disc_alpha;
     use tinshell_ui::headless::{HeadlessSurface, RenderTarget};
 
     #[test]
@@ -585,7 +549,15 @@ mod tests {
         assert_eq!(config.icons.logout, "\u{f08b}");
         assert_eq!(config.step_colours[2], Paint::new(0.3, 0.6, 0.95, 0.9));
         assert_eq!(config.danger, Paint::new(0.9, 0.3, 0.3, 0.9));
-        assert!((config.effective_disc_alpha() - 0.1).abs() < 1e-12);
+        assert!(
+            (step_disc_alpha(
+                config.disc,
+                config.backdrop_alpha,
+                config.disc_over_backdrop
+            ) - 0.1)
+                .abs()
+                < 1e-12
+        );
 
         let root = serde_json::json!({
             "fonts": {"family": "Mono", "iconSize": 16},

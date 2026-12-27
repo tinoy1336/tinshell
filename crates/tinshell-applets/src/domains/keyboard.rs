@@ -6,14 +6,7 @@ use serde_json::{Map, Value, json};
 use tinshell_ipc::applets::{AppletError, AppletErrorKind};
 use tinshell_paths::Paths;
 
-use super::{Domain, unknown};
-
-fn bad_arg(message: &str) -> AppletError {
-    AppletError {
-        kind: AppletErrorKind::BadArg,
-        message: message.to_string(),
-    }
-}
+use super::{Domain, bad_arg, unknown};
 
 fn call_failed(message: impl Into<String>) -> AppletError {
     AppletError {

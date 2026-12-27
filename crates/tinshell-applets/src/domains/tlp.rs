@@ -4,12 +4,12 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tinshell_ipc::applets::{AppletError, AppletErrorKind};
+use tinshell_ipc::applets::AppletError;
 
 use super::fs::run_bounded;
 use super::power_profile::{Profile, cached_profile, read_profile_value};
 use super::probe::AsyncProbe;
-use super::{Domain, DomainEvent, unknown};
+use super::{Domain, DomainEvent, bad_arg, unknown};
 
 /// Parse `tlp-stat -s` output into a profile when a line names one.
 pub fn parse_tlp_stat(text: &str) -> Option<Profile> {
@@ -59,13 +59,6 @@ pub fn read_tlp_profile() -> Profile {
     match run_bounded("tlp-stat", &["-s"], 1500) {
         Ok(output) if output.success => parse_tlp_stat(&output.stdout).unwrap_or(Profile::Balanced),
         _ => Profile::Balanced,
-    }
-}
-
-fn bad_arg(message: &str) -> AppletError {
-    AppletError {
-        kind: AppletErrorKind::BadArg,
-        message: message.to_string(),
     }
 }
 
@@ -157,6 +150,7 @@ impl Domain for TlpDomain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tinshell_ipc::applets::AppletErrorKind;
 
     #[test]
     fn tlp_stat_parsing_matches_the_documented_order() {

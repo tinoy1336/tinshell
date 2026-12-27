@@ -1,9 +1,9 @@
 //! Match an MPRIS player to a Hyprland client window.
 
 use serde_json::{Map, Value};
-use tinshell_ipc::applets::{AppletError, AppletErrorKind};
+use tinshell_ipc::applets::AppletError;
 
-use super::{Domain, unknown};
+use super::{Domain, bad_arg, unknown};
 
 const CLASS_MAP: [(&str, &[&str]); 6] = [
     (
@@ -91,13 +91,6 @@ pub fn find_media_window(
     None
 }
 
-fn bad_arg(message: &str) -> AppletError {
-    AppletError {
-        kind: AppletErrorKind::BadArg,
-        message: message.to_string(),
-    }
-}
-
 fn optional_str(args: &[Value], index: usize) -> Result<&str, AppletError> {
     match args.get(index) {
         None | Some(Value::Null) => Ok(""),
@@ -145,6 +138,7 @@ impl Domain for MediaWindowDomain {
 mod tests {
     use super::*;
     use serde_json::json;
+    use tinshell_ipc::applets::AppletErrorKind;
 
     const CLIENTS: &str = r#"[
         {"address":"0x1","class":"kitty","title":"Terminal","workspace":{"id":2}},

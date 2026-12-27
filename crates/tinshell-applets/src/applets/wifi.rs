@@ -8,7 +8,10 @@ use std::f64::consts::PI;
 use serde_json::Value;
 use tinshell_draw::{Canvas, OverlapRing, Paint, TextStyleWeight};
 
-use crate::applet::{Applet, AppletIcon};
+use crate::applet::{
+    Applet, AppletIcon, number_at, parse_paint, step_colour_at, step_disc_paint, step_shadow_paint,
+    string_at,
+};
 use crate::backend::BackendUpdate;
 use crate::domains::wifi::{WifiActionResult, WifiNetwork, WifiStatus};
 
@@ -156,37 +159,6 @@ impl Default for WifiConfig {
     }
 }
 
-fn number_at(value: Option<&Value>, fallback: f64) -> f64 {
-    value.and_then(Value::as_f64).unwrap_or(fallback)
-}
-
-fn string_at(value: Option<&Value>, fallback: &str) -> String {
-    value
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| fallback.to_string())
-}
-
-fn parse_paint(value: Option<&Value>, fallback: Paint) -> Paint {
-    let Some(object) = value.and_then(Value::as_object) else {
-        return fallback;
-    };
-    let rgb = object.get("rgb").and_then(Value::as_array);
-    let channels = rgb.and_then(|items| {
-        if items.len() == 3 {
-            Some((items[0].as_f64()?, items[1].as_f64()?, items[2].as_f64()?))
-        } else {
-            None
-        }
-    });
-    match channels {
-        Some((red, green, blue)) => {
-            Paint::new(red, green, blue, number_at(object.get("alpha"), fallback.a))
-        }
-        None => fallback,
-    }
-}
-
 impl WifiConfig {
     /// Read the wifi-relevant keys from a dock config document. Omitted or
     /// malformed keys keep their shipped defaults.
@@ -295,22 +267,6 @@ impl WifiConfig {
             .max(0.0) as u64,
             scan_window_ms: defaults.scan_window_ms,
         }
-    }
-
-    fn effective_disc_alpha(&self) -> f64 {
-        if self.disc_over_backdrop {
-            (self.disc.a - self.backdrop_alpha).clamp(0.0, 1.0)
-        } else {
-            self.disc.a
-        }
-    }
-
-    fn disc_paint(&self) -> Paint {
-        self.disc.with_alpha(self.effective_disc_alpha())
-    }
-
-    fn shadow_paint(&self, alpha: f64) -> Paint {
-        self.text_shadow.with_alpha(alpha)
     }
 }
 
@@ -474,11 +430,7 @@ impl WifiApplet {
     }
 
     pub fn step_colour(&self, index: usize) -> Paint {
-        self.config
-            .step_colours
-            .get(index)
-            .copied()
-            .unwrap_or(self.config.step_colours[0])
+        step_colour_at(&self.config.step_colours, index)
     }
 
     pub fn start_scan(&mut self) -> bool {
@@ -587,7 +539,16 @@ impl WifiApplet {
     pub fn draw_at(&self, canvas: &Canvas, cx: f64, cy: f64, size: f64, ring_fill: f64) {
         let ring_fill = ring_fill.clamp(0.0, 1.0);
         let radius = size / 2.0;
-        canvas.fill_circle(cx, cy, radius, self.config.disc_paint());
+        canvas.fill_circle(
+            cx,
+            cy,
+            radius,
+            step_disc_paint(
+                self.config.disc,
+                self.config.backdrop_alpha,
+                self.config.disc_over_backdrop,
+            ),
+        );
         if ring_fill > 0.001 {
             let thickness = self.config.ring_thickness;
             let ring_radius = (self.config.layout_icon_size - thickness) / 2.0;
@@ -614,7 +575,7 @@ impl WifiApplet {
             .with_alpha(self.config.glyph_colour.a * ring_fill);
         let shadow_alpha = self.config.text_shadow.a * ring_fill;
         let shadow = (
-            self.config.shadow_paint(shadow_alpha),
+            step_shadow_paint(self.config.text_shadow, shadow_alpha),
             self.config.text_shadow_offset,
         );
         let _ = canvas.draw_glyph(
@@ -1100,6 +1061,7 @@ impl WifiMenuState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::applet::step_disc_alpha;
     use tinshell_ui::headless::{HeadlessSurface, RenderTarget};
 
     fn status(enabled: bool, connected: bool, signal: i64, connectivity: &str) -> WifiStatus {
@@ -1184,7 +1146,15 @@ mod tests {
         assert_eq!(config.step_colours[1], Paint::new(0.2, 0.8, 0.2, 0.9));
         assert_eq!(config.icons.wifi_disabled, "\u{f092e}");
         assert_eq!(config.icons.wifi_off, "\u{f05aa}");
-        assert!((config.effective_disc_alpha() - 0.1).abs() < 1e-12);
+        assert!(
+            (step_disc_alpha(
+                config.disc,
+                config.backdrop_alpha,
+                config.disc_over_backdrop
+            ) - 0.1)
+                .abs()
+                < 1e-12
+        );
     }
 
     #[test]

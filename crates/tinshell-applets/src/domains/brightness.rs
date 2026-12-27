@@ -3,11 +3,11 @@
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
-use tinshell_ipc::applets::{AppletError, AppletErrorKind};
+use tinshell_ipc::applets::AppletError;
 
 use super::commit::LatestCommit;
 use super::fs::{list_dir_entries, read_file_trimmed, run_bounded};
-use super::{Domain, DomainEvent, unknown};
+use super::{Domain, DomainEvent, bad_arg, unknown};
 
 const BACKLIGHT_ROOT: &str = "/sys/class/backlight";
 const PLACEHOLDER_SCREEN: u8 = 100;
@@ -76,13 +76,6 @@ pub fn read_screen_in(root: &str) -> f64 {
         }
     }
     screen
-}
-
-fn bad_arg(message: &str) -> AppletError {
-    AppletError {
-        kind: AppletErrorKind::BadArg,
-        message: message.to_string(),
-    }
 }
 
 fn write_via_logind(device: &BrightnessDevice, raw: u32) {
@@ -312,6 +305,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use tinshell_ipc::applets::AppletErrorKind;
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 
