@@ -787,6 +787,7 @@ pub fn draw_text_field(
             placeholder_colour: ink.with_alpha(0.55),
             focused,
             caret_visible: true,
+            caret_opacity: 1.0,
             caret_colour: accent,
             selection_colour,
         },

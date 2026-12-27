@@ -13,6 +13,7 @@ pub mod chrome;
 pub mod confirm_popup;
 pub mod file_browser;
 pub mod file_picker_footer;
+pub mod footer_flash;
 pub mod geometry;
 pub mod glow;
 mod gpu_image;
@@ -55,6 +56,7 @@ pub use file_picker_footer::{
     file_picker_footer_clicked, file_picker_footer_hit, file_picker_footer_label,
     layout_file_picker_footer,
 };
+pub use footer_flash::{FOOTER_FLASH_DURATION_MS, FooterFlash, FooterMessageKind};
 pub use geometry::{Insets, Size};
 pub use headless::{HeadlessSurface, RenderTarget, UiError};
 pub use hit::{CursorRole, HitMap, HitRegion, WidgetId};
@@ -111,9 +113,10 @@ pub use text_edit_menu::{
     TextEditMenuTheme, TextEditRow, TextEditRowKind, is_secondary, is_secondary_button,
 };
 pub use text_input::{
-    ENTRY_CARET_WIDTH, TextCaretSpec, TextFieldPaint, TextInput, delete_word_forward_boundary,
-    draw_text_caret_and_selection, draw_text_input, entry_scroll_offset, layout_caret_x,
-    layout_index_at_x, next_word_boundary, prev_word_boundary, text_input_cursor,
+    ENTRY_CARET_WIDTH, TextCaretPulse, TextCaretSpec, TextFieldPaint, TextInput,
+    delete_word_forward_boundary, draw_text_caret_and_selection,
+    draw_text_caret_and_selection_with_opacity, draw_text_input, entry_scroll_offset,
+    layout_caret_x, layout_index_at_x, next_word_boundary, prev_word_boundary, text_input_cursor,
     text_input_cursor_at, word_range_at,
 };
 pub use tinshell_draw::{

@@ -150,6 +150,40 @@ pub fn layout_index_at_x(layout: &pango::Layout, text: &str, x: f64) -> usize {
 /// Shared caret width for single-line editable text fields.
 pub const ENTRY_CARET_WIDTH: f64 = 1.5;
 
+/// Shared pulsing caret state for single-line editable text fields, using the
+/// same GTK blink timeline as Notes and Launcher.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct TextCaretPulse {
+    origin_ms: Option<u64>,
+}
+
+impl TextCaretPulse {
+    /// Restart the caret pulse from `now_ms` after focus or edit input.
+    pub fn touch(&mut self, now_ms: u64) {
+        self.origin_ms = Some(now_ms);
+    }
+
+    pub fn clear(&mut self) {
+        self.origin_ms = None;
+    }
+
+    pub fn origin_ms(&self) -> Option<u64> {
+        self.origin_ms
+    }
+
+    /// Caret alpha at `now_ms`; one while no pulse origin was recorded.
+    pub fn opacity(&self, now_ms: u64) -> f64 {
+        self.origin_ms
+            .map(|origin| tinshell_draw::caret::blink_alpha(now_ms, origin))
+            .unwrap_or(1.0)
+    }
+
+    pub fn next_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        self.origin_ms
+            .and_then(|origin| tinshell_draw::caret::next_deadline(now_ms, origin))
+    }
+}
+
 /// Shared pointer cursor role for editable text inputs.
 pub const fn text_input_cursor() -> CursorRole {
     CursorRole::Text
@@ -200,6 +234,8 @@ pub struct TextFieldPaint<'a> {
     pub placeholder_colour: Paint,
     pub focused: bool,
     pub caret_visible: bool,
+    /// Pulsing caret opacity in 0..=1; 1 paints a solid caret.
+    pub caret_opacity: f64,
     pub caret_colour: Paint,
     pub selection_colour: Paint,
 }
@@ -241,7 +277,7 @@ pub fn draw_text_input(canvas: &Canvas, input: &TextInput, paint: &TextFieldPain
             }
             let _ = cr.restore();
         }
-        draw_text_caret_and_selection(
+        draw_text_caret_and_selection_with_opacity(
             canvas,
             &TextCaretSpec {
                 text: "",
@@ -255,6 +291,7 @@ pub fn draw_text_input(canvas: &Canvas, input: &TextInput, paint: &TextFieldPain
                 caret_colour: paint.caret_colour,
                 selection_colour: paint.selection_colour,
             },
+            paint.caret_opacity,
         );
         return 0.0;
     }
@@ -289,7 +326,7 @@ pub fn draw_text_input(canvas: &Canvas, input: &TextInput, paint: &TextFieldPain
     } else {
         canvas.draw_layout(paint.inner.x - scroll, y, &layout);
     }
-    draw_text_caret_and_selection(
+    draw_text_caret_and_selection_with_opacity(
         canvas,
         &TextCaretSpec {
             text,
@@ -303,6 +340,7 @@ pub fn draw_text_input(canvas: &Canvas, input: &TextInput, paint: &TextFieldPain
             caret_colour: paint.caret_colour,
             selection_colour: paint.selection_colour,
         },
+        paint.caret_opacity,
     );
     let _ = cr.restore();
     scroll
@@ -312,6 +350,15 @@ pub fn draw_text_input(canvas: &Canvas, input: &TextInput, paint: &TextFieldPain
 /// Selection suppresses the caret; positions use the painted text layout,
 /// stay clipped to `inner`, and clamp so a scrolled caret stays fully visible.
 pub fn draw_text_caret_and_selection(canvas: &Canvas, spec: &TextCaretSpec<'_>) {
+    draw_text_caret_and_selection_with_opacity(canvas, spec, 1.0);
+}
+
+/// Shared caret/selection painter with a pulsing caret opacity.
+pub fn draw_text_caret_and_selection_with_opacity(
+    canvas: &Canvas,
+    spec: &TextCaretSpec<'_>,
+    caret_opacity: f64,
+) {
     let layout = canvas.pango_layout_logical(spec.text, spec.style);
     let metrics = canvas.layout_metrics(&layout);
     let count = spec.text.chars().count();
@@ -358,7 +405,7 @@ pub fn draw_text_caret_and_selection(canvas: &Canvas, spec: &TextCaretSpec<'_>) 
                 spec.selection_colour,
             );
         }
-    } else if spec.focused && spec.caret_visible {
+    } else if spec.focused && spec.caret_visible && caret_opacity > 0.0 {
         let boundary = layout_caret_x(&layout, spec.text, spec.cursor.min(count));
         let max_x = (spec.inner.right() - ENTRY_CARET_WIDTH).max(spec.inner.x);
         let x = (text_x + boundary).round().clamp(spec.inner.x, max_x);
@@ -366,7 +413,7 @@ pub fn draw_text_caret_and_selection(canvas: &Canvas, spec: &TextCaretSpec<'_>) 
             canvas,
             Rect::new(x, y, ENTRY_CARET_WIDTH, line_height),
             spec.caret_colour,
-            1.0,
+            caret_opacity,
         );
     }
     let _ = cr.restore();
