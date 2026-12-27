@@ -355,6 +355,7 @@ pub struct MediaApp {
     load_frame_ms: Option<u64>,
     pickers: Vec<PickerTask>,
     picker_bus_address: Option<String>,
+    picker_focus: fn(&FileChooserPrompt) -> bool,
     pending_drag_start: Option<DragStartRequest>,
     media_drag: Option<MediaDrag>,
     poll_interval_ms: f64,
@@ -426,6 +427,7 @@ impl MediaApp {
             load_frame_ms: None,
             pickers: Vec::new(),
             picker_bus_address: None,
+            picker_focus: |prompt| prompt.focus_existing(),
             pending_drag_start: None,
             media_drag: None,
             poll_interval_ms: poll,
@@ -2217,7 +2219,14 @@ impl MediaApp {
         if window.state.torn || window.state.loading {
             return;
         }
-        if self.pickers.iter().any(|task| task.window_id == id) {
+        let existing = self
+            .pickers
+            .iter()
+            .find(|task| task.window_id == id)
+            .or_else(|| self.pickers.first());
+        if let Some(task) = existing {
+            let focus = self.picker_focus;
+            let _ = focus(&task.prompt);
             return;
         }
         let wake = self.control.as_ref().map(|control| control.notifier());
@@ -2913,6 +2922,15 @@ mod tests {
         let path = dir.join("photo.png");
         std::fs::write(&path, png_bytes()).unwrap();
         path.to_string_lossy().into_owned()
+    }
+
+    fn surface_bytes(surface: &ImageSurface) -> Vec<u8> {
+        surface.flush();
+        let mut bytes = Vec::new();
+        surface
+            .with_data(|data| bytes.extend_from_slice(data))
+            .unwrap();
+        bytes
     }
 
     fn audio(dir: &Path, name: &str) -> String {
@@ -3696,8 +3714,15 @@ mod tests {
         ready
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
+        static FOCUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        FOCUSED.store(0, std::sync::atomic::Ordering::Relaxed);
         let mut state = app(&dir);
         state.set_picker_bus_address(Some(daemon.address.clone()));
+        state.picker_focus = |prompt| {
+            assert_eq!(prompt.title(), "Open media");
+            FOCUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            true
+        };
         state.open_path(Some(&first)).unwrap();
         let id = state.active_window_id().unwrap();
         assert_eq!(state.window_state(id).unwrap().path, first);
@@ -3707,6 +3732,11 @@ mod tests {
             state.pickers.len(),
             1,
             "duplicate clicks must not spawn twice"
+        );
+        assert_eq!(
+            FOCUSED.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "second footer click focuses the open chooser"
         );
         state.window_event(
             &format!("media-{id}"),
@@ -3730,6 +3760,114 @@ mod tests {
             MediaWindowMode::Viewer
         );
         assert_eq!(opens.load(std::sync::atomic::Ordering::Relaxed), 1);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn empty_window_first_frame_is_static_with_no_app_fade_or_delay() {
+        let dir = scratch("first-frame-empty");
+        let mut state = app(&dir);
+        state.new_surface_deferred(None).unwrap();
+        let bindings = state.window_bindings();
+        assert_eq!(bindings.len(), 1, "window exists before any tick");
+        let key = bindings[0].key.clone();
+        let id = state.active_window_id().unwrap();
+        let window = state.window_state(id).unwrap();
+        assert!(window.empty);
+        assert!(!window.loading);
+        assert!(!window.controls.visible);
+        let first = surface_bytes(&state.render_window(&key, 670, 380, 1.0).unwrap());
+        let visible = first.chunks_exact(4).filter(|pixel| pixel[3] > 0).count();
+        assert!(
+            visible > first.len() / 8,
+            "first frame paints its card and footer"
+        );
+        state.tick(16.0);
+        let later = surface_bytes(&state.render_window(&key, 670, 380, 1.0).unwrap());
+        assert_eq!(
+            first, later,
+            "empty media first frame must not ramp opacity or delay behind a reveal fade"
+        );
+        state.tick(100.0);
+        let settled = surface_bytes(&state.render_window(&key, 670, 380, 1.0).unwrap());
+        assert_eq!(first, settled);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn loading_window_placeholder_presents_on_the_first_frame_without_delay() {
+        let dir = scratch("first-frame-loading");
+        let image = photo(&dir);
+        let mut state = app(&dir);
+        state.new_surface_deferred(Some(&image)).unwrap();
+        let bindings = state.window_bindings();
+        assert_eq!(bindings.len(), 1);
+        let key = bindings[0].key.clone();
+        let id = state.active_window_id().unwrap();
+        assert!(state.window_state(id).unwrap().loading);
+        assert!(state.has_pending_loads());
+        let first = surface_bytes(&state.render_window(&key, 670, 380, 1.0).unwrap());
+        let visible = first.chunks_exact(4).filter(|pixel| pixel[3] > 0).count();
+        assert!(
+            visible > first.len() / 8,
+            "loading placeholder paints on the first frame"
+        );
+        settle_media_loads(&mut state);
+        assert!(!state.window_state(id).unwrap().loading);
+        let loaded = surface_bytes(&state.render_window(&key, 670, 380, 1.0).unwrap());
+        assert_ne!(first, loaded, "prepared still replaces the placeholder");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn second_media_window_footer_click_focuses_the_existing_chooser() {
+        let dir = scratch("portal-focus-second");
+        let first = photo(&dir);
+        let daemon = start_dbus_fixture("picker-focus-second");
+        let (release, release_rx) = mpsc::channel();
+        let ready = start_fake_portal_response(
+            daemon.address.clone(),
+            FakePortalResponse::Selected(format!("file://{first}")),
+            Some(release_rx),
+            None,
+        );
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        static FOCUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        FOCUSED.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut state = app(&dir);
+        state.set_picker_bus_address(Some(daemon.address.clone()));
+        state.picker_focus = |prompt| {
+            assert_eq!(prompt.title(), "Open media");
+            FOCUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            true
+        };
+        state.open_path(None).unwrap();
+        let first_id = state.active_window_id().unwrap();
+        state.new_surface_deferred(None).unwrap();
+        let second_id = state.active_window_id().unwrap();
+        assert_ne!(first_id, second_id);
+        click_footer(&mut state, first_id);
+        assert_eq!(state.pickers.len(), 1);
+        click_footer(&mut state, second_id);
+        assert_eq!(
+            state.pickers.len(),
+            1,
+            "another media footer reuses the open chooser"
+        );
+        assert_eq!(
+            FOCUSED.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the existing chooser is focused instead of duplicated"
+        );
+        release.send(()).unwrap();
+        wait_for_picker_load(&mut state, first_id, |window| {
+            window.path == first && !window.loading
+        });
+        assert_eq!(state.window_state(first_id).unwrap().path, first);
+        assert!(state.window_state(second_id).unwrap().empty);
         drop(daemon);
         let _ = std::fs::remove_dir_all(dir);
     }
