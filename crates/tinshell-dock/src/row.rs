@@ -310,21 +310,31 @@ impl DockRow {
         (end > start).then_some((start, end))
     }
 
-    /// Row span for the allocated pill layer: every entry at its revealed slot,
-    /// so the full overflow fan is provisioned before the first reveal.
+    /// Row span for the allocated pill layer: the union of every mode's full
+    /// reveal envelope over all configured entries, including entries that are
+    /// hidden, deactivated or shown only in tablet mode right now. The layer
+    /// keeps this extent so a reveal or mode switch never resizes or moves it.
     pub fn allocation_band(&self, icon_size: f64) -> Option<(f64, f64)> {
-        let offsets = self.compute_offsets_for(&self.geometry, true);
         let mut start = f64::INFINITY;
         let mut end = f64::NEG_INFINITY;
-        for entry in &self.entries {
-            if entry.name != "overflow" && self.deactivated.contains(&entry.name) {
-                continue;
+        for mode in [OverflowMode::Auto, OverflowMode::Show, OverflowMode::Hide] {
+            let offsets = self.compute_offsets_for_with(&self.geometry, true, mode, true);
+            for entry in &self.entries {
+                let slot = offsets.get(&entry.name).copied().unwrap_or(entry.slot);
+                start = start.min(slot);
+                end = end.max(slot + icon_size);
             }
-            let slot = offsets.get(&entry.name).copied().unwrap_or(entry.slot);
-            start = start.min(slot);
-            end = end.max(slot + icon_size);
         }
-        (end > start).then_some((start, end))
+        if end <= start {
+            return None;
+        }
+        let screen_len = match self.geometry.row_axis {
+            Axis::X => self.screen_w,
+            Axis::Y => self.screen_h,
+        };
+        let width = (end - start).min(screen_len);
+        let start = start.min(screen_len - width).max(0.0);
+        Some((start, start + width))
     }
 
     pub fn is_overflow_panel_open(&self) -> bool {
@@ -439,20 +449,46 @@ impl DockRow {
         }
     }
 
-    pub fn hidden_names(&self) -> Vec<String> {
+    fn effective_hidden_for(
+        &self,
+        name: &str,
+        mode: OverflowMode,
+        ignore_deactivated: bool,
+    ) -> bool {
+        if !ignore_deactivated && self.deactivated.contains(name) {
+            return true;
+        }
+        match mode {
+            OverflowMode::Show => false,
+            OverflowMode::Hide => true,
+            OverflowMode::Auto => {
+                DIAL_APPLETS.contains(&name) || self.auto_hidden.get(name).copied().unwrap_or(false)
+            }
+        }
+    }
+
+    fn hidden_names_for(&self, mode: OverflowMode, ignore_deactivated: bool) -> Vec<String> {
         self.applets
             .iter()
-            .filter(|name| self.effective_hidden(name))
+            .filter(|name| self.effective_hidden_for(name, mode, ignore_deactivated))
             .cloned()
             .collect()
     }
 
-    pub fn visible_names(&self) -> Vec<String> {
+    fn visible_names_for(&self, mode: OverflowMode, ignore_deactivated: bool) -> Vec<String> {
         self.applets
             .iter()
-            .filter(|name| !self.effective_hidden(name))
+            .filter(|name| !self.effective_hidden_for(name, mode, ignore_deactivated))
             .cloned()
             .collect()
+    }
+
+    pub fn hidden_names(&self) -> Vec<String> {
+        self.hidden_names_for(self.mode, false)
+    }
+
+    pub fn visible_names(&self) -> Vec<String> {
+        self.visible_names_for(self.mode, false)
     }
 
     /// Map every row key to its row-axis offset for one placement.
@@ -461,16 +497,26 @@ impl DockRow {
         geometry: &DockGeometry,
         revealed: bool,
     ) -> BTreeMap<String, f64> {
+        self.compute_offsets_for_with(geometry, revealed, self.mode, false)
+    }
+
+    fn compute_offsets_for_with(
+        &self,
+        geometry: &DockGeometry,
+        revealed: bool,
+        mode: OverflowMode,
+        ignore_deactivated: bool,
+    ) -> BTreeMap<String, f64> {
         let mut offsets = BTreeMap::new();
         let size = self.config.layout.icon_size;
         let spacing = self.config.layout.spacing;
-        let hidden = self.hidden_names();
-        let visible = self.visible_names();
+        let hidden = self.hidden_names_for(mode, ignore_deactivated);
+        let visible = self.visible_names_for(mode, ignore_deactivated);
         // Show mode has no hidden fan to anchor around, so the overflow clock
         // stays after the applet list on end-aligned docks like other modes on
         // start and centre docks. Auto and hide keep the inboard overflow slot
         // so revealed entries fan away from the dock edge.
-        let overflow_first = geometry.row_align == RowAlign::End && self.mode != OverflowMode::Show;
+        let overflow_first = geometry.row_align == RowAlign::End && mode != OverflowMode::Show;
         if overflow_first {
             let total = visible.len() + 1;
             let offs = row_offsets(
@@ -489,14 +535,14 @@ impl DockRow {
                 let mut next = overflow - (size + spacing);
                 for name in hidden
                     .iter()
-                    .filter(|name| !self.deactivated.contains(*name))
+                    .filter(|name| ignore_deactivated || !self.deactivated.contains(*name))
                 {
                     offsets.insert(name.clone(), next);
                     next -= size + spacing;
                 }
                 for name in hidden
                     .iter()
-                    .filter(|name| self.deactivated.contains(*name))
+                    .filter(|name| !ignore_deactivated && self.deactivated.contains(*name))
                 {
                     offsets.insert(name.clone(), overflow);
                 }
@@ -524,14 +570,14 @@ impl DockRow {
             let mut next = overflow + (size + spacing);
             for name in hidden
                 .iter()
-                .filter(|name| !self.deactivated.contains(*name))
+                .filter(|name| ignore_deactivated || !self.deactivated.contains(*name))
             {
                 offsets.insert(name.clone(), next);
                 next += size + spacing;
             }
             for name in hidden
                 .iter()
-                .filter(|name| self.deactivated.contains(*name))
+                .filter(|name| !ignore_deactivated && self.deactivated.contains(*name))
             {
                 offsets.insert(name.clone(), overflow);
             }

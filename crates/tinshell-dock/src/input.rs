@@ -293,6 +293,8 @@ pub struct SurfaceRouter {
     pub band_len: f64,
     pub band_applied_start: f64,
     pub band_applied_len: f64,
+    /// Full reveal envelope pinned for the layer; settling never shrinks past it.
+    pub band_allocation: Option<(f64, f64)>,
     pub ghosted: bool,
     pub band_frozen: bool,
     pub last_pointer: Option<(f64, f64)>,
@@ -315,6 +317,7 @@ impl SurfaceRouter {
             band_len: 0.0,
             band_applied_start: 0.0,
             band_applied_len: 0.0,
+            band_allocation: None,
             ghosted: false,
             band_frozen: false,
             last_pointer: None,
@@ -347,11 +350,12 @@ impl SurfaceRouter {
     pub fn attach(&mut self, row: &DockRow, config: &DockConfig, now_ms: f64) {
         self.axes = CaptureAxes::from_geometry(row.geometry());
         self.now_ms = now_ms;
+        self.band_allocation = None;
         let icon_size = config.layout.icon_size;
         if let Some((start, end)) = compute_band(row, icon_size) {
-            self.apply_band(start, end - start, now_ms);
+            self.apply_band_exact(start, end - start, now_ms);
         } else {
-            self.apply_band(0.0, icon_size, now_ms);
+            self.apply_band_exact(0.0, icon_size, now_ms);
         }
     }
 
@@ -502,12 +506,33 @@ impl SurfaceRouter {
         None
     }
 
-    fn apply_band(&mut self, start: f64, len: f64, now_ms: f64) {
+    fn apply_band_exact(&mut self, start: f64, len: f64, now_ms: f64) {
         self.band_start = start;
         self.band_len = len;
         self.band_applied_start = start;
         self.band_applied_len = len;
         self.note_geometry_commit(now_ms);
+    }
+
+    fn with_allocation(&self, start: f64, end: f64) -> (f64, f64) {
+        match self.band_allocation {
+            Some((allocation_start, allocation_end)) => {
+                (start.min(allocation_start), end.max(allocation_end))
+            }
+            None => (start, end),
+        }
+    }
+
+    /// Pin the full overflow reveal envelope as the layer band floor.
+    pub fn pin_allocation(&mut self, start: f64, end: f64, now_ms: f64) {
+        if end <= start {
+            return;
+        }
+        self.band_allocation = Some((start, end));
+        let (start, end) = self.with_allocation(start, end);
+        if start != self.band_applied_start || end - start != self.band_applied_len {
+            self.apply_band_exact(start, end - start, now_ms);
+        }
     }
 
     pub fn note_geometry_commit(&mut self, now_ms: f64) {
@@ -519,9 +544,10 @@ impl SurfaceRouter {
         if end <= start {
             return;
         }
+        let (start, end) = self.with_allocation(start, end);
         if start < self.band_applied_start || end > self.band_applied_start + self.band_applied_len
         {
-            self.apply_band(start, end - start, now_ms);
+            self.apply_band_exact(start, end - start, now_ms);
         }
     }
 
@@ -534,10 +560,10 @@ impl SurfaceRouter {
         let Some((start, end)) = compute_band(row, config.layout.icon_size) else {
             return;
         };
-        let len = end - start;
+        let (start, end) = self.with_allocation(start, end);
         let applied_end = self.band_applied_start + self.band_applied_len;
-        if start < self.band_applied_start || start + len > applied_end {
-            self.apply_band(start, len, now_ms);
+        if start < self.band_applied_start || end > applied_end {
+            self.apply_band_exact(start, end - start, now_ms);
         }
     }
 
@@ -551,9 +577,10 @@ impl SurfaceRouter {
             return Vec::new();
         }
         if let Some((start, end)) = compute_band(row, config.layout.icon_size) {
+            let (start, end) = self.with_allocation(start, end);
             let len = end - start;
             if start != self.band_applied_start || len != self.band_applied_len {
-                self.apply_band(start, len, now_ms);
+                self.apply_band_exact(start, len, now_ms);
             }
         }
         let mut events = Vec::new();
@@ -596,7 +623,7 @@ impl SurfaceRouter {
         if let Some(entry) = row.entry(name) {
             self.note_geometry_commit(now_ms);
             self.band_frozen = true;
-            self.apply_band(entry.slot, config.layout.icon_size, now_ms);
+            self.apply_band_exact(entry.slot, config.layout.icon_size, now_ms);
         }
     }
 

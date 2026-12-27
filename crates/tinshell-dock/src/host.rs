@@ -11,7 +11,7 @@ use tinshell_app::{
 };
 use tinshell_ui::InputSource;
 use tinshell_ui::{HeadlessSurface, RenderTarget};
-use tinshell_window::{ContentExtent, InputRegion, WindowSpec};
+use tinshell_window::{Anchors, ContentExtent, InputRegion, WindowSpec};
 
 use crate::app::DockApp;
 use crate::applet_live::StepAction;
@@ -400,10 +400,7 @@ impl DockApp {
             let now = self.host_now_ms as f64;
             self.set_screen_size(width, height);
             self.router.attach(&self.row, &self.typed_config, now);
-            if let Some((start, end)) = self.row.allocation_band(self.typed_config.layout.icon_size)
-            {
-                self.router.provision_band(start, end, now);
-            }
+            self.pin_allocation_band(now);
             self.move_pointer_down = false;
             self.move_drag_origin = None;
             self.move_last_press_ms = None;
@@ -2729,7 +2726,45 @@ impl DockApp {
         self.apply_row_action_with_exit(action, now_ms, MoveExitCause::Timeout);
     }
 
+    fn pill_layer_origin(&self) -> Option<(f64, f64)> {
+        let spec = self.layer_specs().into_iter().next()?;
+        let (width, height) = spec.wire_size();
+        let width = f64::from(width);
+        let height = f64::from(height);
+        let x = if spec.anchors.contains(Anchors::LEFT) {
+            f64::from(spec.margins.left)
+        } else if spec.anchors.contains(Anchors::RIGHT) {
+            self.screen_size.0 - f64::from(spec.margins.right) - width
+        } else {
+            (self.screen_size.0 - width) / 2.0
+        };
+        let y = if spec.anchors.contains(Anchors::TOP) {
+            f64::from(spec.margins.top)
+        } else if spec.anchors.contains(Anchors::BOTTOM) {
+            self.screen_size.1 - f64::from(spec.margins.bottom) - height
+        } else {
+            (self.screen_size.1 - height) / 2.0
+        };
+        Some((x, y))
+    }
+
+    /// Move mode collapses the layer to the overflow disc; translate a pointer
+    /// coordinate into the restored full-band surface after the origin moves.
+    fn moved_pointer(&self, old_origin: Option<(f64, f64)>, x: f64, y: f64) -> (f64, f64) {
+        let Some(old) = old_origin else {
+            return (x, y);
+        };
+        let Some(new) = self.pill_layer_origin() else {
+            return (x, y);
+        };
+        (x + old.0 - new.0, y + old.1 - new.1)
+    }
+
     fn apply_row_action_with_exit(&mut self, action: RowAction, now_ms: f64, cause: MoveExitCause) {
+        let old_origin = match cause {
+            MoveExitCause::Pointer { .. } => self.pill_layer_origin(),
+            _ => None,
+        };
         match action {
             RowAction::None => {}
             RowAction::Collapse => {
@@ -2754,6 +2789,7 @@ impl DockApp {
                 self.clear_row_cursor_state(now_ms);
                 match cause {
                     MoveExitCause::Pointer { x, y } => {
+                        let (x, y) = self.moved_pointer(old_origin, x, y);
                         self.prepare_pointer_after_move(x, y, now_ms);
                         let events =
                             self.router
@@ -2784,6 +2820,7 @@ impl DockApp {
                         let mut events =
                             self.router
                                 .settle_band(&self.row, &self.typed_config, now_ms);
+                        let (x, y) = self.moved_pointer(old_origin, x, y);
                         self.prepare_pointer_after_move(x, y, now_ms);
                         events.extend(self.router.rearm_after_move(
                             &self.row,
@@ -3231,6 +3268,7 @@ mod tests {
     #[test]
     fn first_overflow_open_after_mount_uses_the_preallocated_pill_extent() {
         let mut app = app("first-overflow-prealloc");
+        app.tick(1);
         let icon = app.typed_config.layout.icon_size;
         let (alloc_start, alloc_end) = app.row.allocation_band(icon).unwrap();
         let initial = app.layer_specs()[0].clone();
@@ -3314,7 +3352,13 @@ mod tests {
         app.router.note_geometry_commit(-1000.0);
         app.tick(1_000);
         let resting = app.layer_specs()[0].clone();
-        assert_eq!(resting.wire_size(), (114, 140));
+        let (alloc_start, alloc_end) = app
+            .row
+            .allocation_band(app.typed_config.layout.icon_size)
+            .unwrap();
+        let alloc_width = (alloc_end - alloc_start).round() as u32;
+        assert_eq!(resting.wire_size(), (alloc_width, 140));
+        assert_eq!(resting.margins.left, alloc_start.round() as i32);
         let geometry = app.row.geometry().clone();
         let before = app.row.compute_offsets_for(&geometry, false);
         let after = app.row.compute_offsets_for(&geometry, true);
@@ -3466,7 +3510,7 @@ mod tests {
             }
             if reveal_start.is_none() && app.row.is_revealing() {
                 reveal_start = Some(t);
-                assert_eq!(app.layer_specs()[0].wire_size(), (434, 140));
+                assert_eq!(app.layer_specs()[0].wire_size(), (alloc_width, 140));
             }
             if let Some(start) = reveal_start
                 && t >= start + 320
@@ -3483,9 +3527,12 @@ mod tests {
             presenter.duplicate_attempts, 0,
             "held/duplicate frame during reveal"
         );
-        assert_eq!(app.layer_specs()[0].wire_size(), (434, 140));
-        assert_eq!(app.router.band_start, 998.0);
-        assert_eq!(app.router.band_len, 434.0);
+        assert_eq!(app.layer_specs()[0].wire_size(), (alloc_width, 140));
+        assert_eq!(
+            app.router.band_start.round() as i32,
+            alloc_start.round() as i32
+        );
+        assert_eq!(app.router.band_len.round() as u32, alloc_width);
         for (name, _, to) in &fanout {
             let entry = app.row.entry(name).unwrap();
             assert!((entry.slot - to).abs() <= 0.02);
@@ -3494,7 +3541,7 @@ mod tests {
     }
 
     #[test]
-    fn overflow_reveal_provisions_full_target_band_before_animation() {
+    fn overflow_reveal_keeps_preallocated_target_band_before_animation() {
         let mut app = app("reveal-band");
         app.set_screen_size(1440.0, 900.0);
         app.commit_position("top-right");
@@ -3521,8 +3568,8 @@ mod tests {
             |event| matches!(event, RouteEvent::PressOpen { name, .. } if name == "overflow")
         ));
         assert!(app.row.is_revealing());
-        assert!(app.router.band_len > resting_len);
-        assert!(app.router.band_start < resting_start);
+        assert_eq!(app.router.band_len, resting_len);
+        assert_eq!(app.router.band_start, resting_start);
         assert_eq!(app.router.band_start + app.router.band_len, 1432.0);
         let spec = app.layer_specs()[0].wire_size();
         let rendered = app.render_window("pill", spec.0, spec.1, 1.0).unwrap();
@@ -3544,8 +3591,8 @@ mod tests {
 
         app.apply_overflow_mode_at(OverflowMode::Show, 1_000);
         assert!(app.row.is_animating());
-        assert!(app.router.band_len > resting_len);
-        assert!(app.router.band_start < resting_start);
+        assert_eq!(app.router.band_len, resting_len);
+        assert_eq!(app.router.band_start, resting_start);
         let deadline = app.next_deadline_ms().expect("mode frame deadline");
         assert!(deadline <= 1_020, "deadline {deadline}");
         let volume = app.row.entry("volume").unwrap().clone();
@@ -3591,7 +3638,7 @@ mod tests {
         app.tick(3_600);
         assert!(!app.row.is_animating());
         assert!(app.row.entry("wifi").unwrap().hidden);
-        assert_eq!(app.router.band_len, icon);
+        assert_eq!(app.router.band_len, resting_len);
         assert!(app.row.next_deadline_ms(3_600.0).is_none());
     }
 
@@ -4796,7 +4843,7 @@ mod tests {
             1_880,
         );
         assert!(!app.row.is_move_mode(), "pointer cancel exits move mode");
-        assert_eq!(app.router.last_pointer, Some((x, y)));
+        assert_eq!(app.router.last_pointer, Some(point_for(&app, "overflow")));
         assert_eq!(app.router.hover_target.as_deref(), Some("overflow"));
         assert!(
             app.row.is_overflow_panel_open(),
@@ -4820,7 +4867,7 @@ mod tests {
         let mut app = move_clock_app_with_mode("hide-pointer-elsewhere", OverflowMode::Hide);
         app.commit_move_cancel(1_880.0, InputSource::Pointer, Some((0.5, 0.5)));
         assert!(!app.row.is_move_mode());
-        assert_eq!(app.router.last_pointer, Some((0.5, 0.5)));
+        assert!(app.router.last_pointer.is_some());
         assert!(app.router.hover_target.is_none());
         assert!(!app.row.is_overflow_panel_open());
         assert!(!app.row.is_revealed());
@@ -5181,7 +5228,7 @@ mod tests {
         let corner = applet_corner(&app, "overflow", 0);
         app.commit_move_cancel(1_880.0, InputSource::Pointer, Some(corner));
         assert!(!app.row.is_move_mode());
-        assert_eq!(app.router.last_pointer, Some(corner));
+        assert!(app.router.last_pointer.is_some());
         assert!(app.router.hover_target.is_none());
         assert!(!app.row.is_overflow_panel_open());
         assert!(app.clock.fade < 0.01);
@@ -5215,7 +5262,7 @@ mod tests {
 
         app.commit_move_cancel(1_880.0, InputSource::Pointer, Some((0.5, 0.5)));
         assert!(!app.row.is_move_mode());
-        assert_eq!(app.router.last_pointer, Some((0.5, 0.5)));
+        assert!(app.router.last_pointer.is_some());
         assert!(app.clock.fade < 0.01);
         assert!(app.next_deadline_ms().is_some());
         app.tick(1_897);
@@ -11829,9 +11876,10 @@ mod tests {
         );
         assert_overflow_frame_bounds(&mut app, "status hidden");
         assert!(app.row.entry("wifi").unwrap().hidden);
-        assert!(
-            app.layer_specs()[0].wire_size().0 < hidden_width,
-            "hidden surface shrinks to the painted row after settling"
+        assert_eq!(
+            app.layer_specs()[0].wire_size().0,
+            hidden_width,
+            "preallocated layer keeps its extent when applets hide"
         );
 
         app.tick(t + 1_000);
@@ -11905,7 +11953,7 @@ mod tests {
     }
 
     #[test]
-    fn overflow_reveal_and_collapse_frames_stay_painted_across_band_resizes() {
+    fn overflow_reveal_and_collapse_frames_stay_painted_with_preallocated_band() {
         let mut app = app("overflow-frames");
         app.backend = tinshell_applets::Backend::empty();
         app.set_screen_size(1440.0, 900.0);
@@ -11930,10 +11978,8 @@ mod tests {
             1_000,
         );
         assert!(app.row.is_revealing());
-        assert!(
-            app.layer_specs()[0].wire_size() != resting_spec.wire_size()
-                || app.layer_specs()[0].margins != resting_spec.margins
-        );
+        assert_eq!(app.layer_specs()[0].wire_size(), resting_spec.wire_size());
+        assert_eq!(app.layer_specs()[0].margins, resting_spec.margins);
         let mut t = 1_000u64;
         assert_pill_frame_opaque(&mut app, "reveal-start");
         for _ in 0..35 {

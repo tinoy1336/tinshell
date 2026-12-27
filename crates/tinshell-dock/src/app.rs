@@ -439,9 +439,7 @@ impl DockApp {
         app.schedule_all_polls(0);
         app.seed_clock_lanes();
         app.sync_model_visibility();
-        if let Some((start, end)) = app.row.allocation_band(app.typed_config.layout.icon_size) {
-            app.router.provision_band(start, end, 0.0);
-        }
+        app.pin_allocation_band(0.0);
         app.update_clock_dial(0.0);
         app.refresh_live_samples();
         Ok(app)
@@ -526,6 +524,8 @@ impl DockApp {
         self.config_generation = self.config_generation.wrapping_add(1);
         self.typed_config = DockConfig::from_store(&self.config);
         self.row.sync_config(self.typed_config.clone());
+        self.router.axes = CaptureAxes::from_geometry(self.row.geometry());
+        self.pin_allocation_band(self.host_now_ms as f64);
         self.panel_auto_close = PanelAutoClose::new(
             self.typed_config.timing.tablet_close_ms,
             self.typed_config.timing.touch_close_ms,
@@ -2715,6 +2715,8 @@ impl DockApp {
         self.router.attach(&row, &typed_config, 0.0);
         self.typed_config = typed_config;
         self.row = row;
+        self.pin_allocation_band(0.0);
+        self.bindings_revision = self.bindings_revision.wrapping_add(1);
         self.panel_hub.close_open_panel();
         self.panel_auto_close
             .set_panel_state(false, crate::input::PanelOrigin::Pointer, 0.0);
@@ -2724,6 +2726,12 @@ impl DockApp {
     pub fn set_screen_size(&mut self, width: f64, height: f64) {
         self.screen_size = (width, height);
         self.row.set_screen_size(width, height);
+    }
+
+    pub(crate) fn pin_allocation_band(&mut self, now_ms: f64) {
+        if let Some((start, end)) = self.row.allocation_band(self.typed_config.layout.icon_size) {
+            self.router.pin_allocation(start, end, now_ms);
+        }
     }
 
     /// Stamp a new wall-clock reading into the dock clock.
@@ -3909,18 +3917,22 @@ mod tests {
     }
 
     #[test]
-    fn overflow_visibility_transitions_resize_pill_band_to_visible_entries() {
+    fn overflow_visibility_transitions_keep_preallocated_pill_band() {
         let mut app = app("band-transitions");
         app.set_screen_size(1440.0, 900.0);
         app.commit_position("top-right");
+        let icon = app.typed_config.layout.icon_size;
+        let (alloc_start, alloc_end) = app.row.allocation_band(icon).unwrap();
+        let expected_len = (alloc_end - alloc_start).round() as u32;
         let auto = app.layer_specs()[0].wire_size();
+        assert_eq!(auto.0, expected_len);
         app.apply_overflow_mode(OverflowMode::Show);
         let show = app.layer_specs()[0].wire_size();
-        assert!(show.0 > auto.0);
+        assert_eq!(show, auto);
         assert_eq!(app.router.band_start + f64::from(show.0), 1432.0);
         app.apply_overflow_mode(OverflowMode::Hide);
         let hide = app.layer_specs()[0].wire_size();
-        assert_eq!(hide.0, app.typed_config.layout.icon_size as u32);
+        assert_eq!(hide, auto);
         assert_eq!(app.router.band_start + f64::from(hide.0), 1432.0);
         app.apply_overflow_mode(OverflowMode::Auto);
         assert_eq!(app.layer_specs()[0].wire_size(), auto);
