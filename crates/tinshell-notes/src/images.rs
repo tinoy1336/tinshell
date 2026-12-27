@@ -6,6 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
@@ -263,13 +264,27 @@ fn animated_image_paths(note_path: &Path, text: &str) -> Vec<PathBuf> {
     paths
 }
 
+static PREPARED_ANIMATED: Mutex<Option<HashMap<SourceKey, Vec<AnimationFrame>>>> = Mutex::new(None);
+
 fn load_animated_image(path: &Path, now_ms: u64) -> Option<AnimatedImage> {
-    let bytes = fs::read(path).ok()?;
-    let decoded = decode_gif(&bytes).ok()?;
-    if decoded.frames.len() <= 1 {
-        return None;
-    }
-    let mut player = AnimatedPlayer::from_frames(decoded.frames, u32::MAX).ok()?;
+    let frames = SourceKey::from_path(path).and_then(|key| {
+        PREPARED_ANIMATED
+            .lock()
+            .ok()
+            .and_then(|mut map| map.as_mut().and_then(|map| map.remove(&key)))
+    });
+    let frames = match frames {
+        Some(frames) => frames,
+        None => {
+            let bytes = fs::read(path).ok()?;
+            let decoded = decode_gif(&bytes).ok()?;
+            if decoded.frames.len() <= 1 {
+                return None;
+            }
+            decoded.frames
+        }
+    };
+    let mut player = AnimatedPlayer::from_frames(frames, u32::MAX).ok()?;
     player.start();
     let next_due_ms = now_ms.saturating_add(player.delay_ms().max(1));
     Some(AnimatedImage {
@@ -876,8 +891,8 @@ pub(crate) fn prepare_export(
     Ok(out)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SourceKey {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct SourceKey {
     path: PathBuf,
     len: u64,
     modified_secs: u64,
@@ -972,6 +987,106 @@ thread_local! {
         RefCell::new(SurfaceCache::new(MAX_CACHE_ENTRIES, MAX_CACHE_BYTES));
 }
 
+struct PreparedStill {
+    key: SourceKey,
+    width: i32,
+    height: i32,
+    stride: i32,
+    data: Vec<u8>,
+}
+
+static PREPARED_STILLS: Mutex<Option<VecDeque<PreparedStill>>> = Mutex::new(None);
+
+fn prepared_surface(key: &SourceKey) -> Option<ImageSurface> {
+    let mut guard = PREPARED_STILLS.lock().ok()?;
+    let entries = guard.as_mut()?;
+    let index = entries.iter().position(|entry| &entry.key == key)?;
+    let entry = entries.get(index)?;
+    ImageSurface::create_for_data(
+        entry.data.clone(),
+        Format::ARgb32,
+        entry.width,
+        entry.height,
+        entry.stride,
+    )
+    .ok()
+}
+
+fn store_prepared_still(key: SourceKey, surface: &ImageSurface) -> Option<()> {
+    let width = surface.width();
+    let height = surface.height();
+    let stride = surface.stride();
+    if width <= 0 || height <= 0 || stride <= 0 {
+        return None;
+    }
+    let bytes = surface_bytes(surface);
+    if bytes > MAX_CACHE_BYTES {
+        return None;
+    }
+    let mut data = Vec::with_capacity(stride as usize * height as usize);
+    surface
+        .with_data(|raw| data.extend_from_slice(&raw[..stride as usize * height as usize]))
+        .ok()?;
+    let mut guard = PREPARED_STILLS.lock().ok()?;
+    let entries = guard.get_or_insert_with(VecDeque::new);
+    if entries.iter().any(|entry| entry.key == key) {
+        return Some(());
+    }
+    entries.retain(|entry| entry.key.path != key.path);
+    while !entries.is_empty() && entries.len() >= MAX_CACHE_ENTRIES {
+        entries.pop_front();
+    }
+    entries.push_back(PreparedStill {
+        key,
+        width,
+        height,
+        stride,
+        data,
+    });
+    Some(())
+}
+
+/// Pre-decode still surfaces and animated GIF frames off the UI thread.
+pub(crate) fn prepare_note_assets(note_path: &Path, text: &str) {
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for line in text.lines() {
+        let Some(destination) = image_line_destination(line) else {
+            continue;
+        };
+        let Some(path) = resolve_image_path(note_path, destination) else {
+            continue;
+        };
+        if seen.contains(&path) || !path.is_file() {
+            continue;
+        }
+        seen.push(path.clone());
+        if fs::metadata(&path).is_ok_and(|meta| meta.len() <= MAX_PASTE_BYTES as u64) {
+            if let Ok(surface) = load_surface(&path) {
+                let _ = store_prepared_still(
+                    SourceKey::from_path(&path).unwrap_or(SourceKey {
+                        path: path.clone(),
+                        len: 0,
+                        modified_secs: 0,
+                        modified_nanos: 0,
+                    }),
+                    &surface,
+                );
+            }
+        }
+        if is_gif_path(&path)
+            && let Some(key) = SourceKey::from_path(&path)
+            && let Ok(bytes) = fs::read(&path)
+            && let Ok(decoded) = decode_gif(&bytes)
+            && decoded.frames.len() > 1
+            && let Ok(mut guard) = PREPARED_ANIMATED.lock()
+        {
+            guard
+                .get_or_insert_with(HashMap::new)
+                .insert(key, decoded.frames);
+        }
+    }
+}
+
 fn load_surface(path: &Path) -> Result<ImageSurface, UiImageError> {
     let mut file = fs::File::open(path).map_err(|error| UiImageError::Io(error.to_string()))?;
     let mut header = [0u8; 32];
@@ -992,7 +1107,11 @@ fn load_surface(path: &Path) -> Result<ImageSurface, UiImageError> {
 pub(crate) fn load_image(path: &Path) -> Result<ImageSurface, UiImageError> {
     let key = SourceKey::from_path(path)
         .ok_or_else(|| UiImageError::Io("missing image file".to_string()))?;
-    IMAGE_CACHE.with(|cache| cache.borrow_mut().get_or_load(key, || load_surface(path)))
+    IMAGE_CACHE.with(|cache| {
+        cache.borrow_mut().get_or_load(key.clone(), || {
+            prepared_surface(&key).map_or_else(|| load_surface(path), Ok)
+        })
+    })
 }
 
 #[cfg(test)]

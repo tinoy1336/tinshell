@@ -288,11 +288,48 @@ pub struct NoteEditor {
     layout_cache: RefCell<crate::render::NoteLayoutCache>,
     image_animations: RefCell<images::ImageAnimations>,
     pending_layout_edit: Cell<Option<(u64, crate::render::NoteEdit)>>,
+    prepared_layout: Option<crate::render::PreparedLayout>,
+    loading: bool,
+    loading_frame: u8,
+}
+
+/// Prepared note content, history, image assets and layout model produced off
+/// the UI thread before the editor becomes interactable.
+pub(crate) struct PreparedNote {
+    pub contents: String,
+    pub history: history_store::LoadedHistory,
+    pub layout: Option<crate::render::PreparedLayout>,
+}
+
+/// Read/load and prepare one note off the UI thread. `initial` bypasses the
+/// file read for a new blank note while still creating its storage file.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_note(
+    paths: &Paths,
+    store: &ConfigStore,
+    instance: &str,
+    path: &str,
+    initial: Option<String>,
+    now_ms: u64,
+    style: &crate::style::NotesStyle,
+    width: f64,
+    height: f64,
+) -> PreparedNote {
+    let contents = initial.unwrap_or_else(|| store::read_note(Path::new(path)));
+    let _ = store::ensure_dir(&store::storage_dir(paths, store));
+    let _ = store::write_note_if_changed(Path::new(path), &contents);
+    let history = history_store::load_for_note(paths, instance, path, &contents, now_ms);
+    images::prepare_note_assets(Path::new(path), &contents);
+    let layout = crate::render::prepare_layout(Path::new(path), &contents, style, width, height);
+    PreparedNote {
+        contents,
+        history,
+        layout,
+    }
 }
 
 impl NoteEditor {
-    /// Create one editor, load its history, reconcile with disk and write the
-    /// initial contents.
+    /// Create one editor synchronously, loading history and reconciling disk.
     #[allow(clippy::too_many_arguments)]
     pub fn create(
         paths: &Paths,
@@ -305,17 +342,107 @@ impl NoteEditor {
         options: EditorOptions,
         now_ms: u64,
     ) -> Self {
-        let contents: String = contents.into();
-        let _ = store::ensure_dir(&store::storage_dir(paths, store));
+        let style = crate::style::NotesStyle::from_store(store);
+        let prepared = prepare_note(
+            paths,
+            store,
+            instance,
+            path,
+            Some(contents.into()),
+            now_ms,
+            &style,
+            0.0,
+            0.0,
+        );
+        Self::from_prepared(
+            paths, store, state, instance, path, name, prepared, options, now_ms,
+        )
+    }
+
+    /// Create the uninteractive placeholder shown while preparation runs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_loading(
+        paths: &Paths,
+        store: &ConfigStore,
+        state: &NotesState,
+        instance: &str,
+        path: &str,
+        name: &str,
+        options: EditorOptions,
+        now_ms: u64,
+    ) -> Self {
         let base_name = name.strip_suffix(".md").unwrap_or(name).to_string();
-        let loaded = history_store::load_for_note(paths, instance, path, &contents, now_ms);
+        let owner = history_store::current_owner(instance);
+        let history = crate::history::empty_history(path, "", 0, owner, now_ms);
+        Self {
+            paths: paths.clone(),
+            instance: instance.to_string(),
+            path: path.to_string(),
+            base_name: base_name.clone(),
+            title: base_name,
+            buffer: TextBuffer::new(),
+            history,
+            history_writable: true,
+            last_text: String::new(),
+            last_text_valid: false,
+            last_caret: 0,
+            applying: false,
+            torn: false,
+            saving: false,
+            restoring: options.restoring,
+            reveal_started_ms: None,
+            focused: false,
+            save_deadline: None,
+            debounce_ms: config::save_debounce_ms(store),
+            named_path: SessionTracker::named_target_for(state, path),
+            scroll_offset: 0.0,
+            flick: FlickScroll::new(),
+            scrollbar: Scrollbar::new(ScrollbarSpec::notes()),
+            scrollbar_hovered: false,
+            saving_token: None,
+            drag_anchor: None,
+            drag_pointer: None,
+            drag_scroll_deadline: None,
+            last_click: None,
+            blink_origin_ms: now_ms,
+            context_menu: None,
+            text_revision: 0,
+            history_base_deferred: false,
+            layout_cache: RefCell::new(crate::render::NoteLayoutCache::default()),
+            image_animations: RefCell::new(images::ImageAnimations::default()),
+            pending_layout_edit: Cell::new(None),
+            prepared_layout: None,
+            loading: true,
+            loading_frame: 0,
+        }
+    }
+
+    /// Apply prepared content/history/layout and enable interaction.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_prepared(
+        paths: &Paths,
+        store: &ConfigStore,
+        state: &NotesState,
+        instance: &str,
+        path: &str,
+        name: &str,
+        prepared: PreparedNote,
+        options: EditorOptions,
+        now_ms: u64,
+    ) -> Self {
+        let PreparedNote {
+            contents,
+            history: loaded,
+            layout,
+        } = prepared;
+        let base_name = name.strip_suffix(".md").unwrap_or(name).to_string();
         let loaded_info = loaded.history;
         let history_writable = !loaded.read_only;
         let saved = state.notes().into_iter().find(|entry| entry.path == path);
         let text_large = crate::history::exceeds_text_cap(&contents);
         let history_base_deferred =
             text_large && loaded_info.base.is_empty() && !contents.is_empty();
-        let mut buffer = TextBuffer::with_text(contents);
+        let mut buffer = TextBuffer::with_text(contents.clone());
         buffer.set_cursor(saved.as_ref().and_then(|entry| entry.cursor).unwrap_or(0));
         if let Some((start, end)) = saved.as_ref().and_then(|entry| entry.selection) {
             buffer.select_range(start, end);
@@ -333,8 +460,14 @@ impl NoteEditor {
         } else {
             buffer.text().to_string()
         };
-        let _ = store::write_note_if_changed(Path::new(path), buffer.text());
-        Self {
+        let layout_cache = crate::render::NoteLayoutCache::default();
+        let mut prepared_layout = layout;
+        let pending_layout = if options.restoring {
+            prepared_layout.take()
+        } else {
+            None
+        };
+        let editor = Self {
             paths: paths.clone(),
             instance: instance.to_string(),
             path: path.to_string(),
@@ -368,10 +501,40 @@ impl NoteEditor {
             context_menu: None,
             text_revision: 0,
             history_base_deferred,
-            layout_cache: RefCell::new(crate::render::NoteLayoutCache::default()),
+            layout_cache: RefCell::new(layout_cache),
             image_animations: RefCell::new(images::ImageAnimations::default()),
             pending_layout_edit: Cell::new(None),
+            prepared_layout: pending_layout,
+            loading: false,
+            loading_frame: 0,
+        };
+        if !editor.restoring
+            && let Some(layout) = prepared_layout
+        {
+            editor.layout_cache.borrow_mut().install_prepared(
+                layout,
+                editor.text_revision,
+                Path::new(&editor.path),
+                contents.len(),
+            );
         }
+        editor
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    pub fn loading_frame(&self) -> u8 {
+        self.loading_frame
+    }
+
+    pub fn advance_loading_frame(&mut self) -> bool {
+        if !self.loading {
+            return false;
+        }
+        self.loading_frame = (self.loading_frame + 1) % tinshell_ui::loading::FRAME_COUNT;
+        true
     }
 
     pub(crate) fn text_revision(&self) -> u64 {
@@ -472,7 +635,12 @@ impl NoteEditor {
 
     /// Earliest cursor-blink frame deadline while focused without selection.
     pub fn blink_deadline(&self, now_ms: u64) -> Option<u64> {
-        if self.torn || !self.focused || self.restoring || self.buffer.selection().is_some() {
+        if self.torn
+            || self.loading
+            || !self.focused
+            || self.restoring
+            || self.buffer.selection().is_some()
+        {
             return None;
         }
         crate::render::caret_blink_next_deadline(now_ms, self.blink_origin_ms)
@@ -613,7 +781,7 @@ impl NoteEditor {
 
     /// Insert clipboard text at the caret and record the edit.
     pub fn paste_text(&mut self, text: &str, now_ms: u64) -> bool {
-        if self.torn || text.is_empty() {
+        if self.torn || self.loading || text.is_empty() {
             return false;
         }
         let selection = self.buffer.selection();
@@ -640,7 +808,7 @@ impl NoteEditor {
     /// Save clipboard image bytes in the note sidecar and insert a block image
     /// markdown line at the caret.
     pub fn paste_image(&mut self, image: &ClipboardImage, now_ms: u64) -> bool {
-        if self.torn {
+        if self.torn || self.loading {
             return false;
         }
         let asset = match images::save_image_asset(Path::new(&self.path), &image.bytes) {
@@ -899,6 +1067,14 @@ impl NoteEditor {
         if self.restoring {
             self.restoring = false;
             self.reveal_started_ms = Some(now_ms);
+            if let Some(layout) = self.prepared_layout.take() {
+                self.layout_cache.borrow_mut().install_prepared(
+                    layout,
+                    self.text_revision,
+                    Path::new(&self.path),
+                    self.buffer.text().len(),
+                );
+            }
         }
     }
 
@@ -983,7 +1159,7 @@ impl NoteEditor {
 
     /// Insert committed text from an input method or multi-character key event.
     pub fn type_text(&mut self, text: &str, now_ms: u64) -> bool {
-        if self.torn || text.is_empty() {
+        if self.torn || self.loading || text.is_empty() {
             return false;
         }
         let selection = self.buffer.selection();
@@ -1444,7 +1620,7 @@ impl NoteEditor {
         width: f64,
         height: f64,
     ) -> NoteKeyAction {
-        if self.torn {
+        if self.torn || self.loading {
             return NoteKeyAction::Ignored;
         }
         let vertical = matches!(key, Key::Up | Key::Down)
@@ -1471,7 +1647,7 @@ impl NoteEditor {
 
     /// Handle one key press, applying note chords and buffer editing.
     pub fn handle_key(&mut self, key: Key, modifiers: Modifiers, now_ms: u64) -> NoteKeyAction {
-        if self.torn {
+        if self.torn || self.loading {
             return NoteKeyAction::Ignored;
         }
         if modifiers.ctrl
@@ -1708,7 +1884,12 @@ impl NoteEditor {
     /// Next frame deadline for visible GIF image blocks while this note can
     /// animate; paused while restoring, unfocused or hidden.
     pub fn image_animation_deadline(&self, now_ms: u64) -> Option<u64> {
-        if self.torn || self.restoring || !self.focused || self.pad_opacity(now_ms) <= 0.001 {
+        if self.torn
+            || self.loading
+            || self.restoring
+            || !self.focused
+            || self.pad_opacity(now_ms) <= 0.001
+        {
             return None;
         }
         let mut animations = self.image_animations.borrow_mut();
@@ -1730,7 +1911,12 @@ impl NoteEditor {
         width: f64,
         height: f64,
     ) -> Option<u64> {
-        if self.torn || self.restoring || !self.focused || self.pad_opacity(now_ms) <= 0.001 {
+        if self.torn
+            || self.loading
+            || self.restoring
+            || !self.focused
+            || self.pad_opacity(now_ms) <= 0.001
+        {
             return None;
         }
         let mut animations = self.image_animations.borrow_mut();
@@ -1779,7 +1965,7 @@ impl NoteEditor {
 
     /// Advance the shared scrollbar, GIF animations and the throttled auto-save timer.
     pub fn tick(&mut self, now_ms: u64, state: &mut NotesState, store: &ConfigStore) -> bool {
-        if self.torn {
+        if self.torn || self.loading {
             return false;
         }
         self.scrollbar.tick(now_ms as f64);
@@ -1826,7 +2012,7 @@ impl NoteEditor {
 
     /// Flush unless the window has been torn down.
     pub fn flush(&mut self, state: &mut NotesState, now_ms: u64) {
-        if self.torn {
+        if self.torn || self.loading {
             return;
         }
         self.flush_now(state, now_ms);
@@ -1838,6 +2024,9 @@ impl NoteEditor {
             return;
         }
         self.torn = true;
+        if self.loading {
+            return;
+        }
         self.flush_now(state, now_ms);
     }
 

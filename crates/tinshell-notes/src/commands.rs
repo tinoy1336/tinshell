@@ -109,6 +109,18 @@ fn history(app: &mut NotesApp, args: &[String]) -> Reply {
 mod tests {
     use super::*;
     use crate::NoteKeyAction;
+
+    fn settle_note_loads(app: &mut crate::app::NotesApp) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            app.poll_loads();
+            if !app.windows.iter().any(|window| window.editor.is_loading()) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "note load timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
     use crate::app::CloseMode;
     use crate::editor::{NotePrompter, SaveAsPrompt};
     use crate::session::{
@@ -403,6 +415,7 @@ mod tests {
             invoke(&mut app, &["notes", "open", "ideas"]),
             Reply::text("ok")
         );
+        settle_note_loads(&mut app);
         let storage = store::storage_dir(&app.env.paths, &app.config);
         let path = storage.join("ideas.md");
         assert!(path.exists());
@@ -484,6 +497,7 @@ mod tests {
             invoke(&mut app, &["notes", "open", "ideas"]),
             Reply::text("ok")
         );
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         app.set_now_ms(250);
         app.tick(250);
@@ -521,6 +535,7 @@ mod tests {
             invoke(&mut app, &["notes", "open", &external_string]),
             Reply::text("ok")
         );
+        settle_note_loads(&mut app);
         assert_eq!(std::fs::read_to_string(&external).unwrap(), "");
         assert_eq!(
             invoke(&mut app, &["notes", "list"]),
@@ -540,6 +555,7 @@ mod tests {
             invoke(&mut app, &["notes", "open", "~/notes/tilde"]),
             Reply::text("ok")
         );
+        settle_note_loads(&mut app);
         assert!(dir.join("home/notes/tilde").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -570,6 +586,7 @@ mod tests {
         let mut unknown = app_at(&dir3, &["nonsense"]);
         assert_eq!(unknown.cold_start.deadline(), Some(1500));
         unknown.open_fresh_note(0);
+        settle_note_loads(&mut unknown);
         assert!(unknown.cold_start.is_resolved());
         assert_eq!(unknown.cold_start.deadline(), None);
         let _ = std::fs::remove_dir_all(dir);
@@ -593,6 +610,7 @@ mod tests {
         app.set_hyprland(Box::new(hypr));
         assert!(app.restore_signal());
         app.mount_lazy().unwrap();
+        settle_note_loads(&mut app);
         assert_eq!(app.windows.len(), 1);
         let editor = &app.windows[0].editor;
         assert_eq!(editor.buffer().cursor(), 8);
@@ -628,6 +646,7 @@ mod tests {
         app.set_hyprland(Box::new(hypr));
         app.set_now_ms(1000);
         app.open_fresh_note(1000);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         app.handle_note_key(&path, Key::Character('a'), Modifiers::default(), 1000);
         app.close_window(&path, CloseMode::User, 1100);
@@ -646,6 +665,7 @@ mod tests {
         let (hypr, _log) = FakeHypr::new(vec![fake_client]);
         app2.set_hyprland(Box::new(hypr));
         app2.open_note_by_name("keep", 0).unwrap();
+        settle_note_loads(&mut app2);
         let keep_path = app2.windows[0].path.clone();
         app2.handle_note_key(&keep_path, Key::Character('z'), Modifiers::default(), 0);
         app2.tick(250);
@@ -683,6 +703,7 @@ mod tests {
         app.set_hyprland(Box::new(hypr));
         assert!(app.restore_signal());
         app.mount_lazy().unwrap();
+        settle_note_loads(&mut app);
         {
             let captured = log.borrow();
             assert_eq!(captured.eval.len(), 1);
@@ -735,6 +756,7 @@ mod tests {
         log.borrow_mut().eval_error = true;
         app.set_hyprland(Box::new(hypr));
         app.mount_lazy().unwrap();
+        settle_note_loads(&mut app);
         assert_eq!(log.borrow().eval.len(), 1);
         assert_eq!(app.windows.len(), 1);
         assert!(app.windows[0].editor.is_restoring());
@@ -757,6 +779,7 @@ mod tests {
         }]);
         assert!(!stale.restore_signal());
         stale.mount_lazy().unwrap();
+        settle_note_loads(&mut stale);
         assert!(stale.windows.is_empty());
         assert!(stale.state.notes().is_empty());
 
@@ -777,6 +800,7 @@ mod tests {
             ..OpenNoteEntry::default()
         }]);
         disabled.mount_lazy().unwrap();
+        settle_note_loads(&mut disabled);
         assert!(disabled.windows.is_empty());
         assert_eq!(disabled.state.notes().len(), 1);
         let _ = std::fs::remove_dir_all(dir);
@@ -801,6 +825,7 @@ mod tests {
         let (hypr, log) = FakeHypr::new(vec![client("0x1", "huge")]);
         app.set_hyprland(Box::new(hypr));
         app.mount_lazy().unwrap();
+        settle_note_loads(&mut app);
         assert_eq!(app.windows.len(), 1);
         assert!(app.windows[0].editor.is_restoring());
         assert_eq!(app.windows[0].editor.buffer().cursor(), 42);
@@ -952,6 +977,7 @@ mod tests {
         let (prompter, log) = FakePrompter::new(Some(target.to_string_lossy().into_owned()));
         app.set_prompter(Box::new(prompter));
         app.open_note_by_name("saveme", 0).unwrap();
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         let ctrl_shift = Modifiers {
             ctrl: true,
@@ -1001,6 +1027,7 @@ mod tests {
         let (hypr, _log) = FakeHypr::new(vec![fake_client]);
         app.set_hyprland(Box::new(hypr));
         app.open_note_by_name("note", 0).unwrap();
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         app.handle_note_key(&path, Key::Character('a'), Modifiers::default(), 0);
         app.tick(250);
@@ -1147,6 +1174,7 @@ mod tests {
             saved: Rc::clone(&saved),
         }));
         app.open_note_by_name("asyncnote", 0).unwrap();
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         app.type_note_text(&path, "asynchronous body", 0);
         let mut service = app.service().unwrap();

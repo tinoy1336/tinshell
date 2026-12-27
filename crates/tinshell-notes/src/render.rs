@@ -1117,7 +1117,69 @@ fn update_reveals(
     misses
 }
 
+/// Layout model and per-line measurements prepared off the UI thread.
+pub(crate) struct PreparedLayout {
+    text_len: usize,
+    wrap_width: f64,
+    style: NotesStyle,
+    note_path: PathBuf,
+    model: LayoutModel,
+    measures: HashMap<LineKey, LineMeasure>,
+}
+
+/// Build the markdown/image layout model for `text` at the given window size.
+pub(crate) fn prepare_layout(
+    note_path: &Path,
+    text: &str,
+    style: &NotesStyle,
+    width: f64,
+    height: f64,
+) -> Option<PreparedLayout> {
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let (_, viewport) = viewport_rects(width, height, style.padding);
+    if viewport.width <= 0.0 {
+        return None;
+    }
+    let (model, measures, _) =
+        build_model(text, style, viewport.width, Some(note_path), None, 0, None);
+    Some(PreparedLayout {
+        text_len: text.len(),
+        wrap_width: viewport.width,
+        style: style.clone(),
+        note_path: note_path.to_path_buf(),
+        model,
+        measures,
+    })
+}
+
 impl NoteLayoutCache {
+    pub(crate) fn install_prepared(
+        &mut self,
+        prepared: PreparedLayout,
+        revision: u64,
+        note_path: &Path,
+        text_len: usize,
+    ) -> bool {
+        if prepared.note_path != note_path || prepared.text_len != text_len {
+            return false;
+        }
+        self.model = Some(prepared.model);
+        self.measures = prepared.measures;
+        self.layouts.entries.clear();
+        self.layouts.markers.clear();
+        self.key = Some(LayoutKey {
+            revision: Some(revision),
+            content_len: prepared.text_len,
+            content_hash: 0,
+            wrap_bits: prepared.wrap_width.to_bits(),
+            style: prepared.style,
+            note_path: Some(prepared.note_path),
+        });
+        true
+    }
+
     fn sync(
         &mut self,
         frame: &RenderFrame<'_>,
@@ -2781,6 +2843,38 @@ pub fn render_editor_surface(
 
 /// Render the current editor state with square card corners when the window is
 /// the sole tiled window in its workspace.
+/// Render the shared centred loading placeholder while a note loads.
+pub fn render_loading_surface_with_corners(
+    style: &NotesStyle,
+    target: RenderTarget,
+    frame: u8,
+    square_corners: bool,
+) -> Result<ImageSurface, UiError> {
+    HeadlessSurface::render(target, |canvas| {
+        if square_corners {
+            canvas.fill_rect(Rect::new(0.0, 0.0, target.width, target.height), style.card);
+        } else {
+            canvas.fill_rounded_rect(
+                Rect::new(0.0, 0.0, target.width, target.height),
+                CornerRadii::uniform(style.panel_radius),
+                style.card,
+            );
+        }
+        let (_, viewport) = viewport_rects(target.width, target.height, style.padding);
+        if viewport.width <= 0.0 || viewport.height <= 0.0 {
+            return;
+        }
+        let dots = tinshell_ui::loading::layout(&style.font_family, 18.0, viewport, frame);
+        dots.paint(
+            canvas,
+            &style.font_family,
+            18.0,
+            style.text.with_alpha(0.45),
+            style.text,
+        );
+    })
+}
+
 pub fn render_editor_surface_with_corners(
     editor: &NoteEditor,
     style: &NotesStyle,

@@ -1,6 +1,6 @@
 //! Notes app state, window registry, restore entry and host hooks.
 
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use cairo::ImageSurface;
 use tinshell_app::session::PlacementContext;
@@ -23,7 +23,7 @@ use crate::commands;
 use crate::config;
 use crate::editor::{
     EditorOptions, HistoryInfo, NoteEditor, NoteKeyAction, NoteLinkOpener, NotePrompter,
-    RoutePrompter, SaveAsOutcome, SystemNoteLinkOpener,
+    PreparedNote, RoutePrompter, SaveAsOutcome, SystemNoteLinkOpener, prepare_note,
 };
 use crate::history_store;
 use crate::notes::{ColdStart, NoteRegistry, OpenNote, file_basename};
@@ -37,6 +37,10 @@ const NOTE_DRAG_THRESHOLD_PX: f64 = 8.0;
 /// How a note window is being closed.
 pub use tinshell_app::CloseMode;
 
+struct NoteLoadJob {
+    receiver: Receiver<PreparedNote>,
+}
+
 /// One live note window and its frame descriptor.
 pub struct OpenWindow {
     pub path: String,
@@ -47,6 +51,8 @@ pub struct OpenWindow {
     /// True while the note is the sole tiled window in its workspace.
     pub square_corners: bool,
     pub(crate) rendered_square_corners: bool,
+    loading: Option<NoteLoadJob>,
+    loading_reveal: Option<u64>,
 }
 
 struct SaveAsInflight {
@@ -100,6 +106,7 @@ pub struct NotesApp {
     outputs: Vec<OutputInfo>,
     note_drag: Option<NoteDragState>,
     pending_drag_start: Option<PendingNoteDragStart>,
+    load_frame_ms: Option<u64>,
 }
 
 impl NotesApp {
@@ -141,6 +148,7 @@ impl NotesApp {
             outputs: Vec::new(),
             note_drag: None,
             pending_drag_start: None,
+            load_frame_ms: None,
         };
         let action = args.first().map(String::as_str);
         let name = args.get(1).map(String::as_str);
@@ -243,6 +251,9 @@ impl NotesApp {
 
     fn sync_session_views(&mut self) {
         for window in &self.windows {
+            if window.editor.is_loading() {
+                continue;
+            }
             let (cursor, selection, scroll) = window.editor.view_state();
             self.session
                 .set_view(&window.path, cursor, selection, scroll);
@@ -283,6 +294,13 @@ impl NotesApp {
                 next = Some(next.map_or(deadline, |current| current.min(deadline)));
             }
         }
+        if self.windows.iter().any(|window| window.editor.is_loading()) {
+            let poll = self.now.saturating_add(16);
+            next = Some(next.map_or(poll, |current| current.min(poll)));
+            if let Some(frame) = self.load_frame_ms {
+                next = Some(next.map_or(frame, |current| current.min(frame)));
+            }
+        }
         if !self.save_as_inflight.is_empty() {
             let poll = self.now.saturating_add(16);
             next = Some(next.map_or(poll, |current| current.min(poll)));
@@ -316,6 +334,8 @@ impl NotesApp {
     /// Drive timers: cold-start default, auto-saves, polls and reveal failsafe.
     pub fn tick(&mut self, now_ms: u64) {
         self.now = now_ms;
+        self.poll_loads();
+        self.advance_loading_frames(now_ms);
         self.process_save_as(now_ms);
         if self.cold_start.tick(now_ms) {
             self.open_blank_note(now_ms);
@@ -323,6 +343,9 @@ impl NotesApp {
         let mut title_updates: Vec<(String, String)> = Vec::new();
         let style = crate::style::NotesStyle::from_store(&self.config);
         for window in &mut self.windows {
+            if window.editor.is_loading() {
+                continue;
+            }
             let _ = window
                 .editor
                 .advance_flick(now_ms, &style, window.width, window.height);
@@ -417,24 +440,63 @@ impl NotesApp {
     fn build_window(
         &mut self,
         name: &str,
-        contents: String,
+        initial: Option<String>,
         path: &str,
         options: EditorOptions,
         now_ms: u64,
     ) -> OpenWindow {
         let instance = self.env.identity.instance().to_string();
-        let editor = NoteEditor::create(
+        let (width, height) = config::window_size(&self.config);
+        let style = crate::style::NotesStyle::from_store(&self.config);
+        let mut editor = NoteEditor::begin_loading(
             &self.env.paths,
             &self.config,
             &self.state,
             &instance,
             path,
             name,
-            contents,
             options,
             now_ms,
         );
-        let (width, height) = config::window_size(&self.config);
+        let mut loading = None;
+        let (sender, receiver) = mpsc::channel();
+        let worker_paths = self.env.paths.clone();
+        let worker_config = self.config.clone();
+        let worker_instance = instance.clone();
+        let worker_path = path.to_string();
+        let worker_initial = initial.clone();
+        let spawned = std::thread::Builder::new()
+            .name("tinshell-notes-load".to_string())
+            .spawn(move || {
+                let prepared = prepare_note(
+                    &worker_paths,
+                    &worker_config,
+                    &worker_instance,
+                    &worker_path,
+                    worker_initial,
+                    now_ms,
+                    &style,
+                    width,
+                    height,
+                );
+                let _ = sender.send(prepared);
+            });
+        if spawned.is_ok() {
+            loading = Some(NoteLoadJob { receiver });
+        } else {
+            let contents = initial.unwrap_or_else(|| store::read_note(std::path::Path::new(path)));
+            editor = NoteEditor::create(
+                &self.env.paths,
+                &self.config,
+                &self.state,
+                &instance,
+                path,
+                name,
+                contents,
+                options,
+                now_ms,
+            );
+        }
         let frame = CardFrame::new(
             CardFrameSpec::new("notes", editor.title(), width, height)
                 .min_size(NOTE_MIN_WIDTH, NOTE_MIN_HEIGHT),
@@ -447,6 +509,94 @@ impl NotesApp {
             height,
             square_corners: false,
             rendered_square_corners: false,
+            loading,
+            loading_reveal: None,
+        }
+    }
+
+    /// Poll prepared note payloads and replace loading placeholders.
+    pub fn poll_loads(&mut self) {
+        let instance = self.env.identity.instance().to_string();
+        let mut outcomes: Vec<(usize, Option<PreparedNote>)> = Vec::new();
+        for (index, window) in self.windows.iter().enumerate() {
+            let Some(job) = window.loading.as_ref() else {
+                continue;
+            };
+            match job.receiver.try_recv() {
+                Ok(prepared) => outcomes.push((index, Some(prepared))),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => outcomes.push((index, None)),
+            }
+        }
+        for (index, prepared) in outcomes {
+            let (path, name, restoring, focused, reveal) = {
+                let window = &self.windows[index];
+                (
+                    window.path.clone(),
+                    file_basename(&window.path),
+                    window.editor.is_restoring(),
+                    window.editor.is_focused(),
+                    window.loading_reveal,
+                )
+            };
+            let prepared = prepared.unwrap_or_else(|| PreparedNote {
+                contents: String::new(),
+                history: history_store::load_for_note(
+                    &self.env.paths,
+                    &instance,
+                    &path,
+                    "",
+                    self.now,
+                ),
+                layout: None,
+            });
+            let mut editor = NoteEditor::from_prepared(
+                &self.env.paths,
+                &self.config,
+                &self.state,
+                &instance,
+                &path,
+                &name,
+                prepared,
+                EditorOptions {
+                    grab_focus: false,
+                    restoring,
+                },
+                self.now,
+            );
+            if focused {
+                editor.focus_text_at(self.now);
+            }
+            if let Some(reveal) = reveal {
+                editor.reveal(reveal);
+            }
+            let window = &mut self.windows[index];
+            window.editor = editor;
+            window.loading = None;
+            window.loading_reveal = None;
+            let title = window.editor.title().to_string();
+            if window.frame.title() != title {
+                window.frame.set_title(title.clone());
+                self.session.update_title(&path, &title);
+            }
+        }
+        if !self.windows.iter().any(|window| window.editor.is_loading()) {
+            self.load_frame_ms = None;
+        }
+    }
+
+    fn advance_loading_frames(&mut self, now_ms: u64) {
+        if !self.windows.iter().any(|window| window.editor.is_loading()) {
+            self.load_frame_ms = None;
+            return;
+        }
+        if self.load_frame_ms.is_none_or(|next| now_ms >= next) {
+            for window in &mut self.windows {
+                if window.editor.is_loading() {
+                    window.editor.advance_loading_frame();
+                }
+            }
+            self.load_frame_ms = Some(now_ms.saturating_add(tinshell_ui::loading::FRAME_MS));
         }
     }
 
@@ -478,7 +628,11 @@ impl NotesApp {
 
     fn reveal_note(&mut self, path: &str, now_ms: u64) {
         if let Some(window) = self.windows.iter_mut().find(|window| window.path == path) {
-            window.editor.reveal(now_ms);
+            if window.editor.is_loading() {
+                window.loading_reveal = Some(now_ms);
+            } else {
+                window.editor.reveal(now_ms);
+            }
         }
     }
 
@@ -499,7 +653,7 @@ impl NotesApp {
         let path_string = path.to_string_lossy().into_owned();
         let window = self.build_window(
             &name,
-            String::new(),
+            Some(String::new()),
             &path_string,
             EditorOptions::default(),
             now_ms,
@@ -530,14 +684,7 @@ impl NotesApp {
             return Ok(());
         }
         let name = file_basename(&path_string);
-        let contents = store::read_note(&path);
-        let window = self.build_window(
-            &name,
-            contents,
-            &path_string,
-            EditorOptions::default(),
-            now_ms,
-        );
+        let window = self.build_window(&name, None, &path_string, EditorOptions::default(), now_ms);
         self.register_window(window, now_ms);
         self.present_note(&path_string);
         self.focus_note(&path_string);
@@ -555,10 +702,9 @@ impl NotesApp {
             return;
         }
         let name = file_basename(&path_string);
-        let contents = store::read_note(&path);
         let window = self.build_window(
             &name,
-            contents,
+            None,
             &path_string,
             EditorOptions {
                 grab_focus: false,
@@ -682,6 +828,9 @@ impl NotesApp {
         let Some(index) = self.window_index(path) else {
             return false;
         };
+        if self.windows[index].editor.is_loading() {
+            return false;
+        }
         let mut changed = false;
         let mut handled = false;
         match command {
@@ -743,6 +892,12 @@ impl NotesApp {
     }
 
     fn handle_note_drop(&mut self, path: &str, x: f64, y: f64, paths: &[String]) -> bool {
+        if self
+            .editor_for(path)
+            .is_some_and(|editor| editor.is_loading())
+        {
+            return false;
+        }
         let items = match prepare_note_drop(path, paths) {
             Ok(items) => items,
             Err(error) => {
@@ -904,6 +1059,12 @@ impl NotesApp {
         modifiers: Modifiers,
         now_ms: u64,
     ) -> NoteKeyAction {
+        if self
+            .editor_for(path)
+            .is_some_and(|editor| editor.is_loading())
+        {
+            return NoteKeyAction::Ignored;
+        }
         if let Some(action) = self.context_menu_key(path, key, now_ms) {
             return action;
         }
@@ -958,6 +1119,12 @@ impl NotesApp {
 
     /// Insert committed multi-character text into one note.
     pub fn type_note_text(&mut self, path: &str, text: &str, now_ms: u64) -> bool {
+        let Some(index) = self.window_index(path) else {
+            return false;
+        };
+        if self.windows[index].editor.is_loading() {
+            return false;
+        }
         let Some(index) = self.window_index(path) else {
             return false;
         };
@@ -1226,6 +1393,16 @@ impl WindowApplication for NotesApp {
     }
 
     fn window_event(&mut self, path: &str, event: &WindowEvent) {
+        if self
+            .editor_for(path)
+            .is_some_and(|editor| editor.is_loading())
+            && !matches!(
+                event,
+                WindowEvent::Configure { .. } | WindowEvent::Focus { .. } | WindowEvent::Close(_)
+            )
+        {
+            return;
+        }
         if let Some(window) = self.windows.iter_mut().find(|window| window.path == path)
             && matches!(
                 event,
@@ -1593,6 +1770,9 @@ impl WindowApplication for NotesApp {
         let Some(editor) = self.editor_for(path) else {
             return tinshell_ui::CursorRole::Default;
         };
+        if editor.is_loading() {
+            return tinshell_ui::CursorRole::Default;
+        }
         if editor.context_menu().is_some() {
             return tinshell_ui::CursorRole::Default;
         }
@@ -1626,13 +1806,22 @@ impl WindowApplication for NotesApp {
         let style = crate::style::NotesStyle::from_store(&self.config);
         let target = RenderTarget::new(f64::from(width.max(1)), f64::from(height.max(1)), scale);
         let square_corners = self.windows[index].square_corners;
-        let result = crate::render::render_editor_surface_with_corners(
-            &self.windows[index].editor,
-            &style,
-            target,
-            self.now,
-            square_corners,
-        );
+        let result = if self.windows[index].editor.is_loading() {
+            crate::render::render_loading_surface_with_corners(
+                &style,
+                target,
+                self.windows[index].editor.loading_frame(),
+                square_corners,
+            )
+        } else {
+            crate::render::render_editor_surface_with_corners(
+                &self.windows[index].editor,
+                &style,
+                target,
+                self.now,
+                square_corners,
+            )
+        };
         if result.is_ok() {
             self.windows[index].rendered_square_corners = square_corners;
         }
@@ -1684,6 +1873,18 @@ impl ConfigApp for NotesApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn settle_note_loads(app: &mut NotesApp) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            app.poll_loads();
+            if !app.windows.iter().any(|window| window.editor.is_loading()) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "note load timed out");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
     use std::path::{Path, PathBuf};
     use tinshell_app::AppIdentity;
     use tinshell_paths::MapEnv;
@@ -1752,6 +1953,7 @@ mod tests {
         let dir = scratch("square-corners");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         let title = app.windows[0].editor.title().to_string();
         let class = app.app_id();
@@ -1811,6 +2013,7 @@ mod tests {
         let dir = scratch("resize-card");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         for (width, height) in [(640u32, 480u32), (320, 260), (900, 300)] {
             app.window_event(
@@ -1847,6 +2050,7 @@ mod tests {
         let dir = scratch("input");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         app.window_event(
             &path,
@@ -1888,6 +2092,7 @@ mod tests {
         let dir = scratch("typing-churn");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         let mut titles = Vec::new();
         for index in 0..60usize {
@@ -1923,6 +2128,7 @@ mod tests {
         let dir = scratch("modifiers");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         let key = |keysym: u32, utf8: Option<&str>, pressed: bool, modifiers| WindowEvent::Key {
             window: tinshell_app::WindowId(1),
@@ -2007,6 +2213,7 @@ mod tests {
         let dir = scratch("drag");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         app.type_note_text(&path, "first line\nsecond line", 1);
         let (width, height) = config::window_size(&app.config);
@@ -2052,6 +2259,7 @@ mod tests {
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.set_hyprland(Box::new(StubHyprland));
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         let text = long_note_lines(80);
         app.type_note_text(&path, &text, 1);
@@ -2149,6 +2357,7 @@ mod tests {
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.set_hyprland(Box::new(StubHyprland));
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         let text = long_note_lines(80);
         app.type_note_text(&path, &text, 1);
@@ -2199,6 +2408,7 @@ mod tests {
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.set_hyprland(Box::new(StubHyprland));
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         app.type_note_text(&path, &long_note_lines(80), 1);
         app.editor_for_mut(&path)
@@ -2297,6 +2507,7 @@ mod tests {
         let dir = scratch("cursor");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         let style = crate::style::NotesStyle::from_store(&app.config);
         let (width, height) = config::window_size(&app.config);
@@ -2361,6 +2572,7 @@ mod tests {
         let clipboard = std::rc::Rc::new(std::cell::RefCell::new(Some("paste".to_string())));
         app.set_clipboard(Box::new(FakeClipboard(std::rc::Rc::clone(&clipboard))));
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         app.type_note_text(&path, "alpha beta", 1);
         let (width, height) = config::window_size(&app.config);
@@ -2429,6 +2641,7 @@ mod tests {
         let clipboard = std::rc::Rc::new(std::cell::RefCell::new(Some("paste".to_string())));
         app.set_clipboard(Box::new(FakeClipboard(std::rc::Rc::clone(&clipboard))));
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         app.type_note_text(&path, "alpha beta", 0);
         let ctrl = Modifiers {
@@ -2456,6 +2669,7 @@ mod tests {
         let dir = scratch("blink");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         app.type_note_text(&path, "abc", 0);
         app.tick(100);
@@ -2494,6 +2708,7 @@ mod tests {
         let dir = scratch("scrollbar");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         let long = (0..40)
             .map(|index| format!("line {index}"))
@@ -2594,6 +2809,7 @@ mod tests {
         let dir = scratch("double-click");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         app.type_note_text(&path, "alpha beta gamma", 0);
         let (width, height) = config::window_size(&app.config);
@@ -2622,6 +2838,7 @@ mod tests {
         let dir = scratch("autoscroll");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         let long = (0..80)
             .map(|index| format!("line {index}"))
@@ -2645,6 +2862,7 @@ mod tests {
         let dir = scratch("scroll-rate");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         let long = (0..80)
             .map(|index| format!("line {index}"))
@@ -2670,6 +2888,7 @@ mod tests {
         let dir = scratch("flick-scroll");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         let long = (0..120)
             .map(|index| format!("line {index}"))
@@ -2732,6 +2951,7 @@ mod tests {
         let dir = scratch("flick-timeline");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         let long = (0..160)
             .map(|index| format!("line {index}"))
@@ -2827,6 +3047,7 @@ mod tests {
         let dir = scratch("stale-click");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         app.type_note_text(
             &path,
@@ -2863,6 +3084,7 @@ mod tests {
         let dir = scratch("visual-lines");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau";
         app.type_note_text(&path, text, 0);
@@ -2890,6 +3112,7 @@ mod tests {
         let dir = scratch("focus-loss");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         app.type_note_text(&path, "pending body", 5);
         assert!(app.editor_for(&path).unwrap().save_deadline().is_some());
@@ -3046,6 +3269,7 @@ mod tests {
         }));
         app.set_image_clipboard(Box::new(SharedImageClipboard(Rc::clone(&image_state))));
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
 
         // Text wins when both flavours are offered.
@@ -3185,6 +3409,7 @@ mod tests {
             &programs.copy,
         )));
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
 
         assert!(app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Paste, 10));
@@ -3231,6 +3456,7 @@ mod tests {
             &programs.copy,
         )));
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
 
         assert!(app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Paste, 10));
@@ -3284,6 +3510,7 @@ mod tests {
                 &programs.copy,
             )));
             app.open_fresh_note(0);
+            settle_note_loads(&mut app);
             let path = app.windows[0].path.clone();
 
             assert!(app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Paste, 10));
@@ -3330,6 +3557,7 @@ mod tests {
             &programs.copy,
         )));
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
 
         assert!(app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Paste, 10));
@@ -3365,6 +3593,7 @@ mod tests {
             &programs.copy,
         )));
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
 
         assert!(!app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Paste, 10));
@@ -3382,6 +3611,7 @@ mod tests {
         let dir = scratch("drop-embed-link");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         let note_parent = Path::new(&path).parent().unwrap().to_path_buf();
         let image_path = note_parent.join("dropped image.png");
@@ -3424,6 +3654,7 @@ mod tests {
         let dir = scratch("drop-reject");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         app.type_note_text(&path, "keep", 1);
         let note_parent = Path::new(&path).parent().unwrap().to_path_buf();
@@ -3468,6 +3699,7 @@ mod tests {
         let dir = scratch("drag-source-payload");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         app.type_note_text(&path, "hello world", 1);
         let (width, height) = config::window_size(&app.config);
@@ -3526,6 +3758,7 @@ mod tests {
         let dir = scratch("drag-image-uri");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         let asset =
             crate::images::save_image_asset(Path::new(&path), &fixture_png(40, 20)).unwrap();
@@ -3701,6 +3934,7 @@ mod tests {
         }));
         app.set_image_clipboard(Box::new(SharedImageClipboard(Rc::clone(&state))));
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         assert!(app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Paste, 10));
         let pasted = app.editor_for(&path).unwrap().text().to_string();
@@ -3742,6 +3976,7 @@ mod tests {
         let dir = scratch("gif-animation");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         let gif = fixture_gif(20, 20);
         let asset = crate::images::save_image_asset(Path::new(&path), &gif).unwrap();
@@ -3827,6 +4062,7 @@ mod tests {
         let dir = scratch("gif-offscreen-deadline");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         let gif = fixture_gif(20, 20);
         let asset = crate::images::save_image_asset(Path::new(&path), &gif).unwrap();
@@ -3880,6 +4116,7 @@ mod tests {
         let dir = scratch("gif-static-corrupt");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         let png_asset =
             crate::images::save_image_asset(Path::new(&path), &fixture_png(20, 20)).unwrap();
@@ -3930,6 +4167,7 @@ mod tests {
         let dir = scratch("large-note-cache");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         let text: String = (0..3000)
             .map(|index| format!("line {index} sample body text for wrapping measurement"))
@@ -3987,6 +4225,7 @@ mod tests {
         let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         app.set_link_opener(Box::new(Recorder(opened.clone())));
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         app.type_note_text(&path, "see [docs](https://example.com) now", 1);
         let (width, height) = app.window_dimensions(&path);
@@ -4043,6 +4282,7 @@ mod tests {
         let dir = scratch("checkbox-click");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
         app.open_fresh_note(0);
+        settle_note_loads(&mut app);
         let path = app.windows[0].path.clone();
         app.type_note_text(&path, "- [ ] task", 1);
         let (width, height) = app.window_dimensions(&path);
@@ -4078,6 +4318,150 @@ mod tests {
             NoteKeyAction::Handled
         );
         assert_eq!(app.editor_for(&path).unwrap().text(), "- [ ] task");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deferred_loading_placeholder_blocks_interactions_then_applies_content() {
+        let dir = scratch("deferred-load");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        let storage = store::storage_dir(&app.env.paths, &app.config);
+        std::fs::create_dir_all(&storage).unwrap();
+        let path = storage.join("deferred.md").to_string_lossy().into_owned();
+        std::fs::write(&path, "loaded body").unwrap();
+        app.open_note_by_name("deferred", 0).unwrap();
+        assert_eq!(app.windows.len(), 1);
+        assert!(app.windows[0].editor.is_loading());
+        assert!(
+            app.next_deadline()
+                .is_some_and(|deadline| deadline <= app.now + 16)
+        );
+        app.advance_loading_frames(140);
+        assert_eq!(app.windows[0].editor.loading_frame(), 1);
+
+        let (width, height) = config::window_size(&app.config);
+        let placeholder =
+            WindowApplication::render_window(&mut app, &path, width as u32, height as u32, 1.0)
+                .unwrap();
+        let mut placeholder_center_alpha = 0u8;
+        let stride = placeholder.stride() as usize;
+        placeholder
+            .with_data(|data| {
+                let offset = (height as usize / 2) * stride + (width as usize / 2) * 4;
+                placeholder_center_alpha = data[offset + 3];
+            })
+            .unwrap();
+        assert!(placeholder_center_alpha > 0);
+
+        assert!(!app.type_note_text(&path, "blocked", 1));
+        assert_eq!(
+            app.handle_note_key(&path, Key::Character('x'), Modifiers::default(), 2),
+            NoteKeyAction::Ignored
+        );
+        assert!(!app.invoke_context_command(&path, TextEditCommand::SelectAll, 3));
+        app.window_event(&path, &pointer_event(PointerKind::Press(0x110), 30.0, 30.0));
+        app.window_event(
+            &path,
+            &WindowEvent::DndDrop {
+                window: tinshell_app::WindowId(1),
+                x: 30.0,
+                y: 30.0,
+                paths: vec!["/tmp/not-allowed.png".into()],
+                action: tinshell_app::DragAction::Copy,
+            },
+        );
+        assert_eq!(
+            WindowApplication::pointer_cursor(&app, &path, 10.0, 10.0),
+            tinshell_ui::CursorRole::Default
+        );
+        assert!(app.windows[0].editor.text().is_empty());
+        assert!(app.windows[0].editor.context_menu().is_none());
+        assert!(WindowApplication::take_drag_start(&mut app).is_none());
+
+        settle_note_loads(&mut app);
+        assert!(!app.windows[0].editor.is_loading());
+        assert_eq!(app.windows[0].editor.text(), "loaded body");
+        assert!(app.type_note_text(&path, "!", 4));
+        assert_eq!(app.windows[0].editor.text(), "!loaded body");
+        let loaded =
+            WindowApplication::render_window(&mut app, &path, width as u32, height as u32, 1.0)
+                .unwrap();
+        let mut placeholder_bytes = Vec::new();
+        placeholder
+            .with_data(|data| placeholder_bytes.extend_from_slice(data))
+            .unwrap();
+        let mut loaded_bytes = Vec::new();
+        loaded
+            .with_data(|data| loaded_bytes.extend_from_slice(data))
+            .unwrap();
+        assert_ne!(placeholder_bytes, loaded_bytes);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deferred_restore_keeps_geometry_and_view_then_reveals_on_load() {
+        let dir = scratch("deferred-restore");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        let storage = store::storage_dir(&app.env.paths, &app.config);
+        std::fs::create_dir_all(&storage).unwrap();
+        let path = storage.join("restored.md").to_string_lossy().into_owned();
+        std::fs::write(&path, "restored body text").unwrap();
+        app.state.set_notes(&[OpenNoteEntry {
+            path: path.clone(),
+            ws: 3.0,
+            x: 10.0,
+            y: 20.0,
+            w: 320.0,
+            h: 260.0,
+            cursor: Some(7),
+            selection: Some((2, 7)),
+            scroll_offset: Some(14.0),
+            ..OpenNoteEntry::default()
+        }]);
+        app.open_note_silent("restored", 0);
+        assert_eq!(app.windows.len(), 1);
+        assert!(app.windows[0].editor.is_loading());
+        app.window_event(
+            &path,
+            &WindowEvent::Configure {
+                window: tinshell_app::WindowId(1),
+                width: 360,
+                height: 280,
+            },
+        );
+        assert_eq!(
+            (app.windows[0].width, app.windows[0].height),
+            (360.0, 280.0)
+        );
+        settle_note_loads(&mut app);
+        assert!(!app.windows[0].editor.is_loading());
+        assert!(app.windows[0].editor.is_restoring());
+        assert_eq!(
+            (app.windows[0].width, app.windows[0].height),
+            (360.0, 280.0)
+        );
+        assert_eq!(app.windows[0].editor.buffer().cursor(), 7);
+        assert_eq!(app.windows[0].editor.buffer().selection(), Some((2, 7)));
+        assert_eq!(app.windows[0].editor.scroll_offset(), 14.0);
+        app.reveal_note(&path, 500);
+        assert!(!app.windows[0].editor.is_restoring());
+        assert_eq!(app.windows[0].editor.reveal_deadline(500), Some(516));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn close_while_loading_keeps_window_file_unchanged() {
+        let dir = scratch("deferred-close");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        let storage = store::storage_dir(&app.env.paths, &app.config);
+        std::fs::create_dir_all(&storage).unwrap();
+        let path = storage.join("keep.md").to_string_lossy().into_owned();
+        std::fs::write(&path, "untouched").unwrap();
+        app.open_note_by_name("keep", 0).unwrap();
+        assert!(app.windows[0].editor.is_loading());
+        app.close_window(&path, CloseMode::User, 10);
+        assert!(app.windows.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "untouched");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
