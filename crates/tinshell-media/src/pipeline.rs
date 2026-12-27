@@ -354,6 +354,8 @@ pub struct Pipeline {
     artist: String,
     album: String,
     has_pipeline: bool,
+    restore_pending: bool,
+    restore_time_pos: Option<f64>,
     shutting_down: bool,
     last_art: Option<Frame>,
     frame: Option<Frame>,
@@ -376,6 +378,8 @@ impl Pipeline {
             artist: String::new(),
             album: String::new(),
             has_pipeline: false,
+            restore_pending: false,
+            restore_time_pos: None,
             shutting_down: false,
             last_art: None,
             frame: None,
@@ -599,9 +603,11 @@ impl Pipeline {
             .map(|entry| entry.filename.as_str())
     }
 
-    /// Restore a saved transport paused at its saved position and rate.
+    /// Restore saved transport metadata without touching the playback backend,
+    /// so host startup stays non-blocking until [`Pipeline::finish_restore`]
+    /// runs after the restore worker completes.
     #[allow(clippy::too_many_arguments)]
-    pub fn restore(
+    pub fn restore_deferred(
         &mut self,
         playlist: Vec<PlaylistEntry>,
         playlist_pos: isize,
@@ -631,6 +637,11 @@ impl Pipeline {
             1.0
         };
         self.playlist = playlist;
+        let wanted = time_pos
+            .filter(|value| value.is_finite())
+            .map(|value| value.max(0.0));
+        self.restore_time_pos = wanted;
+        self.restore_pending = !self.playlist.is_empty();
         if self.playlist.is_empty() {
             self.playlist_pos = -1;
             self.emit(MediaEvent::Playlist {
@@ -644,9 +655,7 @@ impl Pipeline {
             };
             self.emit(event);
             self.emit(MediaEvent::Position {
-                time_pos: time_pos
-                    .filter(|value| value.is_finite())
-                    .map(|value| value.max(0.0)),
+                time_pos: wanted,
                 duration: None,
             });
             return;
@@ -669,17 +678,34 @@ impl Pipeline {
             muted: self.muted,
         };
         self.emit(volume_event);
-        let target = self.playlist[pos as usize].filename.clone();
+    }
+
+    /// Load the restored paused pipeline after deferred restore preparation.
+    pub fn finish_restore(&mut self) {
+        if !self.restore_pending {
+            return;
+        }
+        self.restore_pending = false;
+        let wanted = self.restore_time_pos.take();
+        let target = self
+            .playlist
+            .get(self.playlist_pos.max(0) as usize)
+            .map(|entry| entry.filename.clone());
+        let Some(target) = target else {
+            self.emit(MediaEvent::Position {
+                time_pos: wanted,
+                duration: None,
+            });
+            return;
+        };
         let uri = to_uri_with_home(&target, &self.home);
         match self.backend.load_paused(&uri) {
             Ok(()) => {
                 self.has_pipeline = true;
+                self.playing = false;
                 self.backend.set_volume(self.volume / 100.0);
                 self.backend.set_mute(self.muted);
                 let duration = self.duration_sec();
-                let wanted = time_pos
-                    .filter(|value| value.is_finite())
-                    .map(|value| value.max(0.0));
                 let clamped = match (wanted, duration) {
                     (Some(value), Some(duration)) if duration > 0.0 => value.min(duration),
                     (Some(value), _) => value,
@@ -699,13 +725,31 @@ impl Pipeline {
                 self.emit(MediaEvent::Error(message));
                 self.emit(MediaEvent::State { playing: false });
                 self.emit(MediaEvent::Position {
-                    time_pos: time_pos
-                        .filter(|value| value.is_finite())
-                        .map(|value| value.max(0.0)),
+                    time_pos: wanted,
                     duration: None,
                 });
             }
         }
+    }
+
+    /// True while saved transport metadata waits for its paused backend load.
+    pub fn restore_pending(&self) -> bool {
+        self.restore_pending
+    }
+
+    /// Restore a saved transport paused at its saved position and rate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore(
+        &mut self,
+        playlist: Vec<PlaylistEntry>,
+        playlist_pos: isize,
+        time_pos: Option<f64>,
+        volume: f64,
+        muted: bool,
+        rate: f64,
+    ) {
+        self.restore_deferred(playlist, playlist_pos, time_pos, volume, muted, rate);
+        self.finish_restore();
     }
 
     pub fn is_ended(&self) -> bool {
@@ -908,6 +952,8 @@ impl MediaTransport for Pipeline {
     fn clear_playlist(&mut self) {
         self.playlist.clear();
         self.playlist_pos = -1;
+        self.restore_pending = false;
+        self.restore_time_pos = None;
         self.ended = false;
         self.playing = false;
         if self.has_pipeline {
@@ -958,6 +1004,8 @@ impl MediaTransport for Pipeline {
                 }
                 Some(seconds)
             })
+        } else if self.restore_pending {
+            self.restore_time_pos
         } else {
             None
         };
@@ -980,6 +1028,8 @@ impl MediaTransport for Pipeline {
             self.backend.shutdown();
         }
         self.has_pipeline = false;
+        self.restore_pending = false;
+        self.restore_time_pos = None;
         self.playlist.clear();
         self.playlist_pos = -1;
         self.playing = false;
@@ -1154,6 +1204,55 @@ mod tests {
         pipeline.pump();
         assert!((backend.borrow().volume - 0.4).abs() < 1e-9);
         assert!(backend.borrow().muted);
+    }
+
+    #[test]
+    fn deferred_restore_keeps_paused_metadata_without_loading_the_backend() {
+        let (mut pipeline, backend) = pipeline(Some(60_000_000_000));
+        let entry = |filename: &str| PlaylistEntry {
+            filename: filename.to_string(),
+            title: Some(title_from_path(filename)),
+            current: false,
+            playing: false,
+        };
+        pipeline.restore_deferred(
+            vec![entry("/tmp/user/a.mp3"), entry("/tmp/user/b.mp3")],
+            1,
+            Some(7.5),
+            42.0,
+            true,
+            1.5,
+        );
+        assert!(pipeline.restore_pending());
+        assert!(
+            backend.borrow().loads.is_empty(),
+            "deferred restore must not load the backend on the host loop"
+        );
+        let status = pipeline.status();
+        assert!(status.pause);
+        assert!(!pipeline.is_playing());
+        assert!((status.time_pos.unwrap() - 7.5).abs() < 1e-6);
+        assert!((status.volume - 42.0).abs() < 1e-6);
+        assert!(status.mute);
+        assert!((status.speed - 1.5).abs() < 1e-6);
+        assert_eq!(pipeline.playlist_position(), 1);
+        assert!(pipeline.playlist()[1].current);
+
+        pipeline.finish_restore();
+        assert!(!pipeline.restore_pending());
+        assert_eq!(
+            backend.borrow().loads,
+            vec!["file:///tmp/user/b.mp3".to_string()]
+        );
+        assert!(!backend.borrow().playing);
+        assert_eq!(backend.borrow().position_ns, 7_500_000_000);
+        assert_eq!(backend.borrow().rate, 1.5);
+        assert!((backend.borrow().volume - 0.42).abs() < 1e-9);
+        assert!(backend.borrow().muted);
+        let status = pipeline.status();
+        assert!(!pipeline.is_playing());
+        assert!(status.pause);
+        assert!((status.time_pos.unwrap() - 7.5).abs() < 1e-6);
     }
 
     #[test]

@@ -10,6 +10,7 @@ use cairo::{Format, ImageSurface};
 
 use crate::animated::AnimatedPlayer;
 use crate::classify::{MediaKind, is_still_image, media_kind};
+use crate::state::{MediaWindowPayload, MediaZoomPayload, ring_target_exists};
 use crate::window::{MediaWindowMode, ring_for};
 
 /// Pixels decoded on the worker and rebuilt into a Cairo surface on the UI
@@ -59,6 +60,16 @@ impl DecodedStill {
     }
 }
 
+/// Restored window state carried by one restore load job.
+#[derive(Debug, Clone)]
+pub(crate) enum RestoreSpec {
+    Viewer {
+        zoom: MediaZoomPayload,
+        animation_frame: Option<u64>,
+    },
+    Transport,
+}
+
 /// Prepared content returned by a load worker.
 pub(crate) struct PreparedMedia {
     pub path: String,
@@ -70,6 +81,7 @@ pub(crate) struct PreparedMedia {
     pub animation: Option<AnimatedPlayer>,
     pub img_w: u32,
     pub img_h: u32,
+    pub restore: Option<RestoreSpec>,
 }
 
 fn prepare_viewer(
@@ -114,6 +126,7 @@ pub(crate) fn prepare(
             animation,
             img_w,
             img_h,
+            restore: None,
         });
     }
     if is_still_image(target) {
@@ -128,6 +141,7 @@ pub(crate) fn prepare(
             animation,
             img_w,
             img_h,
+            restore: None,
         });
     }
     if warm_backend {
@@ -145,6 +159,65 @@ pub(crate) fn prepare(
         animation: None,
         img_w: 0,
         img_h: 0,
+        restore: None,
+    })
+}
+
+/// Prepare one restored window off the UI thread. Viewer ring scans, still
+/// decodes and GIF frames run on the worker; transport restore only warms the
+/// playback backend so the UI thread never blocks the host loop on restore.
+fn prepare_restore(
+    payload: &MediaWindowPayload,
+    gif_cap: u32,
+    warm_backend: bool,
+) -> Result<PreparedMedia, String> {
+    if payload.mode == MediaWindowMode::Viewer {
+        let mut ring = Vec::new();
+        let mut ring_path = None;
+        let mut ring_index = -1isize;
+        let mut target = payload.path.clone();
+        if let Some(saved_ring) = payload.ring_path.as_deref()
+            && ring_target_exists(saved_ring)
+            && let Some(load) = ring_for(saved_ring)
+            && !load.ring.is_empty()
+        {
+            let index = payload.ring_index.clamp(0, load.ring.len() as i64 - 1) as usize;
+            target = load.ring[index].clone();
+            ring = load.ring;
+            ring_path = Some(saved_ring.to_string());
+            ring_index = index as isize;
+        }
+        let (still, animation, img_w, img_h) = prepare_viewer(&target, gif_cap)?;
+        return Ok(PreparedMedia {
+            path: target,
+            mode: MediaWindowMode::Viewer,
+            ring,
+            ring_path,
+            ring_index,
+            still,
+            animation,
+            img_w,
+            img_h,
+            restore: Some(RestoreSpec::Viewer {
+                zoom: payload.zoom.clone(),
+                animation_frame: payload.animation_frame,
+            }),
+        });
+    }
+    if warm_backend {
+        let _ = crate::gstreamer::default_backend();
+    }
+    Ok(PreparedMedia {
+        path: payload.path.clone(),
+        mode: payload.mode,
+        ring: Vec::new(),
+        ring_path: None,
+        ring_index: -1,
+        still: None,
+        animation: None,
+        img_w: 0,
+        img_h: 0,
+        restore: Some(RestoreSpec::Transport),
     })
 }
 
@@ -172,6 +245,32 @@ impl PendingMediaLoad {
             .name("tinshell-media-load".to_string())
             .spawn(move || {
                 let result = prepare(&worker_target, ring_request, gif_cap, warm_backend, &home);
+                if !worker_cancel.load(Ordering::Relaxed) {
+                    let _ = sender.send(result);
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            window_id,
+            cancel,
+            receiver,
+        })
+    }
+
+    /// Spawn the background preparation for one restored window.
+    pub fn spawn_restore(
+        window_id: usize,
+        payload: MediaWindowPayload,
+        gif_cap: u32,
+        warm_backend: bool,
+    ) -> Result<Self, String> {
+        let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        thread::Builder::new()
+            .name("tinshell-media-restore".to_string())
+            .spawn(move || {
+                let result = prepare_restore(&payload, gif_cap, warm_backend);
                 if !worker_cancel.load(Ordering::Relaxed) {
                     let _ = sender.send(result);
                 }

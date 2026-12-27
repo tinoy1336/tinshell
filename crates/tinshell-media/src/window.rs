@@ -393,6 +393,7 @@ impl MediaWindowState {
         ring_path: Option<String>,
         ring_index: isize,
         animation: Option<AnimatedPlayer>,
+        animation_frame: Option<u64>,
         img_w: u32,
         img_h: u32,
     ) {
@@ -415,6 +416,9 @@ impl MediaWindowState {
         if let Some(mut player) = animation {
             let (width, height) = player.source_size();
             player.start();
+            if let Some(index) = animation_frame {
+                let _ = player.seek_index(index as usize);
+            }
             self.animation = Some(player);
             self.img_w = width;
             self.img_h = height;

@@ -32,7 +32,7 @@ use crate::classify::media_kind;
 use crate::commands;
 use crate::config;
 use crate::gstreamer::default_backend;
-use crate::media_load::{PendingMediaLoad, PreparedMedia};
+use crate::media_load::{PendingMediaLoad, PreparedMedia, RestoreSpec};
 use crate::mpris::{MprisCommand, MprisServer};
 use crate::picker;
 use crate::pipeline::{
@@ -41,7 +41,7 @@ use crate::pipeline::{
 };
 use crate::state::{
     CLOSED_STACK_MAX, ClosedMediaWindow, MediaState, MediaWindowPayload, MediaZoomPayload,
-    ring_target_exists, target_is_restorable,
+    target_is_restorable,
 };
 use crate::types::{MediaStatus, MediaTransport, PlaylistEntry};
 use crate::window::{
@@ -171,6 +171,7 @@ pub struct MediaWindow {
     pub pipeline: Pipeline,
     events: Rc<RefCell<Vec<MediaEvent>>>,
     still_surface: Option<(String, Rc<ImageSurface>)>,
+    restore_payload: Option<MediaWindowPayload>,
 }
 
 struct PickerTask {
@@ -520,6 +521,12 @@ impl MediaApp {
     }
 
     fn build_payload(&self, window: &MediaWindow) -> MediaWindowPayload {
+        if let Some(saved) = &window.restore_payload {
+            let mut payload = saved.clone();
+            payload.width = window.state.view_w.max(1.0);
+            payload.height = window.state.view_h.max(1.0);
+            return payload;
+        }
         let status = window.pipeline.status();
         let playlist: Vec<String> = if window.state.mode == MediaWindowMode::Transport {
             window
@@ -852,12 +859,13 @@ impl MediaApp {
         let mut pipeline = Pipeline::new(backend, self.env.paths.home.to_string_lossy());
         pipeline.on_event(move |event| queue.borrow_mut().push(event.clone()));
         let payload = &plan.payload;
+        let mut deferred_restore: Option<MediaWindowPayload> = None;
         if payload.path.is_empty() {
             state.empty = true;
             state.path.clear();
             state.enter_mode(payload.mode);
             state.zoom = payload.zoom.to_zoom();
-            pipeline.restore(
+            pipeline.restore_deferred(
                 Vec::new(),
                 -1,
                 None,
@@ -866,45 +874,35 @@ impl MediaApp {
                 payload.speed,
             );
         } else if payload.mode == MediaWindowMode::Viewer {
-            let mut loaded_ring = false;
-            if let Some(ring_path) = payload
-                .ring_path
-                .as_deref()
-                .filter(|path| ring_target_exists(path))
-                && let Some(load) = ring_for(ring_path)
-                && state.load_ring(ring_path, Some(load))
-            {
-                let len = state.ring.len() as isize;
-                if len > 0 {
-                    let index = payload.ring_index.clamp(0, len as i64 - 1) as usize;
-                    state.ring_index = index as isize;
-                    let target = state.ring[index].clone();
-                    state.show_still(&target);
-                }
-                loaded_ring = true;
-            }
-            if !loaded_ring {
-                state.load(&payload.path);
-            }
+            state.empty = false;
+            state.path = payload.path.clone();
+            state.ring_path = payload.ring_path.clone().filter(|path| !path.is_empty());
+            state.ring_index = if state.ring_path.is_some() {
+                payload.ring_index.max(0) as isize
+            } else {
+                -1
+            };
             state.enter_mode(MediaWindowMode::Viewer);
             state.zoom = payload.zoom.to_zoom();
-            if let Some(index) = payload.animation_frame
-                && let Some(animation) = state.animation.as_mut()
-            {
-                let _ = animation.seek_index(index as usize);
-            }
-            pipeline.set_volume(payload.volume);
-            if payload.muted {
-                pipeline.toggle_mute();
-            }
-            pipeline.set_speed(payload.speed);
             state.time_pos = None;
+            state.duration = None;
+            state.begin_loading();
+            pipeline.restore_deferred(
+                Vec::new(),
+                -1,
+                None,
+                payload.volume,
+                payload.muted,
+                payload.speed,
+            );
+            deferred_restore = Some(payload.clone());
         } else {
-            state.load(&payload.path);
+            state.empty = false;
+            state.path = payload.path.clone();
             state.enter_mode(MediaWindowMode::Transport);
             state.zoom = payload.zoom.to_zoom();
             let (playlist, pos) = restored_transport_playlist(payload, &payload.path);
-            pipeline.restore(
+            pipeline.restore_deferred(
                 playlist,
                 pos,
                 payload.time_pos,
@@ -916,20 +914,44 @@ impl MediaApp {
                 .time_pos
                 .filter(|value| value.is_finite())
                 .map(|value| value.max(0.0));
-            let auto_hide = self.auto_hide_ms();
-            state.show_controls(now_ms as f64, auto_hide);
+            state.duration = None;
+            state.begin_loading();
+            deferred_restore = Some(payload.clone());
         }
+        let gif_cap = state
+            .still_cap()
+            .map_or(u32::MAX, |(width, height)| width.max(height));
         let window = MediaWindow {
             id: plan.id,
             state,
             pipeline,
             events,
             still_surface: None,
+            restore_payload: deferred_restore.clone(),
         };
         let id = window.id;
         self.windows.push(window);
         self.placement
             .track_window(&plan.key, plan.title, Some(plan.geometry), now_ms);
+        if let Some(payload) = deferred_restore {
+            match PendingMediaLoad::spawn_restore(id, payload, gif_cap, self.warm_backend_on_worker)
+            {
+                Ok(load) => {
+                    self.loads.push(load);
+                    let deadline = now_ms.saturating_add(tinshell_ui::loading::FRAME_MS);
+                    self.load_frame_ms = Some(match self.load_frame_ms {
+                        Some(current) => current.min(deadline),
+                        None => deadline,
+                    });
+                }
+                Err(_) => {
+                    if let Some(window) = self.window_mut(id) {
+                        window.state.end_loading();
+                        window.restore_payload = None;
+                    }
+                }
+            }
+        }
         self.refresh_preload_schedule(id);
     }
 
@@ -1267,6 +1289,7 @@ impl MediaApp {
             pipeline,
             events,
             still_surface: None,
+            restore_payload: None,
         });
         let title = self.windows[index].state.spec.title();
         let geometry = {
@@ -1319,6 +1342,7 @@ impl MediaApp {
         if let Some(window) = self.window_mut(id) {
             window.state.end_loading();
             window.still_surface = None;
+            window.restore_payload = None;
             window.state.load(path);
             if transport {
                 window.pipeline.open(path);
@@ -1388,6 +1412,7 @@ impl MediaApp {
         };
         window.state.begin_loading();
         window.still_surface = None;
+        window.restore_payload = None;
         let gif_cap = self
             .window(id)
             .and_then(|window| window.state.still_cap())
@@ -1466,6 +1491,7 @@ impl MediaApp {
             animation,
             img_w,
             img_h,
+            restore,
         } = prepared;
         let prepared_surface = if mode == MediaWindowMode::Viewer {
             match still {
@@ -1482,20 +1508,49 @@ impl MediaApp {
         let now = self.now_ms;
         let auto_hide = self.auto_hide_ms();
         if let Some(window) = self.window_mut(id) {
-            if mode == MediaWindowMode::Viewer {
-                window.state.apply_prepared_viewer(
-                    &path, ring, ring_path, ring_index, animation, img_w, img_h,
-                );
-                window.pipeline.clear_playlist();
-                window.state.time_pos = None;
-                window.state.duration = None;
-                window.still_surface = prepared_surface;
-            } else {
-                window.state.apply_prepared_transport(&path);
-                window.pipeline.open(&path);
-                window.state.show_controls(now, auto_hide);
-                window.still_surface = None;
+            match restore {
+                Some(RestoreSpec::Viewer {
+                    zoom,
+                    animation_frame,
+                }) => {
+                    window.state.apply_prepared_viewer(
+                        &path,
+                        ring,
+                        ring_path,
+                        ring_index,
+                        animation,
+                        animation_frame,
+                        img_w,
+                        img_h,
+                    );
+                    window.state.zoom = zoom.to_zoom();
+                    window.state.time_pos = None;
+                    window.state.duration = None;
+                    window.still_surface = prepared_surface;
+                }
+                Some(RestoreSpec::Transport) => {
+                    window.state.end_loading();
+                    window.pipeline.finish_restore();
+                    window.state.show_controls(now, auto_hide);
+                    window.still_surface = None;
+                }
+                None if mode == MediaWindowMode::Viewer => {
+                    window.state.apply_prepared_viewer(
+                        &path, ring, ring_path, ring_index, animation, None, img_w, img_h,
+                    );
+                    window.pipeline.clear_playlist();
+                    window.state.time_pos = None;
+                    window.state.duration = None;
+                    window.still_surface = prepared_surface;
+                }
+                None => {
+                    window.state.apply_prepared_transport(&path);
+                    window.pipeline.open(&path);
+                    window.state.show_controls(now, auto_hide);
+                    window.still_surface = None;
+                }
             }
+            window.restore_payload = None;
         }
         self.refresh_preload_schedule(id);
         self.refresh_active();
@@ -1506,6 +1561,7 @@ impl MediaApp {
     fn fail_media_load(&mut self, id: usize) {
         if let Some(window) = self.window_mut(id) {
             window.state.end_loading();
+            window.restore_payload = None;
         }
         self.refresh_active();
         self.mark_state_changed();
@@ -3812,6 +3868,12 @@ mod tests {
         assert!(restored.restore_signal());
         restored.mount_lazy().unwrap();
         assert_eq!(restored.window_ids(), vec![transport_id, viewer_id]);
+        assert!(
+            restored.has_pending_loads(),
+            "restore workers are deferred until the host ticks"
+        );
+        assert!(restored.window_state(transport_id).unwrap().loading);
+        assert!(restored.window_state(viewer_id).unwrap().loading);
         let bindings = restored.window_bindings();
         assert_eq!(
             bindings
@@ -3856,6 +3918,18 @@ mod tests {
             vec![a.as_str(), b.as_str()]
         );
         assert!(playlist[1].current);
+        settle_media_loads(&mut restored);
+        assert!(!restored.window_state(transport_id).unwrap().loading);
+        assert!(!restored.window_state(viewer_id).unwrap().loading);
+        let status = restored
+            .windows
+            .iter()
+            .find(|window| window.id == transport_id)
+            .unwrap()
+            .pipeline
+            .status();
+        assert!((status.time_pos.unwrap() - 12.5).abs() < 1e-6);
+        assert!(status.pause);
 
         let viewer = restored.window_state(viewer_id).unwrap();
         assert_eq!(viewer.mode, MediaWindowMode::Viewer);
@@ -3900,6 +3974,12 @@ mod tests {
 
         let mut restored = app(&dir);
         restored.mount_lazy().unwrap();
+        assert!(
+            restored.window_state(id).unwrap().loading,
+            "GIF frames decode off the host loop"
+        );
+        assert!(restored.window_state(id).unwrap().animation.is_none());
+        settle_media_loads(&mut restored);
         let animation = restored
             .window_state(id)
             .unwrap()
@@ -3908,6 +3988,93 @@ mod tests {
             .unwrap();
         assert_eq!(animation.current_index(), 1);
         assert_eq!(restored.window_state(id).unwrap().path, path_s);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_is_non_blocking_and_first_media_new_does_not_wait_on_restore_work() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = scratch("restore-nonblocking");
+        let a = audio(&dir, "a.mp3");
+        let b = audio(&dir, "b.mp3");
+        let c = audio(&dir, "c.mp3");
+        let photo = photo(&dir);
+        let mut seed = app(&dir);
+        seed.open_path(Some(&a)).unwrap();
+        seed.append_to_active(&b).unwrap();
+        seed.pipeline_set_volume(42.0);
+        seed.active_pipeline_mut().unwrap().toggle_mute();
+        seed.active_pipeline_mut().unwrap().set_speed(1.5);
+        seed.active_pipeline_mut().unwrap().seek_seconds(12.5);
+        seed.pump();
+        seed.transport_pause();
+        let transport_id = seed.active_window_id().unwrap();
+        seed.new_surface(Some(&photo)).unwrap();
+        let viewer_id = seed.active_window_id().unwrap();
+        seed.tick(250.0);
+        seed.unmount_lazy();
+
+        let created = Arc::new(AtomicUsize::new(0));
+        let factory_created = Arc::clone(&created);
+        let mut restored = MediaApp::mount_with_factory(
+            env(&dir),
+            &[],
+            Box::new(move || {
+                factory_created.fetch_add(1, Ordering::SeqCst);
+                Box::new(SimulatedBackend::new(Some(60_000_000_000)))
+            }),
+        )
+        .unwrap();
+        restored.set_hyprland(Box::new(NoopHyprland));
+        restored.mount_lazy().unwrap();
+        assert_eq!(restored.window_count(), 2);
+        assert!(restored.has_pending_loads());
+        assert_eq!(
+            created.load(Ordering::SeqCst),
+            0,
+            "restore must not initialize playback backends on the host loop"
+        );
+        assert!(restored.window_state(transport_id).unwrap().loading);
+        assert!(restored.window_state(viewer_id).unwrap().loading);
+        let transport = restored.window(transport_id).unwrap();
+        let status = transport.pipeline.status();
+        assert!(!transport.pipeline.is_playing());
+        assert!(status.pause);
+        assert!((status.time_pos.unwrap() - 12.5).abs() < 1e-6);
+        assert!((status.volume - 42.0).abs() < 1e-6);
+        assert!(status.mute);
+        assert!((status.speed - 1.5).abs() < 1e-6);
+        assert_eq!(transport.pipeline.playlist_position(), 1);
+        assert_eq!(transport.pipeline.playlist().len(), 2);
+
+        restored.new_surface_deferred(Some(&c)).unwrap();
+        assert_eq!(
+            restored.window_count(),
+            3,
+            "first media new opens without waiting for restore work"
+        );
+        let new_id = restored.window_ids()[2];
+        assert_ne!(new_id, transport_id);
+        assert_ne!(new_id, viewer_id);
+        assert!(restored.window_state(new_id).unwrap().loading);
+        assert_eq!(
+            created.load(Ordering::SeqCst),
+            0,
+            "new stays deferred until a host tick applies prepared work"
+        );
+
+        settle_media_loads(&mut restored);
+        assert_eq!(created.load(Ordering::SeqCst), 2);
+        let transport = restored.window(transport_id).unwrap();
+        assert!(!transport.pipeline.is_playing());
+        assert!(transport.pipeline.status().pause);
+        assert!((transport.pipeline.status().time_pos.unwrap() - 12.5).abs() < 1e-6);
+        assert!(restored.window_state(viewer_id).unwrap().img_w > 0);
+        assert_eq!(restored.window_state(new_id).unwrap().path, c);
+        assert_eq!(
+            restored.window_state(new_id).unwrap().mode,
+            MediaWindowMode::Transport
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
