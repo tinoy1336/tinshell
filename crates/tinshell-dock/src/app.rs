@@ -1927,10 +1927,14 @@ impl DockApp {
         self.sync_screengrab_step(now_ms);
     }
 
-    /// Drop the hovered applet and its overflow clock hover state together.
-    pub fn clear_hover_state(&mut self) {
+    /// Drop the hovered applet, row cursor keeper and overflow clock hover state.
+    pub fn clear_hover_state(&mut self, now_ms: f64) {
         self.router.clear_hover_target();
         self.clock.cursor_in_overflow = false;
+        let names: Vec<String> = self.row.cursor_inside().iter().cloned().collect();
+        for name in names {
+            self.row.cursor_leave(&name, now_ms);
+        }
     }
 
     /// Close the open menu and stop discovery the menu started.
@@ -1957,7 +1961,7 @@ impl DockApp {
             .begin_close(now_ms as f64, self.typed_config.timing.menu_fade.max(0.0));
         self.update_menu_spinner(now_ms);
         self.menu_content_generation = self.menu_content_generation.wrapping_add(1);
-        self.clear_hover_state();
+        self.clear_hover_state(now_ms as f64);
         self.sync_screengrab_step(now_ms);
         let paired = match was {
             Some(MenuKind::Wifi) => "wifi",

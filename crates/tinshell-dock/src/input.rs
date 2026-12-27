@@ -740,7 +740,16 @@ impl SurfaceRouter {
             .last_pointer
             .or_else(|| leave.map(|(lx, ly, _)| (lx, ly)));
         let allow_open = self.hover_open_allowed(config, x, y, prev, from_touch);
-        self.hover_target = self.hit(row, config, x, y);
+        let next = self.hit(row, config, x, y);
+        let mut events = Vec::new();
+        if next != self.hover_target
+            && let Some(old) = self.hover_target.take()
+        {
+            events.push(RouteEvent::Leave(old.clone()));
+            events.push(RouteEvent::HoverLeave(old));
+            self.cancel_enter_open();
+        }
+        self.hover_target = next;
         if !from_touch {
             self.last_pointer = Some((x, y));
         }
@@ -749,7 +758,6 @@ impl SurfaceRouter {
         } else {
             self.hover_target.clone()
         };
-        let mut events = Vec::new();
         if let Some(target) = self.hover_target.clone() {
             if self.indicators_may_latch(config, x, y) {
                 events.push(RouteEvent::HoverEnter(target.clone()));
@@ -1291,6 +1299,35 @@ mod tests {
                 "{position}: backdrop outside strip {x},{y} must stay click-through"
             );
         }
+    }
+
+    #[test]
+    fn route_enter_leaves_previous_hover_target() {
+        let (config, row, mut router) = row_fixture();
+        let icon = config.layout.icon_size;
+        let flush = flush_for(&row, &config);
+        let slots = visible_slots(&row, &router);
+        let target = slots
+            .iter()
+            .find(|(name, _)| name == "workspaces")
+            .expect("workspaces slot")
+            .1;
+        let (x, y) = row_grow_point(&row, target + icon / 2.0, flush + icon / 2.0);
+        router.hover_target = Some("wifi".to_string());
+        let events = router.route_enter(&row, &config, x, y, InputSource::Pointer, 300.0);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, RouteEvent::Leave(name) if name == "wifi")),
+            "old hover must emit Leave: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, RouteEvent::HoverLeave(name) if name == "wifi")),
+            "old hover must emit HoverLeave: {events:?}"
+        );
+        assert_eq!(router.hover_target.as_deref(), Some("workspaces"));
     }
 
     #[test]
