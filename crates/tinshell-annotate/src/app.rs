@@ -36,6 +36,7 @@ use crate::hypr::{
 use crate::layout::ids;
 use crate::load::PendingImageLoad;
 use crate::state::{AnnotateState, AnnotateWindowPayload};
+use crate::tools::ToolMode;
 use crate::window::resolve_target;
 
 /// Cadence for sampling compositor window geometry while editors are open.
@@ -181,7 +182,7 @@ pub struct AnnotateApp {
     restored_once: bool,
     pending_drag_start: Option<DragStartRequest>,
     image_drag: Option<ImageDragSource>,
-    canvas_ctrl_press: bool,
+    canvas_drag_press: bool,
 }
 
 impl AnnotateApp {
@@ -234,7 +235,7 @@ impl AnnotateApp {
             restored_once: false,
             pending_drag_start: None,
             image_drag: None,
-            canvas_ctrl_press: false,
+            canvas_drag_press: false,
         };
         if !args.is_empty() {
             let action = args[0].as_str();
@@ -1447,9 +1448,20 @@ impl WindowApplication for AnnotateApp {
             return default;
         };
         let (width, height) = editor.mapped_size(&self.config);
-        editor
-            .hit_map(width, height)
-            .cursor_at(tinshell_draw::Point::new(x, y))
+        let point = tinshell_draw::Point::new(x, y);
+        let hit_map = editor.hit_map(width, height);
+        if editor.mode == ToolMode::Cursor && hit_map.hit(point) == Some(ids::CANVAS) {
+            return if self
+                .image_drag
+                .as_ref()
+                .is_some_and(|drag| drag.editor_id == id)
+            {
+                tinshell_ui::CursorRole::Grabbing
+            } else {
+                tinshell_ui::CursorRole::Grab
+            };
+        }
+        hit_map.cursor_at(point)
     }
 
     fn window_event(&mut self, key: &str, event: &WindowEvent) {
@@ -1613,15 +1625,17 @@ impl WindowApplication for AnnotateApp {
                     PointerKind::Press(button) if *button == 0x110 => {
                         self.image_drag = None;
                         self.pending_drag_start = None;
-                        self.canvas_ctrl_press = false;
+                        self.canvas_drag_press = false;
                         self.editors[index].click_pressed();
                         if let Some(target) =
                             self.editors[index].pointer_down(*x, *y, width, height)
                         {
                             match target {
                                 ids::CANVAS => {
-                                    if modifiers.ctrl {
-                                        self.canvas_ctrl_press = true;
+                                    let drag_gesture = modifiers.ctrl
+                                        || self.editors[index].mode == ToolMode::Cursor;
+                                    if drag_gesture {
+                                        self.canvas_drag_press = true;
                                         if let Some(path) = self.editors[index].drag_source_path() {
                                             self.image_drag = Some(ImageDragSource {
                                                 editor_id: id,
@@ -1657,10 +1671,10 @@ impl WindowApplication for AnnotateApp {
                     PointerKind::Release(button) if *button == 0x110 => {
                         let active_image_drag =
                             self.image_drag.take().filter(|drag| drag.editor_id == id);
-                        let ctrl_canvas_press = std::mem::take(&mut self.canvas_ctrl_press);
+                        let canvas_drag_press = std::mem::take(&mut self.canvas_drag_press);
                         let released = self.editors[index].pointer_up(*x, *y, width, height);
                         self.editors[index].drag_end();
-                        if active_image_drag.is_some() || ctrl_canvas_press {
+                        if active_image_drag.is_some() || canvas_drag_press {
                             self.pending_drag_start = None;
                         } else if released == Some(ids::CANVAS) {
                             self.editors[index].click_released(
@@ -1702,7 +1716,7 @@ impl WindowApplication for AnnotateApp {
             WindowEvent::DndDrop { paths, .. } => {
                 self.pending_drag_start = None;
                 self.image_drag = None;
-                self.canvas_ctrl_press = false;
+                self.canvas_drag_press = false;
                 self.drop_image_into(id, paths);
             }
             WindowEvent::DragSourceFinished { .. } => {
@@ -1723,7 +1737,7 @@ impl WindowApplication for AnnotateApp {
     fn drag_start_failed(&mut self) {
         self.pending_drag_start = None;
         self.image_drag = None;
-        self.canvas_ctrl_press = false;
+        self.canvas_drag_press = false;
     }
 
     fn output_event(&mut self, event: &OutputEvent) {
@@ -3784,6 +3798,157 @@ mod tests {
         assert_eq!(editor.image.as_ref().unwrap().path, first);
         assert_eq!(editor.strokes.len(), 1);
         assert_eq!(editor.flash.as_deref(), Some("file not found"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cursor_mode_plain_drag_starts_image_drag_and_shows_grab_cursor() {
+        let dir = scratch("cursor-drag");
+        let mut app = test_app(&dir);
+        let image = fixture(&dir, "shot.png");
+        let id = app.open_resolved(&image);
+        let key = format!("annotate-{id}");
+        let (width, height) = app.editor(id).unwrap().mapped_size(&app.config);
+        let body = app.editor(id).unwrap().layout(width, height).body;
+        let (cx, cy) = center(body);
+        let plain = |kind: PointerKind, x: f64, y: f64, serial: Option<u32>| WindowEvent::Pointer {
+            window: tinshell_app::WindowId(1),
+            kind,
+            source: tinshell_app::InputSource::Pointer,
+            x,
+            y,
+            modifiers: tinshell_app::KeyModifiers::default(),
+            serial,
+        };
+
+        // With a selected tool a plain drag still draws a stroke.
+        app.window_event(&key, &plain(PointerKind::Press(0x110), cx, cy, Some(10)));
+        app.window_event(
+            &key,
+            &plain(PointerKind::Motion, cx + 20.0, cy + 10.0, None),
+        );
+        app.window_event(
+            &key,
+            &plain(PointerKind::Release(0x110), cx + 20.0, cy + 10.0, None),
+        );
+        assert_eq!(app.editor(id).unwrap().strokes.len(), 1);
+        assert!(app.take_drag_start().is_none());
+
+        // Cursor mode: plain drag starts the Wayland drag-out, draws nothing,
+        // and shows Grab/Grabbing over the canvas.
+        app.editor_mut(id).unwrap().set_mode(ToolMode::Cursor);
+        assert_eq!(
+            app.pointer_cursor(&key, cx, cy),
+            tinshell_ui::CursorRole::Grab
+        );
+        app.window_event(&key, &plain(PointerKind::Press(0x110), cx, cy, Some(71)));
+        app.window_event(
+            &key,
+            &plain(
+                PointerKind::Motion,
+                cx + IMAGE_DRAG_THRESHOLD_PX + 4.0,
+                cy,
+                None,
+            ),
+        );
+        assert_eq!(
+            app.pointer_cursor(&key, cx + 12.0, cy),
+            tinshell_ui::CursorRole::Grabbing
+        );
+        let request = app.take_drag_start().expect("cursor-mode image drag");
+        assert_eq!(request.serial, 71);
+        assert_eq!(request.paths, vec![image.to_string_lossy().into_owned()]);
+        assert!(request.text.is_none());
+        assert_eq!((request.icon.width(), request.icon.height()), (42, 42));
+        assert_eq!(app.editor(id).unwrap().strokes.len(), 1);
+        app.window_event(
+            &key,
+            &plain(PointerKind::Release(0x110), cx + 12.0, cy, None),
+        );
+        assert!(app.take_drag_start().is_none());
+        assert_eq!(
+            app.pointer_cursor(&key, cx, cy),
+            tinshell_ui::CursorRole::Grab
+        );
+        assert_eq!(app.editor(id).unwrap().strokes.len(), 1);
+
+        // Escape in the editor window deselects the tool into cursor mode.
+        app.editor_mut(id).unwrap().set_mode(ToolMode::Freehand);
+        app.window_event(
+            &key,
+            &WindowEvent::Key {
+                window: tinshell_app::WindowId(1),
+                keycode: 0,
+                keysym: Some(0xff1b),
+                utf8: None,
+                pressed: true,
+                modifiers: tinshell_app::KeyModifiers::default(),
+            },
+        );
+        assert_eq!(app.editor(id).unwrap().mode, ToolMode::Cursor);
+
+        // Ctrl+drag remains a harmless fallback with a tool selected.
+        app.editor_mut(id).unwrap().set_mode(ToolMode::Freehand);
+        let with_ctrl =
+            |kind: PointerKind, x: f64, y: f64, serial: Option<u32>| WindowEvent::Pointer {
+                window: tinshell_app::WindowId(1),
+                kind,
+                source: tinshell_app::InputSource::Pointer,
+                x,
+                y,
+                modifiers: tinshell_app::KeyModifiers {
+                    ctrl: true,
+                    ..tinshell_app::KeyModifiers::default()
+                },
+                serial,
+            };
+        app.window_event(
+            &key,
+            &with_ctrl(PointerKind::Press(0x110), cx, cy, Some(72)),
+        );
+        app.window_event(
+            &key,
+            &with_ctrl(
+                PointerKind::Motion,
+                cx + IMAGE_DRAG_THRESHOLD_PX + 4.0,
+                cy,
+                None,
+            ),
+        );
+        let fallback = app.take_drag_start().expect("ctrl drag fallback");
+        assert_eq!(fallback.serial, 72);
+        assert_eq!(app.editor(id).unwrap().strokes.len(), 1);
+        app.window_event(
+            &key,
+            &with_ctrl(PointerKind::Release(0x110), cx + 12.0, cy, None),
+        );
+
+        // Cursor mode on an in-memory document draws nothing and starts no drag.
+        app.editor_mut(id).unwrap().set_mode(ToolMode::Cursor);
+        let surface = tinshell_ui::HeadlessSurface::render(
+            tinshell_ui::RenderTarget::new(12.0, 8.0, 1.0),
+            |_| {},
+        )
+        .unwrap();
+        app.editor_mut(id)
+            .unwrap()
+            .load_pasted_image(surface, "pasted.png");
+        app.window_event(&key, &plain(PointerKind::Press(0x110), cx, cy, Some(73)));
+        app.window_event(
+            &key,
+            &plain(
+                PointerKind::Motion,
+                cx + IMAGE_DRAG_THRESHOLD_PX + 4.0,
+                cy,
+                None,
+            ),
+        );
+        assert!(app.take_drag_start().is_none());
+        assert!(app.editor(id).unwrap().strokes.is_empty());
+        app.window_event(
+            &key,
+            &plain(PointerKind::Release(0x110), cx + 12.0, cy, None),
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

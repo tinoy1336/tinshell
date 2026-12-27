@@ -23,6 +23,8 @@ pub enum ToolMode {
     Rect,
     Ellipse,
     Text,
+    /// No active drawing tool: the canvas drags the current image out.
+    Cursor,
 }
 
 impl ToolMode {
@@ -34,6 +36,7 @@ impl ToolMode {
             "rect" => Some(ToolMode::Rect),
             "ellipse" | "circle" => Some(ToolMode::Ellipse),
             "text" => Some(ToolMode::Text),
+            "cursor" | "none" => Some(ToolMode::Cursor),
             _ => None,
         }
     }
@@ -46,6 +49,7 @@ impl ToolMode {
             ToolMode::Rect => "rect",
             ToolMode::Ellipse => "ellipse",
             ToolMode::Text => "text",
+            ToolMode::Cursor => "cursor",
         }
     }
 }

@@ -798,6 +798,15 @@ impl EditorWindow {
         self.mode = mode;
     }
 
+    /// Clicking the active tool again deselects it into cursor mode.
+    fn toggle_tool(&mut self, mode: ToolMode) {
+        self.mode = if self.mode == mode {
+            ToolMode::Cursor
+        } else {
+            mode
+        };
+    }
+
     pub fn set_colour(&mut self, colour: impl Into<String>) {
         self.colour = colour.into();
     }
@@ -1230,27 +1239,27 @@ impl EditorWindow {
         match id {
             ids::FREEHAND => {
                 self.close_popovers(config);
-                self.set_mode(ToolMode::Freehand);
+                self.toggle_tool(ToolMode::Freehand);
             }
             ids::HIGHLIGHT => {
                 self.close_popovers(config);
-                self.set_mode(ToolMode::Highlight);
+                self.toggle_tool(ToolMode::Highlight);
             }
             ids::ARROW => {
                 self.close_popovers(config);
-                self.set_mode(ToolMode::Arrow);
+                self.toggle_tool(ToolMode::Arrow);
             }
             ids::RECT => {
                 self.close_popovers(config);
-                self.set_mode(ToolMode::Rect);
+                self.toggle_tool(ToolMode::Rect);
             }
             ids::ELLIPSE => {
                 self.close_popovers(config);
-                self.set_mode(ToolMode::Ellipse);
+                self.toggle_tool(ToolMode::Ellipse);
             }
             ids::TEXT => {
                 self.close_popovers(config);
-                self.set_mode(ToolMode::Text);
+                self.toggle_tool(ToolMode::Text);
             }
             ids::COLOUR_WELL => {
                 if self.width_popover_open {
@@ -1337,7 +1346,7 @@ impl EditorWindow {
         height: f64,
         config: &ConfigStore,
     ) {
-        if self.image.is_none() || self.mode == ToolMode::Text {
+        if self.image.is_none() || matches!(self.mode, ToolMode::Text | ToolMode::Cursor) {
             return;
         }
         let body = self.layout(width, height).body;
@@ -1373,7 +1382,7 @@ impl EditorWindow {
                 to: point,
                 ellipse: self.mode == ToolMode::Ellipse,
             },
-            ToolMode::Text => return,
+            ToolMode::Text | ToolMode::Cursor => return,
         };
         self.push_stroke(stroke);
     }
@@ -1393,7 +1402,7 @@ impl EditorWindow {
 
     /// Update the active drag stroke from the press origin plus offset.
     pub fn drag_update(&mut self, dx: f64, dy: f64, width: f64, height: f64) {
-        if self.image.is_none() || self.mode == ToolMode::Text {
+        if self.image.is_none() || matches!(self.mode, ToolMode::Text | ToolMode::Cursor) {
             return;
         }
         let Some(drag) = self.drag else {
@@ -1478,7 +1487,7 @@ impl EditorWindow {
                 };
                 self.push_stroke(stroke);
             }
-            ToolMode::Arrow | ToolMode::Rect | ToolMode::Ellipse => {}
+            ToolMode::Arrow | ToolMode::Rect | ToolMode::Ellipse | ToolMode::Cursor => {}
         }
     }
 
@@ -1560,6 +1569,8 @@ impl EditorWindow {
                 self.close_popovers(config);
             } else if self.text_popover.is_some() {
                 self.cancel_text();
+            } else {
+                self.mode = ToolMode::Cursor;
             }
             return KeyCommand::None;
         }
@@ -2467,6 +2478,71 @@ mod tests {
         assert!(restored.strokes.is_empty());
         assert!(!restored.dirty);
         assert_eq!(restored.redo_depth(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clicking_active_tool_and_escape_enter_cursor_mode_after_popovers() {
+        use crate::layout::ids;
+
+        let (dir, _paths, mut config, mut state) = set_up("cursor-mode");
+        let image = fixture_png(&dir, "shot.png", 40.0, 20.0);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.load(Some(&image));
+        assert_eq!(editor.mode, ToolMode::Freehand);
+
+        editor.click_control(ids::FREEHAND, &mut config, &mut state);
+        assert_eq!(editor.mode, ToolMode::Cursor);
+        editor.click_control(ids::FREEHAND, &mut config, &mut state);
+        assert_eq!(editor.mode, ToolMode::Freehand);
+        editor.click_control(ids::ARROW, &mut config, &mut state);
+        assert_eq!(editor.mode, ToolMode::Arrow);
+        editor.click_control(ids::ARROW, &mut config, &mut state);
+        assert_eq!(editor.mode, ToolMode::Cursor);
+        editor.click_control(ids::TEXT, &mut config, &mut state);
+        assert_eq!(editor.mode, ToolMode::Text);
+        editor.click_control(ids::TEXT, &mut config, &mut state);
+        assert_eq!(editor.mode, ToolMode::Cursor);
+
+        // Escape closes an open popover first and keeps the selected tool.
+        editor.set_mode(ToolMode::Arrow);
+        editor.click_control(ids::COLOUR_WELL, &mut config, &mut state);
+        assert!(editor.colour_popover_open);
+        editor.key_down(Key::Escape, Modifiers::default(), &mut config);
+        assert!(!editor.colour_popover_open);
+        assert_eq!(editor.mode, ToolMode::Arrow);
+        editor.key_down(Key::Escape, Modifiers::default(), &mut config);
+        assert_eq!(editor.mode, ToolMode::Cursor);
+
+        // A text popover cancels first too; the next Escape enters cursor mode.
+        editor.set_mode(ToolMode::Text);
+        editor.click_released(300.0, 200.0, 630.0, 450.0, &mut config);
+        assert!(editor.text_popover.is_some());
+        editor.key_down(Key::Escape, Modifiers::default(), &mut config);
+        assert!(editor.text_popover.is_none());
+        assert_eq!(editor.mode, ToolMode::Text);
+        editor.key_down(Key::Escape, Modifiers::default(), &mut config);
+        assert_eq!(editor.mode, ToolMode::Cursor);
+
+        let payload = editor.snapshot_payload(&config);
+        assert_eq!(payload.mode, "cursor");
+        assert_eq!(ToolMode::parse(&payload.mode), Some(ToolMode::Cursor));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cursor_mode_canvas_drag_draws_no_stroke() {
+        let (dir, _paths, config, mut state) = set_up("cursor-draw");
+        let image = fixture_png(&dir, "shot.png", 40.0, 20.0);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.load(Some(&image));
+        editor.set_mode(ToolMode::Cursor);
+        editor.drag_begin(300.0, 200.0, 630.0, 450.0, &config);
+        editor.drag_update(30.0, 10.0, 630.0, 450.0);
+        editor.drag_end();
+        assert!(editor.strokes.is_empty());
+        assert!(!editor.dirty);
+        assert!(!editor.can_undo());
         let _ = std::fs::remove_dir_all(dir);
     }
 }
