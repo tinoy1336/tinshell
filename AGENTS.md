@@ -638,8 +638,11 @@ Instance rules:
   restoring windows, sends initial outputs to each new service before
   `restore_session`, and restores persistent apps in fixed order `notes`,
   `files`, `annotate`, `media` for lazy shell and explicit/island sets alike.
-  `notes_restore_wanted`, `files_restore_wanted`, `annotate_restore_wanted` and
-  `media_restore_wanted` read each app's durable restore signal; lazy restore
+  Lazy files restore runs only during the startup restore pass and claim-busy
+  retry, never on an on-demand launcher command, so launcher opens land on the
+  active workspace. `notes_restore_wanted`, `files_restore_wanted`,
+  `annotate_restore_wanted` and `media_restore_wanted` read each app's durable
+  restore signal; lazy restore
   claim-busy retries run on a short timer while load failures count toward the
   drop rule.
 - `tinshell-boot boot` checks the workspace artifacts and source stamp through
@@ -1160,7 +1163,13 @@ Notes, files, annotate and media:
   through the shared placement tracker; restore uses stable `files-<n>` keys
   and unique XDG titles, clamps missing outputs and workspaces, prunes missing
   paths and restores active registry focus without compositor focus theft.
-  Explicit user close removes the record; lazy unmount and restart preserve it.
+  A persisted `nextWindowId` high-water keeps fresh window ids above every
+  saved, restored or retired id, so a recycled title never matches a lingering
+  Hyprland restore rule, and fresh tracked windows dispatch to the live active
+  workspace while restored windows keep their saved workspace. On-demand lazy
+  mounts create only the requested window without replaying saved windows;
+  startup restore and claim retries restore them. Explicit user close removes
+  the record; lazy unmount and restart preserve it.
   Large directories cache column widths and visible row layouts in bounded
   caches keyed by row identity, and timezone parsing is cached by file
   identity, so scroll frames lay out only newly visible rows while

@@ -1071,6 +1071,7 @@ pub struct PlacementTracker {
     rule_seq: u64,
     poll_in_flight: bool,
     resolved: BTreeMap<String, ResolvedPlacement>,
+    new_windows: BTreeSet<String>,
     hypr_context: PlacementContext,
     hypr_context_loaded: bool,
     rule_token: String,
@@ -1138,12 +1139,14 @@ impl PlacementTracker {
         if !self.entries.contains_key(&key) {
             self.order.push(key.clone());
         }
+        self.new_windows.remove(&key);
         self.entries.insert(key, geometry);
     }
 
     pub fn untrack_entry(&mut self, key: &str) -> Option<WindowGeometry> {
         self.order.retain(|candidate| candidate != key);
         self.resolved.remove(key);
+        self.new_windows.remove(key);
         self.entries.remove(key)
     }
 
@@ -1220,6 +1223,11 @@ impl PlacementTracker {
             self.order.push(key.to_string());
             self.entries.insert(key.to_string(), geometry);
         }
+        if self.entries.contains_key(key) {
+            self.new_windows.remove(key);
+        } else {
+            self.new_windows.insert(key.to_string());
+        }
         self.ensure_poll(Some(TRACK_POLL_MS), now_ms, 2000);
     }
 
@@ -1238,6 +1246,7 @@ impl PlacementTracker {
         self.order.retain(|candidate| candidate != key);
         self.entries.remove(key);
         self.resolved.remove(key);
+        self.new_windows.remove(key);
         if self.tracked.is_empty() {
             self.stop_poll();
         }
@@ -1282,6 +1291,7 @@ impl PlacementTracker {
         self.entries.clear();
         self.order.clear();
         self.resolved.clear();
+        self.new_windows.clear();
         self.rule_token.clear();
         self.hypr_context = PlacementContext::default();
         self.hypr_context_loaded = false;
@@ -1326,6 +1336,7 @@ impl PlacementTracker {
             if !self.entries.contains_key(&window.key) {
                 self.order.push(window.key.clone());
             }
+            self.new_windows.remove(&window.key);
             self.entries.insert(window.key.clone(), window.geometry);
             self.resolved.insert(window.key.clone(), resolved.clone());
             let seq = self.rule_seq;
@@ -1571,11 +1582,12 @@ impl PlacementTracker {
         }
 
         let mut revealed = Vec::new();
+        let mut active_for_new: Option<Option<f64>> = None;
         for (key, address) in &addresses {
             if self.applied.contains(key) {
                 continue;
             }
-            let Some(entry) = self.entries.get(key).cloned() else {
+            let Some(mut entry) = self.entries.get(key).cloned() else {
                 continue;
             };
             let client = mine.iter().find(|client| &client.address == address);
@@ -1587,7 +1599,45 @@ impl PlacementTracker {
                 self.apply_tries.insert(key.clone(), tries + 1);
                 continue;
             }
-            let resolved = resolve_placement(&entry, &effective);
+            let is_new = self.new_windows.contains(key);
+            let resolved = if is_new {
+                let active =
+                    *active_for_new.get_or_insert_with(|| hypr.active_workspace().ok().flatten());
+                if let Some(active) = active {
+                    let name = effective
+                        .workspaces
+                        .iter()
+                        .find(|workspace| (workspace.id - active).abs() < f64::EPSILON)
+                        .and_then(|workspace| workspace.name.clone())
+                        .or_else(|| {
+                            (entry.workspace_id == Some(active))
+                                .then(|| entry.workspace_name.clone())
+                                .flatten()
+                        })
+                        .or_else(|| {
+                            (active.is_finite() && active.fract() == 0.0 && active >= 0.0)
+                                .then(|| format!("{}", active as i64))
+                        });
+                    entry.workspace_id = Some(active);
+                    entry.workspace_name = name.clone();
+                    if let Some(stored) = self.entries.get_mut(key) {
+                        stored.workspace_id = Some(active);
+                        if name.is_some() {
+                            stored.workspace_name = name.clone();
+                        }
+                    }
+                    let mut resolved = resolve_placement(&entry, &effective);
+                    resolved.geometry.workspace_id = Some(active);
+                    resolved.geometry.workspace_name = name;
+                    resolved.clamped_workspace = false;
+                    resolved
+                } else {
+                    resolve_placement(&entry, &effective)
+                }
+            } else {
+                resolve_placement(&entry, &effective)
+            };
+            self.new_windows.remove(key);
             for statement in geometry_dispatches(&resolved.geometry, address) {
                 let _ = hypr.dispatch(&statement);
             }
@@ -1795,6 +1845,7 @@ mod tests {
         clients: Result<Vec<HyprClient>, String>,
         eval: Vec<String>,
         dispatches: Vec<String>,
+        active: Option<f64>,
     }
 
     impl HyprlandBridge for FakeHypr {
@@ -1811,6 +1862,10 @@ mod tests {
             self.dispatches.push(lua.to_string());
             Ok(())
         }
+
+        fn active_workspace(&mut self) -> Result<Option<f64>, String> {
+            Ok(self.active)
+        }
     }
 
     #[test]
@@ -1823,6 +1878,7 @@ mod tests {
             clients: Err("no hyprland".into()),
             eval: Vec::new(),
             dispatches: Vec::new(),
+            active: None,
         };
         assert!(
             tracker
@@ -1852,6 +1908,7 @@ mod tests {
             clients: Ok(vec![client.clone()]),
             eval: Vec::new(),
             dispatches: Vec::new(),
+            active: None,
         };
         assert!(
             tracker
@@ -2069,6 +2126,7 @@ mod tests {
             }]),
             eval: Vec::new(),
             dispatches: Vec::new(),
+            active: None,
         };
         assert_eq!(
             tracker.poll_once(&mut hypr, 250, &PlacementContext::default()),
@@ -2081,6 +2139,77 @@ mod tests {
         assert!(hypr.dispatches.contains(
             &"hl.dsp.window.move({ x = 120, y = 80, window = 'address:0x7' })".to_string()
         ));
+    }
+
+    #[test]
+    fn fresh_window_targets_live_active_workspace_while_restore_keeps_saved_workspace() {
+        let client = |title: &str| HyprClient {
+            address: "0x9".into(),
+            class: "io.Astal.files".into(),
+            title: title.into(),
+            at: vec![10.0, 20.0],
+            size: vec![400.0, 300.0],
+            workspace: Some(HyprWorkspace {
+                id: Some(2.0),
+                name: Some("2".into()),
+            }),
+            floating: true,
+        };
+        let mut fresh_hypr = FakeHypr {
+            clients: Ok(vec![client("files-1")]),
+            eval: Vec::new(),
+            dispatches: Vec::new(),
+            active: Some(4.0),
+        };
+        let mut fresh =
+            PlacementTracker::new(PlacementConfig::new("io.Astal.files", "files-restore"));
+        fresh.track_window("files-1", "files-1".into(), None, 0);
+        assert_eq!(
+            fresh.poll_once(&mut fresh_hypr, 250, &PlacementContext::default()),
+            vec!["files-1".to_string()]
+        );
+        assert!(
+            fresh_hypr.dispatches.contains(
+                &"hl.dsp.window.move({ workspace = 4, follow = false, window = 'address:0x9' })"
+                    .to_string()
+            )
+        );
+        assert_eq!(fresh.geometry("files-1").unwrap().workspace_id, Some(4.0));
+
+        let mut saved = geometry(10.0, 20.0, 400.0, 300.0);
+        saved.workspace_id = Some(2.0);
+        saved.workspace_name = Some("2".into());
+        let mut restored_hypr = FakeHypr {
+            clients: Ok(vec![client("files-1")]),
+            eval: Vec::new(),
+            dispatches: Vec::new(),
+            active: Some(4.0),
+        };
+        let mut restored =
+            PlacementTracker::new(PlacementConfig::new("io.Astal.files", "files-restore"));
+        restored.restore_begin(
+            vec![PlacementWindow::new("files-1", "files-1", saved.clone())],
+            true,
+            &mut restored_hypr,
+            &PlacementContext::default(),
+        );
+        restored.track_window("files-1", "files-1".into(), Some(saved), 0);
+        assert_eq!(
+            restored.poll_once(&mut restored_hypr, 250, &PlacementContext::default()),
+            vec!["files-1".to_string()]
+        );
+        assert!(
+            restored_hypr.dispatches.contains(
+                &"hl.dsp.window.move({ workspace = 2, follow = false, window = 'address:0x9' })"
+                    .to_string()
+            )
+        );
+        assert!(
+            !restored_hypr
+                .dispatches
+                .iter()
+                .any(|statement| statement.contains("workspace = 4"))
+        );
     }
 
     #[test]

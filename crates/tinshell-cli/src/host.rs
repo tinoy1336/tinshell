@@ -1465,6 +1465,7 @@ struct HostState {
     wayland_connected: bool,
     outputs: Vec<OutputInfo>,
     claim_retry_at: Option<Instant>,
+    restoring_lazy: bool,
     quit: bool,
 }
 
@@ -2088,7 +2089,8 @@ fn mount_lazy_notes(state: &mut HostState) -> Result<(), String> {
 }
 
 fn mount_lazy_files(state: &mut HostState) -> Result<(), String> {
-    state.mount_app("files", &[], true)
+    let restore = state.restoring_lazy;
+    state.mount_app("files", &[], restore)
 }
 
 fn mount_lazy_annotate(state: &mut HostState) -> Result<(), String> {
@@ -2191,6 +2193,7 @@ fn serve_host(set: &[String], instance: &str, extra_argv: &[String]) -> Result<(
         wayland_connected: false,
         outputs: Vec::new(),
         claim_retry_at: None,
+        restoring_lazy: false,
         quit: false,
     };
     let logger = Logger::new("[host]");
@@ -2221,7 +2224,9 @@ fn serve_host(set: &[String], instance: &str, extra_argv: &[String]) -> Result<(
     );
     if resident {
         register_lazy_apps(&mut lazy, set);
+        state.restoring_lazy = true;
         let report = lazy.restore(&mut state);
+        state.restoring_lazy = false;
         if !report.loaded.is_empty() {
             logger.log(&format!("restored lazy apps: {}", report.loaded.join(" ")));
         }
@@ -2480,7 +2485,9 @@ fn poll_services(state: &mut HostState, lazy: &mut LazyHost<HostState>, now_ms: 
         .claim_retry_at
         .is_some_and(|deadline| Instant::now() >= deadline)
     {
+        state.restoring_lazy = true;
         let report = lazy.retry_claim_busy(state);
+        state.restoring_lazy = false;
         if report.claim_busy.is_empty() {
             state.claim_retry_at = None;
         } else {
@@ -3257,6 +3264,7 @@ mod tests {
             wayland_connected: false,
             outputs: Vec::new(),
             claim_retry_at: None,
+            restoring_lazy: false,
             quit: false,
         }
     }
@@ -4036,6 +4044,58 @@ mod tests {
             persistent_restore_order(&state.set),
             vec!["notes", "files", "annotate", "media"]
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn on_demand_files_lazy_mount_skips_restore_while_restore_pass_restores_saved_window() {
+        use tinshell_app::session::{WindowGeometry, WindowRecord, WindowSession};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-host-files-lazy-restore-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let folder = dir.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        let paths = host_paths_at(&dir);
+        let geometry = WindowGeometry {
+            x: 100.0,
+            y: 100.0,
+            w: 620.0,
+            h: 390.0,
+            workspace_id: Some(2.0),
+            workspace_name: Some("2".into()),
+            output_name: None,
+            output_description: None,
+        };
+        let record = WindowRecord::new("files-1", "files-1", geometry).with_state(json!({
+            "path": folder.to_string_lossy().into_owned()
+        }));
+        assert!(FilesState::for_paths(&paths).set_session(&WindowSession {
+            windows: vec![record],
+            active: Some("files-1".into()),
+        }));
+        let mut state = empty_host_state(&paths);
+        state.restoring_lazy = false;
+        mount_lazy_files(&mut state).unwrap();
+        assert!(
+            state
+                .services
+                .get("files")
+                .unwrap()
+                .window_bindings()
+                .is_empty(),
+            "on-demand launcher mount does not restore saved windows"
+        );
+        unmount_lazy_files(&mut state);
+        state.restoring_lazy = true;
+        mount_lazy_files(&mut state).unwrap();
+        let bindings = state.services.get("files").unwrap().window_bindings();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].key, "files-1");
+        unmount_lazy_files(&mut state);
         let _ = fs::remove_dir_all(&dir);
     }
 

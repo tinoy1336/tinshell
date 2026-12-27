@@ -12,6 +12,7 @@ use tinshell_state::{StateKey, StateStore};
 use crate::session::FilesWindowPayload;
 
 pub const STATE_APP: &str = "files";
+const NEXT_WINDOW_ID_KEY: &str = "nextWindowId";
 
 /// Versioned state store wrapper for the files app.
 pub struct FilesState {
@@ -22,6 +23,9 @@ impl FilesState {
     pub fn for_paths(paths: &Paths) -> Self {
         let keys = vec![
             StateKey::new("showHidden", Value::is_boolean),
+            StateKey::new(NEXT_WINDOW_ID_KEY, |value| {
+                value.as_u64().is_some_and(|id| id >= 1)
+            }),
             StateKey::new("windows", |value| {
                 valid_window_session_value(value)
                     && WindowSession::from_value(value).is_some_and(|session| {
@@ -78,6 +82,44 @@ impl FilesState {
             return false;
         }
         self.store.set("windows", session.to_value())
+    }
+
+    /// Next window id high-water mark. Persisted ids and retained session keys
+    /// both contribute so a fresh window never reuses an old stable title and
+    /// its matching compositor restore rule.
+    pub fn next_window_id(&self) -> u64 {
+        let persisted = self
+            .store
+            .get(NEXT_WINDOW_ID_KEY)
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        let retained = self
+            .session()
+            .windows
+            .iter()
+            .filter_map(|record| {
+                record
+                    .key
+                    .strip_prefix("files-")
+                    .and_then(|id| id.parse::<u64>().ok())
+            })
+            .max()
+            .map_or(1, |id| id.saturating_add(1));
+        persisted.max(retained).max(1)
+    }
+
+    pub fn set_next_window_id(&mut self, next: u64) -> bool {
+        let next = next.max(1);
+        if next
+            <= self
+                .store
+                .get(NEXT_WINDOW_ID_KEY)
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        {
+            return false;
+        }
+        self.store.set(NEXT_WINDOW_ID_KEY, Value::from(next))
     }
 
     pub fn set_windows(&mut self, windows: &[WindowRecord], active: Option<&str>) -> bool {
@@ -237,6 +279,12 @@ mod tests {
         let mut reloaded = FilesState::for_paths(&paths);
         reloaded.reload();
         assert_eq!(reloaded.stored_show_hidden(), Some(true));
+        assert_eq!(reloaded.next_window_id(), 3);
+        assert!(reloaded.set_next_window_id(7));
+        assert_eq!(reloaded.next_window_id(), 7);
+        let mut reloaded_ids = FilesState::for_paths(&paths);
+        reloaded_ids.reload();
+        assert_eq!(reloaded_ids.next_window_id(), 7);
         let session = reloaded.session();
         assert_eq!(session.windows, vec![a.clone(), b.clone()]);
         assert_eq!(session.active.as_deref(), Some("files-1"));

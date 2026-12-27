@@ -353,9 +353,13 @@ impl FilesApp {
         }
     }
 
+    fn record_window_id(&mut self, id: u64) {
+        let _ = self.state.set_next_window_id(id.saturating_add(1));
+    }
+
     fn allocate_window_id(&mut self) -> u64 {
+        let mut candidate = self.state.next_window_id().max(self.registry.next_id());
         loop {
-            let candidate = self.registry.next_id();
             let key = format!("files-{candidate}");
             if !self
                 .registry
@@ -363,8 +367,11 @@ impl FilesApp {
                 .iter()
                 .any(|window| window.key == key)
             {
+                self.registry.reserve_id(candidate);
+                self.record_window_id(candidate);
                 return candidate;
             }
+            candidate = candidate.saturating_add(1);
         }
     }
 
@@ -2781,6 +2788,7 @@ impl FilesApp {
         {
             Some(id) => {
                 self.registry.reserve_id(id);
+                self.record_window_id(id);
                 id
             }
             None => self.allocate_window_id(),
@@ -6252,6 +6260,7 @@ mod tests {
         clients: Result<Vec<tinshell_app::HyprClient>, String>,
         eval: Vec<String>,
         dispatches: Vec<String>,
+        active: Option<f64>,
     }
 
     impl Default for FakeHyprInner {
@@ -6260,6 +6269,7 @@ mod tests {
                 clients: Ok(Vec::new()),
                 eval: Vec::new(),
                 dispatches: Vec::new(),
+                active: None,
             }
         }
     }
@@ -6274,12 +6284,29 @@ mod tests {
             }
         }
 
+        fn with_active_workspace(
+            clients: Vec<tinshell_app::HyprClient>,
+            active: Option<f64>,
+        ) -> Self {
+            Self {
+                inner: Arc::new(std::sync::Mutex::new(FakeHyprInner {
+                    clients: Ok(clients),
+                    active,
+                    ..FakeHyprInner::default()
+                })),
+            }
+        }
+
         fn empty() -> Self {
             Self::new(Vec::new())
         }
 
         fn eval_codes(&self) -> Vec<String> {
             self.inner.lock().unwrap().eval.clone()
+        }
+
+        fn dispatches(&self) -> Vec<String> {
+            self.inner.lock().unwrap().dispatches.clone()
         }
     }
 
@@ -6296,6 +6323,10 @@ mod tests {
         fn dispatch(&mut self, lua: &str) -> Result<(), String> {
             self.inner.lock().unwrap().dispatches.push(lua.to_string());
             Ok(())
+        }
+
+        fn active_workspace(&mut self) -> Result<Option<f64>, String> {
+            Ok(self.inner.lock().unwrap().active)
         }
     }
 
@@ -6682,6 +6713,64 @@ mod tests {
             rules[0]
                 .contains("workspace = \"2 silent\", move = { 400, 100 }, size = { 1000, 700 }")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn launcher_new_on_demand_mount_skips_saved_windows_and_places_fresh_window_on_active_workspace()
+     {
+        use tinshell_app::session::{HyprClient, HyprWorkspace};
+
+        let dir = scratch("launcher-open");
+        let saved_dir = dir.join("saved");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&saved_dir).unwrap();
+        add_files(&work, 1);
+        let saved_geometry = WindowGeometry {
+            x: 100.0,
+            y: 100.0,
+            w: 620.0,
+            h: 390.0,
+            workspace_id: Some(2.0),
+            workspace_name: Some("2".into()),
+            output_name: None,
+            output_description: None,
+        };
+        let mut seeded = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        assert!(seeded.state.set_windows(
+            &[record_for("files-1", "files-1", &saved_dir, saved_geometry)],
+            Some("files-1")
+        ));
+
+        let mut launcher = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        assert!(launcher.registry.windows().is_empty());
+        let app_id = launcher.env.identity.app_id(WindowAppId::Files);
+        let hypr = FakeHypr::with_active_workspace(
+            vec![HyprClient {
+                address: "0x2".into(),
+                class: app_id,
+                title: "files-2".into(),
+                at: vec![50.0, 50.0],
+                size: vec![620.0, 390.0],
+                workspace: Some(HyprWorkspace {
+                    id: Some(2.0),
+                    name: Some("2".into()),
+                }),
+                floating: true,
+            }],
+            Some(4.0),
+        );
+        let handle = hypr.clone();
+        launcher.set_hyprland(Box::new(hypr));
+        launcher.new_window(Some(&work.to_string_lossy()));
+        assert_eq!(launcher.registry.windows().len(), 1);
+        assert_eq!(launcher.registry.windows()[0].key, "files-2");
+        assert_eq!(launcher.registry.windows()[0].path, work.to_string_lossy());
+        launcher.tick(250);
+        assert!(handle.dispatches().iter().any(|statement| {
+            statement
+                == "hl.dsp.window.move({ workspace = 4, follow = false, window = 'address:0x2' })"
+        }));
         let _ = std::fs::remove_dir_all(dir);
     }
 
