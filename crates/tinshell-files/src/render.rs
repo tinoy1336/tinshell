@@ -6630,6 +6630,54 @@ mod tests {
     }
 
     #[test]
+    fn breadcrumb_separator_hover_glows_white_without_rectangular_fill() {
+        let mut plain_window = sample_window(false, 620.0, 390.0);
+        plain_window.path = "/tmp/demo".into();
+        plain_window.path_bar.set_path("/tmp/demo");
+        let layout = compute_layout(&plain_window);
+        let arrow_index = layout
+            .segments
+            .iter()
+            .position(|segment| segment.target.is_empty())
+            .expect("separator chevron");
+        let arrow_rect = layout.segments[arrow_index].rect;
+        let plain = render_rgba(&plain_window, 1.0);
+        let mut hovered_window = sample_window(false, 620.0, 390.0);
+        hovered_window.path = "/tmp/demo".into();
+        hovered_window.path_bar.set_path("/tmp/demo");
+        hovered_window.hover_segment = Some(arrow_index);
+        let hovered = render_rgba(&hovered_window, 1.0);
+        let area = layout.path_area;
+        let mut sums = (0i64, 0i64, 0i64);
+        for y in area.y as i32..area.bottom() as i32 {
+            for x in area.x as i32..area.right() as i32 {
+                let before = pixel(&plain, x, y);
+                let after = pixel(&hovered, x, y);
+                sums.0 += (i64::from(after.0) - i64::from(before.0)).max(0);
+                sums.1 += (i64::from(after.1) - i64::from(before.1)).max(0);
+                sums.2 += (i64::from(after.2) - i64::from(before.2)).max(0);
+            }
+        }
+        let total = sums.0 + sums.1 + sums.2;
+        assert!(total > 0, "separator hover paints glow");
+        let max = sums.0.max(sums.1).max(sums.2);
+        let min = sums.0.min(sums.1).min(sums.2);
+        assert!(
+            max - min <= max / 4,
+            "separator glow is neutral white: {}/{}/{}",
+            sums.0,
+            sums.1,
+            sums.2
+        );
+        let corner = ((arrow_rect.x + 1.0) as i32, (arrow_rect.y + 1.0) as i32);
+        assert_eq!(
+            pixel(&hovered, corner.0, corner.1),
+            pixel(&plain, corner.0, corner.1),
+            "separator hover paints no rectangular fill"
+        );
+    }
+
+    #[test]
     fn breadcrumb_caret_glyph_is_larger_and_keeps_hit_and_alignment() {
         let ui_style = UiStyle::builtin();
         let mut window = sample_window(false, 620.0, 390.0);
