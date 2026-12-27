@@ -5,7 +5,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use cairo::{Format, ImageSurface};
-use tinshell_media::animated::{AnimationFrame, MIN_DELAY_MS, decode_gif};
+use tinshell_media::animated::{
+    AnimationFrame, GifDecodeLimits, MIN_DELAY_MS, decode_gif_with_limits,
+};
 
 use crate::export::{render_composite, render_strokes_over_surface};
 use crate::tools::Stroke;
@@ -201,7 +203,18 @@ pub fn straight_rgba_from_surface(surface: &ImageSurface) -> Result<(u32, u32, V
 
 /// Decode GIF bytes into an animation without creating a Cairo surface.
 pub fn decode_gif_animation(bytes: &[u8]) -> Result<Animation, String> {
-    let decoded = decode_gif(bytes).map_err(|error| format!("cannot decode gif: {error}"))?;
+    let limits = GifDecodeLimits {
+        max_edge: MAX_ANIMATION_EDGE,
+        max_frames: MAX_ANIMATION_FRAMES,
+        max_pixels: MAX_ANIMATION_PIXELS,
+    };
+    let decoded = decode_gif_with_limits(bytes, limits).map_err(|error| {
+        if error.contains("limit") {
+            error
+        } else {
+            format!("cannot decode gif: {error}")
+        }
+    })?;
     validate_decoded(&decoded)?;
     if decoded.frames.is_empty() {
         return Err("gif has no frames".to_string());
@@ -508,5 +521,13 @@ mod tests {
         let frames = sized_gif(1, 1, MAX_ANIMATION_FRAMES + 1);
         let error = decode_gif_document(&frames).unwrap_err();
         assert!(error.contains("frame limit"), "{error}");
+
+        // Header-only oversized GIF is refused before any frame decode.
+        let mut header = b"GIF89a".to_vec();
+        header.extend_from_slice(&(MAX_ANIMATION_EDGE as u16 + 1).to_le_bytes());
+        header.extend_from_slice(&1u16.to_le_bytes());
+        header.extend_from_slice(&[0, 0, 0]);
+        let error = decode_gif_document(&header).unwrap_err();
+        assert!(error.contains("edge limit"), "{error}");
     }
 }

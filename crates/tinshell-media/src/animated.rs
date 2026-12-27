@@ -173,8 +173,36 @@ pub fn decode_webp(bytes: &[u8]) -> Result<DecodedAnimation, String> {
     })
 }
 
+/// Caps checked while parsing a GIF, before canvas allocation or frame decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GifDecodeLimits {
+    /// Maximum canvas or frame edge in pixels.
+    pub max_edge: u32,
+    /// Maximum number of decoded frames.
+    pub max_frames: usize,
+    /// Maximum total pixels across every decoded frame.
+    pub max_pixels: u64,
+}
+
+impl GifDecodeLimits {
+    pub const UNBOUNDED: Self = Self {
+        max_edge: u32::MAX,
+        max_frames: usize::MAX,
+        max_pixels: u64::MAX,
+    };
+}
+
 /// Decode GIF87a/GIF89a bytes into composed RGBA frames.
 pub fn decode_gif(bytes: &[u8]) -> Result<DecodedAnimation, String> {
+    decode_gif_with_limits(bytes, GifDecodeLimits::UNBOUNDED)
+}
+
+/// Decode GIF bytes while rejecting over-cap animations during header and
+/// frame-descriptor parsing, before canvas allocation or LZW decoding.
+pub fn decode_gif_with_limits(
+    bytes: &[u8],
+    limits: GifDecodeLimits,
+) -> Result<DecodedAnimation, String> {
     if bytes.len() < 13 {
         return Err("gif too short".to_string());
     }
@@ -186,6 +214,19 @@ pub fn decode_gif(bytes: &[u8]) -> Result<DecodedAnimation, String> {
     let height = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
     if width == 0 || height == 0 {
         return Err("gif has no canvas".to_string());
+    }
+    if width as u32 > limits.max_edge || height as u32 > limits.max_edge {
+        return Err(format!(
+            "gif is {width}x{height}, over the {} px edge limit",
+            limits.max_edge
+        ));
+    }
+    let canvas_pixels = (width as u64).saturating_mul(height as u64);
+    if canvas_pixels > limits.max_pixels {
+        return Err(format!(
+            "gif needs {canvas_pixels} pixels, over the {} pixel limit",
+            limits.max_pixels
+        ));
     }
     let packed = bytes[10];
     let mut pos = 13usize;
@@ -278,6 +319,26 @@ pub fn decode_gif(bytes: &[u8]) -> Result<DecodedAnimation, String> {
                 let frame_h = u16::from_le_bytes([bytes[pos + 6], bytes[pos + 7]]) as usize;
                 let flags = bytes[pos + 8];
                 pos += 9;
+                if frame_w as u32 > limits.max_edge || frame_h as u32 > limits.max_edge {
+                    return Err(format!(
+                        "gif frame is {frame_w}x{frame_h}, over the {} px edge limit",
+                        limits.max_edge
+                    ));
+                }
+                let frame_count = frames.len() + 1;
+                if frame_count > limits.max_frames {
+                    return Err(format!(
+                        "gif has {frame_count} frames, over the {} frame limit",
+                        limits.max_frames
+                    ));
+                }
+                let pixels = canvas_pixels.saturating_mul(frame_count as u64);
+                if pixels > limits.max_pixels {
+                    return Err(format!(
+                        "gif needs {pixels} pixels, over the {} pixel limit",
+                        limits.max_pixels
+                    ));
+                }
                 let local_table = if flags & 0x80 != 0 {
                     let entries = 1usize << ((flags & 0x07) + 1);
                     Some(read_palette(bytes, &mut pos, entries)?)
@@ -806,6 +867,79 @@ pub(crate) mod tests {
         assert_eq!(looping.frames.len(), 2);
         let finite = decode_gif(&with_loop_count(two_frame_gif(), 3)).unwrap();
         assert_eq!(finite.loop_count, Some(3));
+    }
+
+    fn gif_limits() -> GifDecodeLimits {
+        GifDecodeLimits {
+            max_edge: 4096,
+            max_frames: 300,
+            max_pixels: 64_000_000,
+        }
+    }
+
+    fn gif_header(width: u16, height: u16) -> Vec<u8> {
+        let mut gif = Vec::new();
+        gif.extend_from_slice(b"GIF89a");
+        gif.extend_from_slice(&width.to_le_bytes());
+        gif.extend_from_slice(&height.to_le_bytes());
+        gif.extend_from_slice(&[0, 0, 0]);
+        gif
+    }
+
+    fn append_truncated_frame_descriptor(gif: &mut Vec<u8>, width: u16, height: u16) {
+        gif.push(0x2c);
+        gif.extend_from_slice(&[0, 0, 0, 0]);
+        gif.extend_from_slice(&width.to_le_bytes());
+        gif.extend_from_slice(&height.to_le_bytes());
+        gif.push(0);
+    }
+
+    #[test]
+    fn gif_limits_reject_oversized_header_before_allocating_or_decoding() {
+        let header = gif_header(5000, 1);
+        let error = decode_gif_with_limits(&header, gif_limits()).unwrap_err();
+        assert_eq!(error, "gif is 5000x1, over the 4096 px edge limit");
+        assert_eq!(decode_gif(&header).unwrap_err(), "gif has no frames");
+
+        let wide = gif_header(4, 4);
+        let tight = GifDecodeLimits {
+            max_pixels: 8,
+            ..gif_limits()
+        };
+        let error = decode_gif_with_limits(&wide, tight).unwrap_err();
+        assert_eq!(error, "gif needs 16 pixels, over the 8 pixel limit");
+    }
+
+    #[test]
+    fn gif_limits_reject_frame_count_and_pixels_at_the_descriptor() {
+        let mut over_frames = two_frame_gif();
+        over_frames.pop();
+        append_truncated_frame_descriptor(&mut over_frames, 2, 1);
+        let limits = GifDecodeLimits {
+            max_frames: 2,
+            ..gif_limits()
+        };
+        let error = decode_gif_with_limits(&over_frames, limits).unwrap_err();
+        assert_eq!(error, "gif has 3 frames, over the 2 frame limit");
+        // Unbounded decode stops at the missing code-size byte and keeps the
+        // two complete frames, proving the rejection happened before decode.
+        assert_eq!(decode_gif(&over_frames).unwrap().frames.len(), 2);
+
+        let mut over_pixels = two_frame_gif();
+        over_pixels.pop();
+        append_truncated_frame_descriptor(&mut over_pixels, 2, 1);
+        let limits = GifDecodeLimits {
+            max_pixels: 3,
+            ..gif_limits()
+        };
+        let error = decode_gif_with_limits(&over_pixels, limits).unwrap_err();
+        assert_eq!(error, "gif needs 4 pixels, over the 3 pixel limit");
+
+        let mut over_frame_edge = two_frame_gif();
+        over_frame_edge.pop();
+        append_truncated_frame_descriptor(&mut over_frame_edge, 5000, 1);
+        let error = decode_gif_with_limits(&over_frame_edge, gif_limits()).unwrap_err();
+        assert_eq!(error, "gif frame is 5000x1, over the 4096 px edge limit");
     }
 
     #[test]
