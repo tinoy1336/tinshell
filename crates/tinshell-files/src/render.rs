@@ -7,13 +7,16 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
+use cairo::ImageSurface;
+
 use tinshell_draw::{
     Canvas, CornerRadii, Frost, GskShadow, LayoutMetrics, Paint, Rect, TextStyle, TextStyleWeight,
 };
+use tinshell_media::animated::AnimationFrame;
 use tinshell_ui::confirm_popup::ConfirmPopupLayout;
 use tinshell_ui::glow::{self, HOVER_GLOW_BLUR, HOVER_GLOW_COLOUR};
 use tinshell_ui::headless::{HeadlessSurface, RenderTarget, UiError};
-use tinshell_ui::image::{fit_rect, paint_image};
+use tinshell_ui::image::{fit_rect, paint_image, try_paint_rgba_gpu};
 use tinshell_ui::pango::Layout;
 use tinshell_ui::popup_surface::{self, PopupFadePhase, PopupSurfaceSpec};
 use tinshell_ui::scroll::{
@@ -366,6 +369,14 @@ struct PathSegmentsCache {
     content_width: f64,
 }
 
+struct PreviewFrameCache {
+    owner: u64,
+    index: usize,
+    width: u32,
+    height: u32,
+    surface: Rc<ImageSurface>,
+}
+
 /// Per-window caches for row metadata and measured column widths. Scroll
 /// frames reuse the same entries while only newly visible rows render.
 #[derive(Default)]
@@ -373,6 +384,7 @@ pub(crate) struct BrowserRenderCache {
     meta: Option<MetaWidthsCache>,
     path_segments: Option<PathSegmentsCache>,
     icon_cell: Option<(u64, f64, f64)>,
+    preview_frame: Option<PreviewFrameCache>,
     row_texts: HashMap<String, RowTextEntry>,
     row_clock: u64,
     #[cfg(test)]
@@ -1908,7 +1920,9 @@ fn compute_preview_layout(
     let glyph_size = icon_size * 2.0;
     let (placeholder_glyph, placeholder_note) = preview_placeholder_content(preview);
     let compact_view = match &preview.content {
-        PreviewContent::Still { .. } | PreviewContent::Loading { .. } => None,
+        PreviewContent::Still { .. }
+        | PreviewContent::Animated { .. }
+        | PreviewContent::Loading { .. } => None,
         _ => {
             let (glyph_metrics, note_metrics) = placeholder_layout_metrics(
                 style,
@@ -2275,6 +2289,11 @@ fn popup_surface_cache_key(
             frame.hash(&mut hasher);
         }
         PreviewContent::Still { .. } => 2u8.hash(&mut hasher),
+        PreviewContent::Animated { player, .. } => {
+            4u8.hash(&mut hasher);
+            player.identity().hash(&mut hasher);
+            player.current_index().hash(&mut hasher);
+        }
         PreviewContent::Placeholder { .. } => 3u8.hash(&mut hasher),
     }
     window.preview.details.len().hash(&mut hasher);
@@ -3797,6 +3816,105 @@ fn draw_preview_view(
                 paint_image(canvas, surface.as_ref(), dest, 1.0);
             }
         }
+        PreviewContent::Animated { player, .. } => {
+            let frame = player.current();
+            if frame.width > 0 && frame.height > 0 {
+                let dest =
+                    still_preview_dest(f64::from(frame.width), f64::from(frame.height), view);
+                paint_animation_preview_frame(
+                    canvas,
+                    window,
+                    player.identity(),
+                    player.current_index(),
+                    frame,
+                    dest,
+                );
+            }
+        }
+    }
+}
+
+fn premultiplied_preview_surface(width: u32, height: u32, rgba: &[u8]) -> Option<ImageSurface> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let stride = cairo::Format::ARgb32.stride_for_width(width).ok()?;
+    let mut data = vec![0u8; stride as usize * height as usize];
+    for index in 0..(width * height) as usize {
+        let source = index * 4;
+        if source + 3 >= rgba.len() {
+            break;
+        }
+        let alpha = rgba[source + 3];
+        let premultiply = |channel: u8| ((u32::from(channel) * u32::from(alpha) + 127) / 255) as u8;
+        let (red, green, blue) = (
+            premultiply(rgba[source]),
+            premultiply(rgba[source + 1]),
+            premultiply(rgba[source + 2]),
+        );
+        let offset = index * 4;
+        if cfg!(target_endian = "little") {
+            data[offset] = blue;
+            data[offset + 1] = green;
+            data[offset + 2] = red;
+            data[offset + 3] = alpha;
+        } else {
+            data[offset] = alpha;
+            data[offset + 1] = red;
+            data[offset + 2] = green;
+            data[offset + 3] = blue;
+        }
+    }
+    ImageSurface::create_for_data(
+        data,
+        cairo::Format::ARgb32,
+        width as i32,
+        height as i32,
+        stride,
+    )
+    .ok()
+}
+
+fn paint_animation_preview_frame(
+    canvas: &Canvas,
+    window: &BrowserWindow,
+    owner: u64,
+    index: usize,
+    frame: &AnimationFrame,
+    dest: Rect,
+) {
+    if try_paint_rgba_gpu(canvas, frame.width, frame.height, &frame.rgba, dest, 1.0) {
+        return;
+    }
+    let surface = {
+        let mut cache = window.render_cache.borrow_mut();
+        let hit = cache.preview_frame.as_ref().is_some_and(|entry| {
+            entry.owner == owner
+                && entry.index == index
+                && entry.width == frame.width
+                && entry.height == frame.height
+        });
+        if !hit {
+            let Some(surface) =
+                premultiplied_preview_surface(frame.width, frame.height, &frame.rgba)
+            else {
+                return;
+            };
+            cache.preview_frame = Some(PreviewFrameCache {
+                owner,
+                index,
+                width: frame.width,
+                height: frame.height,
+                surface: Rc::new(surface),
+            });
+        }
+        cache
+            .preview_frame
+            .as_ref()
+            .map(|entry| Rc::clone(&entry.surface))
+    };
+    if let Some(surface) = surface {
+        paint_image(canvas, surface.as_ref(), dest, 1.0);
     }
 }
 
@@ -6501,6 +6619,120 @@ mod tests {
                 "image vertically centered for {window_width}x{window_height} {mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn animated_preview_paints_current_frame_and_updates_on_tick() {
+        use tinshell_media::animated::{AnimatedPlayer, AnimationFrame};
+        let frames = vec![
+            AnimationFrame {
+                delay_ms: 100,
+                width: 4,
+                height: 2,
+                rgba: [255u8, 0, 0, 255].repeat(8),
+            },
+            AnimationFrame {
+                delay_ms: 100,
+                width: 4,
+                height: 2,
+                rgba: [0u8, 0, 255, 255].repeat(8),
+            },
+        ];
+        let mut player = AnimatedPlayer::from_frames(frames, u32::MAX).unwrap();
+        player.start();
+        let mut window = sample_window(false, 620.0, 390.0);
+        window.preview.enabled = true;
+        window.preview.mode = PreviewMode::Pane;
+        window.preview.width = 260.0;
+        window.preview.details = still_preview_details();
+        window.preview.openable = false;
+        window.preview.content = PreviewContent::Animated {
+            player,
+            width: 4,
+            height: 2,
+        };
+        let layout = compute_layout(&window);
+        let view = layout.preview.unwrap().view;
+        let (cx, cy) = (
+            (view.x + view.width / 2.0) as i32,
+            (view.y + view.height / 2.0) as i32,
+        );
+        let first = render_rgba(&window, 1.0);
+        let first_pixel = pixel(&first, cx, cy);
+        assert!(
+            first_pixel.0 > 200 && first_pixel.2 < 50,
+            "first animated frame paints red: {first_pixel:?}"
+        );
+        match &mut window.preview.content {
+            PreviewContent::Animated { player, .. } => {
+                assert!(
+                    player.tick(100).is_some(),
+                    "animation advances to frame two"
+                );
+                assert_eq!(player.current_index(), 1);
+            }
+            other => panic!("expected animated preview, got {other:?}"),
+        }
+        let second = render_rgba(&window, 1.0);
+        let second_pixel = pixel(&second, cx, cy);
+        assert!(
+            second_pixel.2 > 200 && second_pixel.0 < 50,
+            "second animated frame paints blue: {second_pixel:?}"
+        );
+        assert_ne!(first.3, second.3);
+        let repeat = render_rgba(&window, 1.0);
+        assert_eq!(second.3, repeat.3, "unchanged frame renders stable bytes");
+    }
+
+    #[test]
+    fn preview_animation_deadline_pauses_when_unfocused_and_stops_on_teardown() {
+        use tinshell_media::animated::{AnimatedPlayer, AnimationFrame};
+        let frames = vec![
+            AnimationFrame {
+                delay_ms: 100,
+                width: 2,
+                height: 1,
+                rgba: [255u8, 0, 0, 255].repeat(2),
+            },
+            AnimationFrame {
+                delay_ms: 100,
+                width: 2,
+                height: 1,
+                rgba: [0u8, 0, 255, 255].repeat(2),
+            },
+        ];
+        let mut player = AnimatedPlayer::from_frames(frames, u32::MAX).unwrap();
+        player.start();
+        let mut window = sample_window(false, 620.0, 390.0);
+        window.preview.enabled = true;
+        window.preview.width = 260.0;
+        window.preview.content = PreviewContent::Animated {
+            player,
+            width: 2,
+            height: 1,
+        };
+        let hub = crate::listing::ListingHub::new();
+        assert_eq!(window.preview_deadline_ms(), Some(0));
+        window.tick(50, &hub);
+        assert_eq!(window.preview_deadline_ms(), Some(150));
+        window.focused = false;
+        assert_eq!(window.preview_deadline_ms(), None);
+        window.tick(150, &hub);
+        let frame_index = |window: &BrowserWindow| match &window.preview.content {
+            PreviewContent::Animated { player, .. } => player.current_index(),
+            other => panic!("expected animated preview, got {other:?}"),
+        };
+        assert_eq!(frame_index(&window), 0, "unfocused preview pauses frames");
+        window.focused = true;
+        assert_eq!(window.preview_deadline_ms(), Some(0));
+        window.tick(200, &hub);
+        assert_eq!(window.preview_deadline_ms(), Some(300));
+        window.tick(300, &hub);
+        assert_eq!(frame_index(&window), 1);
+        assert_eq!(window.preview_deadline_ms(), Some(400));
+        window.teardown();
+        assert_eq!(window.preview_deadline_ms(), None);
+        assert!(matches!(window.preview.content, PreviewContent::Empty));
     }
 
     #[test]

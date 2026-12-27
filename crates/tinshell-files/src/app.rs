@@ -1144,6 +1144,11 @@ impl FilesApp {
                     frame.hash(&mut hasher);
                 }
                 crate::preview::PreviewContent::Still { .. } => 2u8.hash(&mut hasher),
+                crate::preview::PreviewContent::Animated { player, .. } => {
+                    4u8.hash(&mut hasher);
+                    player.identity().hash(&mut hasher);
+                    player.current_index().hash(&mut hasher);
+                }
                 crate::preview::PreviewContent::Placeholder { .. } => 3u8.hash(&mut hasher),
             }
             window.tooltip.map(BrowserControl::id).hash(&mut hasher);
@@ -3310,6 +3315,9 @@ impl WindowApplication for FilesApp {
             }
             WindowEvent::Focus { focused: true, .. } => {
                 self.registry.focus(id);
+                if let Some(window) = self.registry.get_mut(id) {
+                    window.focused = true;
+                }
             }
             WindowEvent::Focus { focused: false, .. } => {
                 self.cancel_swipe_for_window(id);
@@ -3317,6 +3325,7 @@ impl WindowApplication for FilesApp {
                     self.drag = None;
                 }
                 if let Some(window) = self.registry.get_mut(id) {
+                    window.focused = false;
                     window.blur_text_inputs();
                     window.drag_ghost = None;
                 }

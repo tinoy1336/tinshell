@@ -13,6 +13,7 @@ tinshell-app = { path = "../tinshell-app" }
 tinshell-config = { path = "../tinshell-config" }
 tinshell-draw = { path = "../tinshell-draw" }
 tinshell-ipc = { path = "../tinshell-ipc" }
+tinshell-media = { path = "../tinshell-media" }
 tinshell-paths = { path = "../tinshell-paths" }
 tinshell-services = { path = "../tinshell-services" }
 tinshell-state = { path = "../tinshell-state" }

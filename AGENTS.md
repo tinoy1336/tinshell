@@ -1262,7 +1262,14 @@ Notes, files, annotate and media:
   The preview
   stores the decoded `Rc<ImageSurface>` keyed on
   the entry's path, size and modification time, so frames reuse it without a
-  PNG encode or decode and a changed entry replaces it. Files windows snapshot
+  PNG encode or decode and a changed entry replaces it. Animated GIF and WebP
+  previews decode frames through `tinshell_media::animated::AnimatedPlayer`,
+  paint the current frame through `try_paint_rgba_gpu` with a cached
+  premultiplied CPU fallback surface, and schedule animation deadlines only
+  while the preview is visible and focused; hidden or unfocused windows pause,
+  teardown clears the animation, corrupt or oversized animations fall back to
+  the placeholder note, and live animations replace the first-frame detail note
+  with `animated`. Files windows snapshot
   view state on change with a 200 ms debounced atomic write and sample geometry
   through the shared placement tracker; restore uses stable `files-<n>` keys
   and unique XDG titles, clamps missing outputs and workspaces, prunes missing

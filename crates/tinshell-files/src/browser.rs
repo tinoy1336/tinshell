@@ -317,6 +317,7 @@ pub struct BrowserWindow {
     pub generation: u64,
     pub loading: bool,
     pub destroyed: bool,
+    pub focused: bool,
     pub order: SortOrder,
     pub policy: SortPolicy,
     pub show_hidden: bool,
@@ -416,6 +417,7 @@ impl BrowserWindow {
             generation: 0,
             loading: false,
             destroyed: false,
+            focused: true,
             order: SortOrder::default(),
             policy: options.policy,
             show_hidden: options.show_hidden,
@@ -737,9 +739,13 @@ impl BrowserWindow {
         self.preview.poll_loading()
     }
 
-    /// Next preview loading animation deadline.
+    /// Next preview loading or animation deadline for this window.
     pub fn preview_deadline_ms(&self) -> Option<u64> {
-        self.preview.next_deadline_ms()
+        if self.destroyed {
+            return None;
+        }
+        let visible = self.focused && self.preview.enabled;
+        self.preview.next_deadline_ms_for(visible)
     }
 
     /// Reveal a hovered header control or root path tooltip after the delay.
@@ -926,6 +932,8 @@ impl BrowserWindow {
             }
         }
         self.preview.tick_loading(now_ms);
+        let animation_visible = self.focused && self.preview.enabled;
+        self.preview.tick_animation(now_ms, animation_visible);
         self.listing_scrollbar.tick(now_ms as f64);
         self.update_tooltip();
         if self.monitor.changed(now_ms) {

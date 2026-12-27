@@ -11,6 +11,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 
 use cairo::{Format, ImageSurface};
+use tinshell_media::animated::{AnimatedPlayer, AnimationFrame, decode_animation};
 use tinshell_ui::{ScrollState, load_still};
 
 use crate::fs::{
@@ -58,6 +59,14 @@ pub use tinshell_services::media_preview::{
     DividerOutcome, PreviewMode, PreviewSession, PreviewSettings, PreviewStore, divider_drag,
 };
 
+pub const PREVIEW_ANIMATION_MAX_BYTES: u64 = 32 * 1024 * 1024;
+pub const PREVIEW_ANIMATION_MAX_DIMENSION: u32 = 4096;
+pub const PREVIEW_ANIMATION_MAX_PIXELS: u64 = 16_000_000;
+pub const PREVIEW_ANIMATION_MAX_FRAMES: usize = 600;
+pub const PREVIEW_ANIMATION_MAX_DECODED_BYTES: u64 = 512 * 1024 * 1024;
+const ANIMATED_FALLBACK_NOTE: &str = "animated — first frame shown";
+const ANIMATED_LIVE_NOTE: &str = "animated";
+
 /// One label/value row under the preview.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetailRow {
@@ -77,6 +86,11 @@ pub enum PreviewContent {
         width: u32,
         height: u32,
     },
+    Animated {
+        player: AnimatedPlayer,
+        width: u32,
+        height: u32,
+    },
     Placeholder {
         glyph: &'static str,
         note: &'static str,
@@ -89,6 +103,11 @@ enum PreviewPayloadContent {
         height: i32,
         stride: i32,
         data: Vec<u8>,
+    },
+    Animated {
+        width: u32,
+        height: u32,
+        frames: Vec<AnimationFrame>,
     },
     Placeholder {
         glyph: &'static str,
@@ -134,6 +153,8 @@ pub struct PreviewView {
     pub details_scroll: ScrollState,
     pub openable: bool,
     pub loading_frame_ms: Option<u64>,
+    animation_deadline_ms: Option<u64>,
+    animation_last_tick_ms: Option<u64>,
     generation: u64,
     loading: Option<PreviewLoadJob>,
 }
@@ -158,6 +179,8 @@ impl PreviewView {
             details_scroll: ScrollState::default(),
             openable: false,
             loading_frame_ms: None,
+            animation_deadline_ms: None,
+            animation_last_tick_ms: None,
             generation: 0,
             loading: None,
         }
@@ -168,6 +191,8 @@ impl PreviewView {
             job.cancel.store(true, Ordering::Relaxed);
         }
         self.loading_frame_ms = None;
+        self.animation_deadline_ms = None;
+        self.animation_last_tick_ms = None;
     }
 
     fn start_loading(&mut self, entry: &DirEntry) {
@@ -215,13 +240,26 @@ impl PreviewView {
         matches!(self.content, PreviewContent::Loading { .. })
     }
 
-    /// Next loading animation frame deadline for the host loop.
+    /// Next loading or animation frame deadline for the host loop.
     pub fn next_deadline_ms(&self) -> Option<u64> {
+        self.next_deadline_ms_for(true)
+    }
+
+    /// Next deadline while the window's preview is visible and focused; a
+    /// hidden or unfocused window only keeps the loading ellipsis clock.
+    pub fn next_deadline_ms_for(&self, animation_visible: bool) -> Option<u64> {
         if self.is_loading() {
-            self.loading_frame_ms
-        } else {
-            None
+            return self.loading_frame_ms;
         }
+        if animation_visible && matches!(self.content, PreviewContent::Animated { .. }) {
+            return Some(self.animation_deadline_ms.unwrap_or(0));
+        }
+        None
+    }
+
+    /// True while the preview holds a decoded animation.
+    pub fn is_animated(&self) -> bool {
+        matches!(self.content, PreviewContent::Animated { .. })
     }
 
     /// Advance the loading ellipsis animation on a host tick.
@@ -237,6 +275,42 @@ impl PreviewView {
             return true;
         }
         false
+    }
+
+    /// Advance the active animation clock on a host tick. Hidden or unfocused
+    /// windows pause without scheduling animation deadlines.
+    pub fn tick_animation(&mut self, now_ms: u64, animation_visible: bool) -> bool {
+        let PreviewContent::Animated { player, .. } = &mut self.content else {
+            self.animation_deadline_ms = None;
+            self.animation_last_tick_ms = None;
+            return false;
+        };
+        if !animation_visible || !player.is_running() {
+            self.animation_deadline_ms = None;
+            self.animation_last_tick_ms = None;
+            return false;
+        }
+        match self.animation_last_tick_ms {
+            None => {
+                self.animation_last_tick_ms = Some(now_ms);
+                self.animation_deadline_ms = Some(now_ms.saturating_add(player.delay_ms().max(1)));
+                false
+            }
+            Some(last) => {
+                let elapsed = now_ms.saturating_sub(last);
+                self.animation_last_tick_ms = Some(now_ms);
+                let changed = player.tick(elapsed).is_some();
+                if changed
+                    || self
+                        .animation_deadline_ms
+                        .is_none_or(|deadline| now_ms >= deadline)
+                {
+                    self.animation_deadline_ms =
+                        Some(now_ms.saturating_add(player.delay_ms().max(1)));
+                }
+                changed
+            }
+        }
     }
 
     /// Poll the background preview worker and apply its result when current.
@@ -284,6 +358,8 @@ impl PreviewView {
         {
             return false;
         }
+        self.animation_deadline_ms = None;
+        self.animation_last_tick_ms = None;
         match payload.content {
             PreviewPayloadContent::Still {
                 width,
@@ -296,6 +372,26 @@ impl PreviewView {
                         surface: Rc::new(surface),
                         width: width.max(0) as u32,
                         height: height.max(0) as u32,
+                    };
+                }
+                Err(_) => {
+                    self.content = PreviewContent::Placeholder {
+                        glyph: PREVIEW_GLYPH_IMAGE,
+                        note: "cannot preview",
+                    };
+                }
+            },
+            PreviewPayloadContent::Animated {
+                width,
+                height,
+                frames,
+            } => match AnimatedPlayer::from_frames(frames, u32::MAX) {
+                Ok(mut player) => {
+                    player.start();
+                    self.content = PreviewContent::Animated {
+                        player,
+                        width,
+                        height,
                     };
                 }
                 Err(_) => {
@@ -485,6 +581,41 @@ fn load_preview_payload(entry: &DirEntry, cancel: &AtomicBool) -> Option<Preview
     let path = entry.path.as_str();
     let kind = media_kind(path);
     if is_still_image(path) {
+        if kind == MediaKind::AnimatedImage {
+            match load_animated_preview(path) {
+                Ok(Some((width, height, frames))) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let mut details =
+                        file_details(path, &entry.display_name, kind, Some((width, height)));
+                    replace_animated_note(&mut details, ANIMATED_LIVE_NOTE);
+                    return Some(PreviewPayload {
+                        content: PreviewPayloadContent::Animated {
+                            width,
+                            height,
+                            frames,
+                        },
+                        details,
+                        openable: false,
+                    });
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    return Some(PreviewPayload {
+                        content: PreviewPayloadContent::Placeholder {
+                            glyph: PREVIEW_GLYPH_IMAGE,
+                            note: "cannot preview",
+                        },
+                        details: file_details(path, &entry.display_name, kind, None),
+                        openable: true,
+                    });
+                }
+            }
+        }
         match load_still(Path::new(path)) {
             Ok(surface) => {
                 if cancel.load(Ordering::Relaxed) {
@@ -564,6 +695,60 @@ fn load_preview_payload(entry: &DirEntry, cancel: &AtomicBool) -> Option<Preview
     }
 }
 
+fn load_animated_preview(path: &str) -> Result<Option<(u32, u32, Vec<AnimationFrame>)>, String> {
+    let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
+    if metadata.len() > PREVIEW_ANIMATION_MAX_BYTES {
+        return Err("animated image exceeds preview size limit".to_string());
+    }
+    if let Some((width, height)) = still_header_dimensions(path) {
+        let pixels = u64::from(width) * u64::from(height);
+        if width > PREVIEW_ANIMATION_MAX_DIMENSION
+            || height > PREVIEW_ANIMATION_MAX_DIMENSION
+            || pixels > PREVIEW_ANIMATION_MAX_PIXELS
+        {
+            return Err("animated image dimensions exceed preview limit".to_string());
+        }
+    }
+    let bytes = fs::read(path).map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > PREVIEW_ANIMATION_MAX_BYTES {
+        return Err("animated image exceeds preview size limit".to_string());
+    }
+    let decoded = decode_animation(&bytes)?;
+    if decoded.frames.len() <= 1 {
+        return Ok(None);
+    }
+    let width = decoded.width;
+    let height = decoded.height;
+    let pixels = u64::from(width) * u64::from(height);
+    if width == 0
+        || height == 0
+        || width > PREVIEW_ANIMATION_MAX_DIMENSION
+        || height > PREVIEW_ANIMATION_MAX_DIMENSION
+        || pixels > PREVIEW_ANIMATION_MAX_PIXELS
+    {
+        return Err("animated image dimensions exceed preview limit".to_string());
+    }
+    if decoded.frames.len() > PREVIEW_ANIMATION_MAX_FRAMES {
+        return Err("animated image has too many frames".to_string());
+    }
+    let decoded_bytes = pixels
+        .saturating_mul(4)
+        .saturating_mul(decoded.frames.len() as u64);
+    if decoded_bytes > PREVIEW_ANIMATION_MAX_DECODED_BYTES {
+        return Err("animated image decode exceeds preview limit".to_string());
+    }
+    Ok(Some((width, height, decoded.frames)))
+}
+
+fn replace_animated_note(details: &mut [DetailRow], value: &str) {
+    if let Some(row) = details
+        .iter_mut()
+        .find(|row| row.label == "note" && row.value == ANIMATED_FALLBACK_NOTE)
+    {
+        row.value = value.to_string();
+    }
+}
+
 /// Detail rows for one previewed item.
 pub fn file_details(
     path: &str,
@@ -628,7 +813,7 @@ pub fn file_details(
     match kind {
         MediaKind::AnimatedImage => rows.push(DetailRow {
             label: "note".to_string(),
-            value: "animated — first frame shown".to_string(),
+            value: ANIMATED_FALLBACK_NOTE.to_string(),
         }),
         MediaKind::Video | MediaKind::Audio => rows.push(DetailRow {
             label: "note".to_string(),
@@ -1135,6 +1320,237 @@ mod tests {
         assert!(matches!(view.content, PreviewContent::Empty));
         assert!(!view.is_loading());
         assert!(view.next_deadline_ms().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn two_frame_gif() -> Vec<u8> {
+        let mut gif = Vec::new();
+        gif.extend_from_slice(b"GIF89a");
+        gif.extend_from_slice(&2u16.to_le_bytes());
+        gif.extend_from_slice(&1u16.to_le_bytes());
+        gif.push(0x80);
+        gif.push(0);
+        gif.push(0);
+        gif.extend_from_slice(&[255, 0, 0, 0, 0, 255]);
+        gif.extend_from_slice(&[0x21, 0xf9, 0x04, 0x00, 10, 0, 0, 0]);
+        gif.extend_from_slice(&[0x2c, 0, 0, 0, 0, 2, 0, 1, 0, 0]);
+        gif.push(2);
+        let data1 = gif_lzw_stream(&[0, 0], 2);
+        gif.push(data1.len() as u8);
+        gif.extend_from_slice(&data1);
+        gif.push(0);
+        gif.extend_from_slice(&[0x21, 0xf9, 0x04, 0x00, 20, 0, 0, 0]);
+        gif.extend_from_slice(&[0x2c, 0, 0, 0, 0, 2, 0, 1, 0, 0]);
+        gif.push(2);
+        let data2 = gif_lzw_stream(&[1, 1], 2);
+        gif.push(data2.len() as u8);
+        gif.extend_from_slice(&data2);
+        gif.push(0);
+        gif.push(0x3b);
+        gif
+    }
+
+    fn gif_lzw_stream(indices: &[u8], min_code_size: u8) -> Vec<u8> {
+        let clear = 1u16 << min_code_size;
+        let end = clear + 1;
+        let code_size = min_code_size + 1;
+        let mut bits = Vec::new();
+        let emit = |code: u16, bits: &mut Vec<u8>| {
+            for bit in 0..code_size {
+                bits.push(((code >> bit) & 1) as u8);
+            }
+        };
+        for index in indices {
+            emit(clear, &mut bits);
+            emit(u16::from(*index), &mut bits);
+        }
+        emit(clear, &mut bits);
+        emit(end, &mut bits);
+        let mut out = Vec::new();
+        for chunk in bits.chunks(8) {
+            let mut byte = 0u8;
+            for (bit, value) in chunk.iter().enumerate() {
+                byte |= value << bit;
+            }
+            out.push(byte);
+        }
+        out
+    }
+
+    fn gif_entry(path: &Path, bytes: &[u8]) -> DirEntry {
+        DirEntry {
+            name: path.file_name().unwrap().to_string_lossy().into_owned(),
+            display_name: path.file_name().unwrap().to_string_lossy().into_owned(),
+            path: path.to_string_lossy().into_owned(),
+            kind: crate::fs::EntryKind::File,
+            is_dir: false,
+            is_symlink: false,
+            is_executable: false,
+            hidden: false,
+            size: bytes.len() as u64,
+            modified_ms: 1000,
+        }
+    }
+
+    fn animated_preview_view() -> PreviewView {
+        let mut view = PreviewView::new();
+        view.sync_layout(
+            PreviewSession { enabled: true },
+            PreviewSettings {
+                enabled: true,
+                mode: PreviewMode::Pane,
+                width: 260,
+            },
+        );
+        view
+    }
+
+    #[test]
+    fn animated_gif_preview_advances_on_deadlines_and_pauses_when_hidden() {
+        let dir = scratch("animated-gif");
+        let bytes = two_frame_gif();
+        let path = dir.join("loop.gif");
+        std::fs::write(&path, &bytes).unwrap();
+        let entry = gif_entry(&path, &bytes);
+        let mut view = animated_preview_view();
+        view.follow(Some(&entry));
+        wait_loaded(&mut view);
+        assert!(!view.is_loading());
+        assert!(view.is_animated());
+        assert!(
+            view.details
+                .iter()
+                .all(|row| row.value != "animated — first frame shown"),
+            "live animation drops the first-frame note"
+        );
+        assert!(
+            view.details
+                .iter()
+                .any(|row| row.label == "note" && row.value == "animated")
+        );
+        {
+            let PreviewContent::Animated {
+                player,
+                width,
+                height,
+            } = &view.content
+            else {
+                panic!("expected animated preview");
+            };
+            assert_eq!((*width, *height), (2, 1));
+            assert_eq!(player.current_index(), 0);
+            assert_eq!(player.current().pixel(0, 0), [255, 0, 0, 255]);
+        }
+        assert_eq!(view.next_deadline_ms(), Some(0));
+        assert!(!view.tick_animation(50, true));
+        assert_eq!(view.next_deadline_ms(), Some(150));
+        assert!(!view.tick_animation(100, true));
+        assert_eq!(view.next_deadline_ms(), Some(150));
+        assert!(view.tick_animation(150, true));
+        {
+            let PreviewContent::Animated { player, .. } = &view.content else {
+                panic!("expected animated preview");
+            };
+            assert_eq!(player.current_index(), 1);
+            assert_eq!(player.current().pixel(1, 0), [0, 0, 255, 255]);
+        }
+        assert_eq!(view.next_deadline_ms(), Some(350));
+
+        assert_eq!(view.next_deadline_ms_for(false), None);
+        assert!(!view.tick_animation(350, false));
+        assert_eq!(view.next_deadline_ms_for(false), None);
+        {
+            let PreviewContent::Animated { player, .. } = &view.content else {
+                panic!("expected animated preview");
+            };
+            assert_eq!(player.current_index(), 1, "hidden preview pauses frames");
+        }
+        assert_eq!(view.next_deadline_ms_for(true), Some(0));
+        assert!(!view.tick_animation(500, true));
+        assert_eq!(view.next_deadline_ms_for(true), Some(700));
+        assert!(view.tick_animation(700, true));
+        {
+            let PreviewContent::Animated { player, .. } = &view.content else {
+                panic!("expected animated preview");
+            };
+            assert_eq!(player.current_index(), 0);
+        }
+        assert_eq!(view.next_deadline_ms_for(true), Some(800));
+
+        view.clear();
+        assert!(!view.is_animated());
+        assert!(matches!(view.content, PreviewContent::Empty));
+        assert_eq!(view.next_deadline_ms(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_and_oversized_gif_previews_fall_back_to_placeholder_note() {
+        let dir = scratch("animated-fallback");
+        let mut view = animated_preview_view();
+
+        let corrupt_path = dir.join("broken.gif");
+        let corrupt = b"GIF89a\x02\x00\x01\x00\x80\x00\x00broken";
+        std::fs::write(&corrupt_path, corrupt).unwrap();
+        view.follow(Some(&gif_entry(&corrupt_path, corrupt)));
+        wait_loaded(&mut view);
+        assert!(matches!(
+            view.content,
+            PreviewContent::Placeholder {
+                glyph: PREVIEW_GLYPH_IMAGE,
+                note: "cannot preview"
+            }
+        ));
+        assert!(!view.is_animated());
+        assert_eq!(view.next_deadline_ms(), None);
+        assert!(
+            view.details
+                .iter()
+                .any(|row| row.label == "note" && row.value == "animated — first frame shown")
+        );
+
+        let huge_dimensions = {
+            let mut gif = Vec::new();
+            gif.extend_from_slice(b"GIF89a");
+            gif.extend_from_slice(&5000u16.to_le_bytes());
+            gif.extend_from_slice(&10u16.to_le_bytes());
+            gif.push(0x80);
+            gif.extend_from_slice(&[0, 0, 0]);
+            gif
+        };
+        let huge_path = dir.join("huge.gif");
+        std::fs::write(&huge_path, &huge_dimensions).unwrap();
+        view.follow(Some(&gif_entry(&huge_path, &huge_dimensions)));
+        wait_loaded(&mut view);
+        assert!(matches!(
+            view.content,
+            PreviewContent::Placeholder {
+                glyph: PREVIEW_GLYPH_IMAGE,
+                note: "cannot preview"
+            }
+        ));
+        assert!(!view.is_animated());
+        assert_eq!(view.next_deadline_ms(), None);
+
+        let huge_file_path = dir.join("huge-file.gif");
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&huge_file_path).unwrap();
+            file.write_all(&huge_dimensions).unwrap();
+            file.set_len(PREVIEW_ANIMATION_MAX_BYTES + 1).unwrap();
+        }
+        let huge_entry = gif_entry(&huge_file_path, &huge_dimensions);
+        view.follow(Some(&huge_entry));
+        wait_loaded(&mut view);
+        assert!(matches!(
+            view.content,
+            PreviewContent::Placeholder {
+                glyph: PREVIEW_GLYPH_IMAGE,
+                note: "cannot preview"
+            }
+        ));
+        assert!(!view.is_animated());
+        assert_eq!(view.next_deadline_ms(), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
