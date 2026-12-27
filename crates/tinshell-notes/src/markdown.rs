@@ -629,15 +629,9 @@ fn parse_inline(
                     index = close + 2;
                     continue;
                 }
-                // Unmatched opener stays visible while valid partial styling applies.
-                let mut content_end = end;
-                if content_end > index + 3 && chars[content_end - 1] == delim {
-                    content_end -= 1;
-                }
-                let style = InlineStyle::default().with_bold();
-                set_range_style(cells, index + 2, content_end, style);
-                parse_inline(chars, index + 2, content_end, cells, tokens, allow_links);
-                index = end;
+                // Leave one unmatched opener literal so a remaining single
+                // delimiter can pair with a closer or apply partial styling.
+                index += 1;
                 continue;
             }
             if let Some(close) = find_emphasis_close(chars, index + 1, end, delim, 1)
@@ -1176,22 +1170,41 @@ mod tests {
     }
 
     #[test]
-    fn partial_bold_markers_stay_visible_and_style_matching_text() {
-        let (_, display) = parse_project("**foo*", 0);
-        assert_eq!(display.text, "**foo*");
-        let styled: String = display
-            .text
-            .chars()
-            .zip((0..display.text.chars().count()).map(|index| {
-                display
-                    .spans
-                    .iter()
-                    .find(|span| index >= span.start && index < span.end)
-                    .map(|span| span.style)
-            }))
-            .filter_map(|(ch, style)| style.is_some_and(|style| style.bold).then_some(ch))
-            .collect();
-        assert_eq!(styled, "foo");
+    fn partial_emphasis_resolves_inner_pair_and_keeps_unmatched_marker() {
+        let (parsed, display) = parse_project("**foo*", 0);
+        assert_eq!(display.text, "*foo");
+        assert_eq!(parsed.tokens.len(), 1);
+        assert_eq!(display.raw_to_display(0), 0);
+        assert_eq!(display.raw_to_display(1), 1);
+        assert_eq!(display.raw_to_display(6), 4);
+        assert_eq!(display.display_to_raw(0), 0);
+        assert_eq!(display.display_to_raw(1), 2);
+        assert_eq!(display.display_to_raw(4), 6);
+        assert!(
+            display
+                .spans
+                .iter()
+                .any(|span| span.style.italic && span.start == 1 && span.end == 4)
+        );
+        assert!(!display.spans.iter().any(|span| span.style.bold));
+
+        let (_, revealed) = parse_project("**foo*", 3);
+        assert_eq!(revealed.text, "**foo*");
+        assert!(revealed.spans.iter().any(|span| span.style.italic));
+
+        let (_, no_close) = parse_project("**foo", 0);
+        assert_eq!(no_close.text, "**foo");
+        assert!(no_close.spans.iter().any(|span| span.style.italic));
+
+        let (_, nested_partial) = parse_project("***foo*", 0);
+        assert_eq!(nested_partial.text, "**foo");
+        assert!(
+            nested_partial
+                .spans
+                .iter()
+                .any(|span| span.style.italic && span.start == 2 && span.end == 5)
+        );
+
         let (_, partial_strike) = parse_project("~~cut~", 0);
         assert_eq!(partial_strike.text, "~~cut~");
         assert!(

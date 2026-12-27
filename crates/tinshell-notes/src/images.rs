@@ -764,6 +764,20 @@ pub(crate) fn image_range_at_cursor(
         .map(|image| (image.token_start, image.token_end))
 }
 
+/// Exact image block selected by buffer selection, resolved to its safe asset
+/// path on disk.
+pub(crate) fn image_path_for_selection(
+    note_path: &Path,
+    text: &str,
+    selection: (usize, usize),
+) -> Option<PathBuf> {
+    let (start, end) = selection;
+    resolved_image_metas(Some(note_path), text)
+        .into_iter()
+        .find(|image| image.token_start == start && image.token_end == end)
+        .map(|image| image.path)
+}
+
 /// Exact image block selected by buffer selection, with bytes ready for
 /// clipboard copy.
 pub(crate) fn image_for_selection(
@@ -771,11 +785,8 @@ pub(crate) fn image_for_selection(
     text: &str,
     selection: (usize, usize),
 ) -> Option<ClipboardImage> {
-    let (start, end) = selection;
-    let meta = resolved_image_metas(Some(note_path), text)
-        .into_iter()
-        .find(|image| image.token_start == start && image.token_end == end)?;
-    let bytes = fs::read(&meta.path).ok()?;
+    let path = image_path_for_selection(note_path, text, selection)?;
+    let bytes = fs::read(&path).ok()?;
     let format = format_from_bytes(&bytes)?;
     Some(ClipboardImage { bytes, format })
 }

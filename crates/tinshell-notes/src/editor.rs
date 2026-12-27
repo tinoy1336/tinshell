@@ -605,6 +605,12 @@ impl NoteEditor {
         images::image_for_selection(Path::new(&self.path), self.buffer.text(), selection)
     }
 
+    /// Resolved asset path when the buffer selects one exact image block.
+    pub fn selected_image_path_for_drag(&self) -> Option<std::path::PathBuf> {
+        let selection = self.buffer.selection()?;
+        images::image_path_for_selection(Path::new(&self.path), self.buffer.text(), selection)
+    }
+
     /// Insert clipboard text at the caret and record the edit.
     pub fn paste_text(&mut self, text: &str, now_ms: u64) -> bool {
         if self.torn || text.is_empty() {
@@ -2921,7 +2927,7 @@ mod tests {
             .borrow()
             .test_line_display_text(0)
             .unwrap();
-        assert_eq!(display_text, "**foo*");
+        assert_eq!(display_text, "*foo");
         assert!(editor.undo(1200));
         assert_eq!(editor.text(), "**foo**");
         let _ = std::fs::remove_dir_all(scratch.dir);

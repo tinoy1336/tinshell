@@ -4050,13 +4050,13 @@ mod tests {
         let good_display = good.lines[0].display.as_ref().unwrap();
         let broken_display = broken.lines[0].display.as_ref().unwrap();
         assert_eq!(good_display.text, "foo");
-        assert_eq!(broken_display.text, "**foo*");
-        let bold_flags: Vec<bool> = broken_display
+        assert_eq!(broken_display.text, "*foo");
+        let italic_flags: Vec<bool> = broken_display
             .spans
             .iter()
-            .map(|span| span.style.bold)
+            .map(|span| span.style.italic)
             .collect();
-        assert!(bold_flags.contains(&true));
+        assert!(italic_flags.contains(&true));
         assert_ne!(good.lines[0].layout_hash, broken.lines[0].layout_hash);
         let (_, hidden_hash) =
             line_projection_key(good_display, &good.lines[0].reveal, &good.lines[0].spec);

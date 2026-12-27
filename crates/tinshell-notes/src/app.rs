@@ -61,6 +61,7 @@ struct NoteDragState {
     start_y: f64,
     serial: Option<u32>,
     text: String,
+    image_path: Option<std::path::PathBuf>,
     started: bool,
 }
 
@@ -1135,7 +1136,15 @@ fn note_uri_path(path: &str) -> String {
         .unwrap_or_else(|_| path.to_string())
 }
 
-fn note_drag_payload(path: &str, selection: &str) -> (Vec<String>, Option<String>) {
+fn note_drag_payload(
+    path: &str,
+    selection: &str,
+    image_path: Option<&std::path::Path>,
+) -> (Vec<String>, Option<String>) {
+    if let Some(image_path) = image_path {
+        let resolved = note_uri_path(&image_path.to_string_lossy());
+        return (vec![resolved], None);
+    }
     let paths = vec![note_uri_path(path)];
     let text = (!selection.is_empty()).then(|| selection.to_string());
     (paths, text)
@@ -1412,6 +1421,8 @@ impl WindowApplication for NotesApp {
                                 self.windows[index].editor.reset_blink(self.now);
                                 return;
                             }
+                            let image_path =
+                                self.windows[index].editor.selected_image_path_for_drag();
                             if let Some(text) = self.windows[index]
                                 .editor
                                 .begin_selection_drag(&style, width, height, *x, *y, self.now)
@@ -1422,6 +1433,7 @@ impl WindowApplication for NotesApp {
                                     start_y: *y,
                                     serial: *serial,
                                     text,
+                                    image_path,
                                     started: false,
                                 });
                                 self.focus_note(path);
@@ -1453,7 +1465,11 @@ impl WindowApplication for NotesApp {
                                 {
                                     if inside_viewport {
                                         drag.started = true;
-                                        let (paths, text) = note_drag_payload(path, &drag.text);
+                                        let (paths, text) = note_drag_payload(
+                                            path,
+                                            &drag.text,
+                                            drag.image_path.as_deref(),
+                                        );
                                         if let Ok(icon) = render_note_drag_icon() {
                                             pending = Some(PendingNoteDragStart {
                                                 paths,
@@ -3498,7 +3514,170 @@ mod tests {
         assert_eq!(request.paths, vec![path.clone()]);
         assert_eq!(request.text.as_deref(), Some("hello"));
         assert_eq!((request.icon.width(), request.icon.height()), (42, 42));
-        assert_eq!(note_drag_payload(&path, ""), (vec![path.clone()], None));
+        assert_eq!(
+            note_drag_payload(&path, "", None),
+            (vec![path.clone()], None)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn drag_source_offers_image_uri_without_markdown_for_exact_image_block_selection() {
+        let dir = scratch("drag-image-uri");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        let asset =
+            crate::images::save_image_asset(Path::new(&path), &fixture_png(40, 20)).unwrap();
+        let markdown = crate::images::image_markdown("pic", &asset.relative_link);
+        app.type_note_text(&path, &markdown, 1);
+        app.flush_all(1000);
+        let markdown_chars = markdown.chars().count();
+        app.editor_for_mut(&path)
+            .unwrap()
+            .buffer_mut()
+            .select_range(0, markdown_chars);
+        let (width, height) = config::window_size(&app.config);
+        let style = crate::style::NotesStyle::from_store(&app.config);
+        let viewport = crate::render::notes_viewport(&style, width, height);
+        let (sx, sy) = (viewport.x + 20.0, viewport.y + 20.0);
+        app.window_event(
+            &path,
+            &WindowEvent::Pointer {
+                window: tinshell_app::WindowId(1),
+                kind: PointerKind::Press(0x110),
+                source: tinshell_app::InputSource::Pointer,
+                x: sx,
+                y: sy,
+                modifiers: Default::default(),
+                serial: Some(9),
+            },
+        );
+        app.window_event(
+            &path,
+            &WindowEvent::Pointer {
+                window: tinshell_app::WindowId(1),
+                kind: PointerKind::Motion,
+                source: tinshell_app::InputSource::Pointer,
+                x: sx + 24.0,
+                y: sy + 12.0,
+                modifiers: Default::default(),
+                serial: None,
+            },
+        );
+        let request = WindowApplication::take_drag_start(&mut app).expect("image drag start");
+        assert_eq!(request.serial, 9);
+        assert_eq!(
+            request.paths,
+            vec![note_uri_path(&asset.path.to_string_lossy())]
+        );
+        assert_eq!(request.text, None, "image drag must not send markdown text");
+        let uri_list = tinshell_app::clipboard::uri_list_payload(&request.paths);
+        assert!(uri_list.starts_with("file://"));
+        assert!(uri_list.ends_with("\r\n"));
+        assert!(uri_list.contains(&asset.file_name));
+        assert!(!uri_list.contains("!["));
+        app.window_event(
+            &path,
+            &WindowEvent::Pointer {
+                window: tinshell_app::WindowId(1),
+                kind: PointerKind::Release(0x110),
+                source: tinshell_app::InputSource::Pointer,
+                x: sx + 24.0,
+                y: sy + 12.0,
+                modifiers: Default::default(),
+                serial: None,
+            },
+        );
+
+        let mixed_text = format!("{markdown}\nplain");
+        app.editor_for_mut(&path)
+            .unwrap()
+            .buffer_mut()
+            .set_text(mixed_text.clone());
+        let selection_len = mixed_text.chars().count();
+        app.editor_for_mut(&path)
+            .unwrap()
+            .buffer_mut()
+            .select_range(0, selection_len);
+        app.window_event(
+            &path,
+            &WindowEvent::Pointer {
+                window: tinshell_app::WindowId(1),
+                kind: PointerKind::Press(0x110),
+                source: tinshell_app::InputSource::Pointer,
+                x: sx,
+                y: sy,
+                modifiers: Default::default(),
+                serial: Some(10),
+            },
+        );
+        app.window_event(
+            &path,
+            &WindowEvent::Pointer {
+                window: tinshell_app::WindowId(1),
+                kind: PointerKind::Motion,
+                source: tinshell_app::InputSource::Pointer,
+                x: sx + 24.0,
+                y: sy + 12.0,
+                modifiers: Default::default(),
+                serial: None,
+            },
+        );
+        let mixed = WindowApplication::take_drag_start(&mut app).expect("mixed drag start");
+        assert_eq!(mixed.paths, vec![path.clone()]);
+        assert_eq!(mixed.text.as_deref(), Some(mixed_text.as_str()));
+        app.window_event(
+            &path,
+            &WindowEvent::Pointer {
+                window: tinshell_app::WindowId(1),
+                kind: PointerKind::Release(0x110),
+                source: tinshell_app::InputSource::Pointer,
+                x: sx + 24.0,
+                y: sy + 12.0,
+                modifiers: Default::default(),
+                serial: None,
+            },
+        );
+
+        let missing = "![pic](missing.png)";
+        app.editor_for_mut(&path)
+            .unwrap()
+            .buffer_mut()
+            .set_text(missing);
+        app.editor_for_mut(&path)
+            .unwrap()
+            .buffer_mut()
+            .select_range(0, missing.chars().count());
+        let (mx, my) = (viewport.x + 10.0, viewport.y + 8.0);
+        app.window_event(
+            &path,
+            &WindowEvent::Pointer {
+                window: tinshell_app::WindowId(1),
+                kind: PointerKind::Press(0x110),
+                source: tinshell_app::InputSource::Pointer,
+                x: mx,
+                y: my,
+                modifiers: Default::default(),
+                serial: Some(11),
+            },
+        );
+        app.window_event(
+            &path,
+            &WindowEvent::Pointer {
+                window: tinshell_app::WindowId(1),
+                kind: PointerKind::Motion,
+                source: tinshell_app::InputSource::Pointer,
+                x: mx + 24.0,
+                y: my + 12.0,
+                modifiers: Default::default(),
+                serial: None,
+            },
+        );
+        let missing_request =
+            WindowApplication::take_drag_start(&mut app).expect("missing image fallback drag");
+        assert_eq!(missing_request.paths, vec![path.clone()]);
+        assert_eq!(missing_request.text.as_deref(), Some(missing));
         let _ = std::fs::remove_dir_all(dir);
     }
 
