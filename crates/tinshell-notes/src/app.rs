@@ -22,8 +22,8 @@ use crate::clipboard::{ImageClipboard, SystemClipboard};
 use crate::commands;
 use crate::config;
 use crate::editor::{
-    EditorOptions, HistoryInfo, NoteEditor, NoteKeyAction, NotePrompter, RoutePrompter,
-    SaveAsOutcome,
+    EditorOptions, HistoryInfo, NoteEditor, NoteKeyAction, NoteLinkOpener, NotePrompter,
+    RoutePrompter, SaveAsOutcome, SystemNoteLinkOpener,
 };
 use crate::history_store;
 use crate::notes::{ColdStart, NoteRegistry, OpenNote, file_basename};
@@ -84,6 +84,7 @@ pub struct NotesApp {
     pub cold_start: ColdStart,
     pub hypr: Box<dyn HyprlandBridge>,
     pub prompter: Box<dyn NotePrompter>,
+    pub link_opener: Box<dyn NoteLinkOpener>,
     pub clipboard: Box<dyn TextClipboard>,
     image_clipboard: Box<dyn ImageClipboard>,
     pub quit_when_empty: bool,
@@ -124,6 +125,7 @@ impl NotesApp {
             cold_start: ColdStart::new(),
             hypr: Box::new(SystemHyprland::default()),
             prompter: Box::new(prompter),
+            link_opener: Box::new(SystemNoteLinkOpener),
             clipboard: Box::new(clipboard_backend.clone()),
             image_clipboard: Box::new(clipboard_backend),
             quit_when_empty: false,
@@ -184,6 +186,10 @@ impl NotesApp {
 
     pub fn set_prompter(&mut self, prompter: Box<dyn NotePrompter>) {
         self.prompter = prompter;
+    }
+
+    pub fn set_link_opener(&mut self, opener: Box<dyn NoteLinkOpener>) {
+        self.link_opener = opener;
     }
 
     pub fn set_clipboard(&mut self, clipboard: Box<dyn TextClipboard>) {
@@ -1374,6 +1380,17 @@ impl WindowApplication for NotesApp {
                                 return;
                             }
                             let style = crate::style::NotesStyle::from_store(&self.config);
+                            if let Some(destination) = self.windows[index]
+                                .editor
+                                .link_at(&style, width, height, *x, *y)
+                            {
+                                if crate::markdown::safe_link_target(&destination).is_some() {
+                                    let _ = self.link_opener.open(&destination);
+                                }
+                                self.focus_note(path);
+                                self.windows[index].editor.reset_blink(self.now);
+                                return;
+                            }
                             if let Some(text) = self.windows[index]
                                 .editor
                                 .begin_selection_drag(&style, width, height, *x, *y, self.now)
@@ -3611,6 +3628,114 @@ mod tests {
         assert!(app.next_deadline().is_none());
         assert!(app.session.poll_deadline().is_some());
         assert!(app.wake_deadline().is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn link_click_routes_through_link_opener_and_refuses_unsafe_urls() {
+        struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+        impl NoteLinkOpener for Recorder {
+            fn open(&mut self, target: &str) -> Result<(), String> {
+                self.0.lock().unwrap().push(target.to_string());
+                Ok(())
+            }
+        }
+        let dir = scratch("link-click");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        app.set_link_opener(Box::new(Recorder(opened.clone())));
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        app.type_note_text(&path, "see [docs](https://example.com) now", 1);
+        let (width, height) = app.window_dimensions(&path);
+        let style = crate::style::NotesStyle::from_store(&app.config);
+        let geometry = app.windows[0]
+            .editor
+            .note_geometry(&style, width, height, 1);
+        let text = app.editor_for(&path).unwrap().text().to_string();
+        let mut point = None;
+        let mut x = geometry.viewport.x;
+        while x < geometry.viewport.right() {
+            let y = geometry.viewport.y + geometry.line_height / 2.0;
+            if let Some(crate::render::NoteHit::Link { .. }) =
+                crate::render::hit_test_point_in(&style, &text, None, width, height, 0.0, x, y)
+            {
+                point = Some((x, y));
+                break;
+            }
+            x += 0.5;
+        }
+        let (link_x, link_y) = point.expect("rendered link hit region");
+        app.window_event(
+            &path,
+            &pointer_event(PointerKind::Press(0x110), link_x, link_y),
+        );
+        assert_eq!(opened.lock().unwrap().as_slice(), ["https://example.com"]);
+
+        app.type_note_text(&path, " [bad](javascript:alert(1))", 2);
+        let text = app.editor_for(&path).unwrap().text().to_string();
+        let mut bad_point = None;
+        let mut bad_x = geometry.viewport.x;
+        while bad_x < geometry.viewport.right() {
+            let y = geometry.viewport.y + geometry.line_height / 2.0;
+            if let Some(crate::render::NoteHit::Link { destination, .. }) =
+                crate::render::hit_test_point_in(&style, &text, None, width, height, 0.0, bad_x, y)
+                && destination == "javascript:alert(1)"
+            {
+                bad_point = Some((bad_x, y));
+                break;
+            }
+            bad_x += 0.5;
+        }
+        let (bad_x, bad_y) = bad_point.expect("unsafe link styled region");
+        app.window_event(
+            &path,
+            &pointer_event(PointerKind::Press(0x110), bad_x, bad_y),
+        );
+        assert_eq!(opened.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn checkbox_click_toggles_raw_marker_and_undo_restores_it() {
+        let dir = scratch("checkbox-click");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        app.type_note_text(&path, "- [ ] task", 1);
+        let (width, height) = app.window_dimensions(&path);
+        let style = crate::style::NotesStyle::from_store(&app.config);
+        let geometry = app.windows[0]
+            .editor
+            .note_geometry(&style, width, height, 1);
+        let text = app.editor_for(&path).unwrap().text().to_string();
+        let mut point = None;
+        let mut x = geometry.viewport.x;
+        while x < geometry.viewport.x + 40.0 {
+            let y = geometry.viewport.y + geometry.line_height / 2.0;
+            if let Some(crate::render::NoteHit::Checkbox { .. }) =
+                crate::render::hit_test_point_in(&style, &text, None, width, height, 0.0, x, y)
+            {
+                point = Some((x, y));
+                break;
+            }
+            x += 0.5;
+        }
+        let (check_x, check_y) = point.expect("checkbox hit region");
+        app.window_event(
+            &path,
+            &pointer_event(PointerKind::Press(0x110), check_x, check_y),
+        );
+        assert_eq!(app.editor_for(&path).unwrap().text(), "- [x] task");
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            app.handle_note_key(&path, Key::Character('z'), ctrl, 2),
+            NoteKeyAction::Handled
+        );
+        assert_eq!(app.editor_for(&path).unwrap().text(), "- [ ] task");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
