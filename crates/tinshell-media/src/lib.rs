@@ -8,6 +8,7 @@ pub mod cache;
 pub mod classify;
 pub mod commands;
 pub mod config;
+pub mod cover_art;
 pub mod gstreamer;
 pub mod media_load;
 pub mod mpris;
@@ -28,6 +29,7 @@ pub use app::{BackendFactory, MediaApp, MediaWindow};
 pub use cache::StillCache;
 pub use classify::{MediaKind, is_still_image, media_kind};
 pub use config::{defaults, open, prune_removed_keys, schema};
+pub use cover_art::{CoverArt, CoverArtSource, folder_cover_path, load_cover_art};
 pub use gstreamer::{
     AudioSinkConfig, DEFAULT_PLAY_FLAGS, DEFAULT_VIDEO_CAPS, GStreamerBackend, GStreamerOptions,
     PlayFlags, VideoSinkConfig, default_backend,

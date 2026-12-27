@@ -1492,6 +1492,7 @@ impl MediaApp {
             animation,
             img_w,
             img_h,
+            art,
             restore,
         } = prepared;
         let prepared_surface = if mode == MediaWindowMode::Viewer {
@@ -1531,6 +1532,7 @@ impl MediaApp {
                 }
                 Some(RestoreSpec::Transport) => {
                     window.state.end_loading();
+                    window.state.apply_art_frame(art);
                     window.pipeline.finish_restore();
                     window.state.show_controls(now, auto_hide);
                     window.still_surface = None;
@@ -1546,6 +1548,7 @@ impl MediaApp {
                 }
                 None => {
                     window.state.apply_prepared_transport(&path);
+                    window.state.apply_art_frame(art);
                     window.pipeline.open(&path);
                     window.state.show_controls(now, auto_hide);
                     window.still_surface = None;

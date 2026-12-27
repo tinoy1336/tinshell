@@ -8,8 +8,12 @@ use std::thread;
 
 use cairo::{Format, ImageSurface};
 
+use crate::pipeline::Frame;
+
 use crate::animated::AnimatedPlayer;
 use crate::classify::{MediaKind, is_still_image, media_kind};
+use crate::cover_art::load_cover_art;
+use crate::pipeline::is_stream_url;
 use crate::state::{MediaWindowPayload, MediaZoomPayload, ring_target_exists};
 use crate::window::{MediaWindowMode, ring_for};
 
@@ -81,7 +85,15 @@ pub(crate) struct PreparedMedia {
     pub animation: Option<AnimatedPlayer>,
     pub img_w: u32,
     pub img_h: u32,
+    pub art: Option<Frame>,
     pub restore: Option<RestoreSpec>,
+}
+
+fn transport_cover_art(target: &str) -> Option<Frame> {
+    if media_kind(target) != MediaKind::Audio || is_stream_url(target) {
+        return None;
+    }
+    load_cover_art(Path::new(target)).map(crate::cover_art::CoverArt::into_frame)
 }
 
 fn prepare_viewer(
@@ -126,6 +138,7 @@ pub(crate) fn prepare(
             animation,
             img_w,
             img_h,
+            art: None,
             restore: None,
         });
     }
@@ -141,6 +154,7 @@ pub(crate) fn prepare(
             animation,
             img_w,
             img_h,
+            art: None,
             restore: None,
         });
     }
@@ -159,6 +173,7 @@ pub(crate) fn prepare(
         animation: None,
         img_w: 0,
         img_h: 0,
+        art: transport_cover_art(target),
         restore: None,
     })
 }
@@ -198,6 +213,7 @@ fn prepare_restore(
             animation,
             img_w,
             img_h,
+            art: None,
             restore: Some(RestoreSpec::Viewer {
                 zoom: payload.zoom.clone(),
                 animation_frame: payload.animation_frame,
@@ -217,6 +233,7 @@ fn prepare_restore(
         animation: None,
         img_w: 0,
         img_h: 0,
+        art: transport_cover_art(&payload.path),
         restore: Some(RestoreSpec::Transport),
     })
 }

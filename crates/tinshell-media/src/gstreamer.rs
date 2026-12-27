@@ -672,14 +672,7 @@ mod sys {
 
     fn sample_art(sample: *mut GstSample) -> Option<Frame> {
         let bytes = sample_bytes(sample)?;
-        let image = image::load_from_memory(&bytes).ok()?;
-        let rgba = image.to_rgba8();
-        let (width, height) = (rgba.width(), rgba.height());
-        (width > 0 && height > 0).then(|| Frame {
-            width,
-            height,
-            rgba: rgba.into_raw(),
-        })
+        crate::cover_art::cover_art_from_bytes(&bytes).map(crate::cover_art::CoverArt::into_frame)
     }
 
     fn sample_frame(sample: *mut GstSample) -> Option<Frame> {
