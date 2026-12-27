@@ -1411,6 +1411,13 @@ fn draw_thumbnail(canvas: &Canvas, rect: Rect, surface: &cairo::ImageSurface, ra
     let y = rect.y + (rect.height - height) / 2.0;
     cr.translate(x, y);
     cr.scale(scale, scale);
+    cr.rectangle(
+        0.0,
+        0.0,
+        f64::from(surface.width()),
+        f64::from(surface.height()),
+    );
+    cr.clip();
     let pattern = cairo::SurfacePattern::create(surface);
     pattern.set_extend(cairo::Extend::Pad);
     let _ = cr.set_source(&pattern);
@@ -2715,6 +2722,240 @@ mod tests {
             surface_pixel(&rendered, clear_x, y),
             surface_pixel(&plain, clear_x, y),
             "transparent thumbnail pixels leave the backdrop untouched"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn logical_pixel(surface: &cairo::ImageSurface, x: f64, y: f64, scale: f64) -> [u8; 4] {
+        surface_pixel(
+            surface,
+            (x * scale).floor() as i32,
+            (y * scale).floor() as i32,
+        )
+    }
+
+    #[test]
+    fn wide_screenshot_thumbnail_keeps_aspect_and_does_not_pad_edges() {
+        let dir = scratch("wide-aspect");
+        let p = paths(&dir);
+        let config_store = config::open(&p);
+        let style = ClipboardStyle::from_config(&config_store);
+        let data_store = ClipboardStore::new(dir.join("data/clipboard"));
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 978, 92).unwrap();
+        {
+            let cr = cairo::Context::new(&surface).unwrap();
+            cr.set_source_rgb(0.9, 0.15, 0.1);
+            cr.rectangle(0.0, 0.0, 800.0, 30.0);
+            cr.fill().unwrap();
+            cr.set_source_rgb(0.1, 0.8, 0.2);
+            cr.rectangle(0.0, 30.0, 800.0, 32.0);
+            cr.fill().unwrap();
+            cr.set_source_rgb(0.15, 0.25, 0.9);
+            cr.rectangle(0.0, 62.0, 800.0, 30.0);
+            cr.fill().unwrap();
+        }
+        let mut bytes = Vec::new();
+        surface.write_to_png(&mut bytes).unwrap();
+        assert!(data_store.save_image("wide", &bytes, ImageExt::Png));
+        let mut thumbs = ThumbnailStore::new(data_store.clone());
+        assert!(thumbs.ensure_thumb("wide", ImageExt::Png));
+        {
+            let texture = thumbs.texture("wide").unwrap();
+            assert_eq!((texture.width(), texture.height()), (96, 9));
+        }
+        let entries = vec![ClipboardEntry::image(
+            "wide",
+            1_700_000_000_000,
+            ImageExt::Png,
+            Some("h".into()),
+        )];
+        let pinned = BTreeSet::new();
+        let mut state = render_state(&style, &entries, &pinned);
+        let layout = compute_layout(&state);
+        let thumb_rect = layout.rows[0].thumb_rect.unwrap();
+        let render_scale = 2.0;
+        state.thumbs = Some(&mut thumbs);
+        let rendered_png = render_picker_png(&mut state, render_scale).unwrap();
+        let rendered =
+            cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(&rendered_png)).unwrap();
+        let plain_png = {
+            let mut plain = render_state(&style, &entries, &pinned);
+            render_picker_png(&mut plain, render_scale).unwrap()
+        };
+        let plain =
+            cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(&plain_png)).unwrap();
+        let sw = 96.0;
+        let sh = 9.0;
+        let fit = (thumb_rect.width / sw).min(thumb_rect.height / sh);
+        let image_w = sw * fit;
+        let image_h = sh * fit;
+        let image_x = thumb_rect.x + (thumb_rect.width - image_w) / 2.0;
+        let image_y = thumb_rect.y + (thumb_rect.height - image_h) / 2.0;
+        assert!(
+            image_h < thumb_rect.height * 0.25,
+            "wide thumbnail occupies a letterboxed strip: {image_h} of {}",
+            thumb_rect.height
+        );
+        let opaque_x = image_x + 10.0;
+        let red = logical_pixel(&rendered, opaque_x, image_y + 1.5, render_scale);
+        let green = logical_pixel(&rendered, opaque_x, image_y + 4.5, render_scale);
+        let blue = logical_pixel(&rendered, opaque_x, image_y + 7.5, render_scale);
+        assert!(red[0] > 180 && red[1] < 100, "top band red: {red:?}");
+        assert!(
+            green[1] > 150 && green[0] < 100,
+            "middle band green: {green:?}"
+        );
+        assert!(blue[2] > 180 && blue[0] < 100, "bottom band blue: {blue:?}");
+        for y in [image_y - 5.0, image_y + image_h + 5.0] {
+            assert_eq!(
+                logical_pixel(&rendered, opaque_x, y, render_scale),
+                logical_pixel(&plain, opaque_x, y, render_scale),
+                "letterbox row {y} stays transparent to the backdrop"
+            );
+        }
+        let clear_x = image_x + image_w - 4.0;
+        assert_eq!(
+            logical_pixel(&rendered, clear_x, image_y + image_h / 2.0, render_scale),
+            logical_pixel(&plain, clear_x, image_y + image_h / 2.0, render_scale),
+            "transparent right part stays see-through"
+        );
+        let box_x0 = (thumb_rect.x * render_scale).floor() as i32;
+        let box_y0 = (thumb_rect.y * render_scale).floor() as i32;
+        let box_x1 = (thumb_rect.right() * render_scale).ceil() as i32;
+        let box_y1 = (thumb_rect.bottom() * render_scale).ceil() as i32;
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (i32::MAX, -1, i32::MAX, -1);
+        for y in box_y0..box_y1 {
+            for x in box_x0..box_x1 {
+                if surface_pixel(&rendered, x, y) != surface_pixel(&plain, x, y) {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(max_y >= 0, "thumbnail changed pixels inside the row box");
+        let changed_h = max_y - min_y + 1;
+        assert!(
+            changed_h <= (image_h * render_scale).ceil() as i32 + 2,
+            "changed pixels stay in the fitted strip, got height {changed_h}"
+        );
+        assert!(
+            max_y < (thumb_rect.bottom() * render_scale) as i32 && min_y > box_y0,
+            "no edge pixels padded above or below the strip"
+        );
+        assert!(
+            min_x >= (image_x * render_scale).floor() as i32 - 1
+                && max_x <= ((image_x + image_w) * render_scale).ceil() as i32,
+            "changed pixels stay inside the fitted strip horizontally"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tall_screenshot_thumbnail_keeps_aspect_and_does_not_pad_edges() {
+        let dir = scratch("tall-aspect");
+        let p = paths(&dir);
+        let config_store = config::open(&p);
+        let style = ClipboardStyle::from_config(&config_store);
+        let data_store = ClipboardStore::new(dir.join("data/clipboard"));
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 462, 1010).unwrap();
+        {
+            let cr = cairo::Context::new(&surface).unwrap();
+            cr.set_source_rgb(0.9, 0.15, 0.1);
+            cr.rectangle(0.0, 0.0, 154.0, 1010.0);
+            cr.fill().unwrap();
+            cr.set_source_rgb(0.1, 0.8, 0.2);
+            cr.rectangle(154.0, 0.0, 154.0, 1010.0);
+            cr.fill().unwrap();
+            cr.set_source_rgb(0.15, 0.25, 0.9);
+            cr.rectangle(308.0, 0.0, 154.0, 1010.0);
+            cr.fill().unwrap();
+        }
+        let mut bytes = Vec::new();
+        surface.write_to_png(&mut bytes).unwrap();
+        assert!(data_store.save_image("tall", &bytes, ImageExt::Png));
+        let mut thumbs = ThumbnailStore::new(data_store.clone());
+        assert!(thumbs.ensure_thumb("tall", ImageExt::Png));
+        {
+            let texture = thumbs.texture("tall").unwrap();
+            assert_eq!((texture.width(), texture.height()), (44, 96));
+        }
+        let entries = vec![ClipboardEntry::image(
+            "tall",
+            1_700_000_000_000,
+            ImageExt::Png,
+            Some("h".into()),
+        )];
+        let pinned = BTreeSet::new();
+        let mut state = render_state(&style, &entries, &pinned);
+        let layout = compute_layout(&state);
+        let thumb_rect = layout.rows[0].thumb_rect.unwrap();
+        let render_scale = 2.0;
+        state.thumbs = Some(&mut thumbs);
+        let rendered_png = render_picker_png(&mut state, render_scale).unwrap();
+        let rendered =
+            cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(&rendered_png)).unwrap();
+        let plain_png = {
+            let mut plain = render_state(&style, &entries, &pinned);
+            render_picker_png(&mut plain, render_scale).unwrap()
+        };
+        let plain =
+            cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(&plain_png)).unwrap();
+        let sw = 44.0;
+        let sh = 96.0;
+        let fit = (thumb_rect.width / sw).min(thumb_rect.height / sh);
+        let image_w = sw * fit;
+        let image_h = sh * fit;
+        let image_x = thumb_rect.x + (thumb_rect.width - image_w) / 2.0;
+        let image_y = thumb_rect.y + (thumb_rect.height - image_h) / 2.0;
+        assert!(
+            image_w < thumb_rect.width * 0.5,
+            "tall thumbnail occupies a narrow centred strip: {image_w} of {}",
+            thumb_rect.width
+        );
+        let mid_y = image_y + image_h / 2.0;
+        for x in [image_x - 5.0, image_x + image_w + 5.0] {
+            assert_eq!(
+                logical_pixel(&rendered, x, mid_y, render_scale),
+                logical_pixel(&plain, x, mid_y, render_scale),
+                "side letterbox column {x} stays transparent to the backdrop"
+            );
+        }
+        let left = logical_pixel(&rendered, image_x + 3.0, mid_y, render_scale);
+        let middle = logical_pixel(&rendered, image_x + image_w / 2.0, mid_y, render_scale);
+        let right = logical_pixel(&rendered, image_x + image_w - 3.0, mid_y, render_scale);
+        assert!(left[0] > 180 && left[1] < 100, "left band red: {left:?}");
+        assert!(
+            middle[1] > 150 && middle[0] < 100,
+            "middle band green: {middle:?}"
+        );
+        assert!(
+            right[2] > 180 && right[0] < 100,
+            "right band blue: {right:?}"
+        );
+        let box_x0 = (thumb_rect.x * render_scale).floor() as i32;
+        let box_y0 = (thumb_rect.y * render_scale).floor() as i32;
+        let box_x1 = (thumb_rect.right() * render_scale).ceil() as i32;
+        let box_y1 = (thumb_rect.bottom() * render_scale).ceil() as i32;
+        let (mut min_x, mut max_x) = (i32::MAX, -1);
+        for y in box_y0..box_y1 {
+            for x in box_x0..box_x1 {
+                if surface_pixel(&rendered, x, y) != surface_pixel(&plain, x, y) {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+            }
+        }
+        assert!(max_x >= 0, "thumbnail changed pixels inside the row box");
+        let changed_w = max_x - min_x + 1;
+        assert!(
+            changed_w <= (image_w * render_scale).ceil() as i32 + 2,
+            "changed pixels stay in the fitted strip, got width {changed_w}"
+        );
+        assert!(
+            min_x > box_x0 && max_x < box_x1 - 1,
+            "no edge pixels padded left or right of the strip"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

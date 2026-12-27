@@ -321,6 +321,23 @@ mod tests {
     }
 
     #[test]
+    fn wide_and_tall_sources_keep_aspect_ratios() {
+        let dir = scratch("aspects");
+        for (name, width, height, expected) in
+            [("wide", 978, 92, (96, 9)), ("tall", 462, 1010, (44, 96))]
+        {
+            let src = dir.join(format!("{name}.png"));
+            let out = dir.join("thumbs").join(format!("{name}.png"));
+            write_fixture_png(&src, width, height, Paint::from_rgb8(10, 20, 30, 1.0));
+            assert_eq!(build_thumbnail(&src, &out).unwrap(), expected);
+            let mut file = File::open(&out).unwrap();
+            let decoded = ImageSurface::create_from_png(&mut file).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), expected);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn gif_still_builds_thumbnail_through_shared_decoder() {
         let dir = scratch("gif");
         let store = ClipboardStore::new(&dir);
