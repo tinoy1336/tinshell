@@ -492,8 +492,8 @@ fn compute_columns(listing: Rect, widths: (f64, f64, f64)) -> ColumnLayout {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct TextWidthKey {
+#[derive(Debug, Clone, PartialEq)]
+struct TextWidthEntry {
     text: String,
     family: String,
     size_bits: u64,
@@ -501,31 +501,75 @@ struct TextWidthKey {
     ellipsize: bool,
     wrap_bits: Option<u64>,
     letter_spacing_bits: u64,
+    width: f64,
 }
 
 const TEXT_WIDTH_CACHE_CAP: usize = 2048;
 
+#[derive(Default)]
+struct TextWidthCache {
+    buckets: HashMap<u64, Vec<TextWidthEntry>>,
+    count: usize,
+}
+
 thread_local! {
-    static TEXT_WIDTH_CACHE: RefCell<HashMap<TextWidthKey, f64>> = RefCell::new(HashMap::new());
+    static TEXT_WIDTH_CACHE: RefCell<TextWidthCache> = RefCell::new(TextWidthCache::default());
+}
+
+#[cfg(test)]
+fn text_width_cache_len() -> usize {
+    TEXT_WIDTH_CACHE.with(|cache| cache.borrow().count)
+}
+
+fn text_width_hash(text: &str, style: &tinshell_draw::TextStyle, weight: u8) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for byte in bytes {
+            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(text.as_bytes());
+    feed(&[0]);
+    feed(style.family.as_bytes());
+    feed(&style.size_px.to_bits().to_le_bytes());
+    feed(&[weight, u8::from(style.ellipsize)]);
+    feed(
+        &style
+            .wrap_width
+            .map(f64::to_bits)
+            .unwrap_or(0)
+            .to_le_bytes(),
+    );
+    feed(&style.letter_spacing.to_bits().to_le_bytes());
+    hash
 }
 
 fn measure_text_width(text: &str, style: &tinshell_draw::TextStyle) -> f64 {
-    let key = TextWidthKey {
-        text: text.to_string(),
-        family: style.family.clone(),
-        size_bits: style.size_px.to_bits(),
-        weight: match style.weight {
-            TextStyleWeight::Normal => 0,
-            TextStyleWeight::SemiBold => 1,
-            TextStyleWeight::Bold => 2,
-        },
-        ellipsize: style.ellipsize,
-        wrap_bits: style.wrap_width.map(f64::to_bits),
-        letter_spacing_bits: style.letter_spacing.to_bits(),
+    let weight = match style.weight {
+        TextStyleWeight::Normal => 0,
+        TextStyleWeight::SemiBold => 1,
+        TextStyleWeight::Bold => 2,
     };
+    let size_bits = style.size_px.to_bits();
+    let wrap_bits = style.wrap_width.map(f64::to_bits);
+    let letter_spacing_bits = style.letter_spacing.to_bits();
+    let hash = text_width_hash(text, style, weight);
     TEXT_WIDTH_CACHE.with(|cache| {
-        if let Some(width) = cache.borrow().get(&key) {
-            return *width;
+        {
+            let cache = cache.borrow();
+            if let Some(bucket) = cache.buckets.get(&hash)
+                && let Some(entry) = bucket.iter().find(|entry| {
+                    entry.text == text
+                        && entry.family == style.family
+                        && entry.size_bits == size_bits
+                        && entry.weight == weight
+                        && entry.ellipsize == style.ellipsize
+                        && entry.wrap_bits == wrap_bits
+                        && entry.letter_spacing_bits == letter_spacing_bits
+                })
+            {
+                return entry.width;
+            }
         }
         let (surface, cr) = tinshell_draw::Canvas::new_surface(1, 1).expect("one pixel surface");
         let canvas = tinshell_draw::Canvas::new(&cr);
@@ -534,10 +578,21 @@ fn measure_text_width(text: &str, style: &tinshell_draw::TextStyle) -> f64 {
         drop(cr);
         drop(surface);
         let mut cache = cache.borrow_mut();
-        if cache.len() >= TEXT_WIDTH_CACHE_CAP {
-            cache.clear();
+        if cache.count >= TEXT_WIDTH_CACHE_CAP {
+            cache.buckets.clear();
+            cache.count = 0;
         }
-        cache.insert(key, width);
+        cache.buckets.entry(hash).or_default().push(TextWidthEntry {
+            text: text.to_string(),
+            family: style.family.clone(),
+            size_bits,
+            weight,
+            ellipsize: style.ellipsize,
+            wrap_bits,
+            letter_spacing_bits,
+            width,
+        });
+        cache.count += 1;
         width
     })
 }
@@ -3367,16 +3422,20 @@ mod tests {
     }
     #[test]
     fn chooser_text_width_measurements_reuse_cached_entries() {
-        TEXT_WIDTH_CACHE.with(|cache| cache.borrow_mut().clear());
+        TEXT_WIDTH_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.buckets.clear();
+            cache.count = 0;
+        });
         let style = action_text_style(TextStyleWeight::Bold);
         let first = measure_text_width("Open", &style);
-        assert_eq!(TEXT_WIDTH_CACHE.with(|cache| cache.borrow().len()), 1);
+        assert_eq!(text_width_cache_len(), 1);
         let second = measure_text_width("Open", &style);
         assert_eq!(first, second);
-        assert_eq!(TEXT_WIDTH_CACHE.with(|cache| cache.borrow().len()), 1);
+        assert_eq!(text_width_cache_len(), 1);
         let other = measure_text_width("Cancel", &style);
         assert!(other > 0.0);
-        assert_eq!(TEXT_WIDTH_CACHE.with(|cache| cache.borrow().len()), 2);
+        assert_eq!(text_width_cache_len(), 2);
     }
 
     #[test]
