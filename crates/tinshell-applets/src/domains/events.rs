@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tinshell_services::fs_watch::PathWatch;
 
 use super::DomainEvent;
 use super::workspaces::event_workspace_id;
@@ -198,7 +199,9 @@ fn file_signature(path: &std::path::Path) -> Option<FileSignature> {
     Some((metadata.len(), metadata.mtime(), metadata.mtime_nsec()))
 }
 
-const FILE_WATCH_POLL: Duration = Duration::from_millis(100);
+const FILE_WATCH_SAFETY_POLL: Duration = Duration::from_millis(500);
+const FILE_WATCH_FALLBACK_POLL: Duration = Duration::from_millis(100);
+const FILE_WATCH_STOP_SLICE: Duration = Duration::from_millis(200);
 
 fn spawn_file_watch_inner(
     path: std::path::PathBuf,
@@ -215,8 +218,35 @@ fn spawn_file_watch_inner(
         .spawn(move || {
             let mut settled = file_signature(&path);
             let mut pending: Option<PendingFileWrite> = None;
+            let mut watch = PathWatch::new(&path);
+            let mut next_retry = std::time::Instant::now() + FILE_WATCH_FALLBACK_POLL;
             while !thread_stop.load(Ordering::SeqCst) {
-                std::thread::sleep(FILE_WATCH_POLL);
+                let now = std::time::Instant::now();
+                if watch.is_none() && now >= next_retry {
+                    watch = PathWatch::new(&path);
+                    next_retry = now + FILE_WATCH_FALLBACK_POLL;
+                }
+                let check_deadline = pending
+                    .as_ref()
+                    .map(|(_, deadline)| *deadline)
+                    .unwrap_or_else(|| now + FILE_WATCH_SAFETY_POLL);
+                while !thread_stop.load(Ordering::SeqCst) {
+                    let now = std::time::Instant::now();
+                    if now >= check_deadline {
+                        break;
+                    }
+                    let slice = (check_deadline - now).min(FILE_WATCH_STOP_SLICE);
+                    if let Some(path_watch) = &watch {
+                        if path_watch.wait(Some(slice)) {
+                            break;
+                        }
+                    } else {
+                        std::thread::sleep(slice.min(FILE_WATCH_FALLBACK_POLL));
+                    }
+                }
+                if thread_stop.load(Ordering::SeqCst) {
+                    break;
+                }
                 let current = file_signature(&path);
                 match &pending {
                     Some((signature, deadline)) if *signature == current => {
@@ -529,6 +559,53 @@ mod tests {
             .is_none()
         );
     }
+    #[test]
+    fn file_watch_delivers_settled_change_without_idle_reads() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-file-watch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("value.json");
+        std::fs::write(&path, "one").unwrap();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&reads);
+        let watch = spawn_test_file_watch(
+            path.clone(),
+            "demoFile",
+            Duration::from_millis(20),
+            move |path| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                json!(std::fs::read_to_string(path).unwrap_or_default())
+            },
+        )
+        .expect("file watch spawns");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(watch.drain().is_empty());
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        std::fs::write(&path, "two").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut events = Vec::new();
+        while events.is_empty() && std::time::Instant::now() < deadline {
+            events.extend(watch.drain());
+            if events.is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].value, json!("two"));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(watch.drain().is_empty());
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(watch);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn filtered_test_watch_parses_lines_and_skips_unmatched_ones() {
         let watch = spawn_test_filtered_watch("printf 'skip\\nkeep=7\\n'", "demoMember", |line| {
