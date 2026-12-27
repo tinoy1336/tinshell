@@ -142,32 +142,42 @@ pub fn load_still_capped(
                     .map_err(|error| ImageError::Decode(error.to_string()))?;
                 let mut data = vec![0u8; stride as usize * height as usize];
                 let source = std::slice::from_raw_parts(pixels, stride_in * height as usize);
+                let width_usize = width as usize;
+                let dst_stride = stride as usize;
                 for y in 0..height as usize {
-                    for x in 0..width as usize {
-                        let offset = y * stride_in + x * channels;
+                    let src_row = &source[y * stride_in..y * stride_in + width_usize * channels];
+                    let dst_row = &mut data[y * dst_stride..y * dst_stride + width_usize * 4];
+                    for (src, dst) in src_row
+                        .chunks_exact(channels)
+                        .take(width_usize)
+                        .zip(dst_row.chunks_exact_mut(4))
+                    {
                         let (r, g, b, a) = if channels >= 4 {
-                            (
-                                source[offset],
-                                source[offset + 1],
-                                source[offset + 2],
-                                source[offset + 3],
-                            )
+                            (src[0], src[1], src[2], src[3])
                         } else {
-                            (source[offset], source[offset + 1], source[offset + 2], 255)
+                            (src[0], src[1], src[2], 255)
                         };
-                        let premultiply =
-                            |value: u8| ((u32::from(value) * u32::from(a) + 127) / 255) as u8;
-                        let out = y * stride as usize + x * 4;
-                        if cfg!(target_endian = "little") {
-                            data[out] = premultiply(b);
-                            data[out + 1] = premultiply(g);
-                            data[out + 2] = premultiply(r);
-                            data[out + 3] = a;
+                        let (r, g, b) = if a == 255 {
+                            (r, g, b)
+                        } else if a == 0 {
+                            (0, 0, 0)
                         } else {
-                            data[out] = a;
-                            data[out + 1] = premultiply(r);
-                            data[out + 2] = premultiply(g);
-                            data[out + 3] = premultiply(b);
+                            (
+                                premultiply_channel(r, a),
+                                premultiply_channel(g, a),
+                                premultiply_channel(b, a),
+                            )
+                        };
+                        if cfg!(target_endian = "little") {
+                            dst[0] = b;
+                            dst[1] = g;
+                            dst[2] = r;
+                            dst[3] = a;
+                        } else {
+                            dst[0] = a;
+                            dst[1] = r;
+                            dst[2] = g;
+                            dst[3] = b;
                         }
                     }
                 }
@@ -182,6 +192,10 @@ pub fn load_still_capped(
     scale_to_fit(&surface, max_width, max_height)
 }
 
+fn premultiply_channel(channel: u8, alpha: u8) -> u8 {
+    ((u32::from(channel) * u32::from(alpha) + 127) / 255) as u8
+}
+
 fn surface_from_rgba(rgba: &image::RgbaImage) -> Result<ImageSurface, ImageError> {
     let (width, height) = rgba.dimensions();
     if width == 0 || height == 0 {
@@ -191,21 +205,29 @@ fn surface_from_rgba(rgba: &image::RgbaImage) -> Result<ImageSurface, ImageError
         .stride_for_width(width)
         .map_err(|error| ImageError::Decode(error.to_string()))?;
     let mut data = vec![0u8; stride as usize * height as usize];
-    for (index, pixel) in rgba.pixels().enumerate() {
-        let [r, g, b, a] = pixel.0;
-        let premultiply = |channel: u8| ((u32::from(channel) * u32::from(a) + 127) / 255) as u8;
-        let (r, g, b) = (premultiply(r), premultiply(g), premultiply(b));
-        let offset = index * 4;
-        if cfg!(target_endian = "little") {
-            data[offset] = b;
-            data[offset + 1] = g;
-            data[offset + 2] = r;
-            data[offset + 3] = a;
+    for (src, dst) in rgba.as_raw().chunks_exact(4).zip(data.chunks_exact_mut(4)) {
+        let (r, g, b, a) = (src[0], src[1], src[2], src[3]);
+        let (r, g, b) = if a == 255 {
+            (r, g, b)
+        } else if a == 0 {
+            (0, 0, 0)
         } else {
-            data[offset] = a;
-            data[offset + 1] = r;
-            data[offset + 2] = g;
-            data[offset + 3] = b;
+            (
+                premultiply_channel(r, a),
+                premultiply_channel(g, a),
+                premultiply_channel(b, a),
+            )
+        };
+        if cfg!(target_endian = "little") {
+            dst[0] = b;
+            dst[1] = g;
+            dst[2] = r;
+            dst[3] = a;
+        } else {
+            dst[0] = a;
+            dst[1] = r;
+            dst[2] = g;
+            dst[3] = b;
         }
     }
     ImageSurface::create_for_data(data, Format::ARgb32, width as i32, height as i32, stride)
@@ -367,6 +389,28 @@ mod tests {
         ));
         let missing = Path::new("/tmp/tinshell-ui-no-such-still.png");
         assert!(matches!(load_still(missing), Err(ImageError::Io(_))));
+    }
+
+    #[test]
+    fn surface_from_rgba_premultiplies_opaque_transparent_and_mid_alpha() {
+        let image = image::RgbaImage::from_raw(
+            3,
+            1,
+            vec![255, 128, 64, 255, 255, 128, 64, 0, 255, 128, 64, 128],
+        )
+        .unwrap();
+        let surface = surface_from_rgba(&image).unwrap();
+        surface.flush();
+        let mut pixels = [0u32; 3];
+        surface
+            .with_data(|data| {
+                for (index, pixel) in pixels.iter_mut().enumerate() {
+                    let offset = index * 4;
+                    *pixel = u32::from_ne_bytes(data[offset..offset + 4].try_into().unwrap());
+                }
+            })
+            .unwrap();
+        assert_eq!(pixels, [0xFF_FF_80_40, 0x00_00_00_00, 0x80_80_40_20]);
     }
 
     #[test]

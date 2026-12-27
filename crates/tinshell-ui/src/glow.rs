@@ -1,8 +1,29 @@
 //! Shared glow extents and painters for text shadows and hover glyphs.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use tinshell_draw::{Canvas, LayoutMetrics, Paint, Rect};
 
 use crate::pango::Layout;
+
+thread_local! {
+    static BLUR_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static GLYPH_GLOW_CACHE: RefCell<HashMap<GlyphGlowKey, Rc<cairo::RecordingSurface>>> =
+        RefCell::new(HashMap::new());
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct GlyphGlowKey {
+    glyph: String,
+    family: String,
+    size_bits: u64,
+    colour: [u64; 4],
+    box_bits: u64,
+}
+
+const GLYPH_GLOW_CACHE_CAP: usize = 64;
 
 const GAUSSIAN_SCALE: f64 = 1.879_971_205_973_250_4;
 
@@ -112,47 +133,32 @@ pub fn draw_text_glow(
     Some(bounds)
 }
 
-/// Draw a hovered glyph with the shared radial glow inside its hit box.
-pub fn draw_glyph_hover_glow(
-    canvas: &Canvas,
-    rect: Rect,
+fn build_glyph_glow_recording(
     glyph: &str,
     family: &str,
     size_px: f64,
     colour: Paint,
-) {
-    let box_size = rect.width;
+    box_size: f64,
+) -> Option<Rc<cairo::RecordingSurface>> {
     let half = box_size / 2.0;
-    let (probe_surface, probe_cr) = match Canvas::new_surface(1, 1) {
-        Ok(value) => value,
-        Err(_) => return,
-    };
+    let (probe_surface, probe_cr) = Canvas::new_surface(1, 1).ok()?;
     let probe = Canvas::new(&probe_cr);
     probe
         .context()
         .select_font_face(family, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
     probe.context().set_font_size(size_px);
-    let extents = match probe.context().text_extents(glyph) {
-        Ok(extents) => extents,
-        Err(_) => return,
-    };
+    let extents = probe.context().text_extents(glyph).ok()?;
     drop(probe_cr);
     drop(probe_surface);
     let tx = half - extents.width() / 2.0 - extents.x_bearing();
     let ty = half - extents.height() / 2.0 - extents.y_bearing();
-    let box_y = rect.y + rect.height / 2.0 - half;
-    let recording = match cairo::RecordingSurface::create(
+    let recording = cairo::RecordingSurface::create(
         cairo::Content::ColorAlpha,
         Some(cairo::Rectangle::new(0.0, 0.0, box_size, box_size)),
-    ) {
-        Ok(surface) => surface,
-        Err(_) => return,
-    };
+    )
+    .ok()?;
     {
-        let cr = match cairo::Context::new(&recording) {
-            Ok(cr) => cr,
-            Err(_) => return,
-        };
+        let cr = cairo::Context::new(&recording).ok()?;
         let glow = cairo::RadialGradient::new(half, half, 0.5, half, half, half);
         glow.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.18);
         glow.add_color_stop_rgba(0.6, 1.0, 1.0, 1.0, 0.18 * 0.36);
@@ -166,8 +172,49 @@ pub fn draw_glyph_hover_glow(
         cr.move_to(tx, ty);
         let _ = cr.show_text(glyph);
     }
+    Some(Rc::new(recording))
+}
+
+/// Draw a hovered glyph with the shared radial glow inside its hit box.
+pub fn draw_glyph_hover_glow(
+    canvas: &Canvas,
+    rect: Rect,
+    glyph: &str,
+    family: &str,
+    size_px: f64,
+    colour: Paint,
+) {
+    let box_size = rect.width;
+    let key = GlyphGlowKey {
+        glyph: glyph.to_string(),
+        family: family.to_string(),
+        size_bits: size_px.to_bits(),
+        colour: [
+            colour.r.to_bits(),
+            colour.g.to_bits(),
+            colour.b.to_bits(),
+            colour.a.to_bits(),
+        ],
+        box_bits: box_size.to_bits(),
+    };
+    let recording = GLYPH_GLOW_CACHE.with(|cache| {
+        if let Some(recording) = cache.borrow().get(&key) {
+            return Some(Rc::clone(recording));
+        }
+        let recording = build_glyph_glow_recording(glyph, family, size_px, colour, box_size)?;
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= GLYPH_GLOW_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(key, Rc::clone(&recording));
+        Some(recording)
+    });
+    let Some(recording) = recording else {
+        return;
+    };
+    let box_y = rect.y + rect.height / 2.0 - box_size / 2.0;
     let cr = canvas.context();
-    let _ = cr.set_source_surface(&recording, rect.x, box_y);
+    let _ = cr.set_source_surface(recording.as_ref(), rect.x, box_y);
     let _ = cr.paint();
 }
 
@@ -184,7 +231,16 @@ pub fn blur_argb32(
     }
     let kernel = 2 * radius + 1;
     let stride = width * 4;
-    let mut tmp = vec![0u8; stride * height];
+    let needed = stride * height;
+    let mut tmp = BLUR_SCRATCH.with(|scratch| {
+        let mut buffer = std::mem::take(&mut *scratch.borrow_mut());
+        if buffer.len() < needed {
+            buffer.resize(needed, 0);
+        } else {
+            buffer.truncate(needed);
+        }
+        buffer
+    });
     let max_x = width.saturating_sub(1) as isize;
     let max_y = height.saturating_sub(1) as isize;
     for _ in 0..iterations {
@@ -240,6 +296,9 @@ pub fn blur_argb32(
             }
         }
     }
+    BLUR_SCRATCH.with(|scratch| {
+        *scratch.borrow_mut() = tmp;
+    });
 }
 
 #[cfg(test)]
@@ -332,7 +391,8 @@ mod tests {
     fn radial_glyph_glow_fades_inside_button_bounds_without_clipping() {
         let rect = Rect::new(30.0, 30.0, 24.0, 24.0);
         let family = UiStyle::builtin().font_family;
-        let surface = HeadlessSurface::render(RenderTarget::new(90.0, 90.0, 1.0), |canvas| {
+        GLYPH_GLOW_CACHE.with(|cache| cache.borrow_mut().clear());
+        let mut surface = HeadlessSurface::render(RenderTarget::new(90.0, 90.0, 1.0), |canvas| {
             draw_glyph_hover_glow(
                 canvas,
                 rect,
@@ -343,6 +403,26 @@ mod tests {
             );
         })
         .unwrap();
+        let mut repeat = HeadlessSurface::render(RenderTarget::new(90.0, 90.0, 1.0), |canvas| {
+            draw_glyph_hover_glow(
+                canvas,
+                rect,
+                "\u{f00c}",
+                &family,
+                14.0,
+                Paint::new(1.0, 1.0, 1.0, 1.0),
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            GLYPH_GLOW_CACHE.with(|cache| cache.borrow().len()),
+            1,
+            "repeated glyph hover glow must reuse the cached recording"
+        );
+        assert_eq!(
+            surface.data().map(|data| data.to_vec()).ok(),
+            repeat.data().map(|data| data.to_vec()).ok()
+        );
         let mut stroke = [false; 4];
         surface
             .with_data(|data| {
