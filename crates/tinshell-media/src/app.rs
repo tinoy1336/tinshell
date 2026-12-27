@@ -914,6 +914,9 @@ impl MediaApp {
             state.hover_name.hash(&mut hasher);
             state.hover_zoom.hash(&mut hasher);
             state.animation_frames().hash(&mut hasher);
+            self.placement
+                .is_sole_tiled(&media_window_key(window.id))
+                .hash(&mut hasher);
             state.torn.hash(&mut hasher);
         }
         hasher.finish()
@@ -1392,6 +1395,7 @@ impl MediaApp {
                 && state.animation.is_none())
             .then(|| state.path.clone())
         };
+        let square_corners = self.placement.is_sole_tiled(&media_window_key(id));
         let still = match still_path {
             Some(path) => self.cached_still(&path).ok(),
             None => None,
@@ -1412,6 +1416,7 @@ impl MediaApp {
             },
             width: width_f,
             height: height_f,
+            square_corners,
         };
         HeadlessSurface::render(RenderTarget::new(width_f, height_f, scale), |canvas| {
             let _ = draw_media_window(canvas, &input);
@@ -2688,6 +2693,73 @@ mod tests {
         assert_eq!(state.active_status().unwrap().playlist.len(), 1);
         state.apply_mpris_command(MprisCommand::OpenUri(format!("file://{b}")));
         assert_eq!(state.active_status().unwrap().title, "b");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sole_tiled_media_window_squares_corners_and_updates_on_poll() {
+        struct SharedHypr(std::rc::Rc<std::cell::RefCell<Vec<tinshell_app::HyprClient>>>);
+        impl tinshell_app::HyprlandBridge for SharedHypr {
+            fn eval(&mut self, _code: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clients(&mut self) -> Result<Vec<tinshell_app::HyprClient>, String> {
+                Ok(self.0.borrow().clone())
+            }
+            fn dispatch(&mut self, _lua: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir = scratch("square-corners");
+        let image = photo(&dir);
+        let mut state = app(&dir);
+        state.open_path(Some(&image)).unwrap();
+        let id = state.active_window_id().unwrap();
+        let key = format!("media-{id}");
+        let title = state.window_state(id).unwrap().spec.title().to_string();
+        let class = state
+            .env
+            .identity
+            .app_id(tinshell_window::WindowAppId::Media);
+        let own = tinshell_app::HyprClient {
+            address: "0x1".into(),
+            class,
+            title,
+            at: vec![0.0, 0.0],
+            size: vec![670.0, 380.0],
+            workspace: Some(tinshell_app::HyprWorkspace {
+                id: Some(1.0),
+                name: Some("1".into()),
+            }),
+            floating: false,
+        };
+        let clients = std::rc::Rc::new(std::cell::RefCell::new(vec![own.clone()]));
+        state.set_hyprland(Box::new(SharedHypr(std::rc::Rc::clone(&clients))));
+        let before = state.render_fingerprint();
+        state.tick(250.0);
+        assert!(state.placement.is_sole_tiled(&key));
+        assert_ne!(state.render_fingerprint(), before);
+        let square = state.render_window(&key, 670, 380, 1.0).unwrap();
+        let corner_alpha = |surface: &ImageSurface| {
+            let mut alpha = 0;
+            let _ = surface.with_data(|data| alpha = data[3]);
+            alpha
+        };
+        assert!(corner_alpha(&square) >= 100);
+
+        let mut peer = own;
+        peer.address = "0x2".into();
+        peer.class = "other.app".into();
+        peer.title = "peer".into();
+        clients.borrow_mut().push(peer);
+        let poll = state.placement.poll_deadline().unwrap() as f64;
+        let before = state.render_fingerprint();
+        state.tick(poll);
+        assert!(!state.placement.is_sole_tiled(&key));
+        assert_ne!(state.render_fingerprint(), before);
+        let rounded = state.render_window(&key, 670, 380, 1.0).unwrap();
+        assert!(corner_alpha(&rounded) < corner_alpha(&square));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -39,6 +39,9 @@ pub struct MediaRenderInput<'a> {
     pub hover: MediaHover,
     pub width: f64,
     pub height: f64,
+    /// Square the card corners when the window is the sole tiled window in its
+    /// workspace.
+    pub square_corners: bool,
 }
 
 /// Geometry of one rendered media window in logical pixels.
@@ -83,6 +86,7 @@ pub fn media_layout_for_state(
         hover: MediaHover::default(),
         width,
         height,
+        square_corners: false,
     };
     let mut layout = MediaLayout::default();
     let _ = HeadlessSurface::render(
@@ -428,24 +432,35 @@ pub fn render_drag_icon(style: &MediaStyle) -> Result<ImageSurface, UiError> {
 /// Paint one media window frame and return its layout.
 pub fn draw_media_window(canvas: &Canvas, input: &MediaRenderInput<'_>) -> MediaLayout {
     let mut layout = compute_media_layout(canvas, input);
-    let radii = CornerRadii::uniform(WINDOW_RADIUS);
+    let radius = if input.square_corners {
+        0.0
+    } else {
+        WINDOW_RADIUS
+    };
+    let radii = CornerRadii::uniform(radius);
     let surface = layout.surface;
-    for (offset_y, blur, spread, alpha) in WINDOW_SHADOWS {
-        canvas.fill_gsk_outset_shadow(
-            surface,
-            radii,
-            &GskShadow {
-                offset_x: 0.0,
-                offset_y,
-                spread,
-                blur_radius: blur,
-                colour: Paint::new(0.0, 0.0, 0.0, alpha),
-            },
-        );
+    if !input.square_corners {
+        for (offset_y, blur, spread, alpha) in WINDOW_SHADOWS {
+            canvas.fill_gsk_outset_shadow(
+                surface,
+                radii,
+                &GskShadow {
+                    offset_x: 0.0,
+                    offset_y,
+                    spread,
+                    blur_radius: blur,
+                    colour: Paint::new(0.0, 0.0, 0.0, alpha),
+                },
+            );
+        }
     }
     let context = canvas.context();
     let _ = context.save();
-    canvas.gsk_rounded_rect_path(surface, radii);
+    if input.square_corners {
+        context.rectangle(surface.x, surface.y, surface.width, surface.height);
+    } else {
+        canvas.gsk_rounded_rect_path(surface, radii);
+    }
     context.clip();
     canvas.fill_rect(surface, input.style.card);
 
@@ -964,6 +979,7 @@ mod tests {
             hover,
             width: 670.0,
             height: 380.0,
+            square_corners: false,
         };
         let mut layout = MediaLayout::default();
         let surface = HeadlessSurface::render(RenderTarget::new(670.0, 380.0, 1.0), |canvas| {
@@ -1147,6 +1163,39 @@ mod tests {
     }
 
     #[test]
+    fn sole_tiled_square_corners_fill_the_card_corner() {
+        let state = state_with_viewer();
+        let style = MediaStyle::default();
+        let ui = UiStyle::builtin();
+        let input = MediaRenderInput {
+            state: &state,
+            style: &style,
+            ui: &ui,
+            still: None,
+            hover: MediaHover::default(),
+            width: 670.0,
+            height: 380.0,
+            square_corners: true,
+        };
+        let rounded_input = MediaRenderInput {
+            square_corners: false,
+            ..input
+        };
+        let mut layout = MediaLayout::default();
+        let square = HeadlessSurface::render(RenderTarget::new(670.0, 380.0, 1.0), |canvas| {
+            layout = draw_media_window(canvas, &input);
+        })
+        .unwrap();
+        let rounded = HeadlessSurface::render(RenderTarget::new(670.0, 380.0, 1.0), |canvas| {
+            let _ = draw_media_window(canvas, &rounded_input);
+        })
+        .unwrap();
+        assert!(pixel(&square, 0, 0).3 >= 100);
+        assert!(pixel(&rounded, 0, 0).3 < pixel(&square, 0, 0).3);
+        assert_eq!(layout.surface, Rect::new(0.0, 0.0, 670.0, 380.0));
+    }
+
+    #[test]
     fn render_media_png_entry_point_is_deterministic() {
         let state = state_with_viewer();
         let style = MediaStyle::default();
@@ -1159,6 +1208,7 @@ mod tests {
             hover: MediaHover::default(),
             width: 670.0,
             height: 380.0,
+            square_corners: false,
         };
         let target = RenderTarget::new(670.0, 380.0, 2.0);
         let first = render_media_png(&input, target).unwrap();
@@ -1180,6 +1230,7 @@ mod tests {
             hover: MediaHover::default(),
             width: 670.0,
             height: 380.0,
+            square_corners: false,
         };
         let target = RenderTarget::new(670.0, 380.0, 2.0);
         let first = HeadlessSurface::render_png(target, |canvas| {
@@ -1239,6 +1290,7 @@ mod tests {
             hover: MediaHover::default(),
             width: 670.0,
             height: 380.0,
+            square_corners: false,
         };
         let mut layout = MediaLayout::default();
         let surface = HeadlessSurface::render(RenderTarget::new(670.0, 380.0, 1.0), |canvas| {
