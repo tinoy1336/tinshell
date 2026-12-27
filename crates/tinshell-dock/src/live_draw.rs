@@ -1,7 +1,7 @@
 //! Live Cairo/Pango drawing for applet panels and icons.
-//!
-//! Formulas follow the measured v1 renderer geometry and read live config sizes
-//! and the backend samples each frame.
+//! Formulas use the shared renderer geometry with live config sizes and backend
+//! samples each frame.
+use crate::config::{APPLET_BLUETOOTH, APPLET_LOCK_SESSION, APPLET_MEDIA, APPLET_OVERFLOW};
 
 use cairo::{FillRule, FontSlant, FontWeight};
 use tinshell_draw::OverlapRing;
@@ -440,7 +440,7 @@ pub fn draw_step_icon(
                     .appearance
                     .ring_colours
                     .volume_by_type
-                    .get("bluetooth")
+                    .get(APPLET_BLUETOOTH)
                     .copied()
                     .unwrap_or(ConfigColour {
                         rgb: [0.54, 0.71, 0.97],
@@ -1064,9 +1064,9 @@ pub fn draw_step_panel(
     let _ = cr.paint();
     let _ = cr.restore();
 
-    let same_as_step0 = matches!(key, "media");
+    let same_as_step0 = matches!(key, APPLET_MEDIA);
     let same_as_option0 = same_as_step0 && display.round() <= 0.0;
-    let lock_same_option0 = key == "lockSession"
+    let lock_same_option0 = key == APPLET_LOCK_SESSION
         && display.round() <= 0.0
         && options.first().is_some_and(|(glyph, colour)| match icon {
             crate::live::StepIcon::LockSession {
@@ -1096,7 +1096,7 @@ pub fn draw_step_panel(
         Axis::Y => (slot, icon_top),
         Axis::X => (icon_top, slot),
     };
-    let settled_overflow = key == "overflow" && growth >= 0.999;
+    let settled_overflow = key == APPLET_OVERFLOW && growth >= 0.999;
     let (disc_icon, draw_glyph) = if settled_overflow {
         (&crate::live::StepIcon::None, false)
     } else {

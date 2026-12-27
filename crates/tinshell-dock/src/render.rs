@@ -1,4 +1,9 @@
 //! Deterministic Cairo/Pango painting for the dock pill and its applets.
+use crate::config::{
+    APPLET_BLUETOOTH, APPLET_BRIGHTNESS, APPLET_KEYBOARD, APPLET_LOCK_SESSION, APPLET_MEDIA,
+    APPLET_OVERFLOW, APPLET_PERFORMANCE, APPLET_POWER, APPLET_SCREENGRAB, APPLET_VOLUME,
+    APPLET_WIFI,
+};
 
 use std::collections::BTreeMap;
 
@@ -45,7 +50,7 @@ pub struct WorkspacesSample {
 /// How a step panel paints its option glyphs while the pill grows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepGlyphReveal {
-    /// v1 reference frames: opacity follows growth under a flat reveal edge.
+    /// Reference frames: opacity follows growth under a flat reveal edge.
     V1Reference,
     /// Live panels: glyphs stay opaque and uncover through the rounded pill cap.
     Curved,
@@ -373,8 +378,8 @@ fn draw_glyph(
 
 fn ring_colour(config: &DockConfig, name: &str) -> Paint {
     match name {
-        "volume" => config.appearance.ring_colours.volume.paint(),
-        "brightness" => config.appearance.ring_colours.brightness.paint(),
+        APPLET_VOLUME => config.appearance.ring_colours.volume.paint(),
+        APPLET_BRIGHTNESS => config.appearance.ring_colours.brightness.paint(),
         _ => config.appearance.unfilled.paint(),
     }
 }
@@ -597,7 +602,7 @@ fn draw_live_entry_local(
     let size = config.layout.icon_size;
     let radius = size / 2.0;
 
-    if name == "volume" && !live.available {
+    if name == APPLET_VOLUME && !live.available {
         let dd = config.appearance.disabled_disc;
         let alpha = (dd.alpha - config.appearance.backdrop.alpha).clamp(0.0, 1.0);
         canvas.fill_circle(
@@ -667,7 +672,7 @@ fn draw_live_entry_local(
         }
     }
     if 1.0 - rf > 0.001 {
-        let text = if name == "volume" {
+        let text = if name == APPLET_VOLUME {
             format_volume_readout(live.value)
         } else {
             format_brightness_readout(live.value)
@@ -689,15 +694,15 @@ fn draw_live_entry_local(
 fn step_colour_list<'a>(config: &'a DockConfig, key: &str) -> &'a [crate::config::ConfigColour] {
     let colours = &config.appearance.step_colours;
     match key {
-        "performance" => &colours.performance,
-        "media" => &colours.media,
-        "wifi" => &colours.wifi,
-        "bluetooth" => &colours.bluetooth,
-        "keyboard" => &colours.keyboard,
-        "lockSession" => &colours.lock_session,
-        "power" => &colours.power,
-        "screengrab" => &colours.screengrab,
-        "overflow" => &colours.overflow,
+        APPLET_PERFORMANCE => &colours.performance,
+        APPLET_MEDIA => &colours.media,
+        APPLET_WIFI => &colours.wifi,
+        APPLET_BLUETOOTH => &colours.bluetooth,
+        APPLET_KEYBOARD => &colours.keyboard,
+        APPLET_LOCK_SESSION => &colours.lock_session,
+        APPLET_POWER => &colours.power,
+        APPLET_SCREENGRAB => &colours.screengrab,
+        APPLET_OVERFLOW => &colours.overflow,
         _ => &[],
     }
 }
@@ -929,7 +934,7 @@ fn draw_visual_entry(
                 .iter()
                 .enumerate()
                 .map(|(index, emoji)| {
-                    let colour = if sample.key == "lockSession" {
+                    let colour = if sample.key == APPLET_LOCK_SESSION {
                         config.lock_session_step_colour(index, lock_inhibit, lock_dnd)
                     } else {
                         colours
@@ -1029,7 +1034,7 @@ fn generic_entry_local(
     let radius = size / 2.0;
     let sample = scene.samples.get(&entry.name);
     canvas.fill_circle(cx, cy, radius, config.disc_paint());
-    if entry.name == "overflow" {
+    if entry.name == APPLET_OVERFLOW {
         draw_clock_applet(
             config,
             canvas,

@@ -1,4 +1,5 @@
 //! Live applet value state, hover panel timelines and cross-fades.
+use crate::config::{APPLET_BRIGHTNESS, APPLET_VOLUME};
 
 use std::collections::BTreeMap;
 
@@ -352,8 +353,8 @@ impl ValueTick {
         }
         self.current += diff * factor;
         let next = due + interval;
-        // v1 runs one ease step per frame callback; a late host tick drops the
-        // missed frames instead of catching up several steps in one tick.
+        // One ease step runs per frame callback; a late host tick drops missed
+        // frames instead of catching up several steps in one tick.
         self.next_ms = Some(if now_ms + 1e-6 >= next {
             now_ms + interval
         } else {
@@ -895,7 +896,7 @@ pub struct LiveSample {
 }
 
 fn snap_value(key: &str, value: f64) -> f64 {
-    let clamped = if key == "volume" {
+    let clamped = if key == APPLET_VOLUME {
         clamp_volume(value)
     } else {
         clamp_brightness(value)
@@ -913,7 +914,7 @@ impl LiveApplet {
         now_ms: f64,
         config: &DockConfig,
     ) -> Self {
-        let reading = if key == "volume" {
+        let reading = if key == APPLET_VOLUME {
             clamp_volume(reading)
         } else {
             clamp_brightness(reading)
@@ -944,7 +945,7 @@ impl LiveApplet {
 
     pub fn from_volume(state: &VolumeState, now_ms: f64, config: &DockConfig) -> Self {
         Self::new(
-            "volume",
+            APPLET_VOLUME,
             state.volume,
             state.muted,
             state.available,
@@ -955,7 +956,7 @@ impl LiveApplet {
     }
 
     pub fn from_brightness(screen: f64, now_ms: f64, config: &DockConfig) -> Self {
-        Self::new("brightness", screen, false, true, "", now_ms, config)
+        Self::new(APPLET_BRIGHTNESS, screen, false, true, "", now_ms, config)
     }
 
     pub fn current_value(&self, panel_open: bool) -> f64 {
@@ -979,7 +980,7 @@ impl LiveApplet {
     }
 
     fn ring_colour_state(&self, config: &DockConfig) -> Paint {
-        if self.key == "volume" {
+        if self.key == APPLET_VOLUME {
             let colours = &config.appearance.ring_colours;
             let by_type: BTreeMap<String, Paint> = colours
                 .volume_by_type
@@ -994,7 +995,7 @@ impl LiveApplet {
     }
 
     fn glyph_state(&self, value: f64, config: &DockConfig) -> String {
-        if self.key == "volume" {
+        if self.key == APPLET_VOLUME {
             volume_glyph(value, self.muted, config.appearance.thresholds.volume_high).to_string()
         } else {
             config.appearance.icons.brightness.clone()
@@ -1110,7 +1111,7 @@ impl LiveApplet {
         panel_open: bool,
         panel_closing: bool,
     ) {
-        let reading = if self.key == "volume" {
+        let reading = if self.key == APPLET_VOLUME {
             clamp_volume(reading)
         } else {
             clamp_brightness(reading)
@@ -1671,7 +1672,7 @@ pub fn live_debug_line(
         (icon_size + growth * (pill_height - icon_size)).round()
     };
     let sample = applet.sample(panel_open, growth, oh, config, geometry);
-    let readout = if name == "volume" {
+    let readout = if name == APPLET_VOLUME {
         format_volume_readout(sample.value)
     } else {
         format_brightness_readout(sample.value)
@@ -2191,8 +2192,8 @@ mod tests {
                 "{position}: ring must retract at full growth"
             );
 
-            // Moving values keep the v1 travel mapping: a closer target
-            // retracts the ring before the pill reaches full height.
+            // Moving values keep the travel mapping: a closer target retracts
+            // the ring before the pill reaches full height.
             let moving = ring_fill_for(&config, &geometry, mid, 50.0);
             assert!(
                 moving < mid_fill,

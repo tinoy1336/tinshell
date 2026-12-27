@@ -1,4 +1,8 @@
 //! Dock command surface and applet backend namespace registration.
+use crate::config::{
+    APPLET_BLUETOOTH, APPLET_BRIGHTNESS, APPLET_OVERFLOW, APPLET_SCREENGRAB, APPLET_VOLUME,
+    APPLET_WIFI,
+};
 
 use serde_json::Value;
 use tinshell_app::commands::ping;
@@ -34,17 +38,17 @@ pub const COMMAND_PATHS: &[&[&str]] = &[
     &["debug", "live"],
     &["debug", "pointer"],
     &["debug", "menu"],
-    &["debug", "wifi"],
-    &["debug", "screengrab"],
-    &["debug", "overflow"],
+    &["debug", APPLET_WIFI],
+    &["debug", APPLET_SCREENGRAB],
+    &["debug", APPLET_OVERFLOW],
     &["debug", "region"],
     &["debug", "focus"],
-    &["menu", "wifi"],
-    &["menu", "bluetooth"],
+    &["menu", APPLET_WIFI],
+    &["menu", APPLET_BLUETOOTH],
     &["menu", "close"],
     &["menu", "screengrab-capture"],
     &["menu", "screengrab-settings"],
-    &["screengrab", "capture"],
+    &[APPLET_SCREENGRAB, "capture"],
     &["tablet", "get"],
     &["tablet", "set"],
     &["quit"],
@@ -63,13 +67,13 @@ pub fn register(registry: &mut CommandRegistry<DockApp>) {
     registry.register(&["debug", "live"], command_debug_live);
     registry.register(&["debug", "pointer"], command_debug_pointer);
     registry.register(&["debug", "menu"], command_debug_menu);
-    registry.register(&["debug", "wifi"], command_debug_applet_only);
-    registry.register(&["debug", "screengrab"], command_debug_applet_only);
-    registry.register(&["debug", "overflow"], command_debug_overflow);
+    registry.register(&["debug", APPLET_WIFI], command_debug_applet_only);
+    registry.register(&["debug", APPLET_SCREENGRAB], command_debug_applet_only);
+    registry.register(&["debug", APPLET_OVERFLOW], command_debug_overflow);
     registry.register(&["debug", "region"], command_debug_region);
     registry.register(&["debug", "focus"], command_debug_focus);
-    registry.register(&["menu", "wifi"], command_menu_wifi);
-    registry.register(&["menu", "bluetooth"], command_menu_bluetooth);
+    registry.register(&["menu", APPLET_WIFI], command_menu_wifi);
+    registry.register(&["menu", APPLET_BLUETOOTH], command_menu_bluetooth);
     registry.register(&["menu", "close"], command_menu_close);
     registry.register(
         &["menu", "screengrab-capture"],
@@ -79,7 +83,7 @@ pub fn register(registry: &mut CommandRegistry<DockApp>) {
         &["menu", "screengrab-settings"],
         command_menu_screengrab_settings,
     );
-    registry.register(&["screengrab", "capture"], command_screengrab_capture);
+    registry.register(&[APPLET_SCREENGRAB, "capture"], command_screengrab_capture);
     registry.register(&["tablet", "get"], command_tablet_get);
     registry.register(&["tablet", "set"], command_tablet_set);
     registry.register(&["quit"], command_quit);
@@ -91,7 +95,7 @@ fn handle_applets(app: &mut DockApp, args: &[String]) -> Reply {
     let domain = args.first().cloned();
     let reply = tinshell_applets::commands::dispatch(&mut app.backend, args);
     if let Some(domain) = domain
-        && matches!(domain.as_str(), "volume" | "brightness")
+        && matches!(domain.as_str(), APPLET_VOLUME | APPLET_BRIGHTNESS)
     {
         let now = app.current_host_now_ms();
         app.refresh_applet_backend(&domain, now);
@@ -232,7 +236,7 @@ fn command_debug_live(app: &mut DockApp, args: &[String]) -> Reply {
         Some("refresh") => {
             let now = app.current_host_now_ms();
             if let Some(name) = args.get(1).map(String::as_str) {
-                if name == "volume" || name == "brightness" {
+                if name == APPLET_VOLUME || name == APPLET_BRIGHTNESS {
                     app.refresh_applet_backend(name, now);
                 } else {
                     let config = app.typed_config.clone();
@@ -246,8 +250,8 @@ fn command_debug_live(app: &mut DockApp, args: &[String]) -> Reply {
                     );
                 }
             } else {
-                app.refresh_applet_backend("volume", now);
-                app.refresh_applet_backend("brightness", now);
+                app.refresh_applet_backend(APPLET_VOLUME, now);
+                app.refresh_applet_backend(APPLET_BRIGHTNESS, now);
                 app.refresh_all_models(now);
             }
             app.sync_model_visibility();
@@ -300,7 +304,7 @@ fn command_debug_pointer(app: &mut DockApp, args: &[String]) -> Reply {
     };
     if action == "refresh" {
         let now = app.current_host_now_ms();
-        if name == "volume" || name == "brightness" {
+        if name == APPLET_VOLUME || name == APPLET_BRIGHTNESS {
             app.refresh_applet_backend(name, now);
         } else {
             let config = app.typed_config.clone();
@@ -470,7 +474,7 @@ fn command_debug_overflow(app: &mut DockApp, args: &[String]) -> Reply {
             } else {
                 app.row.enter_move_mode(0.0);
                 app.router
-                    .collapse_to_slot(&app.row, &app.typed_config, "overflow", 0.0);
+                    .collapse_to_slot(&app.row, &app.typed_config, APPLET_OVERFLOW, 0.0);
             }
             Reply::text("ok")
         }

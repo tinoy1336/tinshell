@@ -9,6 +9,21 @@ use tinshell_draw::Paint;
 use tinshell_paths::Paths;
 
 pub const APP: &str = "dock";
+
+/// Applet and overflow panel keys shared by config, commands, host and live models.
+pub(crate) const APPLET_WIFI: &str = "wifi";
+pub(crate) const APPLET_VOLUME: &str = "volume";
+pub(crate) const APPLET_BRIGHTNESS: &str = "brightness";
+pub(crate) const APPLET_BLUETOOTH: &str = "bluetooth";
+pub(crate) const APPLET_SCREENGRAB: &str = "screengrab";
+pub(crate) const APPLET_WORKSPACES: &str = "workspaces";
+pub(crate) const APPLET_BATTERY: &str = "battery";
+pub(crate) const APPLET_LOCK_SESSION: &str = "lockSession";
+pub(crate) const APPLET_KEYBOARD: &str = "keyboard";
+pub(crate) const APPLET_PERFORMANCE: &str = "performance";
+pub(crate) const APPLET_POWER: &str = "power";
+pub(crate) const APPLET_MEDIA: &str = "media";
+pub(crate) const APPLET_OVERFLOW: &str = "overflow";
 pub const SCHEMA_JSON: &str = include_str!("../config.schema.json");
 pub const DEFAULTS_JSON: &str = include_str!("../config.defaults.json");
 
@@ -491,18 +506,18 @@ impl DockConfig {
     pub fn fallback_glyph(&self, key: &str) -> Option<&str> {
         let icons = &self.appearance.icons;
         match key {
-            "volume" => Some(&icons.volume_high),
-            "brightness" => Some(&icons.brightness),
-            "battery" => Some(&icons.battery_idle),
-            "media" => Some(&icons.media_paused),
-            "screengrab" => Some(&icons.screengrab_idle),
-            "wifi" => Some(&icons.wifi_connected_strong),
-            "bluetooth" => Some(&icons.bluetooth_connected),
-            "lockSession" => Some(&icons.lock),
-            "power" => Some(&icons.logout),
-            "keyboard" => Some(&icons.lock),
-            "performance" => Some(&icons.volume_high),
-            "workspaces" => None,
+            APPLET_VOLUME => Some(&icons.volume_high),
+            APPLET_BRIGHTNESS => Some(&icons.brightness),
+            APPLET_BATTERY => Some(&icons.battery_idle),
+            APPLET_MEDIA => Some(&icons.media_paused),
+            APPLET_SCREENGRAB => Some(&icons.screengrab_idle),
+            APPLET_WIFI => Some(&icons.wifi_connected_strong),
+            APPLET_BLUETOOTH => Some(&icons.bluetooth_connected),
+            APPLET_LOCK_SESSION => Some(&icons.lock),
+            APPLET_POWER => Some(&icons.logout),
+            APPLET_KEYBOARD => Some(&icons.lock),
+            APPLET_PERFORMANCE => Some(&icons.volume_high),
+            APPLET_WORKSPACES => None,
             _ => None,
         }
     }
