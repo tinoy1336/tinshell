@@ -101,7 +101,7 @@ struct PathScrollDrag {
 /// Positive touchpad dx scrolls right, so it maps to forward and negative dx
 /// to back; the gesture commits on the axis stop frame.
 const SWIPE_AXIS_LOCK_PX: f64 = 24.0;
-const SWIPE_NAV_THRESHOLD_PX: f64 = 160.0;
+const SWIPE_NAV_THRESHOLD_PX: f64 = 128.0;
 const SWIPE_AXIS_DOMINANCE: f64 = 1.5;
 const SWIPE_TIMEOUT_MS: u64 = 500;
 
@@ -4414,15 +4414,17 @@ mod tests {
         let (x, y) = (300.0, 200.0);
         let glow = |app: &FilesApp| app.registry.get(id).unwrap().swipe_glow;
         let plain = app.render_fingerprint();
+        let half = SWIPE_NAV_THRESHOLD_PX / 2.0;
+        let opposite = 40.0;
 
-        assert!(app.handle_pointer(id, touchpad(-80.0, 0.0, false, 100), x, y));
+        assert!(app.handle_pointer(id, touchpad(-half, 0.0, false, 100), x, y));
         assert_eq!(glow(&app), None, "below-threshold swipe stays unlit");
         assert_eq!(app.render_fingerprint(), plain);
-        assert!(app.handle_pointer(id, touchpad(-80.0, 0.0, false, 116), x, y));
+        assert!(app.handle_pointer(id, touchpad(-half, 0.0, false, 116), x, y));
         assert_eq!(glow(&app), Some(SwipeDirection::Back));
         let glow_back = app.render_fingerprint();
         assert_ne!(glow_back, plain);
-        assert!(app.handle_pointer(id, touchpad(40.0, 0.0, false, 132), x, y));
+        assert!(app.handle_pointer(id, touchpad(opposite, 0.0, false, 132), x, y));
         assert_eq!(
             glow(&app),
             None,
@@ -4437,15 +4439,20 @@ mod tests {
             "reversal cancels the aborted back swipe"
         );
 
-        assert!(app.handle_pointer(id, touchpad(-80.0, 0.0, false, 200), x, y));
+        assert!(app.handle_pointer(id, touchpad(-half, 0.0, false, 200), x, y));
         assert_eq!(glow(&app), None);
-        assert!(app.handle_pointer(id, touchpad(-80.0, 0.0, false, 216), x, y));
+        assert!(app.handle_pointer(id, touchpad(-half, 0.0, false, 216), x, y));
         assert_eq!(glow(&app), Some(SwipeDirection::Back));
-        assert!(app.handle_pointer(id, touchpad(40.0, 0.0, false, 232), x, y));
+        assert!(app.handle_pointer(id, touchpad(opposite, 0.0, false, 232), x, y));
         assert_eq!(glow(&app), None);
-        assert!(app.handle_pointer(id, touchpad(80.0, 0.0, false, 248), x, y));
+        assert!(app.handle_pointer(id, touchpad(opposite, 0.0, false, 248), x, y));
         assert_eq!(glow(&app), None, "opposite dead zone stays unlit");
-        assert!(app.handle_pointer(id, touchpad(40.0, 0.0, false, 264), x, y));
+        assert!(app.handle_pointer(
+            id,
+            touchpad(SWIPE_NAV_THRESHOLD_PX - 2.0 * opposite, 0.0, false, 264),
+            x,
+            y
+        ));
         assert_eq!(glow(&app), Some(SwipeDirection::Forward));
         let glow_forward = app.render_fingerprint();
         assert_ne!(glow_forward, plain);
