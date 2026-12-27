@@ -8492,6 +8492,121 @@ mod tests {
     }
 
     #[test]
+    fn laptop_to_tablet_keeps_original_deferred_reveal_behaviour() {
+        for expanded in [false, true] {
+            let label = format!("expanded={expanded}");
+            let mut app =
+                overflow_dock_app("laptop-tablet-baseline", "top-middle", OverflowMode::Auto);
+            app.models.tablet_seeded = true;
+            app.models.tablet = false;
+            app.sync_model_visibility();
+            let mut t = settle_row_animations(&mut app, 1_000);
+            app.router.note_geometry_commit(-1_000.0);
+            if expanded {
+                pointer_enter(&mut app, "overflow", t + 100);
+                t = settle_row_animations(&mut app, t + 200);
+                assert!(app.row.is_revealed(), "{label}: reveal did not open");
+            }
+            let before: Vec<(String, f64, bool)> = app
+                .row
+                .entries()
+                .iter()
+                .map(|entry| (entry.name.clone(), entry.slot, entry.hidden))
+                .collect();
+            app.models.tablet = true;
+            app.sync_model_visibility();
+            t = settle_row_animations(&mut app, t + 100);
+            if expanded {
+                assert!(
+                    app.row.is_revealed(),
+                    "{label}: reveal closed on tablet change"
+                );
+                for name in ["workspaces", "keyboard"] {
+                    assert!(
+                        app.row.entry(name).is_some_and(|entry| entry.hidden),
+                        "{label}: {name} restored immediately while revealed"
+                    );
+                }
+                for (name, slot, hidden) in &before {
+                    let entry = app.row.entry(name).expect(name);
+                    assert_eq!(entry.hidden, *hidden, "{label}: {name} hidden state moved");
+                    assert!(
+                        (entry.slot - *slot).abs() < 0.001,
+                        "{label}: {name} slot moved while revealed"
+                    );
+                }
+                assert!(!app.row.is_animating(), "{label}: reveal restore animated");
+                let mut now = t + 100;
+                app.clear_hover_state(now as f64);
+                app.close_overflow_panel(now as f64);
+                for _ in 0..3000 {
+                    if !app.row.is_revealed() && !app.row.is_revealing() && !app.row.is_animating()
+                    {
+                        break;
+                    }
+                    let Some(deadline) = app.next_deadline_ms() else {
+                        break;
+                    };
+                    now = deadline.max(now + 1);
+                    app.tick(now);
+                }
+                assert!(
+                    !app.row.is_revealed(),
+                    "{label}: reveal did not collapse revealed={} overflow_panel={} live={:?} auto_dl={:?} collapse_dl={} now={now} cursor={:?} touch={:?}",
+                    app.row.is_revealed(),
+                    app.row.is_overflow_panel_open(),
+                    app.live.panel.name,
+                    app.panel_auto_close.deadline_ms(),
+                    app.row.has_collapse_deadline(),
+                    app.row.cursor_inside(),
+                    app.touch_holds
+                );
+                assert!(
+                    !app.row.is_animating(),
+                    "{label}: pending restore did not settle"
+                );
+            }
+            for name in ["workspaces", "keyboard"] {
+                let entry = app.row.entry(name).expect(name);
+                assert!(
+                    !entry.hidden,
+                    "{label}: {name} did not return once collapsed"
+                );
+            }
+            let offsets = app.row.compute_offsets_for(app.row.geometry(), false);
+            let overflow_slot = offsets["overflow"];
+            let mut seen: Vec<(f64, String)> = Vec::new();
+            for entry in app.row.entries() {
+                if entry.hidden {
+                    continue;
+                }
+                let target = offsets.get(&entry.name).copied().unwrap_or(entry.slot);
+                assert!(
+                    (entry.slot - target).abs() < 0.001,
+                    "{label}: {} settled at {} instead of {target}",
+                    entry.name,
+                    entry.slot
+                );
+                if entry.name != "overflow" {
+                    assert!(
+                        (entry.slot - overflow_slot).abs() >= 0.5,
+                        "{label}: {} stacked on overflow slot",
+                        entry.name
+                    );
+                    for (slot, other) in &seen {
+                        assert!(
+                            (entry.slot - *slot).abs() >= 0.5,
+                            "{label}: {} stacked on {other}",
+                            entry.name
+                        );
+                    }
+                    seen.push((entry.slot, entry.name.clone()));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn touch_tablet_deferred_overflow_collapses_and_shrinks_band() {
         for mode in [OverflowMode::Auto, OverflowMode::Hide] {
             let label = format!("touch {mode:?}");

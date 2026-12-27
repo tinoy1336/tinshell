@@ -669,10 +669,6 @@ impl DockRow {
             return;
         }
         if prev_effective == new_effective {
-            if self.revealed && !deactivated {
-                self.reconcile_visibility();
-                return;
-            }
             if new_effective
                 && !self.move_mode
                 && self.entry(name).is_some_and(|entry| !entry.hidden)
@@ -701,6 +697,7 @@ impl DockRow {
         } else {
             if self.revealed {
                 self.pending_visible.insert(name.to_string());
+                return;
             }
             self.reconcile_visibility();
         }
@@ -726,73 +723,10 @@ impl DockRow {
             return;
         }
         if self.revealed {
-            let before_slots: BTreeMap<String, f64> = self
-                .entries
-                .iter()
-                .map(|entry| (entry.name.clone(), entry.slot))
-                .collect();
             let offsets = self.compute_offsets_for_with(&self.geometry, true, self.mode, true);
             for entry in &mut self.entries {
                 if let Some(slot) = offsets.get(&entry.name) {
                     entry.slot = *slot;
-                }
-            }
-            let restore: Vec<String> = self
-                .entries
-                .iter()
-                .filter(|entry| {
-                    entry.name != "overflow"
-                        && entry.hidden
-                        && !self.deactivated.contains(&entry.name)
-                })
-                .map(|entry| entry.name.clone())
-                .collect();
-            self.pending_visible.clear();
-            if !restore.is_empty() {
-                let offsets = self.compute_offsets_for_with(&self.geometry, true, self.mode, true);
-                let now_ms = self.last_now_ms;
-                let slot_dur = self.config.timing.pill_anim.max(0.0);
-                let appear_dur = self.config.timing.appear_anim.max(0.0);
-                for name in restore {
-                    let Some(current) = self.entry(&name).cloned() else {
-                        continue;
-                    };
-                    let target = offsets.get(&name).copied().unwrap_or(current.slot);
-                    let from_slot = before_slots.get(&name).copied().unwrap_or(target);
-                    if now_ms <= 0.0 {
-                        if let Some(entry) = self.entry_mut(&name) {
-                            entry.hidden = false;
-                            entry.suppressed = false;
-                            entry.appear = 1.0;
-                            entry.slot = target;
-                        }
-                    } else {
-                        if let Some(entry) = self.entry_mut(&name) {
-                            entry.hidden = false;
-                            entry.suppressed = false;
-                            entry.appear = 0.0;
-                            entry.slot = from_slot;
-                        }
-                        self.entry_anims.insert(
-                            name.clone(),
-                            EntryAnim {
-                                from_slot,
-                                to_slot: target,
-                                from_appear: 0.0,
-                                to_appear: 1.0,
-                                start_ms: now_ms,
-                                slot_dur_ms: slot_dur,
-                                appear_dur_ms: appear_dur,
-                                slot_ease: EASE_OUT_CUBIC,
-                                appear_ease: EASE_CUBIC_IN,
-                                unhide_at_start: false,
-                            },
-                        );
-                    }
-                    self.revealed_entries.insert(name);
-                }
-                if !self.entry_anims.is_empty() {
-                    self.settle_after_anim = true;
                 }
             }
             return;
