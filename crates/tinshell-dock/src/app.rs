@@ -4753,10 +4753,7 @@ mod tests {
         let mut wifi_up_steps = 0usize;
         let mut bt_down_steps = 0usize;
         let mut bt_up_steps = 0usize;
-        loop {
-            let Some(next) = models.next_deadline_ms(now as f64, &config) else {
-                break;
-            };
+        while let Some(next) = models.next_deadline_ms(now as f64, &config) {
             let tick_ms = next.ceil() as u64;
             models.tick(&mut backend, &config, tick_ms);
             now = tick_ms.max(now + 1);

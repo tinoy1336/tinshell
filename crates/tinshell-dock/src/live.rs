@@ -2060,7 +2060,7 @@ mod tests {
         while let Some(next) = smoother.next_deadline_ms() {
             smoother.tick(next, &config, 3000.0, true);
             let value = smoother.value();
-            assert!(value >= 0.0 && value <= 10.0);
+            assert!((0.0..=10.0).contains(&value));
             if value > 0.0 && value < 10.0 {
                 intermediate += 1;
             }
