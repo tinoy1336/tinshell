@@ -422,7 +422,11 @@ struct DeviceState {
     output: Option<wgpu::Buffer>,
     readback: Option<wgpu::Buffer>,
     params: wgpu::Buffer,
+    params_bytes: Vec<u8>,
+    bind_group: Option<wgpu::BindGroup>,
     faulted: Arc<AtomicBool>,
+    #[cfg(test)]
+    bind_groups_created: u64,
 }
 
 impl DeviceState {
@@ -545,7 +549,11 @@ impl DeviceState {
             output: None,
             readback: None,
             params,
+            params_bytes: Vec::new(),
+            bind_group: None,
             faulted,
+            #[cfg(test)]
+            bind_groups_created: 0,
         })
     }
 
@@ -555,7 +563,7 @@ impl DeviceState {
         len: u64,
         usage: wgpu::BufferUsages,
         label: &str,
-    ) {
+    ) -> bool {
         let needed = len.max(4096).div_ceil(4) * 4;
         let needs_new = slot.as_ref().is_none_or(|buffer| buffer.size() < needed);
         if needs_new {
@@ -566,6 +574,7 @@ impl DeviceState {
                 mapped_at_creation: false,
             }));
         }
+        needs_new
     }
 
     fn run(
@@ -618,14 +627,14 @@ impl DeviceState {
         let output_len = (temp_width as u64)
             .checked_mul(temp_height as u64)?
             .checked_mul(4)?;
-        Self::ensure_buffer(
+        let input_reallocated = Self::ensure_buffer(
             &self.device,
             &mut self.input,
             source_len,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             "tinshell-gpu-image-input",
         );
-        Self::ensure_buffer(
+        let output_reallocated = Self::ensure_buffer(
             &self.device,
             &mut self.output,
             output_len,
@@ -643,11 +652,13 @@ impl DeviceState {
         let output = self.output.as_ref()?;
         let readback = self.readback.as_ref()?;
 
-        let mut header_bytes = Vec::with_capacity((params.header.len() + params.table.len()) * 4);
+        let params_len = (params.header.len() + params.table.len()) * 4;
+        self.params_bytes.clear();
+        self.params_bytes.reserve(params_len);
         for value in params.header.iter().chain(params.table.iter()) {
-            header_bytes.extend_from_slice(&value.to_le_bytes());
+            self.params_bytes.extend_from_slice(&value.to_le_bytes());
         }
-        self.queue.write_buffer(&self.params, 0, &header_bytes);
+        self.queue.write_buffer(&self.params, 0, &self.params_bytes);
         let mut write_ok = false;
         match source {
             RunSource::Surface(surface) => {
@@ -672,24 +683,32 @@ impl DeviceState {
         if !write_ok {
             return None;
         }
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("tinshell-gpu-image"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: input.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: output.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.params.as_entire_binding(),
-                },
-            ],
-        });
+        if self.bind_group.is_none() || input_reallocated || output_reallocated {
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("tinshell-gpu-image"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: input.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: output.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.params.as_entire_binding(),
+                    },
+                ],
+            });
+            self.bind_group = Some(bind_group);
+            #[cfg(test)]
+            {
+                self.bind_groups_created += 1;
+            }
+        }
+        let bind_group = self.bind_group.as_ref()?;
         let pixels = u32::try_from(i64::from(temp_width) * i64::from(temp_height)).ok()?;
         let groups = pixels.div_ceil(WORKGROUP_SIZE);
         let mut encoder = self
@@ -706,7 +725,7 @@ impl DeviceState {
                 Filter::Bilinear => &self.bilinear,
                 Filter::Convolve => &self.convolve,
             });
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.dispatch_workgroups(groups, 1, 1);
         }
         encoder.copy_buffer_to_buffer(output, 0, readback, 0, output_len);
@@ -1264,6 +1283,30 @@ mod tests {
         assert!(
             DeviceState::new_with_shader_guarded(wgpu::Backends::empty(), SHADER_SOURCE).is_none()
         );
+    }
+
+    #[test]
+    fn gpu_sampler_reuses_bind_group_for_unchanged_dimensions() {
+        let Some(state) = wait_for_device() else {
+            return;
+        };
+        let source = vec![255u8; 8 * 8 * 4];
+        let source_rect = Rect::new(0.0, 0.0, 8.0, 8.0);
+        let dest = Rect::new(0.0, 0.0, 6.0, 6.0);
+        let transform = Affine::from_matrix(region_pattern_matrix(source_rect, dest));
+        let params = sampler_params(transform, (0, 0), (6, 6), (8, 8), (3.0, 3.0), true)
+            .expect("non-exact transform has sampler params");
+        let run = RunSource::Rgba {
+            width: 8,
+            height: 8,
+            bytes: &source,
+        };
+        let mut state = state.lock().unwrap();
+        let first = state.run_scoped(run, &params, 6, 6).unwrap();
+        let created = state.bind_groups_created;
+        let second = state.run_scoped(run, &params, 6, 6).unwrap();
+        assert_eq!(state.bind_groups_created, created);
+        assert_eq!(first, second);
     }
 
     #[test]
