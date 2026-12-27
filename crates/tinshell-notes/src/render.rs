@@ -184,6 +184,7 @@ impl Default for LineSpec {
 const LIST_INDENT_PX: f64 = 18.0;
 const LIST_LEVEL_PX: f64 = 12.0;
 const CHECKBOX_SIZE: f64 = 12.0;
+const CHECKBOX_X_INSET: f64 = 1.0;
 
 fn heading_scale(level: u8) -> f64 {
     match level {
@@ -256,6 +257,7 @@ fn line_spec(display: Option<&DisplayLine>, block: BlockKind, wrap_width: f64) -
 #[derive(Clone, Copy)]
 struct LineMeasure {
     height: f64,
+    first_line_height: f64,
     wrapped_lines: usize,
 }
 
@@ -350,6 +352,7 @@ struct LineMetric {
     end_char: usize,
     top: f64,
     height: f64,
+    first_line_height: f64,
     render_raw_len: usize,
     wrapped_lines: usize,
     image: Option<ImageLine>,
@@ -587,17 +590,26 @@ fn measure_display_line(
         *misses += 1;
         let layout = build_line_layout(canvas, display, style, spec);
         let hidden_fence = display.block.is_fence() && display.marker_hidden;
-        let height = if hidden_fence {
-            0.0
+        let (height, first_line_height) = if hidden_fence {
+            (0.0, 0.0)
         } else {
-            canvas
-                .layout_metrics(&layout)
-                .logical_height
-                .max(natural_line_height)
+            let metrics = canvas.layout_metrics(&layout);
+            let scale = f64::from(tinshell_ui::pango::SCALE);
+            let first_line_height = layout
+                .lines()
+                .first()
+                .map(|line| f64::from(line.extents().1.height()) / scale)
+                .filter(|height| height.is_finite() && *height > 0.0)
+                .unwrap_or(metrics.logical_height);
+            (
+                metrics.logical_height.max(natural_line_height),
+                first_line_height,
+            )
         };
         let wrapped_lines = layout.lines().len().max(1);
         LineMeasure {
             height,
+            first_line_height,
             wrapped_lines,
         }
     };
@@ -635,6 +647,7 @@ fn image_line_metric(
         end_char,
         top,
         height,
+        first_line_height: height,
         render_raw_len: 0,
         wrapped_lines: 1,
         image: Some(ImageLine {
@@ -727,6 +740,7 @@ fn build_model(
                 end_char,
                 top,
                 height: measure.height,
+                first_line_height: measure.first_line_height,
                 render_raw_len: display.raw_char_len,
                 wrapped_lines: measure.wrapped_lines,
                 image: None,
@@ -801,7 +815,8 @@ fn patch_model(
     let old_start_char = model.lines[start_idx].start_char;
     let old_end_char = model.lines[end_idx].end_char;
     let old_start_top = model.lines[start_idx].top;
-    let old_region_height = model.lines[end_idx].top + model.lines[end_idx].height - old_start_top;
+    let old_region_height =
+        model.lines[end_idx].top + model.lines[end_idx].height.round() - old_start_top;
     let old_affected_wrapped: usize = model.lines[start_idx..=end_idx]
         .iter()
         .map(|line| line.wrapped_lines)
@@ -892,6 +907,7 @@ fn patch_model(
                 end_char,
                 top,
                 height: measure.height,
+                first_line_height: measure.first_line_height,
                 render_raw_len: display.raw_char_len,
                 wrapped_lines: measure.wrapped_lines,
                 image: None,
@@ -1035,6 +1051,7 @@ fn update_reveals(
         line.display = Some(display);
         line.spec = spec;
         line.height = measure.height;
+        line.first_line_height = measure.first_line_height;
         line.wrapped_lines = measure.wrapped_lines;
         line.layout_hash = layout_hash;
         line.render_raw_len = line.display.as_ref().map(|d| d.raw_char_len).unwrap_or(0);
@@ -1383,9 +1400,14 @@ fn display_to_raw_local(line: &LineMetric, display_char: usize) -> usize {
 
 fn checkbox_rect_for_line(line: &LineMetric) -> Rect {
     let size = CHECKBOX_SIZE;
+    let first_line_height = if line.first_line_height > 0.0 {
+        line.first_line_height
+    } else {
+        line.height
+    };
     Rect::new(
-        line.spec.marker_x,
-        line.top + ((line.height - size) / 2.0).max(0.0),
+        line.spec.marker_x + CHECKBOX_X_INSET,
+        line.top + ((first_line_height - size) / 2.0).max(0.0),
         size,
         size,
     )
@@ -4199,6 +4221,151 @@ mod tests {
             render_note_png(&style, &input(markdown), target).unwrap()
         );
         assert!(rendered.starts_with(&[0x89, b'P', b'N', b'G']));
+    }
+
+    #[test]
+    fn wrapped_checkbox_incremental_edits_match_full_rebuild_and_align_first_line() {
+        let style = style();
+        let width = 180.0;
+        let height = 300.0;
+        let base = "- [ ] long checklist label that wraps across several visual lines in a narrow viewport\nfollowing line";
+        let toggled = base.replace("[ ]", "[x]");
+        let mut cache = NoteLayoutCache::default();
+        let frame = render_frame(base, 0.0, 1);
+        let _ = geometry_with_cache(&mut cache, &frame, &style, width, height);
+        let toggle = NoteEdit {
+            start_char: 3,
+            removed_chars: 1,
+            inserted_chars: 1,
+        };
+        let mut toggle_frame = render_frame(&toggled, 0.0, 2);
+        toggle_frame.edit = Some(toggle);
+        let _ = geometry_with_cache(&mut cache, &toggle_frame, &style, width, height);
+        assert_eq!(cache.test_full_builds(), 1, "checkbox toggle rebuilt");
+
+        let mut fresh = NoteLayoutCache::default();
+        let fresh_frame = render_frame(&toggled, 0.0, 1);
+        let _ = geometry_with_cache(&mut fresh, &fresh_frame, &style, width, height);
+        let incremental = cache.model.as_ref().unwrap();
+        let full = fresh.model.as_ref().unwrap();
+        assert_eq!(incremental.lines.len(), full.lines.len());
+        for (left, right) in incremental.lines.iter().zip(&full.lines) {
+            assert_eq!(left.top.to_bits(), right.top.to_bits());
+            assert_eq!(left.height.to_bits(), right.height.to_bits());
+            assert_eq!(
+                left.first_line_height.to_bits(),
+                right.first_line_height.to_bits()
+            );
+            assert_eq!(left.wrapped_lines, right.wrapped_lines);
+        }
+        let line = &incremental.lines[0];
+        assert!(line.wrapped_lines > 1, "task label must wrap");
+        let rect = checkbox_rect_for_line(line);
+        assert!(rect.y >= line.top);
+        assert!(
+            rect.bottom() <= line.top + line.first_line_height + 0.01,
+            "checkbox stays on first visual line: rect {rect:?} top {} first {} height {}",
+            line.top,
+            line.first_line_height,
+            line.height
+        );
+        assert!(rect.y < line.top + line.height / 2.0 - 1.0);
+        assert!(line.spec.indent >= line.spec.marker_x + CHECKBOX_SIZE);
+        let viewport = notes_viewport(&style, width, height);
+        let hit = hit_test_point_in(
+            &style,
+            &toggled,
+            None,
+            width,
+            height,
+            0.0,
+            viewport.x + rect.x + rect.width / 2.0,
+            viewport.y + rect.y + rect.height / 2.0,
+        );
+        assert!(matches!(hit, Some(NoteHit::Checkbox { .. })));
+
+        let marker = toggled.find("checklist").unwrap() + "checklist".chars().count();
+        let typed = format!("{} extended{}", &toggled[..marker], &toggled[marker..]);
+        let insert_chars = " extended".chars().count();
+        let mut typed_frame = render_frame(&typed, 0.0, 3);
+        typed_frame.edit = Some(NoteEdit {
+            start_char: toggled[..marker].chars().count(),
+            removed_chars: 0,
+            inserted_chars: insert_chars,
+        });
+        let _ = geometry_with_cache(&mut cache, &typed_frame, &style, width, height);
+        assert_eq!(cache.test_full_builds(), 1, "typed edit rebuilt");
+        let mut typed_fresh = NoteLayoutCache::default();
+        let typed_fresh_frame = render_frame(&typed, 0.0, 1);
+        let _ = geometry_with_cache(&mut typed_fresh, &typed_fresh_frame, &style, width, height);
+        let incremental = cache.model.as_ref().unwrap();
+        let full = typed_fresh.model.as_ref().unwrap();
+        assert_eq!(incremental.lines.len(), full.lines.len());
+        for (left, right) in incremental.lines.iter().zip(&full.lines) {
+            assert_eq!(left.top.to_bits(), right.top.to_bits());
+            assert_eq!(left.height.to_bits(), right.height.to_bits());
+            assert_eq!(left.wrapped_lines, right.wrapped_lines);
+        }
+    }
+
+    #[test]
+    fn checkbox_toggle_keeps_following_line_top_matching_full_rebuild() {
+        let style = style();
+        let base = "- [ ] task\nfollower";
+        let toggled = "- [x] task\nfollower";
+        let mut cache = NoteLayoutCache::default();
+        let frame = render_frame(base, 0.0, 1);
+        let _ = geometry_with_cache(&mut cache, &frame, &style, 250.0, 250.0);
+        let old = cache.model.as_ref().unwrap().lines[0].height;
+        assert!(
+            old.fract() > 0.05,
+            "test needs fractional line height: {old}"
+        );
+        let mut edit = render_frame(toggled, 0.0, 2);
+        edit.edit = Some(NoteEdit {
+            start_char: 3,
+            removed_chars: 1,
+            inserted_chars: 1,
+        });
+        let _ = geometry_with_cache(&mut cache, &edit, &style, 250.0, 250.0);
+        assert_eq!(cache.test_full_builds(), 1);
+        let incremental = cache.model.as_ref().unwrap();
+        let mut fresh = NoteLayoutCache::default();
+        let fresh_frame = render_frame(toggled, 0.0, 1);
+        let _ = geometry_with_cache(&mut fresh, &fresh_frame, &style, 250.0, 250.0);
+        let full = fresh.model.as_ref().unwrap();
+        assert_eq!(
+            incremental.lines[1].top.to_bits(),
+            full.lines[1].top.to_bits()
+        );
+    }
+
+    #[test]
+    fn checkbox_left_stroke_is_not_clipped_at_viewport_edge() {
+        let style = style();
+        let mut cache = NoteLayoutCache::default();
+        let frame = render_frame("- [ ] task", 0.0, 1);
+        let surface = HeadlessSurface::render(RenderTarget::new(250.0, 120.0, 1.0), |canvas| {
+            render_with_cache(canvas, &mut cache, &frame, &style, 250.0, 120.0);
+        })
+        .unwrap();
+        let line = &cache.model.as_ref().unwrap().lines[0];
+        let rect = checkbox_rect_for_line(line);
+        let viewport = notes_viewport(&style, 250.0, 120.0);
+        let x = (viewport.x + rect.x).floor() as i32 - 1;
+        let y = (viewport.y + rect.y + rect.height / 2.0).floor() as i32;
+        let mut alpha = 0u8;
+        let stride = surface.stride() as usize;
+        surface.flush();
+        surface
+            .with_data(|data| {
+                alpha = data[y.max(0) as usize * stride + x.max(0) as usize * 4 + 3];
+            })
+            .unwrap();
+        assert!(
+            alpha > 0,
+            "left checkbox stroke clipped at x={x}, alpha={alpha}"
+        );
     }
 
     #[test]
