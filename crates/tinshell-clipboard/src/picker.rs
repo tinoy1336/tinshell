@@ -54,36 +54,104 @@ pub const CONTROL_FONT_SIZE: f64 = 12.0;
 pub const MONO_ADVANCE_RATIO: f64 = 0.6;
 pub const PICKER_SCROLLBAR_HIT_WIDTH: f64 = 14.0;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct MeasureKey {
+#[derive(Debug, Clone, PartialEq)]
+struct MeasureEntry {
     text: String,
     family: String,
     size_bits: u64,
     width_bits: u64,
     width_some: bool,
     ellipsize: bool,
+    metrics: LayoutMetrics,
 }
 
 const MEASURE_CACHE_CAP: usize = 1024;
 
-thread_local! {
-    static MEASURE_CACHE: RefCell<HashMap<MeasureKey, LayoutMetrics>> =
-        RefCell::new(HashMap::new());
+#[derive(Default)]
+struct MeasureCache {
+    buckets: HashMap<u64, Vec<MeasureEntry>>,
+    count: usize,
 }
 
-fn cached_metrics(key: MeasureKey, compute: impl FnOnce() -> LayoutMetrics) -> LayoutMetrics {
+thread_local! {
+    static MEASURE_CACHE: RefCell<MeasureCache> = RefCell::new(MeasureCache::default());
+}
+
+fn hash_measure_key(
+    text: &str,
+    family: &str,
+    size_bits: u64,
+    width: Option<f64>,
+    ellipsize: bool,
+) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for byte in bytes {
+            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(text.as_bytes());
+    feed(&[0]);
+    feed(family.as_bytes());
+    feed(&size_bits.to_le_bytes());
+    let width_bits = width.map(f64::to_bits).unwrap_or(0);
+    feed(&width_bits.to_le_bytes());
+    feed(&[u8::from(width.is_some()), u8::from(ellipsize)]);
+    hash
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cached_metrics(
+    text: &str,
+    family: &str,
+    size: f64,
+    width: Option<f64>,
+    ellipsize: bool,
+    compute: impl FnOnce() -> LayoutMetrics,
+) -> LayoutMetrics {
+    let size_bits = size.to_bits();
+    let width_bits = width.map(f64::to_bits).unwrap_or(0);
+    let width_some = width.is_some();
+    let hash = hash_measure_key(text, family, size_bits, width, ellipsize);
     MEASURE_CACHE.with(|cache| {
-        if let Some(metrics) = cache.borrow().get(&key) {
-            return *metrics;
+        {
+            let cache = cache.borrow();
+            if let Some(bucket) = cache.buckets.get(&hash)
+                && let Some(entry) = bucket.iter().find(|entry| {
+                    entry.text == text
+                        && entry.family == family
+                        && entry.size_bits == size_bits
+                        && entry.width_bits == width_bits
+                        && entry.width_some == width_some
+                        && entry.ellipsize == ellipsize
+                })
+            {
+                return entry.metrics;
+            }
         }
         let metrics = compute();
         let mut cache = cache.borrow_mut();
-        if cache.len() >= MEASURE_CACHE_CAP {
-            cache.clear();
+        if cache.count >= MEASURE_CACHE_CAP {
+            cache.buckets.clear();
+            cache.count = 0;
         }
-        cache.insert(key, metrics);
+        cache.buckets.entry(hash).or_default().push(MeasureEntry {
+            text: text.to_string(),
+            family: family.to_string(),
+            size_bits,
+            width_bits,
+            width_some,
+            ellipsize,
+            metrics,
+        });
+        cache.count += 1;
         metrics
     })
+}
+
+#[cfg(test)]
+fn measure_cache_len() -> usize {
+    MEASURE_CACHE.with(|cache| cache.borrow().count)
 }
 
 /// Interactive notes-style thin strip anchored to the rows viewport edge.
@@ -1063,15 +1131,7 @@ fn compute_layout_with_rows(state: &PickerRenderState<'_>) -> (PickerLayout, Vec
 }
 
 fn measure_natural(family: &str, size: f64, text: &str) -> f64 {
-    let key = MeasureKey {
-        text: text.to_string(),
-        family: family.to_string(),
-        size_bits: size.to_bits(),
-        width_bits: 0,
-        width_some: false,
-        ellipsize: false,
-    };
-    let metrics = cached_metrics(key, || {
+    let metrics = cached_metrics(text, family, size, None, false, || {
         let Ok((_surface, cr)) = Canvas::new_surface(1, 1) else {
             return LayoutMetrics {
                 logical_x: 0.0,
@@ -1263,15 +1323,7 @@ fn measure_layout(
     width: Option<f64>,
     ellipsize: bool,
 ) -> LayoutMetrics {
-    let key = MeasureKey {
-        text: text.to_string(),
-        family: family.to_string(),
-        size_bits: size.to_bits(),
-        width_bits: width.unwrap_or(0.0).to_bits(),
-        width_some: width.is_some(),
-        ellipsize,
-    };
-    cached_metrics(key, || {
+    cached_metrics(text, family, size, width, ellipsize, || {
         let mut style = TextStyle::new(size, colour);
         style.family = family.to_string();
         if ellipsize || width.is_some() {
@@ -1867,7 +1919,11 @@ mod tests {
 
     #[test]
     fn layout_and_render_measure_cache_reuses_text_metrics() {
-        MEASURE_CACHE.with(|cache| cache.borrow_mut().clear());
+        MEASURE_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.buckets.clear();
+            cache.count = 0;
+        });
         let dir = scratch("measure-cache");
         let p = paths(&dir);
         let store = config::open(&p);
@@ -1876,19 +1932,19 @@ mod tests {
         let pinned = pinned_long();
         let mut state = render_state(&style, &entries, &pinned);
         let _ = compute_layout(&state);
-        let after_layout = MEASURE_CACHE.with(|cache| cache.borrow().len());
+        let after_layout = measure_cache_len();
         assert!(after_layout > 0, "layout measured timestamp labels");
         let _ = compute_layout(&state);
         assert_eq!(
-            MEASURE_CACHE.with(|cache| cache.borrow().len()),
+            measure_cache_len(),
             after_layout,
             "repeated layout must reuse cached natural widths"
         );
         let _ = render_picker_surface(&mut state, 1.0).unwrap();
-        let after_first = MEASURE_CACHE.with(|cache| cache.borrow().len());
+        let after_first = measure_cache_len();
         let _ = render_picker_surface(&mut state, 1.0).unwrap();
         assert_eq!(
-            MEASURE_CACHE.with(|cache| cache.borrow().len()),
+            measure_cache_len(),
             after_first,
             "repeated render must reuse cached label and glyph metrics"
         );
