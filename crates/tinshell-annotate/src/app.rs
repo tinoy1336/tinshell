@@ -824,11 +824,12 @@ impl AnnotateApp {
         kind: PromptKind,
         request: FileChooserPromptRequest,
     ) -> bool {
-        if self
+        if let Some(existing) = self
             .prompts
             .iter()
-            .any(|task| task.editor_id == editor_id && task.kind == kind)
+            .find(|task| task.editor_id == editor_id && task.kind == kind)
         {
+            let _ = existing.prompt.focus_existing();
             return false;
         }
         let prompt = spawn_file_chooser_prompt(self.picker_bus_address.clone(), request, None);
@@ -5621,6 +5622,84 @@ mod tests {
         ready_rx
     }
 
+    fn start_fake_portal_expect_close(
+        address: String,
+        opened: std::sync::mpsc::Sender<String>,
+        closed: std::sync::mpsc::Sender<String>,
+    ) -> std::sync::mpsc::Receiver<()> {
+        use tinshell_services::dbus::{
+            DbusValue, HEADER_DESTINATION, HEADER_MEMBER, HEADER_PATH, HEADER_SENDER, Message,
+            SessionBus, TYPE_METHOD_CALL,
+        };
+        let (ready, ready_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bus = SessionBus::connect_address(&address).unwrap();
+            bus.request_name(tinshell_services::portal::PORTAL_BUS)
+                .unwrap();
+            let _ = ready.send(());
+            loop {
+                let message = match bus.read_message() {
+                    Ok(Some(message)) => message,
+                    Ok(None) => continue,
+                    Err(_) => break,
+                };
+                if message.msg_type != TYPE_METHOD_CALL {
+                    continue;
+                }
+                let member = message
+                    .header_string(HEADER_MEMBER)
+                    .unwrap_or_default()
+                    .to_string();
+                if member == "Close" {
+                    let _ = closed.send(
+                        message
+                            .header_string(HEADER_PATH)
+                            .unwrap_or_default()
+                            .to_string(),
+                    );
+                    break;
+                }
+                if !matches!(member.as_str(), "OpenFile" | "SaveFile") {
+                    continue;
+                }
+                let sender = message
+                    .header_string(HEADER_SENDER)
+                    .unwrap_or_default()
+                    .to_string();
+                let values = message.body_values().unwrap();
+                let token = match values.get(2) {
+                    Some(DbusValue::Dict(entries)) => entries
+                        .iter()
+                        .find_map(|(key, value)| match (key, value) {
+                            (DbusValue::String(key), DbusValue::Variant(_, inner))
+                                if key == "handle_token" =>
+                            {
+                                match inner.as_ref() {
+                                    DbusValue::String(token) => Some(token.clone()),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let request = tinshell_services::portal::request_path(&sender, &token);
+                let reply = Message::method_return(
+                    bus.allocate_serial(),
+                    message.serial,
+                    "o",
+                    &[DbusValue::ObjectPath(request.clone())],
+                )
+                .unwrap()
+                .set_header(HEADER_DESTINATION, DbusValue::String(sender));
+                bus.write_message(&reply).unwrap();
+                let _ = opened.send(request);
+            }
+        });
+        ready_rx
+    }
+
     fn wait_for_prompt(app: &mut AnnotateApp, id: u64) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut now = app.now_ms + 20;
@@ -5690,6 +5769,32 @@ mod tests {
         assert!(app.request_image_picker(id));
         wait_for_prompt(&mut app, id);
         assert_eq!(app.editor(id).unwrap().image.as_ref().unwrap().path, second);
+    }
+
+    #[test]
+    fn closing_annotate_editor_closes_the_portal_chooser_request() {
+        let dir = scratch("portal-close-editor");
+        let source = fixture(&dir, "shot.png");
+        let bus = start_portal_bus("close-editor");
+        let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        let ready = start_fake_portal_expect_close(bus.address.clone(), opened_tx, closed_tx);
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let mut app = test_app(&dir);
+        app.set_picker_bus_address(Some(bus.address.clone()));
+        let id = app.open_resolved(&source);
+        assert!(app.request_image_picker(id));
+        let request_path = opened_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("portal chooser request opened");
+        assert!(app.close_editor(id));
+        let closed_path = closed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("closing the editor sends portal Request.Close");
+        assert_eq!(closed_path, request_path);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
