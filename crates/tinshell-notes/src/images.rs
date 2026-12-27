@@ -1060,18 +1060,18 @@ pub(crate) fn prepare_note_assets(note_path: &Path, text: &str) {
             continue;
         }
         seen.push(path.clone());
-        if fs::metadata(&path).is_ok_and(|meta| meta.len() <= MAX_PASTE_BYTES as u64) {
-            if let Ok(surface) = load_surface(&path) {
-                let _ = store_prepared_still(
-                    SourceKey::from_path(&path).unwrap_or(SourceKey {
-                        path: path.clone(),
-                        len: 0,
-                        modified_secs: 0,
-                        modified_nanos: 0,
-                    }),
-                    &surface,
-                );
-            }
+        if fs::metadata(&path).is_ok_and(|meta| meta.len() <= MAX_PASTE_BYTES as u64)
+            && let Ok(surface) = load_surface(&path)
+        {
+            let _ = store_prepared_still(
+                SourceKey::from_path(&path).unwrap_or(SourceKey {
+                    path: path.clone(),
+                    len: 0,
+                    modified_secs: 0,
+                    modified_nanos: 0,
+                }),
+                &surface,
+            );
         }
         if is_gif_path(&path)
             && let Some(key) = SourceKey::from_path(&path)
