@@ -1,10 +1,6 @@
-//! Deployment rules for files under of the greeter directory and greetd
-//! payload paths.
-//!
-//! The live greeter config is a seed: deploy writes it when absent and keeps
-//! an existing file unless forced. Config defaults, schema mirrors and payload
-//! files (greetd config, compositor config, handoff script, PAM stack) are
-//! replaced on every deploy because those readers have no merge channel.
+//! Deployment rules for greeter directory files and greetd payload paths.
+//! The live greeter config seeds when absent and is kept unless forced; payload
+//! files replace on every deploy because those readers have no merge channel.
 
 use std::path::{Path, PathBuf};
 

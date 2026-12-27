@@ -1,8 +1,6 @@
 //! Animated GIF playback for selected picker rows.
-//!
-//! Frames decode through GdkPixbuf with the same timers and 96 px display cap
-//! the v1 picker used: the selected row runs, every other row keeps its last
-//! painted frame, and a delay below 20 ms clamps to 20 ms.
+//! The selected row animates while other rows keep their last painted frame;
+//! delays clamp to 20 ms and frames cap at 96 px.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

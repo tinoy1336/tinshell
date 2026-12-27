@@ -1,7 +1,6 @@
-//! Persistence for unresolved notifications.
-//! The default backend uses the `notifications` key of the
-//! `io.astal.notifd` GSettings schema through `gsettings`. Tests inject
-//! a memory backend or a fake command.
+//! Persistence for unresolved notifications through the `notifications` key
+//! of the `io.astal.notifd` GSettings schema. Tests inject a memory backend or
+//! a fake command.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

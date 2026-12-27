@@ -449,7 +449,6 @@ pub fn layout_card(
         style.body_font_size
     };
     let summary_size = style.summary_font_size;
-    let time_size = style.time_font_size;
     let headline_h = line_height(summary_size).max(CLOSE_SIZE);
 
     // Popup thumbnail sits beside the whole content column.
@@ -464,52 +463,27 @@ pub fn layout_card(
     let thumb_width = thumb.map(|(w, _)| w + MAIN_SPACING).unwrap_or(0.0);
     let content_width = (inner_width - thumb_width).max(1.0);
 
-    // Head row.
+    let head_layout = layout_card_head(
+        entry,
+        style,
+        now_sec,
+        inner_x,
+        y,
+        content_width,
+        origin_x,
+        card_width,
+        headline_h,
+    );
     let head_x = inner_x + HEAD_PAD_X;
     let head_y = y;
-    let head_width = (content_width - HEAD_PAD_X * 2.0).max(1.0);
-    let header_icon = Rect2::new(
-        head_x,
-        head_y + (headline_h - HEADER_ICON) / 2.0,
-        HEADER_ICON,
-        HEADER_ICON,
-    );
-    let close = Rect2::new(
-        origin_x + card_width - CARD_PAD_X - (CLOSE_SIZE - (HEAD_PAD_X - 6.0)),
-        head_y + (headline_h - CLOSE_SIZE) / 2.0,
-        CLOSE_SIZE,
-        CLOSE_SIZE,
-    );
-    let mut cursor_x = head_x + HEADER_ICON + HEAD_SPACING;
-    let right_edge = close.x - HEAD_SPACING;
-    let app_label = entry.app_name.trim();
-    let app_name = if app_label.is_empty() {
-        None
-    } else {
-        let natural = measure_text_width(app_label, 12.0);
-        let width = natural.min((head_width * 0.36).max(24.0)).max(0.0);
-        let rect = Rect2::new(cursor_x, head_y, width, headline_h);
-        cursor_x += width + HEAD_SPACING;
-        Some(rect)
-    };
-    let time_text = relative_time(now_sec, entry.time);
-    let time_width = measure_text_width(&time_text, time_size).ceil().max(20.0) + 2.0;
-    let time = Rect2::new(
-        (right_edge - time_width).max(cursor_x),
-        head_y,
-        time_width,
-        headline_h,
-    );
-    let summary_right = (time.x - HEAD_SPACING).max(cursor_x);
-    let summary = Rect2::new(
-        cursor_x,
-        head_y,
-        (summary_right - cursor_x).max(1.0),
-        headline_h,
-    );
-    let head = Rect2::new(head_x, head_y, head_width, headline_h);
-
-    let mut cursor_y = head_y + headline_h + HEAD_MARGIN_BOTTOM;
+    let head_width = head_layout.head.width;
+    let header_icon = head_layout.header_icon;
+    let close = head_layout.close;
+    let app_name = head_layout.app_name;
+    let summary = head_layout.summary;
+    let time = head_layout.time;
+    let head = head_layout.head;
+    let mut cursor_y = head_layout.next_y;
 
     // Main row.
     let main = Rect2::new(inner_x, cursor_y, content_width, MAIN_PAD * 2.0);
@@ -574,6 +548,122 @@ pub fn layout_card(
 
     // Action row.
     let buttons = card_action_buttons(entry, live, style);
+    let (actions, action_row_height) =
+        layout_card_actions(buttons, inner_x, content_width, cursor_y);
+    cursor_y += action_row_height;
+
+    let body_row_height = cursor_y - y;
+    let body_image = thumb.map(|(w, h)| Rect2::new(inner_x, y, w, h));
+    let content_height =
+        head_height_total(&head, &main, &actions, origin_y, variant) + action_row_height;
+    let _ = content_height;
+    let inner_height = body_row_height.max(thumb.map(|(_, h)| h).unwrap_or(0.0));
+    let card_height = inner_height + CARD_PAD_Y * 2.0;
+    let card = Rect2::new(origin_x, origin_y, card_width, card_height);
+    let head_rect = Rect2::new(head_x, head_y, head_width, headline_h);
+
+    CardLayout {
+        entry_id: entry.id,
+        card,
+        head: head_rect,
+        header_icon,
+        app_name,
+        summary,
+        time,
+        close,
+        main,
+        sender_image: artwork,
+        text_box: Rect2::new(text_box.x, text_box.y, text_box.width, text_content_height),
+        body,
+        progress,
+        body_image,
+        actions,
+        variant,
+    }
+}
+
+struct CardHeadLayout {
+    head: Rect2,
+    header_icon: Rect2,
+    close: Rect2,
+    app_name: Option<Rect2>,
+    summary: Rect2,
+    time: Rect2,
+    next_y: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_card_head(
+    entry: &NotificationEntry,
+    style: &NotificationStyle,
+    now_sec: i64,
+    inner_x: f64,
+    y: f64,
+    content_width: f64,
+    origin_x: f64,
+    card_width: f64,
+    headline_h: f64,
+) -> CardHeadLayout {
+    let time_size = style.time_font_size;
+    let head_x = inner_x + HEAD_PAD_X;
+    let head_y = y;
+    let head_width = (content_width - HEAD_PAD_X * 2.0).max(1.0);
+    let header_icon = Rect2::new(
+        head_x,
+        head_y + (headline_h - HEADER_ICON) / 2.0,
+        HEADER_ICON,
+        HEADER_ICON,
+    );
+    let close = Rect2::new(
+        origin_x + card_width - CARD_PAD_X - (CLOSE_SIZE - (HEAD_PAD_X - 6.0)),
+        head_y + (headline_h - CLOSE_SIZE) / 2.0,
+        CLOSE_SIZE,
+        CLOSE_SIZE,
+    );
+    let mut cursor_x = head_x + HEADER_ICON + HEAD_SPACING;
+    let right_edge = close.x - HEAD_SPACING;
+    let app_label = entry.app_name.trim();
+    let app_name = if app_label.is_empty() {
+        None
+    } else {
+        let natural = measure_text_width(app_label, 12.0);
+        let width = natural.min((head_width * 0.36).max(24.0)).max(0.0);
+        let rect = Rect2::new(cursor_x, head_y, width, headline_h);
+        cursor_x += width + HEAD_SPACING;
+        Some(rect)
+    };
+    let time_text = relative_time(now_sec, entry.time);
+    let time_width = measure_text_width(&time_text, time_size).ceil().max(20.0) + 2.0;
+    let time = Rect2::new(
+        (right_edge - time_width).max(cursor_x),
+        head_y,
+        time_width,
+        headline_h,
+    );
+    let summary_right = (time.x - HEAD_SPACING).max(cursor_x);
+    let summary = Rect2::new(
+        cursor_x,
+        head_y,
+        (summary_right - cursor_x).max(1.0),
+        headline_h,
+    );
+    CardHeadLayout {
+        head: Rect2::new(head_x, head_y, head_width, headline_h),
+        header_icon,
+        close,
+        app_name,
+        summary,
+        time,
+        next_y: head_y + headline_h + HEAD_MARGIN_BOTTOM,
+    }
+}
+
+fn layout_card_actions(
+    buttons: Vec<ActionButton>,
+    inner_x: f64,
+    content_width: f64,
+    cursor_y: f64,
+) -> (Vec<ActionLayout>, f64) {
     let mut actions = Vec::new();
     let mut action_row_height = 0.0;
     if !buttons.is_empty() {
@@ -614,37 +704,8 @@ pub fn layout_card(
             + lines as f64 * button_height
             + (lines.saturating_sub(1)) as f64 * ACTION_GAP
             + ACTION_PAD_BOTTOM;
-        cursor_y += action_row_height;
     }
-
-    let body_row_height = cursor_y - y;
-    let body_image = thumb.map(|(w, h)| Rect2::new(inner_x, y, w, h));
-    let content_height =
-        head_height_total(&head, &main, &actions, origin_y, variant) + action_row_height;
-    let _ = content_height;
-    let inner_height = body_row_height.max(thumb.map(|(_, h)| h).unwrap_or(0.0));
-    let card_height = inner_height + CARD_PAD_Y * 2.0;
-    let card = Rect2::new(origin_x, origin_y, card_width, card_height);
-    let head_rect = Rect2::new(head_x, head_y, head_width, headline_h);
-
-    CardLayout {
-        entry_id: entry.id,
-        card,
-        head: head_rect,
-        header_icon,
-        app_name,
-        summary,
-        time,
-        close,
-        main,
-        sender_image: artwork,
-        text_box: Rect2::new(text_box.x, text_box.y, text_box.width, text_content_height),
-        body,
-        progress,
-        body_image,
-        actions,
-        variant,
-    }
+    (actions, action_row_height)
 }
 
 fn head_height_total(

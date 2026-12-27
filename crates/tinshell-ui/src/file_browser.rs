@@ -10,7 +10,7 @@ use tinshell_draw::{
 use crate::glow::{self, HOVER_GLOW_BLUR, HOVER_GLOW_COLOUR};
 use crate::pango::Layout;
 use crate::style::UiStyle;
-use crate::text::{TextAlign, style_text};
+use crate::text::{TextAlign, aligned_text_xy, draw_layout_hclip, measure_canvas, style_text};
 use crate::{LIVE_INHERITED_FONT_SIZE, TextFieldPaint, TextInput, draw_text_input};
 
 /// Listing row height in logical pixels.
@@ -37,6 +37,64 @@ pub const PLACE_ROW_STRIDE: f64 = 28.0;
 pub const PLACE_ROW_HEIGHT: f64 = 26.0;
 pub const HEADER_TITLE_FONT_SIZE: f64 = LIVE_INHERITED_FONT_SIZE * 0.9;
 pub const HEADER_BASELINE_NUDGE: f64 = 0.25;
+
+/// File-type Nerd Font glyphs shared by Files and the portal chooser.
+pub const GLYPH_FOLDER: &str = "\u{f024b}";
+pub const GLYPH_FILE: &str = "\u{f0214}";
+pub const GLYPH_TEXT: &str = "\u{f0219}";
+pub const GLYPH_IMAGE: &str = "\u{f021f}";
+pub const GLYPH_AUDIO: &str = "\u{f0223}";
+pub const GLYPH_VIDEO: &str = "\u{f022b}";
+pub const GLYPH_ARCHIVE: &str = "\u{f003c}";
+pub const GLYPH_PDF: &str = "\u{f0226}";
+pub const GLYPH_CODE: &str = "\u{f022e}";
+pub const GLYPH_EXEC: &str = "\u{f08c6}";
+pub const GLYPH_LINK: &str = "\u{f0337}";
+pub const GLYPH_DB: &str = "\u{f01bc}";
+pub const GLYPH_HTML: &str = "\u{f031d}";
+pub const GLYPH_CSS: &str = "\u{f031c}";
+pub const GLYPH_JS: &str = "\u{f031e}";
+pub const GLYPH_PY: &str = "\u{f0320}";
+pub const GLYPH_C: &str = "\u{f0671}";
+pub const GLYPH_CPP: &str = "\u{f0672}";
+pub const GLYPH_GO: &str = "\u{f07d3}";
+pub const GLYPH_JPG: &str = "\u{f0225}";
+pub const GLYPH_PNG: &str = "\u{f0e2d}";
+pub const GLYPH_GIF: &str = "\u{f0d78}";
+pub const GLYPH_ZIP: &str = "\u{f05c4}";
+pub const GLYPH_WORD: &str = "\u{f022c}";
+pub const GLYPH_XLS: &str = "\u{f021b}";
+pub const GLYPH_PPT: &str = "\u{f0227}";
+
+/// Every glyph `glyph_for` can return, used to size the fixed row icon cell.
+pub const ROW_GLYPHS: &[&str] = &[
+    GLYPH_FOLDER,
+    GLYPH_FILE,
+    GLYPH_TEXT,
+    GLYPH_IMAGE,
+    GLYPH_AUDIO,
+    GLYPH_VIDEO,
+    GLYPH_ARCHIVE,
+    GLYPH_PDF,
+    GLYPH_CODE,
+    GLYPH_EXEC,
+    GLYPH_LINK,
+    GLYPH_DB,
+    GLYPH_HTML,
+    GLYPH_CSS,
+    GLYPH_JS,
+    GLYPH_PY,
+    GLYPH_C,
+    GLYPH_CPP,
+    GLYPH_GO,
+    GLYPH_JPG,
+    GLYPH_PNG,
+    GLYPH_GIF,
+    GLYPH_ZIP,
+    GLYPH_WORD,
+    GLYPH_XLS,
+    GLYPH_PPT,
+];
 
 /// Sortable file-browser column identity shared by Files and Portal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -406,6 +464,25 @@ pub fn draw_card_window_outline(canvas: &Canvas, rect: Rect, square_corners: boo
     );
 }
 
+/// Top-edge scroll undershoot gradient below the shared column header.
+pub fn draw_undershoot_top(canvas: &Canvas, list: Rect) {
+    let top = list.y + COLUMN_HEADER_HEIGHT;
+    let rect = Rect::new(list.x, top, list.width, 4.0);
+    let cr = canvas.context();
+    let _ = cr.save();
+    let gradient = cairo::LinearGradient::new(0.0, top, 0.0, top + 4.0);
+    gradient.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.1875);
+    gradient.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0);
+    let _ = cr.set_source(&gradient);
+    cr.rectangle(rect.x, rect.y, rect.width, rect.height);
+    let _ = cr.fill();
+    let _ = cr.restore();
+    canvas.fill_rect(
+        Rect::new(list.x, top, list.width, 1.0),
+        Paint::new(0.0, 0.0, 0.0, 0.1875),
+    );
+}
+
 /// Row rectangle for one visible file index.
 pub fn file_row_rect(listing: Rect, index: usize, scroll: f64) -> Rect {
     Rect::new(
@@ -414,15 +491,6 @@ pub fn file_row_rect(listing: Rect, index: usize, scroll: f64) -> Rect {
         (listing.width - 4.0).max(0.0),
         ROW_HEIGHT,
     )
-}
-
-fn measure_canvas<R>(draw: impl FnOnce(&Canvas) -> R) -> R {
-    let (surface, cr) = Canvas::new_surface(1, 1).expect("one pixel surface");
-    let canvas = Canvas::new(&cr);
-    let out = draw(&canvas);
-    drop(cr);
-    drop(surface);
-    out
 }
 
 fn text_layout_for(
@@ -505,18 +573,6 @@ pub fn column_indicator_rect(cell: Rect, first: bool, title_width: f64) -> Rect 
         COLUMN_INDICATOR_WIDTH,
         (COLUMN_TITLE_HEIGHT - 2.0 * COLUMN_TITLE_PAD_Y).max(0.0),
     )
-}
-
-fn draw_layout_hclip(canvas: &Canvas, x: f64, y: f64, layout: &Layout) {
-    let metrics = canvas.layout_metrics(layout);
-    let left = (x + metrics.ink_x).floor();
-    let right = (x + metrics.ink_x + metrics.ink_width).ceil();
-    let cr = canvas.context();
-    let _ = cr.save();
-    cr.rectangle(left, -10000.0, (right - left).max(0.0), 20000.0);
-    cr.clip();
-    canvas.draw_layout(x, y, layout);
-    let _ = cr.restore();
 }
 
 fn draw_sort_indicator(canvas: &Canvas, rect: Rect, ascending: bool) {
@@ -688,248 +744,8 @@ pub fn draw_row_glow(
     let _ = cr.restore();
 }
 
-fn aligned_text_xy(rect: Rect, metrics: &LayoutMetrics, xalign: f64, yalign: f64) -> (f64, f64) {
-    let pixel_width = metrics.logical_width.ceil();
-    let pixel_height = metrics.logical_height.ceil();
-    (
-        rect.x + ((rect.width - pixel_width) * xalign).floor(),
-        rect.y + ((rect.height - pixel_height) * yalign).floor(),
-    )
-}
-
-/// Place row rectangle in a places rail.
-pub fn place_row_rect(rail: Rect, index: usize, scroll: f64) -> Rect {
-    Rect::new(
-        rail.x + 4.0,
-        rail.y + 1.0 + index as f64 * PLACE_ROW_STRIDE - scroll,
-        (rail.width - 9.0).max(0.0),
-        PLACE_ROW_HEIGHT,
-    )
-}
-
-pub fn places_content_height(count: usize) -> f64 {
-    count as f64 * PLACE_ROW_STRIDE
-}
-
-pub fn places_max_scroll(count: usize, rail_height: f64) -> f64 {
-    (places_content_height(count) - rail_height.max(0.0)).max(0.0)
-}
-
-fn draw_gtk_text(
-    canvas: &Canvas,
-    rect: Rect,
-    text: &str,
-    style: &TextStyle,
-    align: TextAlign,
-) -> LayoutMetrics {
-    draw_gtk_text_glow_with_colour(canvas, rect, text, style, align, None).0
-}
-
-fn draw_gtk_text_glow_with_colour(
-    canvas: &Canvas,
-    rect: Rect,
-    text: &str,
-    style: &TextStyle,
-    align: TextAlign,
-    glow: Option<Paint>,
-) -> (LayoutMetrics, Layout) {
-    let plain = canvas.pango_layout_logical(text, style);
-    let plain_metrics = canvas.layout_metrics(&plain);
-    let (layout, metrics) = if text.is_empty() || plain_metrics.logical_width <= rect.width.max(0.0)
-    {
-        (plain, plain_metrics)
-    } else {
-        let mut fitted = style.clone();
-        fitted.wrap_width = Some(rect.width.max(0.0));
-        fitted.ellipsize = true;
-        let layout = canvas.pango_layout_logical(text, &fitted);
-        let metrics = canvas.layout_metrics(&layout);
-        (layout, metrics)
-    };
-    let (pixel_w, pixel_h) = canvas.layout_pixel_size(&layout);
-    let pixel_w = f64::from(pixel_w);
-    let pixel_h = f64::from(pixel_h);
-    let x = match align {
-        TextAlign::Left => rect.x,
-        TextAlign::Center => rect.x + ((rect.width - pixel_w) / 2.0).floor(),
-        TextAlign::Right => rect.x + rect.width - pixel_w,
-    };
-    let y = rect.y + ((rect.height - pixel_h) / 2.0).floor();
-    if let Some(glow_colour) = glow {
-        glow::draw_text_glow(
-            canvas,
-            &layout,
-            x,
-            y,
-            &metrics,
-            glow_colour,
-            HOVER_GLOW_BLUR,
-        );
-    }
-    if y.fract() == 0.0 {
-        let slack = if (rect.height - 30.0).abs() < 0.01 {
-            0.25
-        } else {
-            0.05
-        };
-        canvas.draw_layout_clipped(
-            x,
-            y,
-            -1000.0,
-            y + metrics.ink_y + slack,
-            4000.0,
-            4000.0,
-            &layout,
-        );
-    } else {
-        canvas.draw_layout(x, y, &layout);
-    }
-    (metrics, layout)
-}
-
-fn draw_place_glyph(
-    canvas: &Canvas,
-    ink_left: f64,
-    label_y: f64,
-    label_h: f64,
-    glyph: &str,
-    size: f64,
-    colour: Paint,
-) {
-    let style = style_text(&UiStyle::builtin(), size, colour, TextStyleWeight::Bold);
-    let layout = canvas.pango_layout_logical(glyph, &style);
-    let metrics = canvas.layout_metrics(&layout);
-    let x = (ink_left - metrics.ink_x).round();
-    let (_, pixel_h) = canvas.layout_pixel_size(&layout);
-    let y = label_y + ((label_h - f64::from(pixel_h)).max(0.0) / 2.0).floor();
-    if y.fract() == 0.0 {
-        canvas.draw_layout_clipped(
-            x,
-            y,
-            -1000.0,
-            y + metrics.ink_y + 0.05,
-            4000.0,
-            4000.0,
-            &layout,
-        );
-    } else {
-        canvas.draw_layout(x, y, &layout);
-    }
-}
-
-/// Paint a scrollable places rail and return visible row hit rectangles.
-pub fn draw_places_rail(
-    canvas: &Canvas,
-    style: &UiStyle,
-    rail: Rect,
-    places: &[PlaceRow],
-    scroll: f64,
-    hovered: Option<usize>,
-    palette: PlacesPalette,
-) -> Vec<(Rect, usize)> {
-    draw_places_rail_active(canvas, style, rail, places, scroll, hovered, None, palette)
-}
-
-/// Paint a scrollable places rail with an optional current/active row rendered
-/// in selection-colour ink and glow, matching Files focused-row conventions.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_places_rail_active(
-    canvas: &Canvas,
-    style: &UiStyle,
-    rail: Rect,
-    places: &[PlaceRow],
-    scroll: f64,
-    hovered: Option<usize>,
-    active: Option<usize>,
-    palette: PlacesPalette,
-) -> Vec<(Rect, usize)> {
-    let max_scroll = places_max_scroll(places.len(), rail.height);
-    let scroll = scroll.clamp(0.0, max_scroll);
-    let mut hits = Vec::new();
-    let cr = canvas.context();
-    let _ = cr.save();
-    cr.rectangle(rail.x, rail.y, rail.width.max(0.0), rail.height.max(0.0));
-    cr.clip();
-    for (index, place) in places.iter().enumerate() {
-        let row = place_row_rect(rail, index, scroll);
-        if row.bottom() < rail.y || row.y > rail.bottom() {
-            continue;
-        }
-        let is_active = active == Some(index);
-        let is_hovered = hovered == Some(index);
-        let ink = if is_active {
-            palette.selection
-        } else {
-            palette.ink
-        };
-        let icon = if is_active {
-            palette.selection
-        } else {
-            palette.icon
-        };
-        let glow_colour = if is_active {
-            Some(palette.selection)
-        } else if is_hovered {
-            Some(HOVER_GLOW_COLOUR)
-        } else {
-            None
-        };
-        if let Some(glow_colour) = glow_colour {
-            let glyph_style =
-                style_text(style, palette.font_size, glow_colour, TextStyleWeight::Bold);
-            let glyph_layout = canvas.pango_layout_logical(&place.glyph, &glyph_style);
-            let glyph_metrics = canvas.layout_metrics(&glyph_layout);
-            let glyph_x = ((row.x + 11.0) - glyph_metrics.ink_x).round();
-            let (_, pixel_h) = canvas.layout_pixel_size(&glyph_layout);
-            let glyph_y = row.y + 4.0 + ((18.0 - f64::from(pixel_h)).max(0.0) / 2.0).floor();
-            glow::draw_text_glow(
-                canvas,
-                &glyph_layout,
-                glyph_x,
-                glyph_y,
-                &glyph_metrics,
-                glow_colour,
-                HOVER_GLOW_BLUR,
-            );
-        }
-        draw_place_glyph(
-            canvas,
-            row.x + 11.0,
-            row.y + 4.0,
-            18.0,
-            &place.glyph,
-            palette.font_size,
-            icon,
-        );
-        let label = Rect::new(row.x + 32.0, row.y + 4.0, 103.0, 18.0);
-        let label_style = style_text(style, palette.font_size, ink, TextStyleWeight::Normal);
-        let _ = draw_gtk_text_glow_with_colour(
-            canvas,
-            label,
-            &place.label,
-            &label_style,
-            TextAlign::Left,
-            glow_colour,
-        );
-        hits.push((row, index));
-    }
-    let _ = cr.restore();
-    if places_content_height(places.len()) > rail.height && max_scroll > 0.0 {
-        let track = Rect::new(rail.x + rail.width - 4.0, rail.y, 2.0, rail.height);
-        let length = (track.height * rail.height / places_content_height(places.len()))
-            .floor()
-            .max(2.0)
-            .min(track.height);
-        let travel = (track.height - length).max(0.0);
-        let offset = ((scroll / max_scroll) * travel).floor();
-        crate::scroll::draw_overlay_scrollbar(
-            canvas,
-            Rect::new(track.x, track.y + offset, track.width, length),
-            false,
-        );
-    }
-    hits
-}
+mod places;
+pub use places::*;
 
 /// Shared rounded action button used by chooser Cancel/Confirm/Open/Save.
 #[derive(Debug, Clone, Copy, PartialEq)]

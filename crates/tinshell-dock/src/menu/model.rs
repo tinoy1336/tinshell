@@ -438,6 +438,21 @@ pub(crate) fn wifi_menu_model_at(
             None,
         );
     }
+    push_wifi_network_rows(&mut model, config, view, &listed, hovered_row, hovered_eye);
+    model
+}
+
+fn push_wifi_network_rows(
+    model: &mut MenuModel,
+    config: &DockConfig,
+    view: &WifiMenuView,
+    listed: &[&WifiNet],
+    hovered_row: Option<usize>,
+    hovered_eye: Option<usize>,
+) {
+    let icons = &config.appearance.icons;
+    let saved_set: std::collections::HashSet<&str> =
+        view.saved.iter().map(String::as_str).collect();
     for network in listed {
         let index = model.rows.len();
         let connecting = view.connecting.as_deref() == Some(network.ssid.as_str());
@@ -451,9 +466,9 @@ pub(crate) fn wifi_menu_model_at(
         } else {
             Status::Glyph(icons.menu_lock.clone())
         };
-        let saved = view.saved.contains(&network.ssid);
+        let saved = saved_set.contains(network.ssid.as_str());
         push_menu_row(
-            &mut model,
+            model,
             row_menu(
                 emoji,
                 &network.ssid,
@@ -480,7 +495,7 @@ pub(crate) fn wifi_menu_model_at(
                 icons.menu_eye_off.clone()
             };
             push_menu_row(
-                &mut model,
+                model,
                 Row {
                     kind: RowKind::PasswordEntry {
                         placeholder: format!("Password for {}", network.ssid),
@@ -498,7 +513,6 @@ pub(crate) fn wifi_menu_model_at(
             );
         }
     }
-    model
 }
 
 /// Build Bluetooth menu rows and bindings from live state.
@@ -679,256 +693,116 @@ pub(crate) fn screengrab_settings_model(
             Some(MenuAction::SgEdit { field }),
         )
     };
-    let index = model.rows.len();
-    let (kind, action) = entry_row(
-        &icons.screengrab_storage,
-        true,
-        ScreengrabField::Dir,
-        sg.dir.clone(),
-        "~/Pictures/ScreenCaptures",
-    );
-    push_menu_row(
+    push_screengrab_entry(
         &mut model,
-        Row {
-            kind,
-            hovered: hovered_row == Some(index),
-        },
-        action,
-        None,
-    );
-    let index = model.rows.len();
-    push_menu_row(
-        &mut model,
-        row_menu(
-            None,
-            "Still format",
-            Status::Label(sg.format.to_uppercase()),
-            false,
-            false,
-            None,
-            Role::Muted,
-            hovered_row == Some(index),
+        hovered_row,
+        &entry_row(
+            &icons.screengrab_storage,
+            true,
+            ScreengrabField::Dir,
+            sg.dir.clone(),
+            "~/Pictures/ScreenCaptures",
         ),
-        Some(MenuAction::SgCycle {
-            key: "format".into(),
-        }),
-        None,
+    );
+    push_screengrab_cycle(
+        &mut model,
+        hovered_row,
+        "Still format",
+        sg.format.to_uppercase(),
+        "format",
     );
     if sg.format.eq_ignore_ascii_case("jpg") || sg.format.eq_ignore_ascii_case("jpeg") {
-        let index = model.rows.len();
-        let (kind, action) = entry_row(
-            "JPEG quality",
-            false,
-            ScreengrabField::JpegQuality,
-            format!("{}", sg.jpeg_quality.round() as i64),
-            "1-100",
-        );
-        push_menu_row(
+        push_screengrab_entry(
             &mut model,
-            Row {
-                kind,
-                hovered: hovered_row == Some(index),
-            },
-            action,
-            None,
+            hovered_row,
+            &entry_row(
+                "JPEG quality",
+                false,
+                ScreengrabField::JpegQuality,
+                format!("{}", sg.jpeg_quality.round() as i64),
+                "1-100",
+            ),
         );
     }
-    let index = model.rows.len();
-    push_menu_row(
+    push_screengrab_cycle(
         &mut model,
-        row_menu(
-            None,
-            "Video codec",
-            Status::Label(screengrab_codec_label(&sg.codec)),
+        hovered_row,
+        "Video codec",
+        screengrab_codec_label(&sg.codec),
+        "codec",
+    );
+    push_screengrab_entry(
+        &mut model,
+        hovered_row,
+        &entry_row(
+            "Frame rate",
             false,
-            false,
-            None,
-            Role::Muted,
-            hovered_row == Some(index),
+            ScreengrabField::FrameRate,
+            format!("{}", sg.framerate.round() as i64),
+            "fps",
         ),
-        Some(MenuAction::SgCycle {
-            key: "codec".into(),
-        }),
-        None,
     );
-    let index = model.rows.len();
-    let (kind, action) = entry_row(
-        "Frame rate",
-        false,
-        ScreengrabField::FrameRate,
-        format!("{}", sg.framerate.round() as i64),
-        "fps",
-    );
-    push_menu_row(
+    push_screengrab_cycle(
         &mut model,
-        Row {
-            kind,
-            hovered: hovered_row == Some(index),
-        },
-        action,
-        None,
+        hovered_row,
+        "Video quality",
+        screengrab_quality_label(&sg.video_quality),
+        "videoQuality",
     );
-    let index = model.rows.len();
-    push_menu_row(
+    push_screengrab_toggle(
         &mut model,
-        row_menu(
-            None,
-            "Video quality",
-            Status::Label(screengrab_quality_label(&sg.video_quality)),
+        hovered_row,
+        "Record audio",
+        on_off(sg.audio),
+        "audio",
+    );
+    push_screengrab_toggle(
+        &mut model,
+        hovered_row,
+        "Hardware encode (VAAPI)",
+        on_off(sg.hw_encode),
+        "hwEncode",
+    );
+    push_menu_info(
+        &mut model,
+        "H.264/VP9/AV1 encode on the AMD iGPU; CPU fallback if the device fails",
+    );
+    push_screengrab_entry(
+        &mut model,
+        hovered_row,
+        &entry_row(
+            "Filename",
             false,
-            false,
-            None,
-            Role::Muted,
-            hovered_row == Some(index),
+            ScreengrabField::NameTemplate,
+            sg.name_template.clone(),
+            "capture-%Y%m%d-%H%M%S",
         ),
-        Some(MenuAction::SgCycle {
-            key: "videoQuality".into(),
-        }),
-        None,
     );
-    let index = model.rows.len();
-    push_menu_row(
+    push_menu_info(&mut model, "Example: capture-20260101-120000.png");
+    push_screengrab_toggle(
         &mut model,
-        row_menu(
-            None,
-            "Record audio",
-            Status::Label(on_off(sg.audio)),
-            false,
-            false,
-            None,
-            Role::Muted,
-            hovered_row == Some(index),
-        ),
-        Some(MenuAction::SgToggle {
-            key: "audio".into(),
-        }),
-        None,
+        hovered_row,
+        "Capture cursor (stills)",
+        on_off(sg.cursor),
+        "cursor",
     );
-    let index = model.rows.len();
-    push_menu_row(
+    push_menu_info(
         &mut model,
-        row_menu(
-            None,
-            "Hardware encode (VAAPI)",
-            Status::Label(on_off(sg.hw_encode)),
-            false,
-            false,
-            None,
-            Role::Muted,
-            hovered_row == Some(index),
-        ),
-        Some(MenuAction::SgToggle {
-            key: "hwEncode".into(),
-        }),
-        None,
+        "Cursor is stills-only — wf-recorder 0.6 has no cursor capture",
     );
-    push_menu_row(
+    push_screengrab_toggle(
         &mut model,
-        Row {
-            kind: RowKind::Info {
-                text: "H.264/VP9/AV1 encode on the AMD iGPU; CPU fallback if the device fails"
-                    .into(),
-                role: Role::Muted,
-            },
-            hovered: false,
-        },
-        None,
-        None,
+        hovered_row,
+        "Notify on capture",
+        on_off(sg.notify),
+        "notify",
     );
-    let index = model.rows.len();
-    let (kind, action) = entry_row(
-        "Filename",
-        false,
-        ScreengrabField::NameTemplate,
-        sg.name_template.clone(),
-        "capture-%Y%m%d-%H%M%S",
-    );
-    push_menu_row(
+    push_screengrab_toggle(
         &mut model,
-        Row {
-            kind,
-            hovered: hovered_row == Some(index),
-        },
-        action,
-        None,
-    );
-    push_menu_row(
-        &mut model,
-        Row {
-            kind: RowKind::Info {
-                text: "Example: capture-20260101-120000.png".into(),
-                role: Role::Muted,
-            },
-            hovered: false,
-        },
-        None,
-        None,
-    );
-    let index = model.rows.len();
-    push_menu_row(
-        &mut model,
-        row_menu(
-            None,
-            "Capture cursor (stills)",
-            Status::Label(on_off(sg.cursor)),
-            false,
-            false,
-            None,
-            Role::Muted,
-            hovered_row == Some(index),
-        ),
-        Some(MenuAction::SgToggle {
-            key: "cursor".into(),
-        }),
-        None,
-    );
-    push_menu_row(
-        &mut model,
-        Row {
-            kind: RowKind::Info {
-                text: "Cursor is stills-only — wf-recorder 0.6 has no cursor capture".into(),
-                role: Role::Muted,
-            },
-            hovered: false,
-        },
-        None,
-        None,
-    );
-    let index = model.rows.len();
-    push_menu_row(
-        &mut model,
-        row_menu(
-            None,
-            "Notify on capture",
-            Status::Label(on_off(sg.notify)),
-            false,
-            false,
-            None,
-            Role::Muted,
-            hovered_row == Some(index),
-        ),
-        Some(MenuAction::SgToggle {
-            key: "notify".into(),
-        }),
-        None,
-    );
-    let index = model.rows.len();
-    push_menu_row(
-        &mut model,
-        row_menu(
-            None,
-            "Show dock",
-            Status::Label(on_off(sg.show_dock)),
-            false,
-            false,
-            None,
-            Role::Muted,
-            hovered_row == Some(index),
-        ),
-        Some(MenuAction::SgToggle {
-            key: "showDock".into(),
-        }),
-        None,
+        hovered_row,
+        "Show dock",
+        on_off(sg.show_dock),
+        "showDock",
     );
     let index = model.rows.len();
     push_menu_row(
@@ -947,4 +821,87 @@ pub(crate) fn screengrab_settings_model(
         None,
     );
     model
+}
+
+fn push_screengrab_entry(
+    model: &mut MenuModel,
+    hovered_row: Option<usize>,
+    entry: &(RowKind, Option<MenuAction>),
+) {
+    let index = model.rows.len();
+    let (kind, action) = entry.clone();
+    push_menu_row(
+        model,
+        Row {
+            kind,
+            hovered: hovered_row == Some(index),
+        },
+        action,
+        None,
+    );
+}
+
+fn push_screengrab_cycle(
+    model: &mut MenuModel,
+    hovered_row: Option<usize>,
+    label: &str,
+    status: String,
+    key: &str,
+) {
+    let index = model.rows.len();
+    push_menu_row(
+        model,
+        row_menu(
+            None,
+            label,
+            Status::Label(status),
+            false,
+            false,
+            None,
+            Role::Muted,
+            hovered_row == Some(index),
+        ),
+        Some(MenuAction::SgCycle { key: key.into() }),
+        None,
+    );
+}
+
+fn push_screengrab_toggle(
+    model: &mut MenuModel,
+    hovered_row: Option<usize>,
+    label: &str,
+    status: String,
+    key: &str,
+) {
+    let index = model.rows.len();
+    push_menu_row(
+        model,
+        row_menu(
+            None,
+            label,
+            Status::Label(status),
+            false,
+            false,
+            None,
+            Role::Muted,
+            hovered_row == Some(index),
+        ),
+        Some(MenuAction::SgToggle { key: key.into() }),
+        None,
+    );
+}
+
+fn push_menu_info(model: &mut MenuModel, text: &str) {
+    push_menu_row(
+        model,
+        Row {
+            kind: RowKind::Info {
+                text: text.into(),
+                role: Role::Muted,
+            },
+            hovered: false,
+        },
+        None,
+        None,
+    );
 }

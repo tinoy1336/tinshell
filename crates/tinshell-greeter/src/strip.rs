@@ -44,6 +44,16 @@ use crate::render::{StripRenderCell, visible_row_width};
 
 /// Safety interval between volume probe requests; completed probe events drive
 /// the reading in between.
+mod samples;
+
+/// Applet keys shared by the strip cell map and panel actions.
+const APPLET_BATTERY: &str = "battery";
+const APPLET_BRIGHTNESS: &str = "brightness";
+const APPLET_MEDIA: &str = "media";
+const APPLET_PERFORMANCE: &str = "performance";
+const APPLET_POWER: &str = "power";
+const APPLET_VOLUME: &str = "volume";
+
 pub const VOLUME_SAFETY_POLL_MS: u64 = 5_000;
 /// Redraw cadence of the media progress ring while a player is playing.
 pub const MEDIA_PROGRESS_TICK_MS: u64 = 50;
@@ -51,14 +61,14 @@ const MAX_EASE_STEPS: usize = 64;
 
 /// Domains the greeter binds in process, before any user session exists.
 pub const LOCAL_DOMAINS: &[&str] = &[
-    "battery",
-    "brightness",
+    APPLET_BATTERY,
+    APPLET_BRIGHTNESS,
     "cpu",
     "system",
     "power-profile",
     "tlp",
     "power-supply-events",
-    "volume",
+    APPLET_VOLUME,
     "fs",
 ];
 
@@ -78,7 +88,12 @@ pub const LOGIND_IFACE: &str = "org.freedesktop.login1.Manager";
 pub const LOGIND_TIMEOUT_MS: u64 = 10_000;
 
 /// Readings a data cell needs before it may leave the parked state.
-pub const DATA_GATED_APPLETS: &[&str] = &["battery", "brightness", "performance", "media"];
+pub const DATA_GATED_APPLETS: &[&str] = &[
+    APPLET_BATTERY,
+    APPLET_BRIGHTNESS,
+    APPLET_PERFORMANCE,
+    APPLET_MEDIA,
+];
 
 /// Action selected through the applet strip.
 #[derive(Debug, Clone, PartialEq)]
@@ -307,10 +322,10 @@ pub struct StripCell {
 
 impl StripCell {
     pub fn new(name: &str) -> Self {
-        let follows = (name == "volume").then(|| "media".to_string());
-        let is_power = name == "power";
-        let gated = DATA_GATED_APPLETS.contains(&name) || name == "media";
-        let via_transport = matches!(name, "media" | "mpris" | "media-window");
+        let follows = (name == APPLET_VOLUME).then(|| APPLET_MEDIA.to_string());
+        let is_power = name == APPLET_POWER;
+        let gated = DATA_GATED_APPLETS.contains(&name) || name == APPLET_MEDIA;
+        let via_transport = matches!(name, APPLET_MEDIA | "mpris" | "media-window");
         Self {
             name: name.to_string(),
             row_hidden: false,
@@ -342,7 +357,7 @@ impl StripState {
             appears: BTreeMap::new(),
             panel: PanelAnimation::default(),
             closing_panels: BTreeMap::new(),
-            steps: ["performance", "media", "power"]
+            steps: [APPLET_PERFORMANCE, APPLET_MEDIA, APPLET_POWER]
                 .into_iter()
                 .map(|name| (name.to_string(), StepLive::new(0)))
                 .collect(),
@@ -375,7 +390,7 @@ impl StripState {
         self.battery_cap_verified = true;
         let now = self.now_ms as f64;
         let config = self.config.clone();
-        let (panel_open, panel_closing) = self.panel_open_flags("battery");
+        let (panel_open, panel_closing) = self.panel_open_flags(APPLET_BATTERY);
         self.battery_slider
             .apply(cap, now, &config, panel_open, panel_closing);
     }
@@ -448,13 +463,13 @@ impl StripState {
     fn step_emojis(&self, key: &str) -> Vec<String> {
         let icons = &self.config.appearance.icons;
         match key {
-            "performance" => vec![
+            APPLET_PERFORMANCE => vec![
                 icons.auto_profile.clone(),
                 icons.power_saver.clone(),
                 icons.balanced.clone(),
                 icons.performance_profile.clone(),
             ],
-            "media" => vec![
+            APPLET_MEDIA => vec![
                 if self.media.playing {
                     icons.media_pause.clone()
                 } else {
@@ -464,7 +479,7 @@ impl StripState {
                 icons.media_prev.clone(),
                 icons.media_next.clone(),
             ],
-            "power" => vec![
+            APPLET_POWER => vec![
                 icons.sleep.clone(),
                 icons.hibernate.clone(),
                 icons.restart.clone(),
@@ -550,17 +565,19 @@ impl StripState {
 
     fn begin_panel_applets(&mut self, name: &str, now: f64, config: &DockConfig) {
         match name {
-            "volume" => {
-                if let Some(CellMotion::Volume(applet)) = self.motions.get_mut("volume") {
+            APPLET_VOLUME => {
+                if let Some(CellMotion::Volume(applet)) = self.motions.get_mut(APPLET_VOLUME) {
                     applet.begin_open(now, config);
                 }
             }
-            "brightness" => {
-                if let Some(CellMotion::Brightness(applet)) = self.motions.get_mut("brightness") {
+            APPLET_BRIGHTNESS => {
+                if let Some(CellMotion::Brightness(applet)) =
+                    self.motions.get_mut(APPLET_BRIGHTNESS)
+                {
                     applet.begin_open(now, config);
                 }
             }
-            "battery" => self.battery_slider.begin_open(),
+            APPLET_BATTERY => self.battery_slider.begin_open(),
             _ => {}
         }
     }
@@ -583,21 +600,23 @@ impl StripState {
 
     fn finish_panel_closed(&mut self, name: &str, now: f64, config: &DockConfig) {
         match name {
-            "volume" => {
-                if let Some(CellMotion::Volume(applet)) = self.motions.get_mut("volume") {
+            APPLET_VOLUME => {
+                if let Some(CellMotion::Volume(applet)) = self.motions.get_mut(APPLET_VOLUME) {
                     applet.on_panel_closed(now, config);
                 }
             }
-            "brightness" => {
-                if let Some(CellMotion::Brightness(applet)) = self.motions.get_mut("brightness") {
+            APPLET_BRIGHTNESS => {
+                if let Some(CellMotion::Brightness(applet)) =
+                    self.motions.get_mut(APPLET_BRIGHTNESS)
+                {
                     applet.on_panel_closed(now, config);
                 }
             }
-            "battery" => self.battery_slider.on_panel_closed(),
-            "power" => {
+            APPLET_BATTERY => self.battery_slider.on_panel_closed(),
+            APPLET_POWER => {
                 // Power options are one-shot actions, so the closed disc stays
                 // on its resting glyph instead of the last chosen option.
-                if let Some(step) = self.steps.get_mut("power") {
+                if let Some(step) = self.steps.get_mut(APPLET_POWER) {
                     step.set_direct(0);
                 }
             }
@@ -674,7 +693,7 @@ impl StripState {
         let (_, origin_y) = self.strip_origin(screen_width, screen_height, margin_bottom);
         let press_coord = point.y - origin_y;
         let (anchor_value, start_display) = match name {
-            "volume" | "brightness" => {
+            APPLET_VOLUME | APPLET_BRIGHTNESS => {
                 let target = match self.motions.get(name) {
                     Some(CellMotion::Volume(applet) | CellMotion::Brightness(applet)) => {
                         (applet.target, applet.display)
@@ -688,7 +707,7 @@ impl StripState {
                 }
                 target
             }
-            "battery" => (self.battery_slider.target, self.battery_slider.display),
+            APPLET_BATTERY => (self.battery_slider.target, self.battery_slider.display),
             other => {
                 let display = self
                     .steps
@@ -757,7 +776,7 @@ impl StripState {
         let pill_height = config.layout.pill_height;
         let range = (pill_height - icon_size).max(1.0) / 100.0;
         match drag.name.as_str() {
-            "volume" | "brightness" => {
+            APPLET_VOLUME | APPLET_BRIGHTNESS => {
                 let raw =
                     (drag.anchor_value + geometry.grow_dir as f64 * off / range).clamp(0.0, 100.0);
                 let target = raw.round().clamp(0.0, 100.0);
@@ -768,7 +787,7 @@ impl StripState {
                     applet.target = target;
                 }
             }
-            "battery" => {
+            APPLET_BATTERY => {
                 let raw = drag.anchor_value + geometry.grow_dir as f64 * off / range;
                 self.battery_slider.drag_to(raw);
             }
@@ -806,7 +825,7 @@ impl StripState {
         let config = self.config.clone();
         let geometry = dock_geometry("bottom-middle", &config.layout);
         let action = match drag.name.as_str() {
-            "volume" | "brightness" => {
+            APPLET_VOLUME | APPLET_BRIGHTNESS => {
                 let value = if drag.dragging {
                     match self.motions.get(&drag.name) {
                         Some(CellMotion::Volume(applet) | CellMotion::Brightness(applet)) => {
@@ -826,13 +845,13 @@ impl StripState {
                     applet.display = value;
                     applet.target = value;
                 }
-                Some(if drag.name == "volume" {
+                Some(if drag.name == APPLET_VOLUME {
                     StripAction::Volume(value)
                 } else {
                     StripAction::Brightness(value)
                 })
             }
-            "battery" => {
+            APPLET_BATTERY => {
                 let value = if drag.dragging {
                     self.battery_slider.target
                 } else {
@@ -859,9 +878,9 @@ impl StripState {
                     step.start_snap(target, self.now_ms as f64, config.timing.step_snap.max(0.0));
                 }
                 Some(match other {
-                    "performance" => StripAction::Performance(target),
-                    "media" => StripAction::Media(target),
-                    "power" => StripAction::Power(power_action_for_step(target).to_string()),
+                    APPLET_PERFORMANCE => StripAction::Performance(target),
+                    APPLET_MEDIA => StripAction::Media(target),
+                    APPLET_POWER => StripAction::Power(power_action_for_step(target).to_string()),
                     _ => {
                         return StripRelease {
                             handled,
@@ -883,7 +902,7 @@ impl StripState {
     pub fn pointer_cancel(&mut self) {
         if let Some(drag) = self.drag.take() {
             match drag.name.as_str() {
-                "volume" | "brightness" => {
+                APPLET_VOLUME | APPLET_BRIGHTNESS => {
                     if let Some(CellMotion::Volume(applet) | CellMotion::Brightness(applet)) =
                         self.motions.get_mut(&drag.name)
                     {
@@ -892,7 +911,7 @@ impl StripState {
                         applet.target = drag.anchor_value;
                     }
                 }
-                "battery" => {
+                APPLET_BATTERY => {
                     self.battery_slider.display = drag.start_display;
                     self.battery_slider.target = (drag.start_display / 5.0).round() * 5.0;
                 }
@@ -970,336 +989,6 @@ impl StripState {
         if !self.active_panel_visible() {
             self.close_panel();
         }
-    }
-
-    /// Store one sample and open that cell's gate when data is real.
-    pub fn set_sample(&mut self, name: &str, sample: StripIconSample) {
-        let usable = sample.available;
-        let now = self.now_ms;
-        let config = self.config.clone();
-        let (panel_open, panel_closing) = self.panel_open_flags(name);
-        match name {
-            "volume" => {
-                let reading = sample.percent.unwrap_or(0.0);
-                let kind = self.volume_kind.clone();
-                if let Some(CellMotion::Volume(applet)) = self.motions.get_mut("volume") {
-                    applet.apply_reading(
-                        reading,
-                        sample.muted,
-                        usable,
-                        &kind,
-                        now as f64,
-                        &config,
-                        panel_open,
-                        panel_closing,
-                    );
-                } else {
-                    let state = VolumeState {
-                        available: usable,
-                        volume: reading,
-                        muted: sample.muted,
-                        kind: SpeakerKind::parse(&kind).unwrap_or(SpeakerKind::Speaker),
-                    };
-                    let applet = LiveApplet::from_volume(&state, now as f64, &config);
-                    self.motions
-                        .insert("volume".to_string(), CellMotion::Volume(applet));
-                }
-            }
-            "brightness" => {
-                let reading = sample.percent.unwrap_or(0.0);
-                if let Some(CellMotion::Brightness(applet)) = self.motions.get_mut("brightness") {
-                    applet.apply_reading(
-                        reading,
-                        false,
-                        usable,
-                        "",
-                        now as f64,
-                        &config,
-                        panel_open,
-                        panel_closing,
-                    );
-                } else {
-                    let applet = LiveApplet::from_brightness(reading, now as f64, &config);
-                    self.motions
-                        .insert("brightness".to_string(), CellMotion::Brightness(applet));
-                }
-            }
-            "battery" => {
-                let reading = sample.percent.unwrap_or(0.0);
-                if let Some(CellMotion::Battery(motion)) = self.motions.get_mut("battery") {
-                    update_eased_motion(
-                        &mut motion.eased,
-                        &mut motion.next_ms,
-                        &mut motion.reading,
-                        reading,
-                        now,
-                        &config,
-                    );
-                } else {
-                    let mut eased = EasedValue::new();
-                    eased.adopt(reading);
-                    self.motions.insert(
-                        "battery".to_string(),
-                        CellMotion::Battery(BatteryMotion {
-                            reading,
-                            eased,
-                            next_ms: None,
-                            wattage: None,
-                            wattage_tick: ValueTick::new(0.5),
-                        }),
-                    );
-                }
-            }
-            "performance" => {
-                let reading = sample.percent.unwrap_or(0.0);
-                match self.motions.get_mut("performance") {
-                    Some(CellMotion::Performance(motion)) => {
-                        update_eased_motion(
-                            &mut motion.cpu,
-                            &mut motion.cpu_next,
-                            &mut motion.cpu_reading,
-                            reading,
-                            now,
-                            &config,
-                        );
-                    }
-                    _ => {
-                        let mut cpu = EasedValue::new();
-                        cpu.adopt(reading);
-                        let mut ram = EasedValue::new();
-                        ram.adopt(0.0);
-                        self.motions.insert(
-                            "performance".to_string(),
-                            CellMotion::Performance(PerformanceMotion {
-                                cpu_reading: reading,
-                                ram_reading: 0.0,
-                                cpu,
-                                ram,
-                                cpu_next: None,
-                                ram_next: None,
-                                temp: None,
-                                temp_tick: ValueTick::new(1.0),
-                            }),
-                        );
-                    }
-                }
-            }
-            _ => {}
-        }
-        self.samples.insert(name.to_string(), sample);
-        let transport_up = self.transport_up;
-        if let Some(cell) = self.cell_mut(name) {
-            let transport_ok = !cell.via_transport || transport_up;
-            cell.gate = usable && transport_ok;
-        }
-        self.recompute();
-    }
-
-    pub fn set_volume_state(&mut self, available: bool, volume: f64, muted: bool, kind: &str) {
-        self.volume_kind = kind.to_string();
-        let glyph = if muted {
-            "muted"
-        } else if volume <= 0.0 {
-            "silent"
-        } else {
-            "volume"
-        };
-        self.set_sample(
-            "volume",
-            StripIconSample {
-                available,
-                percent: Some(volume),
-                muted,
-                glyph: Some(glyph.to_string()),
-            },
-        );
-    }
-
-    pub fn set_brightness_state(&mut self, screen: f64) {
-        self.set_sample(
-            "brightness",
-            StripIconSample {
-                available: true,
-                percent: Some(screen),
-                muted: false,
-                glyph: None,
-            },
-        );
-    }
-
-    pub fn set_battery_state(&mut self, percentage: f64, status: &str, wattage: Option<f64>) {
-        self.battery_status = status.to_string();
-        self.set_sample(
-            "battery",
-            StripIconSample {
-                available: true,
-                percent: Some(percentage),
-                muted: false,
-                glyph: None,
-            },
-        );
-        let now = self.now_ms;
-        let config = self.config.clone();
-        if let Some(CellMotion::Battery(motion)) = self.motions.get_mut("battery") {
-            let changed = motion.wattage != wattage;
-            motion.wattage = wattage;
-            if changed {
-                motion
-                    .wattage_tick
-                    .update(wattage.map(f64::abs), true, now as f64, &config);
-            }
-        }
-    }
-
-    pub fn set_performance_ram(&mut self, ram: f64) {
-        let now = self.now_ms;
-        let config = self.config.clone();
-        if let Some(CellMotion::Performance(motion)) = self.motions.get_mut("performance") {
-            update_eased_motion(
-                &mut motion.ram,
-                &mut motion.ram_next,
-                &mut motion.ram_reading,
-                ram,
-                now,
-                &config,
-            );
-        } else {
-            let cpu_reading = self
-                .samples
-                .get("performance")
-                .and_then(|sample| sample.percent)
-                .unwrap_or(0.0);
-            let mut cpu = EasedValue::new();
-            cpu.adopt(cpu_reading);
-            let mut ram_eased = EasedValue::new();
-            ram_eased.adopt(ram);
-            self.motions.insert(
-                "performance".to_string(),
-                CellMotion::Performance(PerformanceMotion {
-                    cpu_reading,
-                    ram_reading: ram,
-                    cpu,
-                    ram: ram_eased,
-                    cpu_next: None,
-                    ram_next: None,
-                    temp: None,
-                    temp_tick: ValueTick::new(1.0),
-                }),
-            );
-        }
-    }
-
-    pub fn set_performance_temp(&mut self, temp: Option<f64>) {
-        let Some(temp) = temp.filter(|value| value.is_finite()) else {
-            return;
-        };
-        let now = self.now_ms;
-        let config = self.config.clone();
-        if let Some(CellMotion::Performance(motion)) = self.motions.get_mut("performance") {
-            motion.temp = Some(temp);
-            motion
-                .temp_tick
-                .update(Some(temp), true, now as f64, &config);
-            return;
-        }
-        let cpu_reading = self
-            .samples
-            .get("performance")
-            .and_then(|sample| sample.percent)
-            .unwrap_or(0.0);
-        let mut cpu = EasedValue::new();
-        cpu.adopt(cpu_reading);
-        let mut ram = EasedValue::new();
-        ram.adopt(0.0);
-        let mut temp_tick = ValueTick::new(1.0);
-        temp_tick.update(Some(temp), true, now as f64, &config);
-        self.motions.insert(
-            "performance".to_string(),
-            CellMotion::Performance(PerformanceMotion {
-                cpu_reading,
-                ram_reading: 0.0,
-                cpu,
-                ram,
-                cpu_next: None,
-                ram_next: None,
-                temp: Some(temp),
-                temp_tick,
-            }),
-        );
-    }
-
-    pub fn set_performance_gpu_colour(&mut self, colour: &str) {
-        self.gpu_colour = colour.to_string();
-    }
-
-    /// Apply one unwrapped MPRIS state to the media cell and playback model.
-    pub fn set_media_state(&mut self, media: MediaStripState) {
-        let no_player = media.no_player;
-        self.media = media;
-        self.set_transport(true);
-        if no_player {
-            self.set_deactivated("media", true);
-            self.set_sample(
-                "media",
-                StripIconSample {
-                    available: false,
-                    percent: None,
-                    muted: false,
-                    glyph: None,
-                },
-            );
-            return;
-        }
-        self.set_deactivated("media", false);
-        let progress = self.media.progress_at(self.now_ms);
-        let playing = self.media.playing;
-        self.set_sample(
-            "media",
-            StripIconSample {
-                available: true,
-                percent: Some(progress * 100.0),
-                muted: false,
-                glyph: Some(if playing { "pause" } else { "play" }.to_string()),
-            },
-        );
-    }
-
-    /// Mark a first-sample probe as answered without storing a value.
-    pub fn set_sample_ready(&mut self, name: &str, ready: bool) {
-        let transport_up = self.transport_up;
-        if let Some(cell) = self.cell_mut(name) {
-            let transport_ok = !cell.via_transport || transport_up;
-            cell.gate = ready && transport_ok;
-        }
-        self.recompute();
-    }
-
-    /// Session applets socket availability changed.
-    pub fn set_transport(&mut self, up: bool) {
-        self.transport_up = up;
-        for cell in &mut self.cells {
-            if cell.via_transport {
-                cell.gate = cell.gate && up;
-            }
-        }
-        self.recompute();
-    }
-
-    /// Park or reveal one cell through dock row policy. The power cell is
-    /// never parked because its logind actions have no session dependency.
-    pub fn set_row_hidden(&mut self, name: &str, hidden: bool) {
-        if let Some(cell) = self.cell_mut(name) {
-            cell.row_hidden = if name == "power" { false } else { hidden };
-        }
-        self.recompute();
-    }
-
-    /// Deactivate one cell; the media applet uses this when no player exists.
-    pub fn set_deactivated(&mut self, name: &str, deactivated: bool) {
-        if let Some(cell) = self.cell_mut(name) {
-            cell.deactivated = deactivated;
-        }
-        self.recompute();
     }
 
     /// Advance panel timelines, eased values, fades and readout ticks to
@@ -1492,8 +1181,8 @@ impl StripState {
                     .map(|step| step.display)
                     .unwrap_or(0.0);
                 match cell.name.as_str() {
-                    "volume" => {
-                        if let Some(CellMotion::Volume(applet)) = self.motions.get("volume") {
+                    APPLET_VOLUME => {
+                        if let Some(CellMotion::Volume(applet)) = self.motions.get(APPLET_VOLUME) {
                             live = Some(applet.sample(
                                 panel_open,
                                 growth,
@@ -1503,8 +1192,9 @@ impl StripState {
                             ));
                         }
                     }
-                    "brightness" => {
-                        if let Some(CellMotion::Brightness(applet)) = self.motions.get("brightness")
+                    APPLET_BRIGHTNESS => {
+                        if let Some(CellMotion::Brightness(applet)) =
+                            self.motions.get(APPLET_BRIGHTNESS)
                         {
                             live = Some(applet.sample(
                                 panel_open,
@@ -1515,8 +1205,9 @@ impl StripState {
                             ));
                         }
                     }
-                    "battery" => {
-                        if let Some(CellMotion::Battery(motion)) = self.motions.get("battery") {
+                    APPLET_BATTERY => {
+                        if let Some(CellMotion::Battery(motion)) = self.motions.get(APPLET_BATTERY)
+                        {
                             let value = if panel_open {
                                 self.battery_slider.current(true)
                             } else {
@@ -1554,14 +1245,14 @@ impl StripState {
                             }));
                         }
                     }
-                    "performance" => {
+                    APPLET_PERFORMANCE => {
                         if let Some(CellMotion::Performance(motion)) =
-                            self.motions.get("performance")
+                            self.motions.get(APPLET_PERFORMANCE)
                         {
                             let temp = motion.temp.map(|_| motion.temp_tick.value());
                             visual = Some(LiveVisual::Step(StepSample {
-                                key: "performance".to_string(),
-                                steps: self.step_emojis("performance"),
+                                key: APPLET_PERFORMANCE.to_string(),
+                                steps: self.step_emojis(APPLET_PERFORMANCE),
                                 display: step_display,
                                 growth,
                                 ring_fill: 1.0 - growth,
@@ -1578,10 +1269,10 @@ impl StripState {
                             }));
                         }
                     }
-                    "media" if !self.media.no_player && sample.available => {
+                    APPLET_MEDIA if !self.media.no_player && sample.available => {
                         visual = Some(LiveVisual::Step(StepSample {
-                            key: "media".to_string(),
-                            steps: self.step_emojis("media"),
+                            key: APPLET_MEDIA.to_string(),
+                            steps: self.step_emojis(APPLET_MEDIA),
                             display: step_display,
                             growth,
                             ring_fill: 1.0 - growth,
@@ -1596,10 +1287,10 @@ impl StripState {
                             },
                         }));
                     }
-                    "power" => {
+                    APPLET_POWER => {
                         visual = Some(LiveVisual::Step(StepSample {
-                            key: "power".to_string(),
-                            steps: self.step_emojis("power"),
+                            key: APPLET_POWER.to_string(),
+                            steps: self.step_emojis(APPLET_POWER),
                             display: step_display,
                             growth,
                             ring_fill: if panel_open { 1.0 - growth } else { 1.0 },
@@ -1732,305 +1423,8 @@ impl StripHost {
     }
 }
 
-/// Power applet step to the logind action name.
-pub fn power_action_for_step(step: usize) -> &'static str {
-    match step {
-        0 => "sleep",
-        1 => "hibernate",
-        2 => "reboot",
-        _ => "shutdown",
-    }
-}
-
-/// logind Manager method for a greeter power action. Session actions such as
-/// lock and logout return none because the greeter has no session to end.
-pub fn logind_method(action: &str) -> Option<&'static str> {
-    match action {
-        "sleep" => Some("Suspend"),
-        "hibernate" => Some("Hibernate"),
-        "reboot" => Some("Reboot"),
-        "shutdown" => Some("PowerOff"),
-        _ => None,
-    }
-}
-
-/// busctl argument vector for one power action.
-pub fn logind_call(action: &str) -> Option<LogindCall> {
-    let method = logind_method(action)?;
-    Some(LogindCall {
-        method: method.to_string(),
-        argv: vec![
-            "--system".into(),
-            "call".into(),
-            LOGIND_DEST.into(),
-            LOGIND_PATH.into(),
-            LOGIND_IFACE.into(),
-            method.into(),
-            "b".into(),
-            "true".into(),
-        ],
-    })
-}
-
-/// Run one power action through an injected runner.
-pub fn execute_power_action_with(
-    action: &str,
-    runner: &mut dyn FnMut(&LogindCall) -> bool,
-) -> bool {
-    let Some(call) = logind_call(action) else {
-        return false;
-    };
-    runner(&call)
-}
-
-/// Run one power action with busctl, bounded so a stuck bus cannot hang the
-/// screen.
-pub fn execute_power_action(action: &str) -> bool {
-    let Some(call) = logind_call(action) else {
-        return false;
-    };
-    let args: Vec<&str> = call.argv.iter().map(String::as_str).collect();
-    match run_bounded("busctl", &args, LOGIND_TIMEOUT_MS) {
-        Ok(output) => output.success,
-        Err(_) => false,
-    }
-}
-
-/// Volume cell policy: the lock mode reads the live sink; before login there
-/// is no session audio and the cell reports no sink.
-pub fn volume_available(is_lock: bool) -> bool {
-    is_lock
-}
-
-/// Paths the greeter strip reads for live hardware readings.
-#[derive(Debug, Clone)]
-pub struct StripPaths {
-    pub battery_capacity: PathBuf,
-    pub battery_charge_threshold: PathBuf,
-    pub backlight_dir: PathBuf,
-    pub proc_stat: PathBuf,
-    pub proc_meminfo: PathBuf,
-}
-
-impl Default for StripPaths {
-    fn default() -> Self {
-        Self {
-            battery_capacity: PathBuf::from("/sys/class/power_supply/BAT0/capacity"),
-            battery_charge_threshold: PathBuf::from(
-                "/sys/class/power_supply/BAT0/charge_control_end_threshold",
-            ),
-            backlight_dir: PathBuf::from("/sys/class/backlight"),
-            proc_stat: PathBuf::from("/proc/stat"),
-            proc_meminfo: PathBuf::from("/proc/meminfo"),
-        }
-    }
-}
-
-/// True when the battery capacity source has a numeric reading.
-pub fn battery_capacity_readable(path: &Path) -> bool {
-    std::fs::read_to_string(path)
-        .ok()
-        .is_some_and(|raw| raw.trim().parse::<i32>().is_ok())
-}
-
-/// True when any backlight device exposes a brightness level.
-pub fn brightness_level_readable(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    entries.filter_map(Result::ok).any(|entry| {
-        std::fs::read_to_string(entry.path().join("brightness"))
-            .map(|raw| !raw.trim().is_empty())
-            .unwrap_or(false)
-    })
-}
-
-/// True when the CPU and memory counter sources are readable.
-pub fn performance_counters_readable(stat: &Path, meminfo: &Path) -> bool {
-    let stat_ok = std::fs::read_to_string(stat)
-        .map(|text| text.contains("cpu "))
-        .unwrap_or(false);
-    let mem_ok = std::fs::read_to_string(meminfo)
-        .map(|text| !text.trim().is_empty())
-        .unwrap_or(false);
-    stat_ok && mem_ok
-}
-
-struct GreeterFsDomain {
-    inner: FsDomain,
-}
-
-impl Domain for GreeterFsDomain {
-    fn name(&self) -> &'static str {
-        "fs"
-    }
-
-    fn members(&self) -> &'static [&'static str] {
-        self.inner.members()
-    }
-
-    fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
-        match member {
-            "readUserFileAsync" => Ok(serde_json::json!({"ok": false, "contents": ""})),
-            "writeUserFileAsync" => Ok(Value::Bool(false)),
-            other => self.inner.call(other, args),
-        }
-    }
-}
-
-struct GreeterVolumeDomain {
-    inner: VolumeDomain,
-    allow_sink: bool,
-}
-
-impl Domain for GreeterVolumeDomain {
-    fn name(&self) -> &'static str {
-        "volume"
-    }
-
-    fn members(&self) -> &'static [&'static str] {
-        self.inner.members()
-    }
-
-    fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
-        if member == "volumeState" && !self.allow_sink {
-            return Ok(no_sink_state().to_json());
-        }
-        if member == "sinkReady" && !self.allow_sink {
-            return Ok(Value::Bool(false));
-        }
-        if matches!(member, "setVolume" | "setMuted") && !self.allow_sink {
-            return Ok(Value::Null);
-        }
-        match member {
-            "volumeState" | "sinkReady" | "setVolume" | "setMuted" => self.inner.call(member, args),
-            other => unknown("volume", other),
-        }
-    }
-}
-
-/// Build the in-process backend with the greeter's local domains. Before
-/// login the volume domain answers no sink.
-pub fn local_backend(is_lock: bool) -> Backend {
-    let mut backend = Backend::empty();
-    backend.register_domain(Box::new(BatteryDomain));
-    backend.register_domain(Box::new(BrightnessDomain));
-    backend.register_domain(Box::new(CpuDomain));
-    backend.register_domain(Box::new(SystemDomain));
-    backend.register_domain(Box::new(PowerProfileDomain));
-    backend.register_domain(Box::new(TlpDomain::default()));
-    backend.register_domain(Box::new(PowerSupplyEventsDomain));
-    backend.register_domain(Box::new(GreeterVolumeDomain {
-        inner: VolumeDomain,
-        allow_sink: volume_available(is_lock),
-    }));
-    backend.register_domain(Box::new(GreeterFsDomain { inner: FsDomain }));
-    backend
-}
-
-/// Error from one applets socket request.
-#[derive(Debug, thiserror::Error)]
-pub enum StripSocketError {
-    #[error("applets socket io failed: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("applets socket frame failed: {0}")]
-    Frame(String),
-    #[error("applets socket answered {0}")]
-    Protocol(String),
-}
-
-/// Client that sends one Hello and one Request over the applets socket.
-pub struct SessionSocketClient {
-    path: PathBuf,
-    timeout: Duration,
-    next_id: u64,
-}
-
-impl SessionSocketClient {
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self {
-            path: path.into(),
-            timeout: Duration::from_secs(2),
-            next_id: 0,
-        }
-    }
-
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn id(&mut self) -> String {
-        self.next_id += 1;
-        self.next_id.to_string()
-    }
-
-    /// Call one domain member over the applets socket.
-    pub fn request(
-        &mut self,
-        domain: &str,
-        member: &str,
-        args: &[Value],
-    ) -> Result<AppletEnvelope, StripSocketError> {
-        let mut stream = UnixStream::connect(&self.path)?;
-        stream.set_read_timeout(Some(self.timeout))?;
-        stream.set_write_timeout(Some(self.timeout))?;
-        let mut reader = stream.try_clone()?;
-        let hello_id = self.id();
-        let hello = ClientFrame::Hello {
-            id: hello_id,
-            proto: APPLETS_SOCKET_PROTO,
-        };
-        write_frame(&mut stream, &hello, tinshell_ipc::MAX_FRAME_BYTES)
-            .map_err(|error| StripSocketError::Frame(error.to_string()))?;
-        let hello_reply: ServerFrame = read_frame(&mut reader, tinshell_ipc::MAX_FRAME_BYTES)
-            .map_err(|error| StripSocketError::Frame(error.to_string()))?;
-        match hello_reply {
-            ServerFrame::Hello { proto, .. } if proto == APPLETS_SOCKET_PROTO => {}
-            ServerFrame::Hello { proto, .. } => {
-                return Err(StripSocketError::Protocol(format!(
-                    "unsupported applets protocol {proto}"
-                )));
-            }
-            ServerFrame::Reply { .. } => {
-                return Err(StripSocketError::Protocol(
-                    "expected hello reply".to_string(),
-                ));
-            }
-        }
-        let request_id = self.id();
-        let request = ClientFrame::Request {
-            id: request_id.clone(),
-            domain: domain.to_string(),
-            member: member.to_string(),
-            args: args.to_vec(),
-        };
-        write_frame(&mut stream, &request, tinshell_ipc::MAX_FRAME_BYTES)
-            .map_err(|error| StripSocketError::Frame(error.to_string()))?;
-        let reply: ServerFrame = read_frame(&mut reader, tinshell_ipc::MAX_FRAME_BYTES)
-            .map_err(|error| StripSocketError::Frame(error.to_string()))?;
-        match reply {
-            ServerFrame::Reply { id, envelope } if id == request_id => Ok(envelope),
-            ServerFrame::Reply { id, .. } => Err(StripSocketError::Protocol(format!(
-                "reply id {id} did not match {request_id}"
-            ))),
-            ServerFrame::Hello { .. } => Err(StripSocketError::Protocol(
-                "expected request reply".to_string(),
-            )),
-        }
-    }
-}
-
-/// Probe for the session media state through the applets socket.
-pub fn probe_session_media(
-    client: &mut SessionSocketClient,
-) -> Result<AppletEnvelope, StripSocketError> {
-    client.request("mpris", "mprisState", &[])
-}
+mod session;
+pub use session::*;
 
 #[cfg(test)]
 #[path = "strip_tests.rs"]

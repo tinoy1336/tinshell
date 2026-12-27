@@ -1,11 +1,6 @@
-//! Shared Cairo/Pango widget toolkit and deterministic headless rendering for
-//! tinshell v2 apps.
-//!
-//! Widgets lay out in logical pixels and paint through [`tinshell_draw`].
-//! [`input::UiInput`] and [`hit::HitMap`] implement hover, focus, press,
-//! release, scroll and key routing without a toolkit dependency. Headless
-//! rendering multiplies logical sizes by the scale factor and produces stable
-//! ARGB32 PNG bytes for deterministic headless rendering.
+//! Shared Cairo/Pango widget toolkit and deterministic headless rendering.
+//! Widgets lay out in logical pixels and paint through [`tinshell_draw`];
+//! input routing lives in `UiInput` and `HitMap`.
 
 pub mod button;
 pub mod card;

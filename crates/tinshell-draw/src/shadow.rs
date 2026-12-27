@@ -167,46 +167,15 @@ impl<'a> Canvas<'a> {
             width: base_w,
             height: base_h,
         }];
-        for (corner, &corner_radius) in corner_radii.iter().enumerate() {
-            let geometry = outset_corner_geometry(box_rect, corner, corner_radius, clip_radius);
-            let drawn = geometry.drawn;
-            let _ = cr.save();
-            clip_rects(cr, &remaining);
-            if outset_corner_overlaps(box_rect, corner_radii, corner, clip_radius, drawn) {
-                cr.rectangle(
-                    f64::from(drawn.x),
-                    f64::from(drawn.y),
-                    drawn.width as f64,
-                    drawn.height as f64,
-                );
-                cr.clip();
-                draw_gsk_shadow(
-                    cr,
-                    &box_rect,
-                    corner_radii,
-                    radius,
-                    shadow.colour,
-                    BlurFlags::both(),
-                );
-            } else {
-                draw_gsk_shadow_corner(
-                    cr,
-                    &box_rect,
-                    corner_radii,
-                    radius,
-                    clip_radius as i32,
-                    geometry.radius,
-                    shadow.colour,
-                    &drawn,
-                    geometry.x,
-                    geometry.y,
-                    geometry.sx,
-                    geometry.sy,
-                );
-            }
-            let _ = cr.restore();
-            remaining = subtract_rect(&remaining, drawn);
-        }
+        draw_outset_corners(
+            cr,
+            &box_rect,
+            corner_radii,
+            radius,
+            clip_radius,
+            shadow,
+            &mut remaining,
+        );
         for side in 0..4 {
             let (drawn, flags) = outset_side_region(box_rect, clip_radius, side);
             let _ = cr.save();
@@ -234,6 +203,58 @@ impl<'a> Canvas<'a> {
         );
         let _ = cr.restore();
         let _ = cr.restore();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_outset_corners(
+    cr: &Context,
+    box_rect: &Rect,
+    corner_radii: [f64; 4],
+    radius: f64,
+    clip_radius: f64,
+    shadow: &GskShadow,
+    remaining: &mut Vec<IRect>,
+) {
+    for (corner, &corner_radius) in corner_radii.iter().enumerate() {
+        let geometry = outset_corner_geometry(*box_rect, corner, corner_radius, clip_radius);
+        let drawn = geometry.drawn;
+        let _ = cr.save();
+        clip_rects(cr, remaining);
+        if outset_corner_overlaps(*box_rect, corner_radii, corner, clip_radius, drawn) {
+            cr.rectangle(
+                f64::from(drawn.x),
+                f64::from(drawn.y),
+                drawn.width as f64,
+                drawn.height as f64,
+            );
+            cr.clip();
+            draw_gsk_shadow(
+                cr,
+                box_rect,
+                corner_radii,
+                radius,
+                shadow.colour,
+                BlurFlags::both(),
+            );
+        } else {
+            draw_gsk_shadow_corner(
+                cr,
+                box_rect,
+                corner_radii,
+                radius,
+                clip_radius as i32,
+                geometry.radius,
+                shadow.colour,
+                &drawn,
+                geometry.x,
+                geometry.y,
+                geometry.sx,
+                geometry.sy,
+            );
+        }
+        let _ = cr.restore();
+        *remaining = subtract_rect(remaining, drawn);
     }
 }
 

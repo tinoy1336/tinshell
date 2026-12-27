@@ -3,10 +3,8 @@
 use tinshell_dock::DockConfig;
 use tinshell_draw::Paint;
 
-/// Convert a config colour pair to Cairo paint channels.
-///
-/// Config entries store 0..1 floats; a channel above 1 is treated as 0..255
-/// so authored 0..255 values resolve to the same colour.
+/// Convert a config colour pair to Cairo paint channels; channels above 1 are
+/// treated as 0..255 so authored 0..255 values resolve to the same colour.
 pub fn config_paint(rgb: [f64; 3], alpha: f64) -> Paint {
     let channel = |value: f64| {
         if value > 1.0 { value / 255.0 } else { value }

@@ -386,15 +386,17 @@ fn place_centre_actions(
         + CENTRE_HEAD_MARGIN
         + main_height
         + CENTRE_ACTION_PAD_TOP;
-    let mut out = Vec::new();
-    for (index, button) in buttons.iter().enumerate() {
-        let line = index / columns.max(1);
-        let row_start = line * columns.max(1);
-        let x = CENTRE_ACTION_LEFT
-            + buttons[row_start..index]
-                .iter()
-                .map(|button| action_button_width(&button.label) + CENTRE_ACTION_GAP)
-                .sum::<f64>();
+    let mut out = Vec::with_capacity(buttons.len());
+    let columns = columns.max(1);
+    let mut line = 0usize;
+    let mut placed = 0usize;
+    let mut x = CENTRE_ACTION_LEFT;
+    for button in buttons {
+        if placed >= columns {
+            line += 1;
+            placed = 0;
+            x = CENTRE_ACTION_LEFT;
+        }
         let width = action_button_width(&button.label);
         out.push(ActionLayout {
             button: button.clone(),
@@ -405,6 +407,8 @@ fn place_centre_actions(
                 ACTION_BUTTON_HEIGHT,
             ),
         });
+        x += width + CENTRE_ACTION_GAP;
+        placed += 1;
     }
     out
 }

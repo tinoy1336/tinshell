@@ -498,196 +498,25 @@ impl CaptureMachine {
         for kind in order {
             match kind {
                 ProbeKind::Text => {
-                    let Some(text) = backend.read_text() else {
-                        continue;
-                    };
-                    if text.len() > MAX_CAPTURE_TEXT_BYTES {
-                        self.last_event = Some(CaptureEvent {
-                            at_ms: clock.epoch_ms,
-                            kind: "skipped".to_string(),
-                            note: Some("maxTextBytes".to_string()),
-                        });
-                        return CaptureOutcome::SkippedOversizeText { bytes: text.len() };
+                    if let Some(outcome) =
+                        self.probe_text(backend, store, settings, clock, id, kind)
+                    {
+                        return outcome;
                     }
-                    let hash = content_hash(text.as_bytes());
-                    if let Some(note) = self.is_own_echo(&hash, clock, false) {
-                        self.last_event = Some(CaptureEvent {
-                            at_ms: clock.epoch_ms,
-                            kind: "echo".to_string(),
-                            note: Some(note.to_string()),
-                        });
-                        return CaptureOutcome::Echo {
-                            kind,
-                            note: note.to_string(),
-                        };
-                    }
-                    self.last_own_at_us = Some(clock.monotonic_us);
-                    self.last_own_fingerprint = Some(hash.clone());
-                    let entry = ClipboardEntry {
-                        id: id.to_string(),
-                        ts: clock.epoch_ms,
-                        mime: EntryMime::Text,
-                        text: Some(text.clone()),
-                        image_path: None,
-                        image_ext: None,
-                        hash: Some(hash),
-                        text_bytes: None,
-                        text_truncated: false,
-                    };
-                    let stored = store.append(entry, settings.max_entries);
-                    backend.claim_text(&text);
-                    let kind_name = if stored.deduped { "text-dup" } else { "text" };
-                    self.last_event = Some(CaptureEvent {
-                        at_ms: clock.epoch_ms,
-                        kind: kind_name.to_string(),
-                        note: None,
-                    });
-                    return CaptureOutcome::Captured {
-                        kind,
-                        id: stored.id,
-                        deduped: stored.deduped,
-                        ok: stored.ok,
-                    };
                 }
                 ProbeKind::Files => {
-                    let Some(paths) = backend.read_files() else {
-                        continue;
-                    };
-                    if paths.is_empty() {
-                        continue;
+                    if let Some(outcome) =
+                        self.probe_files(backend, store, settings, clock, id, kind)
+                    {
+                        return outcome;
                     }
-                    let payload = uri_list_payload(&paths);
-                    if payload.len() > MAX_CAPTURE_TEXT_BYTES {
-                        self.last_event = Some(CaptureEvent {
-                            at_ms: clock.epoch_ms,
-                            kind: "skipped".to_string(),
-                            note: Some("maxTextBytes".to_string()),
-                        });
-                        return CaptureOutcome::SkippedOversizeText {
-                            bytes: payload.len(),
-                        };
-                    }
-                    let hash = content_hash(payload.as_bytes());
-                    if let Some(note) = self.is_own_echo(&hash, clock, false) {
-                        self.last_event = Some(CaptureEvent {
-                            at_ms: clock.epoch_ms,
-                            kind: "echo".to_string(),
-                            note: Some(note.to_string()),
-                        });
-                        return CaptureOutcome::Echo {
-                            kind,
-                            note: note.to_string(),
-                        };
-                    }
-                    self.last_own_at_us = Some(clock.monotonic_us);
-                    self.last_own_fingerprint = Some(hash.clone());
-                    let entry = ClipboardEntry::files(id.to_string(), clock.epoch_ms, payload);
-                    let stored = store.append(entry, settings.max_entries);
-                    backend.claim_files(&paths);
-                    let kind_name = if stored.deduped { "files-dup" } else { "files" };
-                    self.last_event = Some(CaptureEvent {
-                        at_ms: clock.epoch_ms,
-                        kind: kind_name.to_string(),
-                        note: None,
-                    });
-                    return CaptureOutcome::Captured {
-                        kind,
-                        id: stored.id,
-                        deduped: stored.deduped,
-                        ok: stored.ok,
-                    };
                 }
                 ProbeKind::Png | ProbeKind::Gif => {
-                    if !settings.persist_images {
-                        self.last_event = Some(CaptureEvent {
-                            at_ms: clock.epoch_ms,
-                            kind: "skipped".to_string(),
-                            note: Some("persistImages=false".to_string()),
-                        });
-                        continue;
+                    if let Some(outcome) =
+                        self.probe_image(backend, store, settings, clock, id, kind)
+                    {
+                        return outcome;
                     }
-                    let image_ext = if kind == ProbeKind::Gif {
-                        ImageExt::Gif
-                    } else {
-                        ImageExt::Png
-                    };
-                    let Some(bytes) = backend.read_image(image_ext) else {
-                        self.last_event = Some(CaptureEvent {
-                            at_ms: clock.epoch_ms,
-                            kind: "skipped".to_string(),
-                            note: Some("unsupported mime".to_string()),
-                        });
-                        continue;
-                    };
-                    if bytes.is_empty() {
-                        self.last_event = Some(CaptureEvent {
-                            at_ms: clock.epoch_ms,
-                            kind: "skipped".to_string(),
-                            note: Some("unsupported mime".to_string()),
-                        });
-                        continue;
-                    }
-                    let hash = content_hash(&bytes);
-                    if let Some(note) = self.is_own_echo(&hash, clock, true) {
-                        self.last_event = Some(CaptureEvent {
-                            at_ms: clock.epoch_ms,
-                            kind: "echo".to_string(),
-                            note: Some(note.to_string()),
-                        });
-                        return CaptureOutcome::Echo {
-                            kind,
-                            note: note.to_string(),
-                        };
-                    }
-                    self.last_own_at_us = Some(clock.monotonic_us);
-                    self.last_own_fingerprint = Some(hash.clone());
-                    if !store.save_image(id, &bytes, image_ext) {
-                        self.last_event = Some(CaptureEvent {
-                            at_ms: clock.epoch_ms,
-                            kind: "error".to_string(),
-                            note: Some("saveImage".to_string()),
-                        });
-                        continue;
-                    }
-                    let entry = ClipboardEntry {
-                        id: id.to_string(),
-                        ts: clock.epoch_ms,
-                        mime: EntryMime::Image,
-                        text: None,
-                        image_path: Some(format!("img/{id}.{}", image_ext.as_str())),
-                        image_ext: Some(image_ext),
-                        hash: Some(hash),
-                        text_bytes: None,
-                        text_truncated: false,
-                    };
-                    let stored = store.append(entry, settings.max_entries);
-                    if !stored.ok {
-                        store.delete_image(id);
-                        self.last_event = Some(CaptureEvent {
-                            at_ms: clock.epoch_ms,
-                            kind: "error".to_string(),
-                            note: Some("store append failed".to_string()),
-                        });
-                        continue;
-                    }
-                    let source = store.image_path_for(&stored.id, image_ext);
-                    let out = store.thumbnail_path(&stored.id);
-                    if !out.is_file() {
-                        let _ = build_thumbnail(&source, &out);
-                    }
-                    backend.claim_image(&bytes, image_ext);
-                    let kind_name = if stored.deduped { "image-dup" } else { "image" };
-                    self.last_event = Some(CaptureEvent {
-                        at_ms: clock.epoch_ms,
-                        kind: kind_name.to_string(),
-                        note: None,
-                    });
-                    return CaptureOutcome::Captured {
-                        kind,
-                        id: stored.id,
-                        deduped: stored.deduped,
-                        ok: stored.ok,
-                    };
                 }
             }
         }
@@ -702,6 +531,223 @@ impl CaptureMachine {
         CaptureOutcome::NoCapture
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn probe_text(
+        &mut self,
+        backend: &mut dyn CaptureBackend,
+        store: &ClipboardStore,
+        settings: CaptureSettings,
+        clock: CaptureClock,
+        id: &str,
+        kind: ProbeKind,
+    ) -> Option<CaptureOutcome> {
+        let text = backend.read_text()?;
+        if text.len() > MAX_CAPTURE_TEXT_BYTES {
+            self.last_event = Some(CaptureEvent {
+                at_ms: clock.epoch_ms,
+                kind: "skipped".to_string(),
+                note: Some("maxTextBytes".to_string()),
+            });
+            return Some(CaptureOutcome::SkippedOversizeText { bytes: text.len() });
+        }
+        let hash = content_hash(text.as_bytes());
+        if let Some(note) = self.is_own_echo(&hash, clock, false) {
+            self.last_event = Some(CaptureEvent {
+                at_ms: clock.epoch_ms,
+                kind: "echo".to_string(),
+                note: Some(note.to_string()),
+            });
+            return Some(CaptureOutcome::Echo {
+                kind,
+                note: note.to_string(),
+            });
+        }
+        self.last_own_at_us = Some(clock.monotonic_us);
+        self.last_own_fingerprint = Some(hash.clone());
+        let entry = ClipboardEntry {
+            id: id.to_string(),
+            ts: clock.epoch_ms,
+            mime: EntryMime::Text,
+            text: Some(text.clone()),
+            image_path: None,
+            image_ext: None,
+            hash: Some(hash),
+            text_bytes: None,
+            text_truncated: false,
+        };
+        let stored = store.append(entry, settings.max_entries);
+        backend.claim_text(&text);
+        let kind_name = if stored.deduped { "text-dup" } else { "text" };
+        self.last_event = Some(CaptureEvent {
+            at_ms: clock.epoch_ms,
+            kind: kind_name.to_string(),
+            note: None,
+        });
+        Some(CaptureOutcome::Captured {
+            kind,
+            id: stored.id,
+            deduped: stored.deduped,
+            ok: stored.ok,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn probe_files(
+        &mut self,
+        backend: &mut dyn CaptureBackend,
+        store: &ClipboardStore,
+        settings: CaptureSettings,
+        clock: CaptureClock,
+        id: &str,
+        kind: ProbeKind,
+    ) -> Option<CaptureOutcome> {
+        let paths = backend.read_files()?;
+        if paths.is_empty() {
+            return None;
+        }
+        let payload = uri_list_payload(&paths);
+        if payload.len() > MAX_CAPTURE_TEXT_BYTES {
+            self.last_event = Some(CaptureEvent {
+                at_ms: clock.epoch_ms,
+                kind: "skipped".to_string(),
+                note: Some("maxTextBytes".to_string()),
+            });
+            return Some(CaptureOutcome::SkippedOversizeText {
+                bytes: payload.len(),
+            });
+        }
+        let hash = content_hash(payload.as_bytes());
+        if let Some(note) = self.is_own_echo(&hash, clock, false) {
+            self.last_event = Some(CaptureEvent {
+                at_ms: clock.epoch_ms,
+                kind: "echo".to_string(),
+                note: Some(note.to_string()),
+            });
+            return Some(CaptureOutcome::Echo {
+                kind,
+                note: note.to_string(),
+            });
+        }
+        self.last_own_at_us = Some(clock.monotonic_us);
+        self.last_own_fingerprint = Some(hash.clone());
+        let entry = ClipboardEntry::files(id.to_string(), clock.epoch_ms, payload);
+        let stored = store.append(entry, settings.max_entries);
+        backend.claim_files(&paths);
+        let kind_name = if stored.deduped { "files-dup" } else { "files" };
+        self.last_event = Some(CaptureEvent {
+            at_ms: clock.epoch_ms,
+            kind: kind_name.to_string(),
+            note: None,
+        });
+        Some(CaptureOutcome::Captured {
+            kind,
+            id: stored.id,
+            deduped: stored.deduped,
+            ok: stored.ok,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn probe_image(
+        &mut self,
+        backend: &mut dyn CaptureBackend,
+        store: &ClipboardStore,
+        settings: CaptureSettings,
+        clock: CaptureClock,
+        id: &str,
+        kind: ProbeKind,
+    ) -> Option<CaptureOutcome> {
+        if !settings.persist_images {
+            self.last_event = Some(CaptureEvent {
+                at_ms: clock.epoch_ms,
+                kind: "skipped".to_string(),
+                note: Some("persistImages=false".to_string()),
+            });
+            return None;
+        }
+        let image_ext = if kind == ProbeKind::Gif {
+            ImageExt::Gif
+        } else {
+            ImageExt::Png
+        };
+        let Some(bytes) = backend.read_image(image_ext) else {
+            self.last_event = Some(CaptureEvent {
+                at_ms: clock.epoch_ms,
+                kind: "skipped".to_string(),
+                note: Some("unsupported mime".to_string()),
+            });
+            return None;
+        };
+        if bytes.is_empty() {
+            self.last_event = Some(CaptureEvent {
+                at_ms: clock.epoch_ms,
+                kind: "skipped".to_string(),
+                note: Some("unsupported mime".to_string()),
+            });
+            return None;
+        }
+        let hash = content_hash(&bytes);
+        if let Some(note) = self.is_own_echo(&hash, clock, true) {
+            self.last_event = Some(CaptureEvent {
+                at_ms: clock.epoch_ms,
+                kind: "echo".to_string(),
+                note: Some(note.to_string()),
+            });
+            return Some(CaptureOutcome::Echo {
+                kind,
+                note: note.to_string(),
+            });
+        }
+        self.last_own_at_us = Some(clock.monotonic_us);
+        self.last_own_fingerprint = Some(hash.clone());
+        if !store.save_image(id, &bytes, image_ext) {
+            self.last_event = Some(CaptureEvent {
+                at_ms: clock.epoch_ms,
+                kind: "error".to_string(),
+                note: Some("saveImage".to_string()),
+            });
+            return None;
+        }
+        let entry = ClipboardEntry {
+            id: id.to_string(),
+            ts: clock.epoch_ms,
+            mime: EntryMime::Image,
+            text: None,
+            image_path: Some(format!("img/{id}.{}", image_ext.as_str())),
+            image_ext: Some(image_ext),
+            hash: Some(hash),
+            text_bytes: None,
+            text_truncated: false,
+        };
+        let stored = store.append(entry, settings.max_entries);
+        if !stored.ok {
+            store.delete_image(id);
+            self.last_event = Some(CaptureEvent {
+                at_ms: clock.epoch_ms,
+                kind: "error".to_string(),
+                note: Some("store append failed".to_string()),
+            });
+            return None;
+        }
+        let source = store.image_path_for(&stored.id, image_ext);
+        let out = store.thumbnail_path(&stored.id);
+        if !out.is_file() {
+            let _ = build_thumbnail(&source, &out);
+        }
+        backend.claim_image(&bytes, image_ext);
+        let kind_name = if stored.deduped { "image-dup" } else { "image" };
+        self.last_event = Some(CaptureEvent {
+            at_ms: clock.epoch_ms,
+            kind: kind_name.to_string(),
+            note: None,
+        });
+        Some(CaptureOutcome::Captured {
+            kind,
+            id: stored.id,
+            deduped: stored.deduped,
+            ok: stored.ok,
+        })
+    }
     /// Capture-loop state JSON for `clipboard debug`. Carries no payload.
     pub fn state_json(&self, clock: CaptureClock, settings: CaptureSettings) -> Value {
         let last_event = match &self.last_event {
