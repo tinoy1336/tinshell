@@ -364,7 +364,7 @@ paths, names or machine state.
   raw logical deltas and cancels glides, and press, key, touch-down, leave or
   boundary clamping cancels or stops the coast. Files, notes, launcher,
   notifications centre, portal, dock menus, promptd choices, clipboard picker
-  and annotate tools and save-as use the shared engine.
+  and annotate save-as use the shared engine.
 - `tinshell_ui::glow` owns the shared blur and radial glyph glow painters and
   their painted extent and clip padding so glow surfaces expand clips and
   popups without cutting hover glow. `tinshell_ui::loading` owns the shared
@@ -382,6 +382,21 @@ paths, names or machine state.
   header controls, status bar, action bar, key bindings, path bar state and
   `parse_colour` cover the card apps. Glyph buttons measure ink with Pango at
   map time because MDI glyphs overflow the label cell.
+- `chrome` owns the shared card window header and status bar primitives used
+  directly by Files and Annotate: `HEADER_HEIGHT`/padding/control constants,
+  `header_bar`, `layout_header`/`clamp_header_scroll`, `header_control_hit` and
+  `header_absorb_hit`, `HeaderButtonState`, `draw_header_hairline`,
+  `draw_header_glyph`, `draw_header_button_background` and
+  `draw_header_button`; and `STATUS_HEIGHT`/padding/font constants,
+  `status_bar_rect`, `layout_status` with optional name and pluggable detail
+  spans, `measure_status_text`/`measure_status_text_cached`, `status_name_at`,
+  `StatusBarState`, `draw_status_bar`/`draw_status_fallback_line` and
+  `status_bar_hit`/`status_name_hit`. Files renders its header and status bar
+  through these primitives with unchanged visuals and interactions; Annotate
+  reuses the same 45 px header bar, 32x34 glyph controls with 2 px gaps, 14 px
+  bold glyphs, hover glow, pressed/active selection and disabled dimming, and
+  the same status bar with its own segments.
+- `tinshell_draw::TextSpan` and `Canvas::pango_layout_attributed_logical` build one Pango layout from a base `TextStyle` plus byte-range overrides for weight, italic, family, underline, strikethrough, size scale and colour.
 - `FocusCycle` and `UiInput::{focus_next, focus_previous}` move focus across
   focusable hit regions. `TextBuffer` owns multi-line editing with selection and
   line navigation; Down on the last line moves the caret to the end of that
@@ -1172,7 +1187,38 @@ Notes, files, annotate and media:
   to open and scroll. Copy and Cut write image bytes only for an exact
   image block selection; mixed or text selections copy markdown text. Save-as
   and Ctrl+S to a named target copy referenced assets beside the target and
-  rewrite links.
+  rewrite links. Multi-frame GIF image blocks render animated through the
+  shared `tinshell-media` GIF decoder and `AnimatedPlayer`, using premultiplied
+  Cairo frame surfaces cached per note. GIF clipboard bytes and dropped GIF
+  files stay `.gif` assets under the existing content-hash `<stem>.assets/`
+  writer and markdown links. Animation advances only on per-note frame
+  deadlines for focused, revealed notes; unfocused, restoring, hidden,
+  text-only and static-PNG notes arm no animation deadline. Single-frame GIFs,
+  corrupt GIFs, missing files and static PNGs keep the existing static
+  first-frame or literal-markdown fallback, and save-as asset rewrite
+  behaviour is unchanged.
+- Notes live Markdown: render live Markdown from raw buffer text through
+  `markdown::ParsedLine` and per-line `DisplayLine` projections with
+  raw/display char maps. Inline bold (`**`), italic (`*`), bold+italic (`***`),
+  inline code (`` ` ``), strikethrough (`~~`), links `[text](uri)`, headings
+  `#`..`######`, unordered/ordered lists with hanging indent and drawn
+  bullet/number markers, blockquotes, fenced code blocks and checkboxes
+  `- [ ]` / `- [x]` render styled. Exact-line image blocks stay separate and
+  image parsing is suppressed inside fenced code. Backslash escapes and code
+  spans suppress inner parsing. Completed delimiters hide when the
+  caret/selection is outside the token; entering or overlapping reveals raw
+  markers, and unmatched markers stay visibly literal while applying valid
+  partial styling (`**foo*`). Delete/Backspace edit raw chars directly, so
+  removing a closing marker exposes incomplete syntax. Reveal state is
+  view-only; cursor/selection changes update affected line projections without
+  bumping `text_revision` or rebuilding the whole model, and per-line cache
+  keys include projection spans, block kind, reveal state and indent/spec.
+  Block-boundary edits invalidate the suffix model. Clicking a checkbox toggles
+  `[ ]` to `[x]` through an undoable one-character raw edit; clicking a link
+  opens it only through the app link opener for allowlisted `http`, `https`
+  and `mailto` targets. Copy, Cut and drag-out keep raw markdown, display
+  titles strip heading and emphasis markers, and the 4096-byte line cap and
+  large-note measure reuse stay intact.
 - Notes drag-and-drop: dropping files on a note embeds image files by copying
   them into the note's sibling `<stem>.assets/` directory with the content-hash
   atomic write and inserting an image block at the drop or caret position
@@ -1334,6 +1380,9 @@ Notes, files, annotate and media:
   overflow with edge chevrons, drag and wheel input and auto-scroll to the
   current directory; breadcrumb popups toggle on release with symmetric glow
   padding, and meta column values reserve dedicated left and right cell inset.
+  Files header controls and the bottom status bar render and hit-test through
+  the shared `tinshell_ui::chrome` header and status primitives while keeping
+  the exact current visuals and interactions.
 - Shared media preview state syncs across processes and windows through the
   store watcher: external file writes update open Files, Media and Portal
   windows, and divider drags in one window update sibling windows.
@@ -1388,18 +1437,44 @@ Notes, files, annotate and media:
   on the loading frame deadline, applies the decoded surface on a later tick,
   refreshes the unique title, and surfaces decode failures as the editor error
   without dropping the window. `open_resolved` stays synchronous for restore
-  and direct callers. Ctrl+drag on the canvas starts the shared Wayland drag
-  source for the current file-backed image (working path, else source path),
-  carrying its `text/uri-list` path and no plain-text payload; plain drags stay
-  stroke drawing, and in-memory, empty or loading documents start no drag.
-  Dropping an image file onto an editor replaces that window's image as one
-  undoable history step: undo restores the previous image, strokes, working
-  path, source path, in-memory flag and dirty state, and redo returns to the
-  dropped clean file-backed image. Non-image or missing drops are refused with
-  a flash without changing the document. Image-replacement steps and the
-  surrounding strokes share one ordered history and persist for file-backed
-  snapshots, with a strokes-only fallback when a snapshot is in-memory or
-  undecodable.
+  and direct callers. Cursor mode deselects the active tool when the
+  already-selected tool is clicked again or Escape is pressed with no popover
+  open (Escape still closes an open popover first); with a tool selected plain
+  drag draws strokes, while cursor mode plain drag on the canvas starts the
+  shared Wayland drag source for the current file-backed image (working path,
+  else source path), carrying its `text/uri-list` path and no plain-text
+  payload; Ctrl+drag remains a harmless fallback, and in-memory, empty or
+  loading documents start no drag. The canvas shows Grab/Grabbing cursor roles
+  in cursor mode. Dropping an image file onto an editor replaces that window's
+  image as one undoable history step: undo restores the previous image, strokes,
+  working path, source path, in-memory flag and dirty state, and redo returns
+  to the dropped clean file-backed image. Non-image or missing drops are
+  refused with a flash without changing the document. Image-replacement steps
+  and the surrounding strokes share one ordered history and persist for
+  file-backed snapshots, with a strokes-only fallback when a snapshot is
+  in-memory or undecodable.
+  Annotate's header is built on the shared `tinshell_ui::chrome` header
+  primitives, matching Files' 45 px bar, 32x34 glyph controls with 2 px gaps,
+  14 px bold glyphs, hover glow, pressed/active selection, disabled dimming and
+  shared hairline while keeping its own tools, colour well, undo/redo, clear,
+  copy, save-as and save actions and hit routing. Its bottom status bar uses the
+  shared chrome status component with the current file name first, followed by
+  the zoom percentage and optional `unsaved`/flash detail spans; the file-name
+  segment is hoverable with the shared glow and clicking it opens the Save-as
+  chooser. All eleven leading controls fit at the 520 px card minimum width so
+  the tool row no longer scrolls. GIFs opened, dropped or pasted decode all
+  frames off the UI thread through `tinshell_media::animated::decode_gif` and
+  edit the first frame statically; one shared stroke layer is composited onto
+  every frame on export. Saving a GIF source derives `<stem><suffix>.gif` by
+  default, Save-as honours `.gif` and `.png` (PNG bytes are never written under
+  a `.gif` name), and Ctrl+C writes an animated GIF copied as `image/gif`
+  while stills stay PNG. `DecodedAnimation.loop_count` carries `None` when
+  absent, `Some(0)` infinite and a finite count otherwise; per-frame delays
+  round trip clamped to the 20 ms media floor; animations are capped at 300
+  frames, 4096 px per edge and 64 MP total with clear refusals; GIF frames stay
+  in undo snapshots through shared `Arc` frames, path-backed GIFs restore by
+  re-decoding, and pasted GIFs remain in-memory and absent from session
+  snapshots.
 
 Greeter:
 
