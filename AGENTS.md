@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 2087 tests across 60 suites.
+passes 2827 tests across 61 suites.
 
 Known gaps:
 
@@ -1436,7 +1436,7 @@ Notes, files, annotate and media:
   window stays mapped and does not close and reopen. `window_width` clamps live
   width to the card minimum rather than the initial configured width, so
   shrinking repaints at the configured extent. Regression test:
-  `tinshell-files/src/app.rs::configure_resize_updates_geometry_without_recreating_window`.
+  `tinshell-files/src/app/tests.rs::configure_resize_updates_geometry_without_recreating_window`.
   Wheel scrolling routes through the listing's scrollable hit region so rows
   never swallow the wheel, and the preview divider requests ew-resize during
   hover and drag. The Up control is disabled and dimmed at the filesystem root,
@@ -1444,7 +1444,7 @@ Notes, files, annotate and media:
   it is never hidden, ignores hover and press, and the `/` breadcrumb segment
   tooltip reads lowercase `root`; header and breadcrumb tooltips render through
   shared `tinshell_ui::tooltip` lowercase layout; the deterministic render test
-  `tinshell-files/src/render.rs::root_up_control_paints_disabled_colour_matching_back_and_forward`
+  `tinshell-files/src/render/tests.rs::root_up_control_paints_disabled_colour_matching_back_and_forward`
   proves its disabled colour matches Back and Forward. Ctrl+A and Shift+arrow
   collect multiple selected rows; Ctrl+C publishes selected files, directories
   and symlinks to the system clipboard as a `text/uri-list` file offer and
@@ -1505,9 +1505,9 @@ Notes, files, annotate and media:
   reversal discards the aborted direction's travel, stop commits the same
   release decision, and stop, cancel, press, key, leave, focus loss or
   non-touchpad scroll clear the glow. Regression tests:
-  `tinshell-files/src/app.rs::touchpad_swipe_glow_tracks_direction_reversal_and_clears_on_stop`,
-  `tinshell-files/src/app.rs::non_swipe_inputs_do_not_glow_history_arrows`, and
-  `tinshell-files/src/render.rs::swipe_glow_lights_only_corresponding_history_arrow`.
+  `tinshell-files/src/app/tests.rs::touchpad_swipe_glow_tracks_direction_reversal_and_clears_on_stop`,
+  `tinshell-files/src/app/tests.rs::non_swipe_inputs_do_not_glow_history_arrows`, and
+  `tinshell-files/src/render/tests.rs::swipe_glow_lights_only_corresponding_history_arrow`.
   The preview
   stores the decoded `Rc<ImageSurface>` keyed on
   the entry's path, size and modification time, so frames reuse it without a
@@ -1572,8 +1572,8 @@ Notes, files, annotate and media:
   and navigation all fade out over the popup duration; active hit regions and
   interaction clear immediately, opacity advances on window ticks, and the
   closing copy is dismissed at the fade deadline. Regression tests:
-  `tinshell-files/src/browser.rs::breadcrumb_menu_close_fades_out_then_dismisses_and_releases_input`
-  and `tinshell-files/src/browser.rs::confirmation_popup_cancel_and_confirm_fade_out_then_dismiss`.
+  `tinshell-files/src/browser/tests.rs::breadcrumb_menu_close_fades_out_then_dismisses_and_releases_input`
+  and `tinshell-files/src/browser/tests.rs::confirmation_popup_cancel_and_confirm_fade_out_then_dismiss`.
   The breadcrumb path bar uses the shared `tinshell_ui::path_navigator`
   geometry, paint and hit boxes (Files keeps its per-window segment-width cache)
   and scrolls horizontally on overflow with edge chevrons, drag and wheel input
@@ -1810,16 +1810,16 @@ Greeter:
   `StepIcon::Power` step sample (shutdown glyph when uptime is unreadable)
   instead of the logout fallback glyph. Preview login and lock fixtures pin
   deterministic uptime `1h` and show the uptime power cell. Regression tests:
-  `tinshell-greeter/src/strip.rs::strip_panel_open_grows_linearly_and_closes_with_cubic_ease_in`,
-  `tinshell-greeter/src/strip.rs::strip_panel_reopen_from_mid_close_finishes_remaining_open_duration`,
-  `tinshell-greeter/src/strip.rs::strip_panel_switch_animates_old_close_and_new_open_together`,
-  `tinshell-greeter/src/strip.rs::strip_panel_growth_drives_continuous_ring_and_step_option_samples`,
-  `tinshell-greeter/src/strip.rs::strip_pointer_opens_power_and_brightness_panels_and_returns_actions`,
-  `tinshell-greeter/src/strip.rs::battery_panel_readout_tracks_threshold_not_battery_capacity`,
-  `tinshell-greeter/src/strip.rs::closed_power_cell_renders_uptime_step_instead_of_logout_fallback`,
-  `tinshell-greeter/src/app.rs::strip_pointer_open_schedules_strip_frame_deadlines_and_settles`
+  `tinshell-greeter/src/strip_tests.rs::strip_panel_open_grows_linearly_and_closes_with_cubic_ease_in`,
+  `tinshell-greeter/src/strip_tests.rs::strip_panel_reopen_from_mid_close_finishes_remaining_open_duration`,
+  `tinshell-greeter/src/strip_tests.rs::strip_panel_switch_animates_old_close_and_new_open_together`,
+  `tinshell-greeter/src/strip_tests.rs::strip_panel_growth_drives_continuous_ring_and_step_option_samples`,
+  `tinshell-greeter/src/strip_tests.rs::strip_pointer_opens_power_and_brightness_panels_and_returns_actions`,
+  `tinshell-greeter/src/strip_tests.rs::battery_panel_readout_tracks_threshold_not_battery_capacity`,
+  `tinshell-greeter/src/strip_tests.rs::closed_power_cell_renders_uptime_step_instead_of_logout_fallback`,
+  `tinshell-greeter/src/app_tests.rs::strip_pointer_open_schedules_strip_frame_deadlines_and_settles`
   and
-  `tinshell-greeter/src/app.rs::window_pointer_events_drive_strip_panels_and_keep_card_clicks`.
+  `tinshell-greeter/src/app_tests.rs::window_pointer_events_drive_strip_panels_and_keep_card_clicks`.
   Additional strip regressions cover battery threshold gliding and unverified
   defaults, and live sysfs threshold reads over stale store values.
 - Login success kills the greeter compositor tree in order so the last frame
@@ -1895,10 +1895,10 @@ Dock and applets:
   glide over `timing.externalChange`, a pending external target waits for a
   snap commit and then glides from the committed option, and pointer drags
   cancel an in-flight step animation. Regression tests:
-  `tinshell-dock/src/host.rs::all_applet_option_steps_animate_with_the_shared_eased_timeline`,
-  `tinshell-dock/src/host.rs::pending_external_target_glides_after_snap_commit_and_drag_cancels_animation`
+  `tinshell-dock/src/host/tests.rs::all_applet_option_steps_animate_with_the_shared_eased_timeline`,
+  `tinshell-dock/src/host/tests.rs::pending_external_target_glides_after_snap_commit_and_drag_cancels_animation`
   and
-  `tinshell-dock/src/host.rs::bluetooth_and_wifi_off_to_scan_glide_back_instead_of_snapping`.
+  `tinshell-dock/src/host/tests.rs::bluetooth_and_wifi_off_to_scan_glide_back_instead_of_snapping`.
   Clock tick cross-fades
   composite layer shadows and colours without an idle underlay on lit ticks.
   External openers, notifiers, route calls and hyprctl calls go through an
@@ -2048,13 +2048,13 @@ Dock and applets:
   current opacity, logical close state and the input region clear immediately
   when closing starts while the closing ghost stays painted, and the fade
   settles idle when complete. Regression tests:
-  `tinshell-dock/src/host.rs::menu_fade_in_and_out_follow_configured_timing`,
-  `tinshell-dock/src/host.rs::menu_fade_reopen_and_switch_keep_current_opacity`,
-  `tinshell-dock/src/host.rs::menu_fade_schedules_frame_deadlines_and_settles_idle`,
-  `tinshell-dock/src/host.rs::menu_fade_input_region_and_pointer_clicks_follow_open_and_close`,
-  `tinshell-dock/src/host.rs::all_menu_kinds_render_fade_opacity_and_settle_blank`,
+  `tinshell-dock/src/host/tests.rs::menu_fade_in_and_out_follow_configured_timing`,
+  `tinshell-dock/src/host/tests.rs::menu_fade_reopen_and_switch_keep_current_opacity`,
+  `tinshell-dock/src/host/tests.rs::menu_fade_schedules_frame_deadlines_and_settles_idle`,
+  `tinshell-dock/src/host/tests.rs::menu_fade_input_region_and_pointer_clicks_follow_open_and_close`,
+  `tinshell-dock/src/host/tests.rs::all_menu_kinds_render_fade_opacity_and_settle_blank`,
   and
-  `tinshell-dock/src/menu.rs::menu_render_scales_alpha_with_opacity_and_suppresses_zero`.
+  `tinshell-dock/src/menu/tests.rs::menu_render_scales_alpha_with_opacity_and_suppresses_zero`.
   Panel sync updates the input region and `window_content_generation`
   together.
 - The screengrab disc follows option selection like Wi-Fi and Bluetooth: a click
