@@ -289,6 +289,7 @@ impl PreviewStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         let stored = StoredPreview::read(&path);
+        let initial_watch = crate::fs_watch::PathWatch::new(&path);
         let inner = Arc::new(PreviewInner {
             path,
             stored: Mutex::new(stored),
@@ -300,13 +301,14 @@ impl PreviewStore {
             #[cfg(test)]
             file_reads: AtomicU64::new(0),
         });
+        // Attach the initial watch before returning so a write that lands
+        // before the watcher thread runs still has a baseline to compare.
+        inner.poll_file();
         let weak = Arc::downgrade(&inner);
         let _ = thread::Builder::new()
             .name("tinshell-preview-watch".to_string())
             .spawn(move || {
-                let mut watch = weak
-                    .upgrade()
-                    .and_then(|inner| crate::fs_watch::PathWatch::new(&inner.path));
+                let mut watch = initial_watch;
                 let mut next_safety = std::time::Instant::now() + WATCH_SAFETY_POLL;
                 let mut next_retry = std::time::Instant::now() + WATCH_FALLBACK_POLL;
                 loop {
@@ -317,6 +319,10 @@ impl PreviewStore {
                     if watch.is_none() && now >= next_retry {
                         watch = crate::fs_watch::PathWatch::new(&inner.path);
                         next_retry = now + WATCH_FALLBACK_POLL;
+                        if watch.is_some() {
+                            inner.poll_file();
+                            next_safety = std::time::Instant::now() + WATCH_SAFETY_POLL;
+                        }
                     }
                     let until_safety = next_safety.saturating_duration_since(now);
                     let changed = if let Some(path_watch) = &watch {
