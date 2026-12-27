@@ -86,6 +86,7 @@ pub struct PanelAutoClose {
     panel_open: bool,
     origin: PanelOrigin,
     tablet: bool,
+    touch_held: bool,
     timer_delay_ms: Option<f64>,
     deadline_ms: Option<f64>,
     fired: u32,
@@ -101,6 +102,7 @@ impl PanelAutoClose {
             panel_open: false,
             origin: PanelOrigin::Pointer,
             tablet: false,
+            touch_held: false,
             timer_delay_ms: None,
             deadline_ms: None,
             fired: 0,
@@ -131,12 +133,21 @@ impl PanelAutoClose {
         self.fired
     }
 
+    pub fn touch_held(&self) -> bool {
+        self.touch_held
+    }
+
     fn evaluate(&mut self, now_ms: f64) {
         let delay = if self.panel_open {
             auto_close_delay(self.origin, self.tablet, self.spans)
         } else {
             None
         };
+        if self.touch_held {
+            self.timer_delay_ms = delay;
+            self.deadline_ms = None;
+            return;
+        }
         if self.timer_delay_ms == delay && self.deadline_ms.is_some() {
             return;
         }
@@ -165,9 +176,19 @@ impl PanelAutoClose {
         self.evaluate(now_ms);
     }
 
+    pub fn set_touch_held(&mut self, held: bool, now_ms: f64) {
+        if self.touch_held == held {
+            return;
+        }
+        self.touch_held = held;
+        if self.panel_open {
+            self.evaluate(now_ms);
+        }
+    }
+
     /// Restart the close span after a finger interacts with the panel.
     pub fn note_touch_interaction(&mut self, now_ms: f64) -> bool {
-        if !self.panel_open {
+        if !self.panel_open || self.touch_held {
             return false;
         }
         let Some(delay) = auto_close_delay(self.origin, self.tablet, self.spans) else {
@@ -181,6 +202,9 @@ impl PanelAutoClose {
     /// Fire the close timer when due. Returns true when a simulated pointer
     /// leave should run; a guard that keeps the panel open re-arms the timer.
     pub fn tick(&mut self, now_ms: f64) -> bool {
+        if self.touch_held {
+            return false;
+        }
         let Some(deadline) = self.deadline_ms else {
             return false;
         };
@@ -1213,6 +1237,25 @@ mod tests {
         policy.set_panel_state(false, PanelOrigin::Touch, 9100.0);
         assert_eq!(policy.timer_delay_ms(), None);
         assert!(policy.info().contains("panelCloseFired=2"));
+    }
+
+    #[test]
+    fn touch_hold_suspends_auto_close_until_release() {
+        let mut policy = PanelAutoClose::new(3000.0, 5000.0);
+        policy.set_panel_state(true, PanelOrigin::Touch, 0.0);
+        assert_eq!(policy.deadline_ms(), Some(5000.0));
+        policy.set_touch_held(true, 100.0);
+        assert!(policy.touch_held());
+        assert_eq!(policy.deadline_ms(), None);
+        assert_eq!(policy.timer_delay_ms(), Some(5000.0));
+        assert!(!policy.tick(6000.0));
+        assert_eq!(policy.fired(), 0);
+        policy.set_touch_held(false, 6100.0);
+        assert!(!policy.touch_held());
+        assert_eq!(policy.deadline_ms(), Some(11_100.0));
+        assert!(!policy.tick(11_099.0));
+        assert!(policy.tick(11_100.0));
+        assert_eq!(policy.fired(), 1);
     }
 
     #[test]

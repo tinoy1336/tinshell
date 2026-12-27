@@ -495,6 +495,17 @@ impl DockApp {
                     RuntimeInputSource::Pointer => InputSource::Pointer,
                     RuntimeInputSource::Touch => InputSource::Touch,
                 };
+                if role == Some(DockWindowRole::Pill) && source == InputSource::Touch {
+                    match kind {
+                        PointerKind::Press(PRIMARY_POINTER_BUTTON) => {
+                            self.set_touch_hold(i32::MIN, true, now)
+                        }
+                        PointerKind::Release(PRIMARY_POINTER_BUTTON) => {
+                            self.set_touch_hold(i32::MIN, false, now)
+                        }
+                        _ => {}
+                    }
+                }
                 if role == Some(DockWindowRole::Corner) {
                     if matches!(kind, PointerKind::Press(PRIMARY_POINTER_BUTTON)) {
                         self.corner_cancel(now);
@@ -540,11 +551,18 @@ impl DockApp {
             WindowEvent::Touch {
                 window,
                 phase,
+                id,
                 x,
                 y,
-                ..
             } => {
                 let role = self.window_role(*window);
+                if role == Some(DockWindowRole::Pill) {
+                    match phase {
+                        TouchPhase::Down => self.set_touch_hold(*id, true, now),
+                        TouchPhase::Up | TouchPhase::Cancel => self.set_touch_hold(*id, false, now),
+                        TouchPhase::Motion => {}
+                    }
+                }
                 if role == Some(DockWindowRole::Corner) {
                     if *phase == TouchPhase::Down {
                         self.corner_cancel(now);
@@ -621,6 +639,31 @@ impl DockApp {
                 Vec::new()
             }
             _ => Vec::new(),
+        }
+    }
+
+    fn touch_hold_active(&self) -> bool {
+        !self.touch_holds.is_empty()
+    }
+
+    fn set_touch_hold(&mut self, id: i32, held: bool, now: f64) {
+        let changed = if held {
+            self.touch_holds.insert(id)
+        } else {
+            self.touch_holds.remove(&id)
+        };
+        if !changed {
+            return;
+        }
+        let active = self.touch_hold_active();
+        self.panel_auto_close.set_touch_held(active, now);
+        if active {
+            if let Some(name) = self.panel_hub.current().map(str::to_string) {
+                self.live.cancel_leave(&name);
+            }
+            if let Some(name) = self.live.active_panel_name() {
+                self.live.cancel_leave(&name);
+            }
         }
     }
 
@@ -749,7 +792,7 @@ impl DockApp {
                     if name == "overflow" {
                         self.clock.cursor_in_overflow = false;
                     }
-                    if !self.panel_pinned_by_menu(name) {
+                    if !self.panel_pinned_by_menu(name) && !self.touch_hold_active() {
                         self.live.schedule_leave(
                             name,
                             now_ms,
@@ -762,7 +805,7 @@ impl DockApp {
                     if name == "overflow" {
                         self.clock.cursor_in_overflow = false;
                     }
-                    if !self.panel_pinned_by_menu(name) {
+                    if !self.panel_pinned_by_menu(name) && !self.touch_hold_active() {
                         self.live.schedule_leave(
                             name,
                             now_ms,
@@ -2462,6 +2505,11 @@ impl DockApp {
                 push(deadline.ceil().max(0.0) as u64);
             }
         }
+        if !self.touch_hold_active()
+            && let Some(deadline) = self.panel_auto_close.deadline_ms()
+        {
+            push(deadline.ceil().max(0.0) as u64);
+        }
         if let Some(deadline) = self
             .fade
             .next_frame_ms(now, self.typed_config.timing.framerate)
@@ -2476,7 +2524,6 @@ impl DockApp {
         }
         for deadline in [
             self.router.next_deadline_ms(),
-            self.panel_auto_close.deadline_ms(),
             self.row.next_deadline_ms(now),
             self.live.next_deadline_ms(now, &self.typed_config),
             self.models
@@ -2675,7 +2722,7 @@ impl DockApp {
             self.capture_active = false;
             self.sync_capture_visibility(now);
         }
-        if self.panel_auto_close.tick(now) {
+        if !self.touch_hold_active() && self.panel_auto_close.tick(now) {
             let grace = self.typed_config.timing.leave_grace.max(0.0);
             if self.panel_hub.is_open() {
                 let pinned = self
@@ -4083,6 +4130,16 @@ mod tests {
             }
         )));
         assert_eq!(app.panel_auto_close.timer_delay_ms(), Some(5000.0));
+        app.handle_window_event(
+            &WindowEvent::Touch {
+                window,
+                phase: TouchPhase::Up,
+                id: 4,
+                x,
+                y,
+            },
+            200,
+        );
         app.tick(5200);
         assert!(
             app.panel_hub.is_open(),
@@ -5621,6 +5678,16 @@ mod tests {
         assert_eq!(app.panel_hub.origin(), Some(PanelOrigin::Touch));
         assert_eq!(app.live.panel.origin, PanelOrigin::Touch);
         assert_eq!(app.panel_auto_close.timer_delay_ms(), Some(5000.0));
+        app.handle_window_event(
+            &WindowEvent::Touch {
+                window: WindowId(1),
+                phase: TouchPhase::Up,
+                id: 1,
+                x,
+                y,
+            },
+            1_010,
+        );
         app.tick(1100);
         assert!((app.live.panel.growth - 100.0 / 300.0).abs() < 0.01);
         pointer_leave(&mut app, 1150);
@@ -8335,6 +8402,100 @@ mod tests {
     }
 
     #[test]
+    fn touch_hold_keeps_overflow_and_panels_open_past_auto_close_timeout() {
+        let touch_close_ms = app("touch-hold-overflow")
+            .typed_config
+            .timing
+            .touch_close_ms as u64;
+        let mut app = overflow_dock_app("touch-hold-overflow", "top-middle", OverflowMode::Auto);
+        let (x, y) = point_for(&app, "overflow");
+        send_touch(&mut app, TouchPhase::Down, x, y, 1_100);
+        assert!(app.panel_auto_close.touch_held());
+        assert_eq!(app.panel_auto_close.deadline_ms(), None);
+        let hold_ms = 1_100 + touch_close_ms + 1_000;
+        app.tick(hold_ms);
+        assert!(app.row.is_overflow_panel_open(), "held overflow closed");
+        assert!(
+            app.live.panel_open("overflow"),
+            "held overflow panel closed"
+        );
+        assert!(!app.live.panel.closing);
+        let release_ms = hold_ms + 100;
+        send_touch(&mut app, TouchPhase::Up, x, y, release_ms);
+        assert!(!app.panel_auto_close.touch_held());
+        assert_eq!(
+            app.panel_auto_close.deadline_ms(),
+            Some((release_ms + touch_close_ms) as f64)
+        );
+        let deadline = release_ms + touch_close_ms;
+        app.tick(deadline - 1);
+        assert!(
+            app.row.is_overflow_panel_open(),
+            "released overflow closed early"
+        );
+        let mut now = deadline;
+        for _ in 0..200 {
+            if !app.row.is_overflow_panel_open() && !app.row.is_revealed() {
+                break;
+            }
+            let next = app.next_deadline_ms().expect("overflow close deadline");
+            now = next.max(now + 1);
+            app.tick(now);
+        }
+        assert!(
+            !app.row.is_overflow_panel_open(),
+            "released overflow stayed open"
+        );
+        assert!(!app.row.is_revealed(), "released overflow stayed revealed");
+
+        let mut app = volume_app("touch-hold-volume");
+        app.set_screen_size(1440.0, 900.0);
+        app.commit_position("top-middle");
+        app.sync_model_visibility();
+        app.tick(1_000);
+        let (vx, vy) = point_for(&app, "volume");
+        send_touch(&mut app, TouchPhase::Down, vx, vy, 1_100);
+        send_touch(&mut app, TouchPhase::Up, vx, vy, 1_100);
+        assert_eq!(app.panel_hub.current(), Some("volume"));
+        send_touch(&mut app, TouchPhase::Down, vx, vy, 1_200);
+        assert!(
+            app.models.pointer_drag.is_some(),
+            "panel hold drag was not captured"
+        );
+        assert!(app.panel_auto_close.touch_held());
+        let hold_ms = 1_200 + touch_close_ms + 1_000;
+        app.tick(hold_ms);
+        assert_eq!(app.panel_hub.current(), Some("volume"), "held panel closed");
+        assert!(app.live.panel_open("volume"), "held panel animation closed");
+        assert!(!app.live.panel.closing);
+        let release_ms = hold_ms + 100;
+        send_touch(&mut app, TouchPhase::Up, vx, vy, release_ms);
+        assert!(app.models.pointer_drag.is_none());
+        assert!(!app.panel_auto_close.touch_held());
+        assert_eq!(
+            app.panel_auto_close.deadline_ms(),
+            Some((release_ms + touch_close_ms) as f64)
+        );
+        let deadline = release_ms + touch_close_ms;
+        app.tick(deadline - 1);
+        assert_eq!(
+            app.panel_hub.current(),
+            Some("volume"),
+            "released panel closed early"
+        );
+        let mut now = deadline;
+        for _ in 0..200 {
+            if !app.panel_hub.is_open() && !app.live.panel_open("volume") {
+                break;
+            }
+            let next = app.next_deadline_ms().expect("panel close deadline");
+            now = next.max(now + 1);
+            app.tick(now);
+        }
+        assert!(!app.panel_hub.is_open(), "released panel stayed open");
+    }
+
+    #[test]
     fn touch_open_overflow_auto_closes_across_positions_and_overflow_modes() {
         for mode in [OverflowMode::Auto, OverflowMode::Show, OverflowMode::Hide] {
             for position in crate::layout::POSITIONS {
@@ -8353,7 +8514,7 @@ mod tests {
                     Some(app.typed_config.timing.touch_close_ms),
                     "{label}: touch timer not armed"
                 );
-                assert_eq!(app.panel_auto_close.deadline_ms(), Some(6_100.0));
+                assert_eq!(app.panel_auto_close.deadline_ms(), Some(6_110.0));
                 settle_overflow_dock(&mut app, 1_110, &label);
                 assert!(
                     !app.row.is_overflow_panel_open(),
