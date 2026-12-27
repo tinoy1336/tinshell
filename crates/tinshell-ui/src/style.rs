@@ -1,5 +1,7 @@
 //! Shared UI style tokens derived from the theme.
 
+use std::sync::OnceLock;
+
 use tinshell_draw::Paint;
 use tinshell_theme::Theme;
 
@@ -62,6 +64,9 @@ impl UiStyle {
 
     /// Shipped token values.
     pub fn builtin() -> Self {
-        Self::from_theme(&Theme::builtin())
+        static BUILTIN: OnceLock<UiStyle> = OnceLock::new();
+        BUILTIN
+            .get_or_init(|| Self::from_theme(&Theme::builtin()))
+            .clone()
     }
 }

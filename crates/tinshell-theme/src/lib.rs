@@ -8,6 +8,8 @@
 
 use std::collections::BTreeMap;
 
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -80,12 +82,16 @@ impl Colour {
 
 /// Format an alpha the way the palette renderer does.
 pub fn format_alpha(alpha: f64) -> String {
-    let text = alpha.to_string();
+    let mut text = alpha.to_string();
     if text.contains('.') {
-        text.trim_end_matches('0').trim_end_matches('.').to_string()
-    } else {
-        text
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
     }
+    text
 }
 
 /// Theme errors.
@@ -202,7 +208,15 @@ impl Palette {
     pub fn painted(&self, colour_path: &str, opacity_path: &str) -> Result<Colour, ThemeError> {
         let colour = self.colour(colour_path)?;
         let alpha = self.opacity(opacity_path)?;
-        Colour::hex_alpha(&colour.to_hex(), alpha)
+        if !(0.0..=1.0).contains(&alpha) || alpha.is_nan() {
+            return Err(ThemeError::InvalidAlpha(alpha));
+        }
+        Ok(Colour {
+            r: colour.r,
+            g: colour.g,
+            b: colour.b,
+            a: alpha,
+        })
     }
 }
 
@@ -258,6 +272,11 @@ impl Theme {
 
     /// Current shipped token values.
     pub fn builtin() -> Self {
+        static BUILTIN: OnceLock<Theme> = OnceLock::new();
+        BUILTIN.get_or_init(Self::builtin_uncached).clone()
+    }
+
+    fn builtin_uncached() -> Self {
         let colour =
             |hex: &str, alpha: f64| Colour::hex_alpha(hex, alpha).expect("valid builtin colour");
         Self {
@@ -501,10 +520,12 @@ fn is_digest(text: &str) -> bool {
 
 /// Lowercase SHA-256 hex digest.
 pub fn sha256_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(bytes);
     let mut text = String::with_capacity(64);
     for byte in digest {
-        text.push_str(&format!("{byte:02x}"));
+        text.push(HEX[usize::from(byte >> 4)] as char);
+        text.push(HEX[usize::from(byte & 0x0f)] as char);
     }
     text
 }
