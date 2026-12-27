@@ -118,6 +118,7 @@ pub enum HideKind {
     Always,
     BlockMarker,
     Token(usize),
+    Escape(usize),
 }
 
 /// Per-raw-character style and hiding metadata.
@@ -165,6 +166,7 @@ pub struct ParsedLine {
     pub has_block_marker: bool,
     pub cells: Vec<Cell>,
     pub tokens: Vec<Token>,
+    pub escapes: Vec<(usize, usize)>,
     pub checkbox: Option<CheckboxInfo>,
     pub context_after: BlockContext,
 }
@@ -174,6 +176,7 @@ pub struct ParsedLine {
 pub struct LineReveal {
     pub block: bool,
     pub tokens: Vec<bool>,
+    pub escapes: Vec<bool>,
 }
 
 /// A contiguous styled display-character span.
@@ -470,6 +473,7 @@ fn parse_inline(
     end: usize,
     cells: &mut [Cell],
     tokens: &mut Vec<Token>,
+    escapes: &mut Vec<(usize, usize)>,
     allow_links: bool,
 ) {
     let mut index = start;
@@ -479,7 +483,9 @@ fn parse_inline(
             && is_escapable(chars[index + 1])
             && !escaped(chars, index, start)
         {
-            cells[index].hide = Some(HideKind::Always);
+            let id = escapes.len();
+            escapes.push((index, index + 2));
+            cells[index].hide = Some(HideKind::Escape(id));
             index += 2;
             continue;
         }
@@ -544,7 +550,7 @@ fn parse_inline(
                         HideKind::Token(id),
                         style,
                     );
-                    parse_inline(chars, label_start, label_end, cells, tokens, false);
+                    parse_inline(chars, label_start, label_end, cells, tokens, escapes, false);
                     index = paren_close + 1;
                     continue;
                 }
@@ -567,7 +573,7 @@ fn parse_inline(
                     style,
                     None,
                 );
-                parse_inline(chars, index + 2, close, cells, tokens, allow_links);
+                parse_inline(chars, index + 2, close, cells, tokens, escapes, allow_links);
                 index = close + 2;
                 continue;
             }
@@ -577,7 +583,15 @@ fn parse_inline(
             }
             let style = InlineStyle::default().with_strike();
             set_range_style(cells, index + 2, content_end, style);
-            parse_inline(chars, index + 2, content_end, cells, tokens, allow_links);
+            parse_inline(
+                chars,
+                index + 2,
+                content_end,
+                cells,
+                tokens,
+                escapes,
+                allow_links,
+            );
             index = end;
             continue;
         }
@@ -604,7 +618,7 @@ fn parse_inline(
                     style,
                     None,
                 );
-                parse_inline(chars, index + 3, close, cells, tokens, allow_links);
+                parse_inline(chars, index + 3, close, cells, tokens, escapes, allow_links);
                 index = close + 3;
                 continue;
             }
@@ -625,7 +639,7 @@ fn parse_inline(
                         style,
                         None,
                     );
-                    parse_inline(chars, index + 2, close, cells, tokens, allow_links);
+                    parse_inline(chars, index + 2, close, cells, tokens, escapes, allow_links);
                     index = close + 2;
                     continue;
                 }
@@ -650,14 +664,14 @@ fn parse_inline(
                     style,
                     None,
                 );
-                parse_inline(chars, index + 1, close, cells, tokens, allow_links);
+                parse_inline(chars, index + 1, close, cells, tokens, escapes, allow_links);
                 index = close + 1;
                 continue;
             }
             // Unmatched single marker stays visible with partial styling.
             let style = InlineStyle::default().with_italic();
             set_range_style(cells, index + 1, end, style);
-            parse_inline(chars, index + 1, end, cells, tokens, allow_links);
+            parse_inline(chars, index + 1, end, cells, tokens, escapes, allow_links);
             index = end;
             continue;
         }
@@ -687,6 +701,7 @@ impl ParsedLine {
         let trimmed_start = raw_line.trim_start();
         let len = raw_line.chars().count();
         let mut tokens = Vec::new();
+        let mut escapes = Vec::new();
         let mut checkbox = None;
         let mut context_after = ctx;
 
@@ -704,6 +719,7 @@ impl ParsedLine {
                     has_block_marker: true,
                     cells,
                     tokens,
+                    escapes,
                     checkbox,
                     context_after,
                 };
@@ -715,6 +731,7 @@ impl ParsedLine {
                 has_block_marker: false,
                 cells: Vec::new(),
                 tokens,
+                escapes,
                 checkbox,
                 context_after: BlockContext { in_code: true },
             };
@@ -733,6 +750,7 @@ impl ParsedLine {
                 has_block_marker: true,
                 cells,
                 tokens,
+                escapes,
                 checkbox,
                 context_after,
             };
@@ -746,6 +764,7 @@ impl ParsedLine {
                 has_block_marker: false,
                 cells: Vec::new(),
                 tokens,
+                escapes,
                 checkbox,
                 context_after,
             };
@@ -759,6 +778,7 @@ impl ParsedLine {
                 has_block_marker: false,
                 cells: Vec::new(),
                 tokens,
+                escapes,
                 checkbox,
                 context_after,
             };
@@ -782,7 +802,15 @@ impl ParsedLine {
             for cell in cells.iter_mut().take(marker_end) {
                 cell.hide = Some(HideKind::BlockMarker);
             }
-            parse_inline(&chars, marker_end, len, &mut cells, &mut tokens, true);
+            parse_inline(
+                &chars,
+                marker_end,
+                len,
+                &mut cells,
+                &mut tokens,
+                &mut escapes,
+                true,
+            );
             return Self {
                 raw_char_len: len,
                 block: BlockKind::Quote { level: quote_level },
@@ -790,6 +818,7 @@ impl ParsedLine {
                 has_block_marker: true,
                 cells,
                 tokens,
+                escapes,
                 checkbox,
                 context_after,
             };
@@ -808,7 +837,15 @@ impl ParsedLine {
                     for cell in cells.iter_mut().take(marker_end) {
                         cell.hide = Some(HideKind::BlockMarker);
                     }
-                    parse_inline(&chars, marker_end, len, &mut cells, &mut tokens, true);
+                    parse_inline(
+                        &chars,
+                        marker_end,
+                        len,
+                        &mut cells,
+                        &mut tokens,
+                        &mut escapes,
+                        true,
+                    );
                     return Self {
                         raw_char_len: len,
                         block: BlockKind::Heading(hashes as u8),
@@ -816,6 +853,7 @@ impl ParsedLine {
                         has_block_marker: true,
                         cells,
                         tokens,
+                        escapes,
                         checkbox,
                         context_after,
                     };
@@ -856,7 +894,15 @@ impl ParsedLine {
                         marker_start: 0,
                         marker_end,
                     });
-                    parse_inline(&chars, marker_end, len, &mut cells, &mut tokens, true);
+                    parse_inline(
+                        &chars,
+                        marker_end,
+                        len,
+                        &mut cells,
+                        &mut tokens,
+                        &mut escapes,
+                        true,
+                    );
                     return Self {
                         raw_char_len: len,
                         block: BlockKind::Checkbox {
@@ -867,6 +913,7 @@ impl ParsedLine {
                         has_block_marker: true,
                         cells,
                         tokens,
+                        escapes,
                         checkbox,
                         context_after,
                     };
@@ -875,7 +922,15 @@ impl ParsedLine {
                 for cell in cells.iter_mut().take(marker_end) {
                     cell.hide = Some(HideKind::BlockMarker);
                 }
-                parse_inline(&chars, marker_end, len, &mut cells, &mut tokens, true);
+                parse_inline(
+                    &chars,
+                    marker_end,
+                    len,
+                    &mut cells,
+                    &mut tokens,
+                    &mut escapes,
+                    true,
+                );
                 return Self {
                     raw_char_len: len,
                     block: BlockKind::List {
@@ -887,6 +942,7 @@ impl ParsedLine {
                     has_block_marker: true,
                     cells,
                     tokens,
+                    escapes,
                     checkbox,
                     context_after,
                 };
@@ -910,7 +966,15 @@ impl ParsedLine {
                     for cell in cells.iter_mut().take(marker_end) {
                         cell.hide = Some(HideKind::BlockMarker);
                     }
-                    parse_inline(&chars, marker_end, len, &mut cells, &mut tokens, true);
+                    parse_inline(
+                        &chars,
+                        marker_end,
+                        len,
+                        &mut cells,
+                        &mut tokens,
+                        &mut escapes,
+                        true,
+                    );
                     return Self {
                         raw_char_len: len,
                         block: BlockKind::List {
@@ -922,6 +986,7 @@ impl ParsedLine {
                         has_block_marker: true,
                         cells,
                         tokens,
+                        escapes,
                         checkbox,
                         context_after,
                     };
@@ -929,7 +994,7 @@ impl ParsedLine {
             }
         }
 
-        parse_inline(&chars, 0, len, &mut cells, &mut tokens, true);
+        parse_inline(&chars, 0, len, &mut cells, &mut tokens, &mut escapes, true);
         Self {
             raw_char_len: len,
             block: BlockKind::Paragraph,
@@ -937,6 +1002,7 @@ impl ParsedLine {
             has_block_marker: false,
             cells,
             tokens,
+            escapes,
             checkbox,
             context_after,
         }
@@ -962,6 +1028,15 @@ impl ParsedLine {
                 selection.is_some_and(|(sel_start, sel_end)| sel_start < end && sel_end > start);
             tokens[index] = cursor_inside || selected;
         }
+        let mut escapes = vec![false; self.escapes.len()];
+        for (index, (start, end)) in self.escapes.iter().enumerate() {
+            let start = line_start + *start;
+            let end = line_start + *end;
+            let adjacent = cursor >= start && cursor <= end;
+            let selected =
+                selection.is_some_and(|(sel_start, sel_end)| sel_start <= end && sel_end >= start);
+            escapes[index] = adjacent || selected;
+        }
         let block = if self.has_block_marker {
             let marker_end = if self.block.is_fence() {
                 line_end
@@ -975,7 +1050,11 @@ impl ParsedLine {
         } else {
             false
         };
-        LineReveal { block, tokens }
+        LineReveal {
+            block,
+            tokens,
+            escapes,
+        }
     }
 
     /// Project the parsed line into displayed characters and mappings.
@@ -1018,6 +1097,9 @@ impl ParsedLine {
                     shown
                 }
                 Some(HideKind::Token(token)) => reveal.tokens.get(token).copied().unwrap_or(false),
+                Some(HideKind::Escape(index)) => {
+                    reveal.escapes.get(index).copied().unwrap_or(false)
+                }
             };
             if visible {
                 text.push(raw_char);
@@ -1244,10 +1326,42 @@ mod tests {
     }
 
     #[test]
-    fn backslash_escapes_suppress_inner_parsing_and_hide_backslash() {
-        let (_, display) = parse_project(r"\*not italic\*", 0);
+    fn backslash_escapes_suppress_inner_parsing_and_reveal_adjacent() {
+        let (_, display) = parse_project(r"\*not italic\*", 6);
         assert_eq!(display.text, "*not italic*");
         assert!(display.spans.iter().all(|span| !span.style.italic));
+        let (_, adjacent) = parse_project(r"\*not italic\*", 0);
+        assert_eq!(adjacent.text, "\\*not italic*");
+    }
+
+    #[test]
+    fn escaped_sequences_reveal_raw_syntax_and_map_every_raw_char() {
+        for raw in [r"\*", r"\_", r"\\", r"\["] {
+            let parsed = ParsedLine::parse(raw, BlockContext::default());
+            assert_eq!(parsed.escapes, vec![(0, 2)]);
+            for cursor in 0..=2 {
+                let display = parsed.project(raw, &parsed.reveal_for(0, cursor, None));
+                assert_eq!(display.text, raw, "cursor {cursor} reveals {raw:?}");
+                assert_eq!(display.raw_to_display(0), 0);
+                assert_eq!(display.raw_to_display(1), 1);
+                assert_eq!(display.raw_to_display(2), 2);
+                assert_eq!(display.display_to_raw(0), 0);
+                assert_eq!(display.display_to_raw(1), 1);
+                assert_eq!(display.display_to_raw(2), 2);
+            }
+            let hidden = parsed.project(raw, &parsed.reveal_for(0, 3, None));
+            let literal: String = raw.chars().skip(1).collect();
+            assert_eq!(hidden.text, literal, "away renders literal {raw:?}");
+            assert_eq!(hidden.raw_to_display(0), 0);
+            assert_eq!(hidden.raw_to_display(1), 0);
+            assert_eq!(hidden.raw_to_display(2), 1);
+            assert_eq!(hidden.display_to_raw(0), 1);
+            assert_eq!(hidden.display_to_raw(1), 2);
+            let selected = parsed.project(raw, &parsed.reveal_for(0, 3, Some((0, 1))));
+            assert_eq!(selected.text, raw);
+            let adjacent = parsed.project(raw, &parsed.reveal_for(0, 3, Some((2, 2))));
+            assert_eq!(adjacent.text, raw);
+        }
     }
 
     #[test]

@@ -29,12 +29,6 @@ pub const SCROLLBAR_WIDTH: f64 = SCROLLBAR_THIN_WIDTH;
 pub const SCROLLBAR_RADIUS: f64 = 1.0;
 /// Caret width in logical pixels.
 pub const CARET_WIDTH: f64 = 1.0;
-/// GTK gtk-cursor-blink-time cycle length in milliseconds.
-pub const CARET_BLINK_CYCLE_MS: u64 = 1200;
-/// Half-cycle delay before the initial fade-out begins.
-pub const CARET_BLINK_HALF_MS: u64 = 600;
-/// GTK gtk-cursor-blink-timeout stop threshold in milliseconds.
-pub const CARET_BLINK_TIMEOUT_MS: u64 = 10_000;
 /// Longest logical line handed to Pango; longer lines render a clipped prefix
 /// with an ellipsis so corrupted binary text stays cheap to lay out.
 const MAX_LAYOUT_LINE_BYTES: usize = 4096;
@@ -73,54 +67,6 @@ impl NoteRenderInput {
             note_path: Some(PathBuf::from(editor.path())),
         }
     }
-}
-
-/// GTK cursor blink alpha for the current time and last interaction origin.
-pub fn caret_blink_alpha(now_ms: u64, origin_ms: u64) -> f64 {
-    let elapsed = now_ms.saturating_sub(origin_ms);
-    if elapsed > CARET_BLINK_TIMEOUT_MS {
-        return 1.0;
-    }
-    if elapsed < CARET_BLINK_HALF_MS {
-        return 1.0;
-    }
-    let phase = ((elapsed - CARET_BLINK_HALF_MS) % CARET_BLINK_CYCLE_MS) as f64
-        / CARET_BLINK_CYCLE_MS as f64;
-    if phase < 0.25 {
-        1.0
-    } else if phase < 0.5 {
-        1.0 - 4.0 * (phase - 0.25)
-    } else if phase < 0.75 {
-        0.0
-    } else {
-        4.0 * (phase - 0.75)
-    }
-}
-
-/// Next frame deadline for the cursor blink while a caret can blink.
-pub fn caret_blink_next_deadline(now_ms: u64, origin_ms: u64) -> Option<u64> {
-    let end = origin_ms.saturating_add(CARET_BLINK_TIMEOUT_MS);
-    if now_ms >= end {
-        return None;
-    }
-    let fade_start = origin_ms.saturating_add(CARET_BLINK_HALF_MS + 300);
-    if now_ms < origin_ms.saturating_add(CARET_BLINK_HALF_MS) {
-        return Some(fade_start.min(end));
-    }
-    let since_half = now_ms - origin_ms - CARET_BLINK_HALF_MS;
-    let cycles = since_half / CARET_BLINK_CYCLE_MS;
-    let base = origin_ms + CARET_BLINK_HALF_MS + cycles * CARET_BLINK_CYCLE_MS;
-    let phase = (now_ms - base) as f64 / CARET_BLINK_CYCLE_MS as f64;
-    let next = if phase < 0.25 {
-        base + CARET_BLINK_CYCLE_MS / 4
-    } else if phase < 0.5 {
-        now_ms.saturating_add(16)
-    } else if phase < 0.75 {
-        base + CARET_BLINK_CYCLE_MS * 3 / 4
-    } else {
-        now_ms.saturating_add(16)
-    };
-    Some(next.min(end))
 }
 
 /// Computed note window geometry in logical pixels.
@@ -381,6 +327,10 @@ fn line_projection_key(display: &DisplayLine, reveal: &LineReveal, spec: &LineSp
     hash = fnv_u64(hash, u64::from(reveal.block));
     hash = fnv_u64(hash, reveal.tokens.len() as u64);
     for revealed in &reveal.tokens {
+        hash = fnv_u64(hash, u64::from(*revealed));
+    }
+    hash = fnv_u64(hash, reveal.escapes.len() as u64);
+    for revealed in &reveal.escapes {
         hash = fnv_u64(hash, u64::from(*revealed));
     }
     hash = fnv_u64(hash, spec.indent.to_bits());
@@ -1831,7 +1781,7 @@ fn geometry_inner(
     let caret_opacity = if !frame.focused || frame.restoring || has_selection {
         0.0
     } else {
-        caret_blink_alpha(frame.now_ms, frame.blink_origin_ms)
+        tinshell_draw::caret::blink_alpha(frame.now_ms, frame.blink_origin_ms)
     };
     let caret =
         (frame.focused && !frame.restoring && !has_selection && caret_opacity > 0.0).then(|| {
@@ -2573,20 +2523,6 @@ fn draw_selection(canvas: &Canvas, rect: Rect, colour: Paint) {
     );
 }
 
-fn draw_caret(canvas: &Canvas, rect: Rect, style: &NotesStyle, opacity: f64) {
-    if opacity >= 0.999 {
-        canvas.fill_rect(rect, style.caret);
-        return;
-    }
-    let cr = canvas.context();
-    let _ = cr.save();
-    cr.push_group();
-    canvas.fill_rect(rect, style.caret);
-    let _ = cr.pop_group_to_source();
-    let _ = cr.paint_with_alpha(opacity.clamp(0.0, 1.0));
-    let _ = cr.restore();
-}
-
 fn marker_text_style(style: &NotesStyle, scale: f64) -> TextStyle {
     let mut text_style = TextStyle::new(
         style.font_size * scale,
@@ -2767,7 +2703,7 @@ fn render_with_cache_corners(
             }
         }
         if let Some(caret) = geometry.caret {
-            draw_caret(group, caret, style, geometry.caret_opacity);
+            tinshell_draw::caret::draw(group, caret, style.caret, geometry.caret_opacity);
         }
         let _ = context.restore();
         let scroll_state = ScrollState {
@@ -2864,11 +2800,12 @@ pub fn render_loading_surface_with_corners(
         if viewport.width <= 0.0 || viewport.height <= 0.0 {
             return;
         }
-        let dots = tinshell_ui::loading::layout(&style.font_family, 18.0, viewport, frame);
+        let size = tinshell_ui::loading::call_site_size(viewport);
+        let dots = tinshell_ui::loading::layout(&style.font_family, size, viewport, frame);
         dots.paint(
             canvas,
             &style.font_family,
-            18.0,
+            size,
             style.text.with_alpha(0.45),
             style.text,
         );
@@ -2997,19 +2934,74 @@ mod tests {
     }
 
     #[test]
-    fn caret_blink_follows_gtk_cycle_fade_and_stops_after_timeout() {
-        assert_eq!(caret_blink_alpha(0, 0), 1.0);
-        assert_eq!(caret_blink_alpha(899, 0), 1.0);
-        assert!((caret_blink_alpha(1050, 0) - 0.5).abs() < 1e-6);
-        assert_eq!(caret_blink_alpha(1200, 0), 0.0);
-        assert_eq!(caret_blink_alpha(1500, 0), 0.0);
-        assert!((caret_blink_alpha(1650, 0) - 0.5).abs() < 1e-6);
-        assert_eq!(caret_blink_alpha(1800, 0), 1.0);
-        assert_eq!(caret_blink_alpha(10_001, 0), 1.0);
-        assert_eq!(caret_blink_next_deadline(0, 0), Some(900));
-        assert_eq!(caret_blink_next_deadline(900, 0), Some(916));
-        assert_eq!(caret_blink_next_deadline(1200, 0), Some(1500));
-        assert_eq!(caret_blink_next_deadline(10_000, 0), None);
+    fn escaped_backslash_reveals_for_caret_and_hides_away() {
+        let style = style();
+        let text = r"a \* b";
+        let hidden = build_model(text, &style, 234.0, None, None, 0, None).0;
+        assert_eq!(hidden.lines[0].display.as_ref().unwrap().text, "a * b");
+        for cursor in [2, 3, 4] {
+            let shown = build_model(text, &style, 234.0, None, None, cursor, None).0;
+            assert_eq!(
+                shown.lines[0].display.as_ref().unwrap().text,
+                text,
+                "cursor {cursor} reveals the raw escape"
+            );
+        }
+        for cursor in 0..=text.chars().count() {
+            let model = build_model(text, &style, 234.0, None, None, cursor, None).0;
+            assert_eq!(model.lines[0].display.as_ref().unwrap().raw_char_len, 6);
+        }
+        let escaped = r"\* x";
+        let viewport = notes_viewport(&style, 250.0, 250.0);
+        let mut hits = std::collections::BTreeSet::new();
+        for offset in 0..120 {
+            if let Some(NoteHit::Caret(index)) = hit_test_point_in(
+                &style,
+                escaped,
+                None,
+                250.0,
+                250.0,
+                0.0,
+                viewport.x + f64::from(offset),
+                viewport.y + 15.0,
+            ) {
+                hits.insert(index);
+            }
+        }
+        assert!(
+            hits.contains(&0) && hits.contains(&1) && hits.contains(&2),
+            "raw backslash and escaped char stay hit-testable: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn notes_loading_placeholder_uses_shared_call_site_size() {
+        let style = style();
+        let (_, viewport) = viewport_rects(250.0, 250.0, style.padding);
+        let size = tinshell_ui::loading::call_site_size(viewport);
+        assert_eq!(size, 33.0);
+        assert!(size > 18.0);
+        let dots = tinshell_ui::loading::layout(&style.font_family, size, viewport, 0);
+        let old = tinshell_ui::loading::layout(&style.font_family, 18.0, viewport, 0);
+        assert!(dots.bounds.height > old.bounds.height);
+    }
+
+    #[test]
+    fn note_geometry_uses_shared_caret_pulse() {
+        let style = style();
+        let mut frame = input("alpha beta");
+        frame.now_ms = 1050;
+        let geometry = note_geometry(&style, &frame, 250.0, 250.0);
+        assert!((geometry.caret_opacity - 0.5).abs() < 1e-6);
+        frame.now_ms = 1200;
+        let geometry = note_geometry(&style, &frame, 250.0, 250.0);
+        assert_eq!(geometry.caret_opacity, 0.0);
+        assert!(geometry.caret.is_none());
+        frame.now_ms = 10_001;
+        assert_eq!(
+            note_geometry(&style, &frame, 250.0, 250.0).caret_opacity,
+            1.0
+        );
     }
 
     #[test]

@@ -643,7 +643,7 @@ impl NoteEditor {
         {
             return None;
         }
-        crate::render::caret_blink_next_deadline(now_ms, self.blink_origin_ms)
+        tinshell_draw::caret::next_deadline(now_ms, self.blink_origin_ms)
     }
 
     pub fn context_menu(&self) -> Option<&TextEditMenuState> {
