@@ -2185,6 +2185,24 @@ impl FilesApp {
             })
     }
 
+    fn swipe_release_direction(
+        &self,
+        window_id: u64,
+        gesture: &SwipeGesture,
+    ) -> Option<SwipeDirection> {
+        if gesture.axis != SwipeAxis::Horizontal {
+            return None;
+        }
+        let direction = gesture.direction?;
+        let travelled = match direction {
+            SwipeDirection::Back => -gesture.dx_active,
+            SwipeDirection::Forward => gesture.dx_active,
+        };
+        (travelled >= SWIPE_NAV_THRESHOLD_PX
+            && self.swipe_direction_available(window_id, direction))
+        .then_some(direction)
+    }
+
     fn set_swipe_glow(&mut self, window_id: u64, direction: Option<SwipeDirection>) {
         if let Some(window) = self.registry.get_mut(window_id) {
             window.swipe_glow = direction;
@@ -2245,7 +2263,6 @@ impl FilesApp {
             });
         }
         let mut consume = false;
-        let mut navigate = None;
         if let Some(gesture) = self.swipe.as_mut() {
             gesture.dx_total += dx;
             gesture.dy_total += dy;
@@ -2274,31 +2291,19 @@ impl FilesApp {
                 } else {
                     gesture.dx_active += dx;
                 }
-                if stop && let Some(direction) = gesture.direction {
-                    let travelled = match direction {
-                        SwipeDirection::Back => -gesture.dx_active,
-                        SwipeDirection::Forward => gesture.dx_active,
-                    };
-                    if travelled >= SWIPE_NAV_THRESHOLD_PX {
-                        navigate = Some(direction);
-                    }
-                }
             }
         }
+        let release = self
+            .swipe
+            .as_ref()
+            .and_then(|gesture| self.swipe_release_direction(window_id, gesture));
         if stop {
             self.cancel_swipe();
+            if let Some(direction) = release {
+                self.swipe_navigate(window_id, direction);
+            }
         } else {
-            let glow = self
-                .swipe
-                .as_ref()
-                .and_then(|gesture| gesture.direction)
-                .filter(|direction| self.swipe_direction_available(window_id, *direction));
-            self.set_swipe_glow(window_id, glow);
-        }
-        if let Some(direction) = navigate
-            && self.swipe_direction_available(window_id, direction)
-        {
-            self.swipe_navigate(window_id, direction);
+            self.set_swipe_glow(window_id, release);
         }
         consume
     }
@@ -4410,15 +4415,20 @@ mod tests {
         let glow = |app: &FilesApp| app.registry.get(id).unwrap().swipe_glow;
         let plain = app.render_fingerprint();
 
-        assert!(app.handle_pointer(id, touchpad(-100.0, 0.0, false, 100), x, y));
+        assert!(app.handle_pointer(id, touchpad(-80.0, 0.0, false, 100), x, y));
+        assert_eq!(glow(&app), None, "below-threshold swipe stays unlit");
+        assert_eq!(app.render_fingerprint(), plain);
+        assert!(app.handle_pointer(id, touchpad(-80.0, 0.0, false, 116), x, y));
         assert_eq!(glow(&app), Some(SwipeDirection::Back));
         let glow_back = app.render_fingerprint();
         assert_ne!(glow_back, plain);
-        assert!(app.handle_pointer(id, touchpad(-100.0, 0.0, false, 116), x, y));
-        assert_eq!(glow(&app), Some(SwipeDirection::Back));
         assert!(app.handle_pointer(id, touchpad(40.0, 0.0, false, 132), x, y));
-        assert_eq!(glow(&app), Some(SwipeDirection::Forward));
-        assert_ne!(app.render_fingerprint(), glow_back);
+        assert_eq!(
+            glow(&app),
+            None,
+            "reversal back into the dead zone clears glow"
+        );
+        assert_eq!(app.render_fingerprint(), plain);
         assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 148), x, y));
         assert_eq!(glow(&app), None);
         assert_eq!(
@@ -4427,14 +4437,19 @@ mod tests {
             "reversal cancels the aborted back swipe"
         );
 
-        assert!(app.handle_pointer(id, touchpad(-60.0, 0.0, false, 200), x, y));
+        assert!(app.handle_pointer(id, touchpad(-80.0, 0.0, false, 200), x, y));
+        assert_eq!(glow(&app), None);
+        assert!(app.handle_pointer(id, touchpad(-80.0, 0.0, false, 216), x, y));
         assert_eq!(glow(&app), Some(SwipeDirection::Back));
-        assert!(app.handle_pointer(id, touchpad(-60.0, 0.0, false, 216), x, y));
         assert!(app.handle_pointer(id, touchpad(40.0, 0.0, false, 232), x, y));
+        assert_eq!(glow(&app), None);
+        assert!(app.handle_pointer(id, touchpad(80.0, 0.0, false, 248), x, y));
+        assert_eq!(glow(&app), None, "opposite dead zone stays unlit");
+        assert!(app.handle_pointer(id, touchpad(40.0, 0.0, false, 264), x, y));
         assert_eq!(glow(&app), Some(SwipeDirection::Forward));
-        assert!(app.handle_pointer(id, touchpad(SWIPE_NAV_THRESHOLD_PX, 0.0, false, 248), x, y));
-        assert_eq!(glow(&app), Some(SwipeDirection::Forward));
-        assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 264), x, y));
+        let glow_forward = app.render_fingerprint();
+        assert_ne!(glow_forward, plain);
+        assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 280), x, y));
         assert_eq!(glow(&app), None);
         assert!(app.wait_for_listings(Duration::from_secs(2)));
         assert_eq!(
@@ -4443,11 +4458,14 @@ mod tests {
             "armed opposite direction navigates after its own threshold"
         );
 
-        assert!(app.handle_pointer(id, touchpad(-50.0, 0.0, false, 300), x, y));
-        assert_eq!(glow(&app), Some(SwipeDirection::Back));
-        assert!(app.handle_pointer(id, touchpad(20.0, 0.0, false, 316), x, y));
-        assert_eq!(glow(&app), None);
-        assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 332), x, y));
+        assert!(!app.registry.get(id).unwrap().can_go_forward());
+        assert!(app.handle_pointer(id, touchpad(SWIPE_NAV_THRESHOLD_PX, 0.0, false, 300), x, y));
+        assert_eq!(
+            glow(&app),
+            None,
+            "disabled history direction stays unlit past threshold"
+        );
+        assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 316), x, y));
         assert_eq!(glow(&app), None);
         assert_eq!(app.registry.get(id).unwrap().path, sub_b_path);
         let _ = std::fs::remove_dir_all(dir);
@@ -4525,7 +4543,7 @@ mod tests {
             y
         ));
         assert_eq!(glow(&app), None);
-        assert!(app.handle_pointer(id, touchpad(60.0, 0.0, false, 400), x, y));
+        assert!(app.handle_pointer(id, touchpad(SWIPE_NAV_THRESHOLD_PX, 0.0, false, 400), x, y));
         assert_eq!(glow(&app), None, "unavailable forward direction stays dark");
         assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 416), x, y));
         assert!(app.handle_pointer(

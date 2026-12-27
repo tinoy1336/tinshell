@@ -1182,11 +1182,14 @@ Notes, files, annotate and media:
   160 px threshold, horizontal dominance lock, and cancellation by press, key,
   wheel, leave, reversal or vertical scroll; header controls and popups keep
   their own horizontal scrolling. Touchpad horizontal swipes on the body glow
-  the matching Back or Forward header arrow while that direction can navigate,
-  switch or clear the glow when the active direction reverses before lift,
-  discard the aborted direction's travel, keep the 160 px threshold and
-  stop-frame commit unchanged, and clear glow on stop, cancel, press, key,
-  leave, focus loss or non-touchpad scroll. Regression tests:
+  the matching Back or Forward header arrow only when releasing immediately
+  would navigate that direction: the gesture is horizontal, in that active
+  direction, at or above the 160 px threshold, and that history move is
+  available. Below-threshold dead-zone travel, reversed travel back inside
+  the dead zone and unavailable history directions keep the arrows unlit;
+  reversal discards the aborted direction's travel, stop commits the same
+  release decision, and stop, cancel, press, key, leave, focus loss or
+  non-touchpad scroll clear the glow. Regression tests:
   `tinshell-files/src/app.rs::touchpad_swipe_glow_tracks_direction_reversal_and_clears_on_stop`,
   `tinshell-files/src/app.rs::non_swipe_inputs_do_not_glow_history_arrows`, and
   `tinshell-files/src/render.rs::swipe_glow_lights_only_corresponding_history_arrow`.
