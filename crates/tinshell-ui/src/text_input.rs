@@ -1,5 +1,7 @@
 //! Single-line text editing state and drawing.
 
+use std::cell::Cell;
+
 use crate::hit::CursorRole;
 use crate::pango;
 use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight};
@@ -352,10 +354,7 @@ pub fn draw_text_input(canvas: &Canvas, input: &TextInput, paint: &TextFieldPain
     let layout = canvas.pango_layout_logical(text, style);
     let metrics = canvas.layout_metrics(&layout);
     let cursor = input.cursor();
-    let prefix: String = text.chars().take(cursor).collect();
-    let prefix_layout = canvas.pango_layout_logical(&prefix, style);
-    let cursor_x = canvas.layout_metrics(&prefix_layout).logical_width;
-    let scroll = entry_scroll_offset(metrics.logical_width, paint.inner.width, cursor_x);
+    let scroll = input.scroll_offset(canvas, paint.inner.width, style);
     let line_height = metrics.logical_height.ceil().max(1.0);
     let y = paint.inner.y + ((paint.inner.height - line_height) * 0.5).floor();
     let cr = canvas.context();
@@ -479,6 +478,9 @@ pub struct TextInput {
     text: String,
     cursor: usize,
     anchor: Option<usize>,
+    /// Horizontal scroll held across pointer clicks and drags so the clicked
+    /// glyph boundary stays under the pointer after the cursor moves.
+    pointer_scroll: Cell<Option<f64>>,
     pub masked: bool,
     pub mask_char: char,
     pub placeholder: String,
@@ -490,6 +492,7 @@ impl Default for TextInput {
             text: String::new(),
             cursor: 0,
             anchor: None,
+            pointer_scroll: Cell::new(None),
             masked: false,
             mask_char: '\u{2022}',
             placeholder: String::new(),
@@ -509,6 +512,7 @@ impl TextInput {
             text,
             cursor,
             anchor: None,
+            pointer_scroll: Cell::new(None),
             masked: false,
             mask_char: '\u{2022}',
             placeholder: String::new(),
@@ -568,12 +572,14 @@ impl TextInput {
     pub fn set_cursor(&mut self, cursor: usize) {
         self.cursor = cursor.min(self.char_count());
         self.anchor = None;
+        self.pointer_scroll.set(None);
     }
 
     pub fn set_selection(&mut self, anchor: usize, cursor: usize) {
         let count = self.char_count();
         self.anchor = Some(anchor.min(count));
         self.cursor = cursor.min(count);
+        self.pointer_scroll.set(None);
     }
 
     pub fn clear_selection(&mut self) {
@@ -587,6 +593,15 @@ impl TextInput {
         let total_width = canvas.layout_metrics(&layout).logical_width;
         let cursor = self.cursor.min(display.chars().count());
         let cursor_x = layout_caret_x(&layout, &display, cursor);
+        if let Some(stored) = self.pointer_scroll.get() {
+            let max_scroll = (total_width - viewport_width).max(0.0);
+            let scroll = stored.clamp(0.0, max_scroll);
+            if cursor_x >= scroll - 0.5 && cursor_x <= scroll + viewport_width + 0.5 {
+                self.pointer_scroll.set(Some(scroll));
+                return scroll;
+            }
+            self.pointer_scroll.set(None);
+        }
         entry_scroll_offset(total_width, viewport_width, cursor_x)
     }
 
@@ -637,9 +652,11 @@ impl TextInput {
         style: &TextStyle,
         x: f64,
     ) -> usize {
+        let scroll = self.scroll_offset(canvas, inner.width, style);
         let index = self.index_at_x(canvas, inner, style, x);
         self.cursor = index;
         self.anchor = Some(index);
+        self.pointer_scroll.set(Some(scroll));
         index
     }
 
@@ -651,9 +668,11 @@ impl TextInput {
         style: &TextStyle,
         x: f64,
     ) -> usize {
+        let scroll = self.scroll_offset(canvas, inner.width, style);
         let index = self.index_at_x(canvas, inner, style, x);
         let anchor = self.anchor.unwrap_or(self.cursor);
         self.set_selection(anchor, index);
+        self.pointer_scroll.set(Some(scroll));
         index
     }
 
@@ -673,12 +692,14 @@ impl TextInput {
         self.text = text.into();
         self.cursor = self.text.chars().count();
         self.anchor = None;
+        self.pointer_scroll.set(None);
     }
 
     pub fn clear(&mut self) {
         self.text.clear();
         self.cursor = 0;
         self.anchor = None;
+        self.pointer_scroll.set(None);
     }
 
     pub fn char_count(&self) -> usize {
@@ -1224,6 +1245,43 @@ mod tests {
     }
 
     #[test]
+    fn shared_click_mapping_matches_glyph_cells_for_proportional_and_monospace_styles() {
+        for (family, size) in [("Sans", 14.0), ("JetBrainsMono Nerd Font", 16.0)] {
+            for text in ["draft-name.txt", "resumé shot.png"] {
+                measure_input(|canvas| {
+                    let mut style = entry_style();
+                    style.family = family.to_string();
+                    style.size_px = size;
+                    let input = TextInput::with_text(text);
+                    let display = input.visible_text();
+                    let layout = canvas.pango_layout_logical(&display, &style);
+                    let inner = Rect::new(30.0, 4.0, 400.0, 26.0);
+                    let boundaries: Vec<f64> = (0..=display.chars().count())
+                        .map(|index| layout_caret_x(&layout, &display, index))
+                        .collect();
+                    for index in 0..boundaries.len().saturating_sub(1) {
+                        let start = boundaries[index];
+                        let end = boundaries[index + 1];
+                        assert!(end > start, "glyph cell {index} advances");
+                        let left = start + (end - start) * 0.25;
+                        let right = start + (end - start) * 0.75;
+                        assert_eq!(
+                            input.index_at_x(canvas, inner, &style, inner.x + left),
+                            index,
+                            "{family} {text} left half of cell {index}"
+                        );
+                        assert_eq!(
+                            input.index_at_x(canvas, inner, &style, inner.x + right),
+                            index + 1,
+                            "{family} {text} right half of cell {index}"
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
     fn shared_click_mapping_covers_start_middle_end_and_trailing_edge() {
         measure_input(|canvas| {
             let style = entry_style();
@@ -1330,6 +1388,90 @@ mod tests {
             assert_eq!(
                 input.pointer_press_x(canvas, inner_right, &style, 400.0),
                 input.char_count()
+            );
+        });
+    }
+
+    #[test]
+    fn shared_pointer_click_holds_caret_boundary_in_scrolled_padded_fields_at_scale() {
+        measure_input(|canvas| {
+            let mut style = entry_style();
+            style.family = "Sans".to_string();
+            style.size_px = 16.0;
+            let mut input =
+                TextInput::with_text("a-very-long-filename-that-scrolls-past-the-viewport.png");
+            let inner = Rect::new(37.0, 4.0, 120.0, 26.0);
+            let initial_scroll = input.scroll_offset(canvas, inner.width, &style);
+            assert!(initial_scroll > 0.0, "long value starts scrolled to tail");
+            let len = input.char_count();
+            let boundaries: Vec<f64> = (0..=len)
+                .map(|index| input.boundary_x(canvas, &style, index))
+                .collect();
+            let visible: Vec<usize> = (0..=len)
+                .filter(|index| {
+                    let x = inner.x + boundaries[*index] - initial_scroll;
+                    x >= inner.x && x <= inner.right() - 1.0
+                })
+                .collect();
+            assert!(visible.len() > 4);
+            for &target in &visible[1..visible.len() - 1] {
+                let expected = inner.x + boundaries[target] - initial_scroll;
+                let index = input.pointer_press_x(canvas, inner, &style, expected + 0.4);
+                assert_eq!(index, target);
+                assert_eq!(input.cursor(), target);
+                assert!(input.selection().is_none());
+                assert_eq!(
+                    input.scroll_offset(canvas, inner.width, &style),
+                    initial_scroll,
+                    "click keeps the rendered scroll"
+                );
+                assert!(
+                    (input.caret_x(canvas, inner, &style) - expected).abs() <= 0.5,
+                    "clicked caret stays under the pointer"
+                );
+            }
+            let start = visible[1];
+            let end = visible[3];
+            let start_x = inner.x + boundaries[start] - initial_scroll + 0.4;
+            let end_x = inner.x + boundaries[end] - initial_scroll + 0.4;
+            input.pointer_press_x(canvas, inner, &style, start_x);
+            assert_eq!(input.pointer_drag_x(canvas, inner, &style, end_x), end);
+            assert_eq!(input.selection(), Some((start, end)));
+            assert_eq!(input.anchor, Some(start));
+
+            input.pointer_press_x(canvas, inner, &style, start_x);
+            let surface = Rect::new(0.0, 0.0, 180.0, 36.0);
+            let caret = Paint::new(1.0, 0.0, 0.0, 1.0);
+            let pixels = crate::test_support::render_scaled(2.0, surface, None, |canvas| {
+                let paint = TextFieldPaint {
+                    text_style: &style,
+                    inner,
+                    placeholder: None,
+                    placeholder_colour: style.colour,
+                    focused: true,
+                    caret_visible: true,
+                    caret_opacity: 1.0,
+                    caret_colour: caret,
+                    selection_colour: Paint::new(0.0, 0.0, 1.0, 0.3),
+                };
+                draw_text_input(canvas, &input, &paint);
+            });
+            let mut min_red = usize::MAX;
+            let width_px = 360usize;
+            for y in 0..72usize {
+                for x in 0..width_px {
+                    let offset = (y * width_px + x) * 4;
+                    let value = &pixels[offset..offset + 4];
+                    if value[2] > 150 && value[1] < 80 && value[0] < 80 && value[3] > 120 {
+                        min_red = min_red.min(x);
+                    }
+                }
+            }
+            let expected_red = input.caret_x(canvas, inner, &style) * 2.0;
+            assert!(min_red != usize::MAX, "scaled caret paints");
+            assert!(
+                (min_red as f64 - expected_red).abs() <= 3.0,
+                "scaled caret pixel {min_red} follows logical boundary {expected_red}"
             );
         });
     }

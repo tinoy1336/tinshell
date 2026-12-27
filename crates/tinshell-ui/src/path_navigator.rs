@@ -108,6 +108,41 @@ pub struct BreadcrumbSegment {
     pub rect: Rect,
 }
 
+impl BreadcrumbSegment {
+    /// True for a chevron separator between clickable path entries.
+    pub fn is_separator(&self) -> bool {
+        self.target.is_empty()
+    }
+}
+
+/// Index of the breadcrumb entry or separator chevron at `(x, y)`.
+pub fn breadcrumb_segment_at(layout: &PathNavigatorLayout, x: f64, y: f64) -> Option<usize> {
+    breadcrumb_hit_boxes(layout)
+        .into_iter()
+        .find_map(|(rect, index)| {
+            (x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom()).then_some(index)
+        })
+}
+
+/// Index of the separator chevron at `(x, y)`, when the point hits one.
+pub fn breadcrumb_arrow_at(layout: &PathNavigatorLayout, x: f64, y: f64) -> Option<usize> {
+    let index = breadcrumb_segment_at(layout, x, y)?;
+    layout
+        .segments
+        .get(index)
+        .filter(|segment| segment.is_separator())?;
+    Some(index)
+}
+
+/// Painted rectangle of one separator chevron in `layout`.
+pub fn breadcrumb_separator_rect(layout: &PathNavigatorLayout, index: usize) -> Option<Rect> {
+    layout
+        .segments
+        .get(index)
+        .filter(|segment| segment.is_separator())
+        .map(|segment| segment.rect)
+}
+
 /// Horizontal scrolling geometry for the breadcrumb path strip.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PathScrollLayout {
@@ -1161,6 +1196,43 @@ pub fn draw_breadcrumb_popup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn breadcrumb_segment_lookup_includes_separator_chevrons() {
+        let style = UiStyle::builtin();
+        let bases = breadcrumb_bases_for_path(&style, "/home/user/docs");
+        let area = Rect::new(20.0, 4.0, 700.0, 34.0);
+        let layout = layout_path_navigator(area, None, &bases);
+        let separator = layout
+            .segments
+            .iter()
+            .position(|segment| segment.is_separator())
+            .expect("separator chevron");
+        let rect = breadcrumb_separator_rect(&layout, separator).expect("separator rect");
+        let center = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+        assert_eq!(
+            breadcrumb_segment_at(&layout, center.0, center.1),
+            Some(separator)
+        );
+        assert_eq!(
+            breadcrumb_arrow_at(&layout, center.0, center.1),
+            Some(separator)
+        );
+        let target = layout
+            .segments
+            .iter()
+            .position(|segment| !segment.is_separator())
+            .expect("path target");
+        let rect = layout.segments[target].rect;
+        let center = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+        assert_eq!(
+            breadcrumb_segment_at(&layout, center.0, center.1),
+            Some(target)
+        );
+        assert_eq!(breadcrumb_arrow_at(&layout, center.0, center.1), None);
+        assert_eq!(breadcrumb_separator_rect(&layout, target), None);
+        assert_eq!(breadcrumb_segment_at(&layout, -10.0, -10.0), None);
+    }
 
     #[test]
     fn path_navigator_reuses_base_widths_and_scrolls_to_the_tail() {
