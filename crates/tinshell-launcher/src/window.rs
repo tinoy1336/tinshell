@@ -420,6 +420,8 @@ impl LauncherWindow {
         self.text_dragging = false;
         self.shift_held = false;
         self.ctrl_held = false;
+        self.focused = true;
+        self.show_cursor = true;
         self.cursor_blink_origin_ms = self.anim_clock_ms;
         if self.combiner.is_emoji_mode() {
             self.combiner.set_emoji_mode(false, ctx);
@@ -2748,6 +2750,33 @@ mod tests {
         assert_eq!(window.next_animation_deadline_ms(600), Some(1200));
         window.tick(1200);
         assert!(window.cursor_blink_visible());
+    }
+
+    #[test]
+    fn show_after_hide_restores_focused_caret_state() {
+        let fixture = Fixture::new("window-caret-reopen");
+        let ctx = fixture.context(&[]);
+        let mut window = LauncherWindow::new();
+        window.show(&ctx);
+        window.tick(0);
+        assert!(window.focused);
+        assert!(window.show_cursor);
+        assert!(window.cursor_blink_visible());
+        assert_eq!(window.next_animation_deadline_ms(0), Some(600));
+
+        window.hide();
+        assert!(!window.focused);
+        assert!(!window.show_cursor);
+        assert_eq!(window.next_animation_deadline_ms(600), None);
+
+        window.tick(1_000);
+        window.show(&ctx);
+        window.tick(1_000);
+        assert!(window.visible);
+        assert!(window.focused);
+        assert!(window.show_cursor);
+        assert!(window.cursor_blink_visible());
+        assert_eq!(window.next_animation_deadline_ms(1_000), Some(1_600));
     }
 
     #[test]

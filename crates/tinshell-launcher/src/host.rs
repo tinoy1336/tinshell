@@ -1619,6 +1619,52 @@ mod integration_tests {
     }
 
     #[test]
+    fn reopening_after_hide_or_focus_loss_restores_caret_blink_and_paint() {
+        let fixture = Fixture::new("caret-reopen");
+        let (mut app, _) = fixture.app("caret-reopen");
+        app.show();
+        assert!(app.handle_window_event(&WindowEvent::Focus {
+            window: WindowId(1),
+            focused: false,
+        }));
+        assert!(!app.window.visible);
+        assert!(!app.window.focused);
+        assert!(!app.window.show_cursor);
+
+        app.tick(1_000);
+        app.window.history = vec!["firefox".into(), "1 cup to ml".into()];
+        app.show();
+        app.tick(1_000);
+        assert!(app.window.focused);
+        assert!(app.window.show_cursor);
+        assert!(app.window.cursor_blink_visible());
+        assert_eq!(app.next_deadline_ms(), Some(1_600));
+        let target = tinshell_ui::RenderTarget::new(456.0, 96.0, 1.0);
+        let caret_on = app.window.render_png(target, &app.config).unwrap();
+        app.tick(1_600);
+        assert!(!app.window.cursor_blink_visible());
+        let caret_off = app.window.render_png(target, &app.config).unwrap();
+        assert_ne!(
+            caret_on, caret_off,
+            "reopened empty-query recent list paints a blinking caret"
+        );
+
+        app.key(Key::Character('a'), Modifiers::default());
+        app.tick(1_600);
+        assert!(app.window.cursor_blink_visible());
+        assert!(
+            app.next_deadline_ms()
+                .is_some_and(|deadline| deadline <= 2_200)
+        );
+
+        app.hide();
+        app.show();
+        app.tick(1_600);
+        assert!(app.window.cursor_blink_visible());
+        assert_eq!(app.next_deadline_ms(), Some(2_200));
+    }
+
+    #[test]
     fn service_hooks_debounce_and_settle_async_query() {
         let python = std::process::Command::new("python3")
             .arg("--version")
