@@ -398,7 +398,12 @@ paths, names or machine state.
   chooser card, header buttons, places rail, column headers, row selection
   glow, status line, save-name/path fields and Cancel/Confirm actions so it
   reads as a sister app to Files. Places-rail row hover paints white text and
-  glyph glow with no rectangular fill. `tooltip` owns lowercase tooltip wording
+  glyph glow with no rectangular fill, and an active/current place paints
+  selection-blue ink and glow. `text_input::draw_text_input` is the shared
+  single-line input paint path (text/placeholder/scroll/selection/caret through
+  `TextCaretSpec` and `tinshell_draw::caret`) used by Files path edit, inline
+  rename and Portal path/save-name fields; TextInput Up/Down move to line
+  start/end with Shift selection. `tooltip` owns lowercase tooltip wording
   (`tooltip_label`), the 350 ms `TooltipState` delay, placement and paint;
   every app renders tooltips through it. `path_navigator` owns the shared
   breadcrumb path strip used by Files and Portal: root and segment geometry,
@@ -1146,8 +1151,11 @@ Portal:
   centred column headers with sort caret, shared places rail with glow hover
   and no rectangular fill, Files-style selected/hover row text glow instead of
   rectangular selection fills, shared status-bar typography in the thin footer
-  strip with glyph-only cancel/accept actions, save/path text fields and
-  lowercase tooltips.
+  strip with glyph-only cancel/accept actions, shared text input fields and
+  lowercase tooltips. Validation and overwrite alerts use the shared
+  `ConfirmPopup` frosted glass panel with outset shadows, fade timeline and
+  glyph-only cancel/confirm actions, never a square dark message box or text
+  button. The SaveFile/SaveFiles name field is the shared text input.
 - Chooser pointer input routes hover, row and place selection, double-click
   accept, navigation, path edit, name focus, modal buttons, listing scroll,
   preview divider drag, filter dropdown open and option select, and the
@@ -1174,7 +1182,11 @@ Portal:
   glow, shared frosted surface and fade, wheel/horizontal scrollbar scrolling,
   selection navigation, and closing on click, Escape, outside press, chevron
   toggle/switch or navigation. Header, places and footer actions show lowercase
-  tooltips through shared `tinshell_ui::tooltip` state.
+  tooltips through shared `tinshell_ui::tooltip` state. The SaveFile/SaveFiles
+  name input opens focused and selected, allocates 336 px (double the earlier
+  168 px slot) bottom-right to the left of the x/checkmark footer actions, and
+  owns Up/Down/Left/Right/Home/End input while focused instead of moving the
+  embedded listing selection; Enter still confirms and Tab stays consumed.
 
 Launcher:
 
@@ -1491,7 +1503,12 @@ Notes, files, annotate and media:
   component.
   Files header controls and the bottom status bar render and hit-test through
   the shared `tinshell_ui::chrome` header and status primitives while keeping
-  the exact current visuals and interactions.
+  the exact current visuals and interactions. Path edit and inline status
+  rename paint through the shared `tinshell_ui::draw_text_input` caret/input
+  component. Audio previews call the shared `tinshell_media::load_cover_art`
+  helper off the UI thread (embedded artwork first, then folder cover files)
+  and cache the decoded RGBA cover per path/size/mtime; the cover renders in
+  the preview pane while the entry's details keep the media-open note.
 - Shared media preview state syncs across processes and windows through the
   store watcher: external file writes update open Files, Media and Portal
   windows, and divider drags in one window update sibling windows.
