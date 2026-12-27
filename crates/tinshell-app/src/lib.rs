@@ -62,9 +62,10 @@ pub use session::{
     CloseMode, CommandOutput, HYPR_COMMAND_TIMEOUT, HyprClient, HyprWorkspace, HyprlandBridge,
     PlacementConfig, PlacementContext, PlacementOutput, PlacementTick, PlacementTracker,
     PlacementWindow, PlacementWorkspace, RESTORE_FAILSAFE_MS, ResolvedPlacement, SystemHyprland,
-    WindowGeometry, WindowRecord, WindowSession, apply_close, geometry_dispatches, map_rule_code,
-    map_rule_code_named, parse_active_workspace_json, parse_placement_monitors_json,
-    parse_placement_workspaces_json, placement_debug_json, resolve_placement, run_bounded,
-    unique_restore_rule_name, valid_window_session_value, window_session_state_key,
+    WindowGeometry, WindowRecord, WindowSession, apply_close, client_is_sole_tiled,
+    geometry_dispatches, map_rule_code, map_rule_code_named, parse_active_workspace_json,
+    parse_placement_monitors_json, parse_placement_workspaces_json, placement_debug_json,
+    resolve_placement, run_bounded, unique_restore_rule_name, valid_window_session_value,
+    window_session_state_key,
 };
 pub use timers::{MAX_TIMER_MS, TimerId, TimerQueue};

@@ -297,6 +297,36 @@ pub fn parse_clients_json(raw: &str) -> Option<Vec<HyprClient>> {
     serde_json::from_str::<Vec<HyprClient>>(raw).ok()
 }
 
+fn same_workspace(a: &HyprClient, b: &HyprClient) -> bool {
+    let (Some(wa), Some(wb)) = (a.workspace.as_ref(), b.workspace.as_ref()) else {
+        return false;
+    };
+    match (wa.id, wb.id) {
+        (Some(x), Some(y)) => (x - y).abs() < f64::EPSILON,
+        _ => wa.name.is_some() && wa.name == wb.name,
+    }
+}
+
+/// True when `client` is tiled and no other tiled client shares its workspace.
+/// Floating windows never square their corners; a missing workspace keeps the
+/// rounded default.
+pub fn client_is_sole_tiled(client: &HyprClient, clients: &[HyprClient]) -> bool {
+    if client.floating || client.workspace.is_none() {
+        return false;
+    }
+    let mut tiled = 0usize;
+    for other in clients {
+        if other.floating || !same_workspace(client, other) {
+            continue;
+        }
+        tiled += 1;
+        if tiled > 1 {
+            return false;
+        }
+    }
+    tiled == 1
+}
+
 /// Compositor operations the placement tracker needs.
 pub trait HyprlandBridge {
     /// Run one `hyprctl eval` window rule statement.
@@ -1072,6 +1102,7 @@ pub struct PlacementTracker {
     poll_in_flight: bool,
     resolved: BTreeMap<String, ResolvedPlacement>,
     new_windows: BTreeSet<String>,
+    sole_tiled: BTreeMap<String, bool>,
     hypr_context: PlacementContext,
     hypr_context_loaded: bool,
     rule_token: String,
@@ -1169,6 +1200,23 @@ impl PlacementTracker {
         self.applied.contains(key)
     }
 
+    /// True when the tracked window matched to `key` is tiled and is the only
+    /// tiled window in its workspace, so its card corners square off.
+    pub fn is_sole_tiled(&self, key: &str) -> bool {
+        self.sole_tiled.get(key).copied().unwrap_or(false)
+    }
+
+    fn refresh_sole_tiled(&mut self, clients: &[HyprClient]) {
+        self.sole_tiled.clear();
+        for (key, address) in &self.addr {
+            let sole = clients
+                .iter()
+                .find(|client| &client.address == address)
+                .is_some_and(|client| client_is_sole_tiled(client, clients));
+            self.sole_tiled.insert(key.clone(), sole);
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.tracked.is_empty() && self.entries.is_empty()
     }
@@ -1247,6 +1295,7 @@ impl PlacementTracker {
         self.entries.remove(key);
         self.resolved.remove(key);
         self.new_windows.remove(key);
+        self.sole_tiled.remove(key);
         if self.tracked.is_empty() {
             self.stop_poll();
         }
@@ -1292,6 +1341,7 @@ impl PlacementTracker {
         self.order.clear();
         self.resolved.clear();
         self.new_windows.clear();
+        self.sole_tiled.clear();
         self.rule_token.clear();
         self.hypr_context = PlacementContext::default();
         self.hypr_context_loaded = false;
@@ -1433,6 +1483,7 @@ impl PlacementTracker {
         let Ok(clients) = hypr.clients() else {
             return;
         };
+        self.refresh_sole_tiled(&clients);
         for (key, address) in &self.addr {
             let Some(client) = clients.iter().find(|client| &client.address == address) else {
                 continue;
@@ -1470,8 +1521,9 @@ impl PlacementTracker {
             return Vec::new();
         };
         let mine: Vec<HyprClient> = clients
-            .into_iter()
+            .iter()
             .filter(|client| client.class == self.config.app_id)
+            .cloned()
             .collect();
         let claimed: BTreeSet<String> = mine
             .iter()
@@ -1522,6 +1574,7 @@ impl PlacementTracker {
 
         let live: BTreeSet<String> = mine.iter().map(|client| client.address.clone()).collect();
         self.addr.retain(|_, address| live.contains(address));
+        self.refresh_sole_tiled(&clients);
 
         let mut dirty = false;
         let addresses: Vec<(String, String)> = self
@@ -1866,6 +1919,102 @@ mod tests {
         fn active_workspace(&mut self) -> Result<Option<f64>, String> {
             Ok(self.active)
         }
+    }
+
+    fn corner_client(
+        address: &str,
+        class: &str,
+        title: &str,
+        workspace: Option<(f64, &str)>,
+        floating: bool,
+    ) -> HyprClient {
+        HyprClient {
+            address: address.into(),
+            class: class.into(),
+            title: title.into(),
+            at: vec![0.0, 0.0],
+            size: vec![400.0, 300.0],
+            workspace: workspace.map(|(id, name)| HyprWorkspace {
+                id: Some(id),
+                name: Some(name.into()),
+            }),
+            floating,
+        }
+    }
+
+    #[test]
+    fn sole_tiled_client_decision_counts_tiled_workspace_peers_only() {
+        let own = corner_client("0x1", "io.Astal.files", "files-1", Some((1.0, "1")), false);
+        let other_workspace = corner_client("0x2", "app", "other", Some((2.0, "2")), false);
+        assert!(client_is_sole_tiled(
+            &own,
+            &[own.clone(), other_workspace.clone()]
+        ));
+        let same_workspace = corner_client("0x3", "app", "peer", Some((1.0, "1")), false);
+        assert!(!client_is_sole_tiled(
+            &own,
+            &[own.clone(), same_workspace.clone()]
+        ));
+        let floating_peer = corner_client("0x4", "app", "float", Some((1.0, "1")), true);
+        assert!(client_is_sole_tiled(
+            &own,
+            &[own.clone(), floating_peer.clone()]
+        ));
+        let floating_own =
+            corner_client("0x1", "io.Astal.files", "files-1", Some((1.0, "1")), true);
+        assert!(!client_is_sole_tiled(
+            &floating_own,
+            &[floating_own.clone(), floating_peer]
+        ));
+        let no_workspace = corner_client("0x5", "io.Astal.files", "files-1", None, false);
+        assert!(!client_is_sole_tiled(
+            &no_workspace,
+            std::slice::from_ref(&no_workspace)
+        ));
+    }
+
+    #[test]
+    fn placement_tracker_updates_sole_tiled_state_with_client_changes() {
+        let config = PlacementConfig::new("io.Astal.files", "files-restore");
+        let mut tracker = PlacementTracker::new(config);
+        tracker.track_window("files-1", "files-1".into(), None, 0);
+        let own = corner_client("0x1", "io.Astal.files", "files-1", Some((1.0, "1")), false);
+        let mut hypr = FakeHypr {
+            clients: Ok(vec![own.clone()]),
+            eval: Vec::new(),
+            dispatches: Vec::new(),
+            active: None,
+        };
+        tracker.poll_once(&mut hypr, 100, &PlacementContext::default());
+        assert!(tracker.is_sole_tiled("files-1"));
+
+        hypr.clients = Ok(vec![
+            own.clone(),
+            corner_client("0x2", "app", "peer", Some((1.0, "1")), false),
+        ]);
+        tracker.poll_once(&mut hypr, 200, &PlacementContext::default());
+        assert!(!tracker.is_sole_tiled("files-1"));
+
+        hypr.clients = Ok(vec![
+            own.clone(),
+            corner_client("0x2", "app", "float", Some((1.0, "1")), true),
+            corner_client("0x3", "app", "other", Some((2.0, "2")), false),
+        ]);
+        tracker.poll_once(&mut hypr, 300, &PlacementContext::default());
+        assert!(tracker.is_sole_tiled("files-1"));
+
+        hypr.clients = Ok(vec![corner_client(
+            "0x1",
+            "io.Astal.files",
+            "files-1",
+            Some((1.0, "1")),
+            true,
+        )]);
+        tracker.poll_once(&mut hypr, 400, &PlacementContext::default());
+        assert!(!tracker.is_sole_tiled("files-1"));
+
+        tracker.untrack_window_without_sampling("files-1");
+        assert!(!tracker.is_sole_tiled("files-1"));
     }
 
     #[test]
