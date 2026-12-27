@@ -404,7 +404,7 @@ impl DockApp {
             self.move_pointer_down = false;
             self.move_drag_origin = None;
             self.move_last_press_ms = None;
-            self.router.clear_hover_target();
+            self.clear_hover_state();
             self.router.clear_touch_press();
             self.scene_dirty = true;
             self.deadline_cache = Some(0);
@@ -1877,7 +1877,7 @@ impl DockApp {
     }
 
     fn prepare_pointer_after_move(&mut self, x: f64, y: f64, now: f64) {
-        self.router.clear_hover_target();
+        self.clear_hover_state();
         self.router.clear_touch_press();
         self.router.last_leave = None;
         self.router.last_pointer = Some((x, y));
@@ -2797,12 +2797,12 @@ impl DockApp {
                         self.apply_route_events(events, now_ms);
                     }
                     MoveExitCause::Touch => {
-                        self.router.clear_hover_target();
+                        self.clear_hover_state();
                         self.router.forget_pointer();
                         self.router.clear_touch_press();
                     }
                     MoveExitCause::Timeout | MoveExitCause::Explicit => {
-                        self.router.clear_hover_target();
+                        self.clear_hover_state();
                         self.router.forget_pointer();
                         self.router.clear_touch_press();
                     }
@@ -2814,7 +2814,7 @@ impl DockApp {
                 self.clear_row_cursor_state(now_ms);
                 let events = match cause {
                     MoveExitCause::Pointer { x, y } => {
-                        self.router.clear_hover_target();
+                        self.clear_hover_state();
                         self.router.forget_pointer();
                         self.router.clear_touch_press();
                         let mut events =
@@ -2830,14 +2830,14 @@ impl DockApp {
                         events
                     }
                     MoveExitCause::Touch => {
-                        self.router.clear_hover_target();
+                        self.clear_hover_state();
                         self.router.forget_pointer();
                         self.router.clear_touch_press();
                         self.router
                             .settle_band(&self.row, &self.typed_config, now_ms)
                     }
                     MoveExitCause::Timeout | MoveExitCause::Explicit => {
-                        self.router.clear_hover_target();
+                        self.clear_hover_state();
                         self.router.forget_pointer();
                         self.router.clear_touch_press();
                         self.router
@@ -8093,6 +8093,133 @@ mod tests {
             app.tick(t);
         }
         panic!("{label}: overflow dock did not settle");
+    }
+
+    fn settle_overflow_caret(app: &mut DockApp, mut t: u64, label: &str) -> u64 {
+        for _ in 0..4000 {
+            let active = app.row.is_overflow_panel_open()
+                || app.live.panel_open("overflow")
+                || app.live.panel.name.is_some()
+                || app.row.is_revealed()
+                || app.row.is_revealing()
+                || app.row.is_animating()
+                || app.row.has_collapse_deadline();
+            if !active {
+                if !app.clock_timeline.reappear_pending() {
+                    let deadline = app.next_deadline_ms().expect("clock tick deadline");
+                    t = deadline.max(t + 1);
+                    app.tick(t);
+                }
+                return t;
+            }
+            let deadline = app.next_deadline_ms().expect("pending dock deadline");
+            t = deadline.max(t + 1);
+            assert!(t < 120_000, "{label}: still active at t={t}");
+            app.tick(t);
+        }
+        panic!("{label}: overflow dock did not settle");
+    }
+
+    fn advance_overflow_clock_reappear(app: &mut DockApp, mut t: u64) -> u64 {
+        let target = t
+            + app.typed_config.appearance.clock.reappear_ms.ceil() as u64
+            + app.typed_config.timing.pill_anim.ceil() as u64
+            + 100;
+        while t < target {
+            let Some(deadline) = app.next_deadline_ms() else {
+                break;
+            };
+            t = deadline.max(t + 1).min(target);
+            app.tick(t);
+        }
+        t
+    }
+
+    #[test]
+    fn overflow_caret_display_pointer_open_and_close_rearms_clock() {
+        for mode in [OverflowMode::Auto, OverflowMode::Show, OverflowMode::Hide] {
+            let label = format!("pointer {mode:?}");
+            let mut app = overflow_dock_app("overflow-caret-pointer", "top-right", mode);
+            pointer_enter(&mut app, "overflow", 1_100);
+            app.tick(1_400);
+            assert!(app.row.is_overflow_panel_open(), "{label}: first open");
+            pointer_leave(&mut app, 1_500);
+            let t = settle_overflow_caret(&mut app, 1_500, &label);
+            assert_eq!(app.clock.fade, 0.0, "{label}: temporary caret");
+            assert!(
+                app.clock_timeline.reappear_pending(),
+                "{label}: first reappear"
+            );
+
+            let caret_ms = t + 200;
+            pointer_enter(&mut app, "overflow", caret_ms);
+            assert!(app.row.is_overflow_panel_open(), "{label}: reopen");
+            assert!(app.clock.cursor_in_overflow, "{label}: overflow hovered");
+            app.handle_window_event(
+                &WindowEvent::Key {
+                    window: WindowId(1),
+                    keycode: 0,
+                    keysym: Some(0xff1b),
+                    utf8: None,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+                caret_ms + 100,
+            );
+            app.tick(caret_ms + 100);
+            let t = settle_overflow_caret(&mut app, caret_ms + 100, &label);
+            assert!(!app.row.is_revealed(), "{label}: collapsed");
+            assert!(!app.clock.panel_toggled, "{label}: panel flag");
+            assert!(
+                !app.clock.cursor_in_overflow,
+                "{label}: stale overflow hover after close"
+            );
+            assert!(
+                app.clock_timeline.reappear_pending(),
+                "{label}: clock reappear did not rearm"
+            );
+            let later = advance_overflow_clock_reappear(&mut app, t);
+            assert_eq!(app.clock.fade, 1.0, "{label}: clock at {later}");
+            assert!(!app.clock_timeline.reappear_pending(), "{label}: pending");
+            assert_eq!(overflow_clock_fade(&app), 1.0, "{label}: clock face");
+            assert!(app.clock_deadline_ms.is_some(), "{label}: clock tick");
+        }
+    }
+
+    #[test]
+    fn overflow_caret_display_touch_open_auto_close_rearms_clock() {
+        for mode in [OverflowMode::Auto, OverflowMode::Show, OverflowMode::Hide] {
+            let label = format!("touch {mode:?}");
+            let mut app = overflow_dock_app("overflow-caret-touch", "top-right", mode);
+            pointer_enter(&mut app, "overflow", 1_100);
+            app.tick(1_400);
+            pointer_leave(&mut app, 1_500);
+            let t = settle_overflow_caret(&mut app, 1_500, &label);
+            assert_eq!(app.clock.fade, 0.0, "{label}: temporary caret");
+            assert!(
+                app.clock_timeline.reappear_pending(),
+                "{label}: first reappear"
+            );
+
+            let (x, y) = point_for(&app, "overflow");
+            let touch_ms = t + 200;
+            send_touch(&mut app, TouchPhase::Down, x, y, touch_ms);
+            send_touch(&mut app, TouchPhase::Up, x, y, touch_ms + 10);
+            assert!(app.row.is_overflow_panel_open(), "{label}: touch reopen");
+            let t = settle_overflow_caret(&mut app, touch_ms + 10, &label);
+            assert!(!app.row.is_overflow_panel_open(), "{label}: auto closed");
+            assert!(!app.row.is_revealed(), "{label}: collapsed");
+            assert!(!app.clock.cursor_in_overflow, "{label}: no hover flag");
+            assert!(
+                app.clock_timeline.reappear_pending(),
+                "{label}: clock reappear did not rearm"
+            );
+            let later = advance_overflow_clock_reappear(&mut app, t);
+            assert_eq!(app.clock.fade, 1.0, "{label}: clock at {later}");
+            assert!(!app.clock_timeline.reappear_pending(), "{label}: pending");
+            assert_eq!(overflow_clock_fade(&app), 1.0, "{label}: clock face");
+            assert!(app.clock_deadline_ms.is_some(), "{label}: clock tick");
+        }
     }
 
     #[test]

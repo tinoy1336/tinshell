@@ -1927,6 +1927,12 @@ impl DockApp {
         self.sync_screengrab_step(now_ms);
     }
 
+    /// Drop the hovered applet and its overflow clock hover state together.
+    pub fn clear_hover_state(&mut self) {
+        self.router.clear_hover_target();
+        self.clock.cursor_in_overflow = false;
+    }
+
     /// Close the open menu and stop discovery the menu started.
     pub fn close_menu(&mut self, now_ms: u64) {
         self.scene_dirty = true;
@@ -1951,7 +1957,7 @@ impl DockApp {
             .begin_close(now_ms as f64, self.typed_config.timing.menu_fade.max(0.0));
         self.update_menu_spinner(now_ms);
         self.menu_content_generation = self.menu_content_generation.wrapping_add(1);
-        self.router.clear_hover_target();
+        self.clear_hover_state();
         self.sync_screengrab_step(now_ms);
         let paired = match was {
             Some(MenuKind::Wifi) => "wifi",
