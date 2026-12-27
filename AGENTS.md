@@ -1566,8 +1566,10 @@ Dock and applets:
   Counters cover aggregate controller traffic, not only audio payload. The closed
   Bluetooth icon draws its connected glyph in
   `appearance.ringColours.volumeByType.bluetooth`; disabled and idle states keep
-  the default glyph ink. The closed Bluetooth icon draws blue download and
-  violet upload overlap rings from `appearance.ringColours.bluetoothRate`.
+  the default glyph ink. Connected, idle and disabled states paint no throughput
+  rings when throughput is zero, and idle or disabled states never paint them;
+  connected rings draw blue download and violet upload overlap rings from
+  `appearance.ringColours.bluetoothRate`.
 - Overflow mode changes end an active reveal session. Fan-out entries fade out
   in place and queue their appear at the new layout slot after staying entries
   and the overflow icon glide, so mode switches never cross painted applets or

@@ -390,7 +390,7 @@ pub fn draw_step_icon(
             up_ring,
         } => {
             let connected = glyph.as_str() == "bluetoothConnected";
-            if rf > 0.001 {
+            if rf > 0.001 && connected && (*down_ring > 0.0 || *up_ring > 0.0) {
                 let down = config
                     .appearance
                     .ring_colours
@@ -2107,6 +2107,30 @@ mod tests {
         }));
         let red_connected = render_bluetooth_step("bluetoothConnected", 0.0, 0.0, &overridden);
         assert!(count_bluetooth_pixels(&red_connected, true, red_dominant) > 0);
+    }
+
+    #[test]
+    fn bluetooth_idle_and_zero_throughput_paint_no_rings() {
+        let config = DockConfig::default();
+        for (glyph, down, up) in [
+            ("bluetoothConnected", 0.0, 0.0),
+            ("bluetoothIdle", 0.0, 0.0),
+            ("bluetoothDisabled", 0.0, 0.0),
+            ("bluetoothIdle", 80.0, 80.0),
+            ("bluetoothDisabled", 80.0, 80.0),
+        ] {
+            let frame = render_bluetooth_step(glyph, down, up, &config);
+            assert_eq!(
+                count_bluetooth_pixels(&frame, false, blue_dominant),
+                0,
+                "{glyph} {down}/{up} must not paint blue throughput rings"
+            );
+            assert_eq!(
+                count_bluetooth_pixels(&frame, false, violet_dominant),
+                0,
+                "{glyph} {down}/{up} must not paint violet throughput rings"
+            );
+        }
     }
 
     #[test]

@@ -522,6 +522,14 @@ impl RingSmoother {
             self.next_ms = None;
             return;
         }
+        if target <= 0.0 {
+            self.seeded = true;
+            self.current = 0.0;
+            self.target = 0.0;
+            self.running = false;
+            self.next_ms = None;
+            return;
+        }
         if !self.seeded {
             self.seeded = true;
             self.current = target;
@@ -2040,6 +2048,18 @@ mod tests {
         assert!(intermediate >= 5);
         assert_eq!(smoother.value(), 60.0);
         assert!(frames > 30, "poll-duration glide took only {frames} frames");
+    }
+
+    #[test]
+    fn ring_smoother_snaps_to_zero_inside_the_deadband() {
+        let config = DockConfig::default();
+        let mut smoother = RingSmoother::new();
+        smoother.kick(2.0, 0.0, &config, 3000.0, 2.0, true);
+        assert_eq!(smoother.value(), 2.0);
+        smoother.kick(0.0, 1500.0, &config, 3000.0, 2.0, true);
+        assert_eq!(smoother.value(), 0.0);
+        assert!(!smoother.is_running());
+        assert!(smoother.next_deadline_ms().is_none());
     }
 
     #[test]
