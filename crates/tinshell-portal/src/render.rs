@@ -3,18 +3,28 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use tinshell_draw::{Canvas, CornerRadii, Paint, Point, Rect, TextStyle, TextStyleWeight};
+use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight};
 use tinshell_theme::{Colour, FONT_FAMILY};
-use tinshell_ui::chrome::{HeaderButtonState, draw_header_button, draw_status_fallback_line};
-use tinshell_ui::file_browser::{
-    ActionButtonPalette, COLUMN_HEADER_HEIGHT, ColumnHeaderCell, ColumnHeaderState, ColumnKey,
-    PlaceRow, PlacesPalette, ROW_HEIGHT, RowHighlight, draw_action_button, draw_card_window_chrome,
-    draw_card_window_outline, draw_column_headers, draw_column_separators, draw_places_rail,
-    draw_row_glow, draw_text_field, file_row_rect,
+use tinshell_ui::chrome::{
+    HEADER_HEIGHT as SHARED_HEADER_HEIGHT, HeaderButtonState, draw_header_button,
+    draw_status_fallback_line, layout_header as shared_header_layout,
 };
+use tinshell_ui::file_browser::{
+    COLUMN_HEADER_HEIGHT, ColumnHeaderCell, ColumnHeaderState, ColumnKey, PlaceRow, PlacesPalette,
+    ROW_HEIGHT, RowHighlight, draw_card_window_chrome, draw_card_window_outline,
+    draw_column_headers, draw_column_separators, draw_places_rail, draw_row_glow, draw_text_field,
+    file_row_rect,
+};
+use tinshell_ui::glow::{self, HOVER_GLOW_BLUR, HOVER_GLOW_COLOUR};
 use tinshell_ui::image::{fit_rect, paint_image};
+use tinshell_ui::path_navigator::{
+    self, BreadcrumbSegment, PathNavigatorLayout, PathNavigatorPalette, PathNavigatorState,
+    breadcrumb_hit_boxes,
+};
+use tinshell_ui::preview_divider;
 use tinshell_ui::scroll::draw_overlay_scrollbar;
 use tinshell_ui::text::{TextAlign, style_text};
+use tinshell_ui::tooltip;
 use tinshell_ui::{LIVE_INHERITED_FONT_SIZE, UiStyle};
 
 use crate::config::PortalAppearance;
@@ -27,16 +37,9 @@ pub use crate::preview::{
 use crate::window::{ChooserWindow, Modal};
 
 /// Card header height including its bottom hairline.
-pub const HEADER_HEIGHT: f64 = 47.0;
+pub const HEADER_HEIGHT: f64 = SHARED_HEADER_HEIGHT;
 /// Status bar height.
-pub const STATUS_HEIGHT: f64 = 26.0;
-/// Separator and action bar height below the status bar.
-pub const ACTION_SEPARATOR_HEIGHT: f64 = 1.0;
-pub const ACTION_HEIGHT: f64 = 34.0;
-const ACTION_BAR_PAD_Y: f64 = 6.0;
-const ACTION_BAR_PAD_X: f64 = 8.0;
-const ACTION_BAR_GAP: f64 = 8.0;
-const ACTION_BAR_HEIGHT: f64 = ACTION_HEIGHT + 2.0 * ACTION_BAR_PAD_Y;
+pub const STATUS_HEIGHT: f64 = tinshell_ui::chrome::STATUS_HEIGHT;
 /// Places rail width.
 pub const PLACES_WIDTH: f64 = 150.0;
 const COLUMN_TITLE_PAD_X: f64 = 6.0;
@@ -51,7 +54,12 @@ const PREVIEW_DETAILS_ROW_SPACING: f64 = 2.0;
 const PREVIEW_BUTTON_PAD_X: f64 = 10.0;
 const PREVIEW_BUTTON_PAD_Y: f64 = 3.0;
 const PREVIEW_BUTTON_MIN_HEIGHT: f64 = 34.0;
-const PANED_HANDLE_STRIP: f64 = 9.0;
+const FOOTER_ACTION_WIDTH: f64 = 28.0;
+const FOOTER_ACTION_GAP: f64 = 2.0;
+const FOOTER_ACTION_PAD: f64 = 4.0;
+const FOOTER_GLYPH_SIZE: f64 = 14.0;
+pub const GLYPH_CANCEL: &str = "\u{f00d}";
+pub const GLYPH_ACCEPT: &str = "\u{f00c}";
 pub const PLACE_ROW_STRIDE: f64 = tinshell_ui::file_browser::PLACE_ROW_STRIDE;
 pub const PLACE_ROW_HEIGHT: f64 = tinshell_ui::file_browser::PLACE_ROW_HEIGHT;
 /// Panel corner radius token.
@@ -65,8 +73,6 @@ pub const GLYPH_EYE: &str = "\u{f0208}";
 pub const GLYPH_EYE_OFF: &str = "\u{f0209}";
 pub const GLYPH_HIDDEN_SHOW: &str = "\u{f178a}";
 pub const GLYPH_HIDDEN_HIDE: &str = "\u{f179e}";
-pub const GLYPH_HOME: &str = "\u{f02de}";
-pub const GLYPH_CHEVRON: &str = "\u{f0142}";
 
 const PRIMARY_INK: Paint = Paint::new(26.0 / 255.0, 26.0 / 255.0, 26.0 / 255.0, 1.0);
 
@@ -82,9 +88,6 @@ pub struct ChooserHover {
     pub reload: bool,
     pub preview: bool,
     pub preview_open: bool,
-    pub filter: bool,
-    pub filter_open: bool,
-    pub filter_option: Option<usize>,
     pub cancel: bool,
     pub accept: bool,
     pub modal_primary: bool,
@@ -174,18 +177,16 @@ pub struct ChooserLayout {
     pub forward_button: Rect,
     pub up_button: Rect,
     pub path_area: Rect,
+    pub path_nav: PathNavigatorLayout,
     pub hidden_button: Rect,
+    pub preview_toggle: Rect,
     pub reload_button: Rect,
     pub body: Rect,
     pub places: Rect,
     pub listing: Rect,
     pub preview: Option<Rect>,
     pub status: Rect,
-    pub action_separator_y: f64,
-    pub action_bar: Rect,
-    pub filter_dropdown: Option<Rect>,
     pub name_entry: Option<Rect>,
-    pub preview_toggle: Rect,
     pub cancel_button: Rect,
     pub accept_button: Rect,
     pub columns: ColumnLayout,
@@ -278,66 +279,52 @@ impl ChooserLayout {
     pub fn compute(window: &ChooserWindow) -> Self {
         let (width, height) = window.surface_size();
         let surface = Rect::new(0.0, 0.0, width, height);
-        let header = Rect::new(0.0, 0.0, width, HEADER_HEIGHT);
-        let header_content = Rect::new(8.0, 6.0, width - 16.0, 34.0);
-        let back_button = Rect::new(7.0, 6.0, 32.0, 34.0);
-        let forward_button = Rect::new(41.0, 6.0, 32.0, 34.0);
-        let up_button = Rect::new(75.0, 6.0, 32.0, 34.0);
-        let hidden_button = Rect::new(width - 75.0, 6.0, 32.0, 34.0);
-        let reload_button = Rect::new(width - 41.0, 6.0, 32.0, 34.0);
-        let path_area = Rect::new(110.0, 6.0, (width - 186.0).max(0.0), 34.0);
-        let action_separator_y = height - ACTION_BAR_HEIGHT - ACTION_SEPARATOR_HEIGHT;
-        let action_bar = Rect::new(
-            0.0,
-            action_separator_y + ACTION_SEPARATOR_HEIGHT,
-            width,
-            ACTION_BAR_HEIGHT,
-        );
-        let status = Rect::new(
-            0.0,
-            action_separator_y - STATUS_HEIGHT,
-            width,
-            STATUS_HEIGHT,
-        );
+        let slots = shared_header_layout(width, 3, 3, 0.0);
+        let header = slots.bar.rect;
+        let header_content = slots.bar.content;
+        let back_button = slots.leading[0];
+        let forward_button = slots.leading[1];
+        let up_button = slots.leading[2];
+        let hidden_button = slots.trailing[0];
+        let preview_toggle = slots.trailing[1];
+        let reload_button = slots.trailing[2];
+        let path_area = slots.middle;
+        let style = UiStyle::builtin();
+        let display = window.display_path.as_deref().unwrap_or(&window.path);
+        let bases = path_navigator::breadcrumb_bases_for_path(&style, display);
+        let path_nav = path_navigator::layout_path_navigator(path_area, window.path_scroll, &bases);
+        let status = tinshell_ui::chrome::status_bar_rect(width, height);
         let body = Rect::new(
             0.0,
             HEADER_HEIGHT,
             width,
             (status.y - HEADER_HEIGHT).max(0.0),
         );
-        let places = Rect::new(
-            0.0,
-            HEADER_HEIGHT + 1.0,
-            PLACES_WIDTH,
-            (status.y - 48.0).max(0.0),
-        );
-        let rail_height = (status.y - 48.0).max(0.0);
+        let rail_y = HEADER_HEIGHT + 1.0;
+        let rail_height = (status.y - rail_y).max(0.0);
+        let places = Rect::new(0.0, rail_y, PLACES_WIDTH, rail_height);
         let rows = window.visible_entries();
         let (name_min, size_width, modified_width) =
             meta_column_widths(&rows, window.settings.list_meta_size());
         let list_min = name_min + size_width + modified_width;
-        let paned_total = (width - PLACES_WIDTH).max(0.0);
+        let pane_area = Rect::new(
+            PLACES_WIDTH,
+            rail_y,
+            (width - PLACES_WIDTH).max(0.0),
+            rail_height,
+        );
         let (listing, preview) = if window.preview_session.enabled {
-            let stored = window.preview_width().max(0.0);
-            let min_position = list_min + PANED_HANDLE_STRIP;
-            let position = (paned_total - stored - PANED_HANDLE_STRIP)
-                .max(min_position)
-                .clamp(1.0, (paned_total - 1.0).max(1.0));
-            let list_width = (position - PANED_HANDLE_STRIP).max(0.0);
-            let listing = Rect::new(PLACES_WIDTH, 48.0, list_width, rail_height);
-            let outer_x = PLACES_WIDTH + position;
-            let pane = Rect::new(
-                outer_x + 1.0,
-                48.0,
-                (width - (outer_x + 1.0)).max(0.0),
-                rail_height,
+            let split = preview_divider::layout_preview_divider(
+                pane_area,
+                window.preview_width(),
+                list_min,
             );
-            (listing, Some(pane))
+            (split.list, Some(split.pane))
         } else {
             (
                 Rect::new(
                     PLACES_WIDTH,
-                    48.0,
+                    rail_y,
                     (width - PLACES_WIDTH - 8.0).max(0.0),
                     rail_height,
                 ),
@@ -345,61 +332,28 @@ impl ChooserLayout {
             )
         };
         let columns = compute_columns(listing, (name_min, size_width, modified_width));
-        let action_y = action_bar.y + ACTION_BAR_PAD_Y;
-        let accept_label = window.accept_text();
-        let accept_width =
-            measure_text_width(&accept_label, &action_text_style(TextStyleWeight::SemiBold)) + 20.0;
         let accept_button = Rect::new(
-            width - ACTION_BAR_PAD_X - accept_width,
-            action_y,
-            accept_width,
-            ACTION_HEIGHT,
+            width - FOOTER_ACTION_PAD - FOOTER_ACTION_WIDTH,
+            status.y,
+            FOOTER_ACTION_WIDTH,
+            STATUS_HEIGHT,
         );
-        let cancel_width =
-            measure_text_width("Cancel", &action_text_style(TextStyleWeight::Bold)) + 20.0;
         let cancel_button = Rect::new(
-            accept_button.x - ACTION_BAR_GAP - cancel_width,
-            action_y,
-            cancel_width,
-            ACTION_HEIGHT,
+            accept_button.x - FOOTER_ACTION_GAP - FOOTER_ACTION_WIDTH,
+            status.y,
+            FOOTER_ACTION_WIDTH,
+            STATUS_HEIGHT,
         );
-        let content_left = ACTION_BAR_PAD_X;
-        let content_right = width - ACTION_BAR_PAD_X;
-        let content_width = (content_right - content_left).max(0.0);
-        let preview_width = 32.0;
-        let has_filter = window.active_filter_name().is_some();
-        let has_name = window.is_save();
-        let children = 4 + usize::from(has_filter) + usize::from(has_name);
-        let gaps = (children.saturating_sub(1)) as f64 * ACTION_BAR_GAP;
-        let fixed = preview_width + cancel_width + accept_width;
-        let entry_natural = if has_name { ENTRY_NATURAL_WIDTH } else { 0.0 };
-        let filter_natural = window.active_filter_name().map(filter_natural_width);
-        let max_filter = if has_filter {
-            (content_width - gaps - fixed - entry_natural).max(0.0)
-        } else {
-            0.0
-        };
-        let filter_width = filter_natural.map(|natural| natural.min(max_filter));
-        let remaining =
-            (content_width - gaps - fixed - entry_natural - filter_width.unwrap_or(0.0)).max(0.0);
-        let (entry_width, _spacer_width) = if has_name {
-            let share = (remaining / 2.0).floor();
-            (entry_natural + share, share)
-        } else {
-            (0.0, remaining)
-        };
-        let mut cursor_x = content_left;
-        let filter_dropdown = filter_width.map(|width| {
-            let rect = Rect::new(cursor_x, action_y, width, ACTION_HEIGHT);
-            cursor_x = rect.right() + ACTION_BAR_GAP;
-            rect
+        let name_entry = window.is_save().then(|| {
+            let available = (cancel_button.x - 8.0 - 8.0).max(80.0);
+            let entry_width = ENTRY_NATURAL_WIDTH.min(available);
+            Rect::new(
+                cancel_button.x - 8.0 - entry_width,
+                status.y + 1.0,
+                entry_width,
+                (STATUS_HEIGHT - 2.0).max(0.0),
+            )
         });
-        let name_entry = has_name.then(|| {
-            let rect = Rect::new(cursor_x, action_y, entry_width, ACTION_HEIGHT);
-            cursor_x = rect.right() + ACTION_BAR_GAP;
-            rect
-        });
-        let preview_toggle = Rect::new(cursor_x, action_y, preview_width, ACTION_HEIGHT);
         Self {
             surface,
             header,
@@ -408,18 +362,16 @@ impl ChooserLayout {
             forward_button,
             up_button,
             path_area,
+            path_nav,
             hidden_button,
+            preview_toggle,
             reload_button,
             body,
             places,
             listing,
             preview,
             status,
-            action_separator_y,
-            action_bar,
-            filter_dropdown,
             name_entry,
-            preview_toggle,
             cancel_button,
             accept_button,
             columns,
@@ -430,6 +382,16 @@ impl ChooserLayout {
     pub fn row_rect(&self, index: usize, scroll: f64) -> Rect {
         file_row_rect(self.listing, index, scroll)
     }
+}
+
+/// Largest preview width that still leaves the listing columns at their floor.
+pub fn preview_max_width(window: &ChooserWindow) -> f64 {
+    let (width, _) = window.surface_size();
+    let rows = window.visible_entries();
+    let (name_min, size_width, modified_width) =
+        meta_column_widths(&rows, window.settings.list_meta_size());
+    let list_min = name_min + size_width + modified_width;
+    preview_divider::preview_max_width((width - PLACES_WIDTH).max(0.0), list_min)
 }
 
 fn compute_columns(listing: Rect, widths: (f64, f64, f64)) -> ColumnLayout {
@@ -589,36 +551,8 @@ fn measure_text_width(text: &str, style: &tinshell_draw::TextStyle) -> f64 {
     })
 }
 
-fn action_text_style(weight: TextStyleWeight) -> tinshell_draw::TextStyle {
-    let mut style = UiStyle::builtin();
-    style.font_family = FONT_FAMILY.to_string();
-    style_text(
-        &style,
-        DEFAULT_FONT_SIZE,
-        Paint::new(1.0, 1.0, 1.0, 1.0),
-        weight,
-    )
-}
-
-/// Dropdown width: natural bold label width plus the control's own padding
-/// and arrow slot.
-fn filter_natural_width(name: &str) -> f64 {
-    measure_text_width(name, &action_text_style(TextStyleWeight::Bold)) + 38.0
-}
-
-fn filter_popup_natural_width(name: &str) -> f64 {
-    measure_text_width(name, &action_text_style(TextStyleWeight::Normal)) + 28.0
-}
-
-/// Dropdown arrow rectangle measured from the control's own right edge.
-pub fn filter_arrow_rect(rect: Rect) -> Rect {
-    let mid = rect.y + rect.height / 2.0;
-    Rect::new(rect.right() - 21.0, mid - 2.0, 10.0, 5.0)
-}
-
 const DEFAULT_FONT_SIZE: f64 = LIVE_INHERITED_FONT_SIZE;
 const HEADER_FONT_SIZE: f64 = LIVE_INHERITED_FONT_SIZE * 0.9;
-const GLYPH_FONT_SIZE: f64 = 14.0;
 const PATH_FONT_SIZE: f64 = 13.0;
 
 fn draw_text(
@@ -715,40 +649,6 @@ fn draw_list_scrollbar(canvas: &Canvas, list: Rect, rows: usize, scroll: f64) {
     draw_overlay_scrollbar(canvas, thumb, false);
 }
 
-fn draw_centered_glyph(
-    canvas: &Canvas,
-    cx: f64,
-    label_y: f64,
-    label_h: f64,
-    glyph: &str,
-    size: f64,
-    colour: Paint,
-) {
-    let style = style_text(&UiStyle::builtin(), size, colour, TextStyleWeight::Bold);
-    let layout = canvas.pango_layout_logical(glyph, &style);
-    let metrics = canvas.layout_metrics(&layout);
-    let ink_cx = metrics.ink_x + metrics.ink_width / 2.0;
-    let logical_cx = metrics.logical_x + metrics.logical_width / 2.0;
-    let dx = (ink_cx - logical_cx).round();
-    let x = (cx - metrics.logical_width / 2.0 - dx).round();
-    let (_, pixel_h) = canvas.layout_pixel_size(&layout);
-    let y = label_y + ((label_h - f64::from(pixel_h)).max(0.0) / 2.0).floor();
-    // Gtk drops the top antialias row at integer label positions.
-    if y.fract() == 0.0 {
-        canvas.draw_layout_clipped(
-            x,
-            y,
-            -1000.0,
-            y + metrics.ink_y + 0.15,
-            4000.0,
-            4000.0,
-            &layout,
-        );
-    } else {
-        canvas.draw_layout(x, y, &layout);
-    }
-}
-
 /// Render one chooser frame to an ARGB32 surface at `scale`.
 pub fn render_chooser_surface(
     window: &ChooserWindow,
@@ -773,13 +673,8 @@ pub fn draw_chooser(canvas: &Canvas, window: &ChooserWindow, hover: &ChooserHove
     let body_size = window.settings.appearance.font_size;
 
     draw_card_window_chrome(canvas, layout.surface, palette.card, false);
-    // Header hairline and body top hairline sit on adjacent rows.
     canvas.fill_rect(
-        Rect::new(0.0, 46.0, layout.surface.width, 1.0),
-        palette.hairline,
-    );
-    canvas.fill_rect(
-        Rect::new(0.0, 47.0, layout.surface.width, 1.0),
+        Rect::new(0.0, HEADER_HEIGHT - 1.0, layout.surface.width, 1.0),
         palette.hairline,
     );
 
@@ -824,6 +719,20 @@ pub fn draw_chooser(canvas: &Canvas, window: &ChooserWindow, hover: &ChooserHove
         false,
         palette,
     );
+    let preview_glyph = if window.preview_session.enabled {
+        GLYPH_EYE
+    } else {
+        GLYPH_EYE_OFF
+    };
+    draw_glyph_button(
+        canvas,
+        &ui_style,
+        layout.preview_toggle,
+        preview_glyph,
+        hover.preview,
+        false,
+        palette,
+    );
     draw_glyph_button(
         canvas,
         &ui_style,
@@ -858,13 +767,8 @@ pub fn draw_chooser(canvas: &Canvas, window: &ChooserWindow, hover: &ChooserHove
             list_icon_size,
         );
     }
-    draw_status(canvas, window, &layout, &mut ui_style, palette);
-    canvas.fill_rect(
-        Rect::new(0.0, layout.action_separator_y, layout.surface.width, 1.0),
-        Paint::new(1.0, 1.0, 1.0, 0.15),
-    );
-    draw_action_bar(canvas, window, &layout, &mut ui_style, palette, hover);
-    draw_filter_popup(canvas, window, &layout, &mut ui_style, palette, hover);
+    draw_status(canvas, window, &layout, &mut ui_style, palette, hover);
+    draw_chooser_tooltip(canvas, window, &layout, &ui_style);
     if let Some(modal) = &window.modal {
         draw_modal(canvas, &layout, modal, &mut ui_style, palette, hover);
     }
@@ -895,73 +799,6 @@ fn draw_glyph_button(
             ..HeaderButtonState::default()
         },
     );
-}
-
-enum BreadcrumbKind {
-    Home,
-    Separator,
-    Segment {
-        label: String,
-        target: String,
-        current: bool,
-    },
-}
-
-struct BreadcrumbPlacement {
-    rect: Rect,
-    kind: BreadcrumbKind,
-}
-
-fn breadcrumb_placements(
-    canvas: &Canvas,
-    window: &ChooserWindow,
-    area: Rect,
-    style: &UiStyle,
-) -> Vec<BreadcrumbPlacement> {
-    let ink = Paint::new(1.0, 1.0, 1.0, 1.0);
-    let label_style = style_text(style, PATH_FONT_SIZE, ink, TextStyleWeight::Bold);
-    let mut local: Vec<(f64, f64, BreadcrumbKind)> = Vec::new();
-    let mut x = 0.0;
-    local.push((x, 24.0, BreadcrumbKind::Home));
-    x += 24.0;
-    let parts: Vec<&str> = window
-        .display_path
-        .as_deref()
-        .unwrap_or(&window.path)
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .collect();
-    let mut prefix = String::new();
-    for (index, part) in parts.iter().enumerate() {
-        prefix.push('/');
-        prefix.push_str(part);
-        let sep_x = x + 2.0;
-        local.push((sep_x, 7.0, BreadcrumbKind::Separator));
-        x = sep_x + 7.0 + 2.0;
-        let label = canvas.pango_layout_logical(part, &label_style);
-        let width = canvas.layout_metrics(&label).logical_width.ceil();
-        let button_w = (width + 16.0).max(24.0);
-        local.push((
-            x,
-            button_w,
-            BreadcrumbKind::Segment {
-                label: (*part).to_string(),
-                target: prefix.clone(),
-                current: index + 1 == parts.len(),
-            },
-        ));
-        x += button_w;
-    }
-    let total = x;
-    let offset = (total - area.width).max(0.0);
-    let shift = area.x - offset;
-    local
-        .into_iter()
-        .map(|(x, width, kind)| BreadcrumbPlacement {
-            rect: Rect::new(shift + x, 6.0, width, 34.0),
-            kind,
-        })
-        .collect()
 }
 
 fn entry_text_style(size: f64, colour: Paint) -> TextStyle {
@@ -1125,50 +962,21 @@ fn draw_path_bar(
         );
         return;
     }
-    let home_style = style_text(style, PATH_FONT_SIZE, palette.ink, TextStyleWeight::Bold);
-    let sep_style = style_text(style, 11.0, palette.dim, TextStyleWeight::Normal);
-    let placements = breadcrumb_placements(canvas, window, area, style);
-    let cr = canvas.context();
-    let _ = cr.save();
-    cr.rectangle(area.x, area.y, area.width.max(0.0), area.height.max(0.0));
-    cr.clip();
-    for placement in placements {
-        match placement.kind {
-            BreadcrumbKind::Home => {
-                let home_layout = canvas.pango_layout_logical(GLYPH_HOME, &home_style);
-                let (home_w, _) = canvas.layout_pixel_size(&home_layout);
-                let home_label = Rect::new(placement.rect.x + 8.0, 9.0, f64::from(home_w), 28.0);
-                draw_text(
-                    canvas,
-                    home_label,
-                    GLYPH_HOME,
-                    &home_style,
-                    TextAlign::Center,
-                );
-            }
-            BreadcrumbKind::Separator => {
-                draw_text(
-                    canvas,
-                    Rect::new(placement.rect.x, placement.rect.y, 7.0, 34.0),
-                    GLYPH_CHEVRON,
-                    &sep_style,
-                    TextAlign::Center,
-                );
-            }
-            BreadcrumbKind::Segment { label, current, .. } => {
-                let colour = if current { palette.accent } else { palette.ink };
-                let label_style = style_text(style, PATH_FONT_SIZE, colour, TextStyleWeight::Bold);
-                let label_rect = Rect::new(
-                    placement.rect.x + 8.0,
-                    9.0,
-                    (placement.rect.width - 16.0).max(0.0),
-                    28.0,
-                );
-                draw_text(canvas, label_rect, &label, &label_style, TextAlign::Left);
-            }
-        }
-    }
-    let _ = cr.restore();
+    let _ = path_navigator::draw_path_navigator(
+        canvas,
+        style,
+        &layout.path_nav,
+        PathNavigatorPalette {
+            ink: palette.ink,
+            dim: palette.dim,
+            accent: palette.accent,
+        },
+        PathNavigatorState {
+            hovered: window.hover_segment,
+            drop_target: None,
+            drop_pulse: 1.0,
+        },
+    );
 }
 
 fn draw_places(
@@ -1510,32 +1318,105 @@ fn draw_listing(
     }
 }
 
-fn fill_triangle(canvas: &Canvas, a: Point, b: Point, c: Point, colour: Paint) {
-    let cr = canvas.context();
-    cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
-    cr.new_path();
-    cr.move_to(a.x, a.y);
-    cr.line_to(b.x, b.y);
-    cr.line_to(c.x, c.y);
-    cr.close_path();
-    let _ = cr.fill();
-}
-
 fn draw_status(
     canvas: &Canvas,
     window: &ChooserWindow,
     layout: &ChooserLayout,
     style: &mut UiStyle,
     palette: ChooserPalette,
+    hover: &ChooserHover,
 ) {
-    let _ = style;
+    let status_right = layout
+        .name_entry
+        .map(|rect| rect.x - 8.0)
+        .unwrap_or(layout.cancel_button.x - 8.0)
+        .min(layout.status.right());
+    let status_rect = Rect::new(
+        layout.status.x,
+        layout.status.y,
+        (status_right - layout.status.x).max(0.0),
+        layout.status.height,
+    );
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.rectangle(
+        status_rect.x,
+        status_rect.y,
+        status_rect.width,
+        status_rect.height,
+    );
+    cr.clip();
     draw_status_fallback_line(
         canvas,
         &UiStyle::builtin().font_family,
-        layout.status,
+        status_rect,
         &window.status_text(),
         palette.muted,
     );
+    let _ = cr.restore();
+    if let Some(rect) = layout.name_entry {
+        draw_name_entry(canvas, window, rect, style, palette);
+    }
+    draw_footer_glyph_button(
+        canvas,
+        style,
+        layout.cancel_button,
+        GLYPH_CANCEL,
+        palette.ink,
+        hover.cancel,
+        false,
+        palette,
+    );
+    draw_footer_glyph_button(
+        canvas,
+        style,
+        layout.accept_button,
+        GLYPH_ACCEPT,
+        palette.accent,
+        hover.accept,
+        true,
+        palette,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_footer_glyph_button(
+    canvas: &Canvas,
+    style: &UiStyle,
+    rect: Rect,
+    glyph: &str,
+    colour: Paint,
+    hovered: bool,
+    active: bool,
+    palette: ChooserPalette,
+) {
+    let draw_colour = if active { palette.accent } else { colour };
+    let text_style = style_text(style, FOOTER_GLYPH_SIZE, draw_colour, TextStyleWeight::Bold);
+    let layout = canvas.pango_layout_logical(glyph, &text_style);
+    let metrics = canvas.layout_metrics(&layout);
+    let x = rect.x + ((rect.width - metrics.logical_width.ceil()) * 0.5).floor();
+    let y = rect.y + ((rect.height - metrics.logical_height.ceil()) * 0.5).floor();
+    let glow = if active || hovered {
+        Some(if active {
+            palette.accent
+        } else {
+            HOVER_GLOW_COLOUR
+        })
+    } else {
+        None
+    };
+    if let Some(glow_colour) = glow {
+        glow::draw_text_glow(
+            canvas,
+            &layout,
+            x,
+            y,
+            &metrics,
+            glow_colour,
+            HOVER_GLOW_BLUR,
+        );
+    }
+    canvas.draw_layout(x, y, &layout);
 }
 
 fn draw_name_entry(
@@ -1556,87 +1437,92 @@ fn draw_name_entry(
         palette.ink,
         palette.accent,
         palette.selection,
-        ENTRY_FONT_SIZE,
-        8.0,
+        DEFAULT_FONT_SIZE,
+        6.0,
     );
 }
 
-fn draw_action_bar(
+pub(crate) const TOOLTIP_BACK: u64 = 1;
+pub(crate) const TOOLTIP_FORWARD: u64 = 2;
+pub(crate) const TOOLTIP_UP: u64 = 3;
+pub(crate) const TOOLTIP_HIDDEN: u64 = 4;
+pub(crate) const TOOLTIP_PREVIEW: u64 = 5;
+pub(crate) const TOOLTIP_RELOAD: u64 = 6;
+pub(crate) const TOOLTIP_CANCEL: u64 = 7;
+pub(crate) const TOOLTIP_ACCEPT: u64 = 8;
+const TOOLTIP_PLACE_BASE: u64 = 100;
+const TOOLTIP_SEGMENT_BASE: u64 = 1000;
+
+/// Tooltip target id for a place row.
+pub fn tooltip_place_id(index: usize) -> u64 {
+    TOOLTIP_PLACE_BASE + index as u64
+}
+
+/// Tooltip target id for one breadcrumb segment.
+pub fn tooltip_segment_id(index: usize) -> u64 {
+    TOOLTIP_SEGMENT_BASE + index as u64
+}
+
+fn tooltip_anchor(
+    window: &ChooserWindow,
+    layout: &ChooserLayout,
+    target: u64,
+) -> Option<(Rect, String)> {
+    match target {
+        TOOLTIP_BACK => Some((layout.back_button, "back".to_string())),
+        TOOLTIP_FORWARD => Some((layout.forward_button, "forward".to_string())),
+        TOOLTIP_UP => Some((layout.up_button, "up".to_string())),
+        TOOLTIP_HIDDEN => Some((layout.hidden_button, "hidden files".to_string())),
+        TOOLTIP_PREVIEW => Some((layout.preview_toggle, "preview".to_string())),
+        TOOLTIP_RELOAD => Some((layout.reload_button, "reload".to_string())),
+        TOOLTIP_CANCEL => Some((layout.cancel_button, "cancel".to_string())),
+        TOOLTIP_ACCEPT => Some((layout.accept_button, window.accept_text())),
+        id if (TOOLTIP_PLACE_BASE..TOOLTIP_SEGMENT_BASE).contains(&id) => {
+            let index = (id - TOOLTIP_PLACE_BASE) as usize;
+            let place = window.places.get(index)?;
+            Some((
+                tinshell_ui::file_browser::place_row_rect(
+                    layout.places,
+                    index,
+                    window.places_scroll,
+                ),
+                place.label.clone(),
+            ))
+        }
+        id if id >= TOOLTIP_SEGMENT_BASE => {
+            let index = (id - TOOLTIP_SEGMENT_BASE) as usize;
+            let segment: &BreadcrumbSegment = layout.path_nav.segments.get(index)?;
+            let label = if segment.target.as_ref() == "/" {
+                "root".to_string()
+            } else {
+                segment.label.to_string()
+            };
+            Some((segment.rect, label))
+        }
+        _ => None,
+    }
+}
+
+fn draw_chooser_tooltip(
     canvas: &Canvas,
     window: &ChooserWindow,
     layout: &ChooserLayout,
-    style: &mut UiStyle,
-    palette: ChooserPalette,
-    hover: &ChooserHover,
+    style: &UiStyle,
 ) {
-    let action_y = layout.action_bar.y + ACTION_BAR_PAD_Y;
-    let button_h = ACTION_HEIGHT;
-    if let (Some(rect), Some(name)) = (layout.filter_dropdown, window.active_filter_name()) {
-        if hover.filter {
-            canvas.fill_rounded_rect(rect, CornerRadii::uniform(8.0), palette.hover);
-        }
-        let text_style = style_text(style, DEFAULT_FONT_SIZE, palette.ink, TextStyleWeight::Bold);
-        let label = Rect::new(
-            rect.x + 8.0,
-            action_y + 4.0,
-            (rect.width - 38.0).max(0.0),
-            26.0,
-        );
-        draw_text(canvas, label, name, &text_style, TextAlign::Left);
-        let arrow = filter_arrow_rect(rect);
-        fill_triangle(
-            canvas,
-            Point::new(arrow.x, arrow.y),
-            Point::new(arrow.right(), arrow.y),
-            Point::new(arrow.x + arrow.width / 2.0, arrow.bottom()),
-            palette.dim,
-        );
-    }
-    if let Some(rect) = layout.name_entry {
-        draw_name_entry(canvas, window, rect, style, palette);
-    }
-    let preview_glyph = if window.preview_session.enabled {
-        GLYPH_EYE
-    } else {
-        GLYPH_EYE_OFF
+    let Some(target) = window.tooltip_state.visible() else {
+        return;
     };
-    draw_centered_glyph(
+    let Some((anchor, text)) = tooltip_anchor(window, layout, target) else {
+        return;
+    };
+    let palette = ChooserPalette::from_appearance(&window.settings.appearance);
+    let _ = tooltip::draw_tooltip(
         canvas,
-        layout.preview_toggle.x + 15.0,
-        action_y + 3.0,
-        button_h - 6.0,
-        preview_glyph,
-        GLYPH_FONT_SIZE,
+        &style.font_family,
+        anchor,
+        layout.surface,
+        &text,
         palette.ink,
-    );
-    let button_palette = ActionButtonPalette {
-        ink: palette.ink,
-        muted: palette.muted,
-        accent: palette.accent,
-        hover: palette.hover,
-        primary_ink: PRIMARY_INK,
-        font_size: DEFAULT_FONT_SIZE,
-    };
-    draw_action_button(
-        canvas,
-        style,
-        layout.cancel_button,
-        "Cancel",
-        false,
-        hover.cancel,
-        true,
-        button_palette,
-    );
-    let label = window.accept_text();
-    draw_action_button(
-        canvas,
-        style,
-        layout.accept_button,
-        &label,
-        true,
-        hover.accept,
-        true,
-        button_palette,
     );
 }
 
@@ -1758,87 +1644,6 @@ pub fn preview_open_box(window: &ChooserWindow, pane: Rect) -> Option<Rect> {
 }
 
 /// Popup panel for the open filter list.
-pub fn filter_popup_rect(window: &ChooserWindow, layout: &ChooserLayout) -> Option<Rect> {
-    let trigger = layout.filter_dropdown?;
-    let count = window.options.filters.len();
-    if count == 0 {
-        return None;
-    }
-    let width = window
-        .options
-        .filters
-        .iter()
-        .map(|filter| filter_popup_natural_width(&filter.name))
-        .fold(trigger.width.max(120.0), f64::max);
-    let max_available = (layout.surface.right() - 8.0 - trigger.x).max(trigger.width);
-    let width = width.min(max_available);
-    let height = count as f64 * 30.0 + 8.0;
-    let bottom = trigger.y - 4.0;
-    let top = (bottom - height).max(layout.header.bottom());
-    Some(Rect::new(trigger.x, top, width, bottom - top))
-}
-
-/// Filter option hit boxes in popup order.
-pub fn filter_option_boxes(window: &ChooserWindow, layout: &ChooserLayout) -> Vec<(Rect, usize)> {
-    let Some(panel) = filter_popup_rect(window, layout) else {
-        return Vec::new();
-    };
-    window
-        .options
-        .filters
-        .iter()
-        .enumerate()
-        .map(|(index, _)| {
-            let rect = Rect::new(
-                panel.x + 4.0,
-                panel.y + 4.0 + index as f64 * 30.0,
-                (panel.width - 8.0).max(0.0),
-                30.0,
-            );
-            (rect, index)
-        })
-        .collect()
-}
-
-fn draw_filter_popup(
-    canvas: &Canvas,
-    window: &ChooserWindow,
-    layout: &ChooserLayout,
-    style: &mut UiStyle,
-    palette: ChooserPalette,
-    hover: &ChooserHover,
-) {
-    if !hover.filter_open {
-        return;
-    }
-    let Some(panel) = filter_popup_rect(window, layout) else {
-        return;
-    };
-    canvas.fill_rounded_rect(panel, CornerRadii::uniform(10.0), palette.card_solid);
-    canvas.stroke_rounded_rect(panel, CornerRadii::uniform(10.0), palette.hairline, 1.0);
-    for (rect, index) in filter_option_boxes(window, layout) {
-        if hover.filter_option == Some(index) {
-            canvas.fill_rounded_rect(rect, CornerRadii::uniform(6.0), palette.hover);
-        }
-        let Some(filter) = window.options.filters.get(index) else {
-            continue;
-        };
-        let weight = if window.active_filter == Some(index) {
-            TextStyleWeight::Bold
-        } else {
-            TextStyleWeight::Normal
-        };
-        let text_style = style_text(style, DEFAULT_FONT_SIZE, palette.ink, weight);
-        let label = Rect::new(
-            rect.x + 8.0,
-            rect.y + 3.0,
-            (rect.width - 16.0).max(0.0),
-            24.0,
-        );
-        draw_text(canvas, label, &filter.name, &text_style, TextAlign::Left);
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn draw_preview_placeholder(
     canvas: &Canvas,
@@ -1958,20 +1763,8 @@ fn draw_preview(
     body_size: f64,
     icon_size: f64,
 ) {
-    // Gtk.Paned paints its 9 px separator background behind the pane; the
-    // pane's left border and handle line layer over it.
-    canvas.fill_rect(
-        Rect::new(pane.x - 2.0, pane.y, 9.0, pane.height),
-        Paint::new(1.0, 1.0, 1.0, 0.08),
-    );
-    canvas.fill_rect(
-        Rect::new(pane.x - 2.0, pane.y, 1.0, pane.height),
-        Paint::new(1.0, 1.0, 1.0, 0.15),
-    );
-    canvas.fill_rect(
-        Rect::new(pane.x - 1.0, pane.y, 1.0, pane.height),
-        palette.hairline,
-    );
+    let outer = Rect::new(pane.x - 1.0, pane.y, pane.width + 1.0, pane.height);
+    preview_divider::draw_preview_divider_line(canvas, outer, pane.x - 2.0, palette.hairline);
     let note_size = (body_size - 3.0).max(10.0);
     let preview = compute_preview_layout(window, pane);
     draw_preview_view(
@@ -2265,46 +2058,24 @@ pub fn modal_button_boxes(layout: &ChooserLayout, modal: &Modal) -> (Rect, Optio
     (geometry.primary, geometry.secondary)
 }
 
-/// Breadcrumb hit boxes in the same order and geometry as `draw_path_bar`.
-/// Each box carries the path its click navigates to.
-pub fn breadcrumb_boxes(window: &ChooserWindow, layout: &ChooserLayout) -> Vec<(Rect, String)> {
-    let boxes = std::cell::RefCell::new(Vec::new());
-    let area = layout.path_area;
-    let _ = tinshell_ui::HeadlessSurface::render(
-        tinshell_ui::RenderTarget::new(1.0, 1.0, 1.0),
-        |canvas| {
-            let mut ui_style = UiStyle::builtin();
-            ui_style.font_family = FONT_FAMILY.to_string();
-            let result = breadcrumb_placements(canvas, window, area, &ui_style)
-                .into_iter()
-                .filter_map(|placement| {
-                    let target = match placement.kind {
-                        BreadcrumbKind::Home => "/".to_string(),
-                        BreadcrumbKind::Separator => return None,
-                        BreadcrumbKind::Segment { target, .. } => target,
-                    };
-                    let left = placement.rect.x.max(area.x);
-                    let right = placement.rect.right().min(area.right());
-                    if right <= left {
-                        return None;
-                    }
-                    Some((
-                        Rect::new(left, placement.rect.y, right - left, placement.rect.height),
-                        target,
-                    ))
-                })
-                .collect();
-            *boxes.borrow_mut() = result;
-        },
-    );
-    boxes.into_inner()
+/// Breadcrumb hit boxes in the same order and geometry as the shared path
+/// navigator. Each box carries the path its click navigates to; separator
+/// chevrons carry an empty target.
+pub fn breadcrumb_boxes(_window: &ChooserWindow, layout: &ChooserLayout) -> Vec<(Rect, String)> {
+    breadcrumb_hit_boxes(&layout.path_nav)
+        .into_iter()
+        .filter_map(|(rect, index)| {
+            let segment = layout.path_nav.segments.get(index)?;
+            Some((rect, segment.target.to_string()))
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::field_reassign_with_default)]
     use super::*;
-    use crate::chooser::{ChooserMode, ChooserOptions, Filter};
+    use crate::chooser::{ChooserMode, ChooserOptions};
     use crate::config::PortalSettings;
     use crate::pointer::{ChooserHit, PortalPointerState, handle_pointer, hit_test};
     use crate::window::{ChooserWindow, Focus, Modal, PendingAccept};
@@ -2312,6 +2083,7 @@ mod tests {
     use tinshell_paths::{MapEnv, Paths};
     use tinshell_ui::HeadlessSurface;
     use tinshell_ui::file_browser::{place_row_rect, places_content_height, places_max_scroll};
+    use tinshell_ui::preview_divider::{PANED_HANDLE_STRIP, PREVIEW_MIN_WIDTH};
 
     fn fixture(name: &str) -> (Paths, std::path::PathBuf, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
@@ -2392,21 +2164,23 @@ mod tests {
     }
 
     #[test]
-    fn geometry_keeps_body_between_header_status_and_action_bar() {
+    fn geometry_keeps_body_between_header_and_thin_status_footer() {
         let (paths, dir, home) = fixture("geometry");
         let window = window_for(&paths, &home);
         let layout = ChooserLayout::compute(&window);
         assert_eq!(layout.surface, Rect::new(0.0, 0.0, 630.0, 420.0));
-        assert_eq!(layout.header.height, 47.0);
-        assert_eq!(layout.body.y, 47.0);
-        assert_eq!(layout.body.bottom() + 26.0 + 1.0 + 46.0, 420.0);
+        assert_eq!(layout.header.height, 45.0);
+        assert_eq!(layout.body.y, 45.0);
+        assert_eq!(layout.body.bottom() + 26.0, 420.0);
         assert_eq!(layout.status.height, 26.0);
-        assert_eq!(layout.action_bar.height, 46.0);
         assert_eq!(layout.places.width, 150.0);
         assert!(layout.back_button.x < layout.forward_button.x);
         assert!(layout.forward_button.x < layout.up_button.x);
-        assert!(layout.hidden_button.x < layout.reload_button.x);
+        assert!(layout.hidden_button.x < layout.preview_toggle.x);
+        assert!(layout.preview_toggle.x < layout.reload_button.x);
         assert!(layout.cancel_button.right() < layout.accept_button.x);
+        assert_eq!(layout.cancel_button.y, layout.status.y);
+        assert_eq!(layout.accept_button.y, layout.status.y);
         assert!(layout.preview.is_none());
         assert_eq!(layout.columns.name_column.width, 317.0);
         assert_eq!(layout.columns.size_column.width, 63.0);
@@ -2528,7 +2302,7 @@ mod tests {
         );
         let layout = ChooserLayout::compute(&open);
         let pane = layout.preview.expect("preview pane visible");
-        assert_eq!(pane, Rect::new(378.0, 48.0, 252.0, 299.0));
+        assert_eq!(pane, Rect::new(378.0, 46.0, 252.0, 348.0));
         assert_eq!(layout.listing.width, 218.0);
         assert_eq!(layout.listing.right(), pane.x - (PANED_HANDLE_STRIP + 1.0));
         assert_eq!(
@@ -2650,14 +2424,22 @@ mod tests {
         // Body interior outside the places rows: card colour at 50% alpha.
         let (_, _, _, alpha) = pixel(&image, 2, 200);
         assert_eq!(alpha, 128, "card alpha 0.5 at scale 1");
-        // Action primary button accent fill.
+        // Glyph-only accept action paints the selection-colour checkmark on
+        // the thin footer strip with no rectangular fill.
         let accept = layout.accept_button;
-        let (r, g, b, _) = pixel(
-            &image,
-            (accept.x + 4.0) as usize,
-            (accept.y + accept.height / 2.0) as usize,
-        );
-        assert_eq!((r, g, b), (138, 181, 247));
+        let (_, _, _, corner_alpha) =
+            pixel(&image, (accept.x + 1.0) as usize, (accept.y + 1.0) as usize);
+        assert_eq!(corner_alpha, 128, "accept action stays glyph-only");
+        let mut accent_pixels = 0usize;
+        for y in accept.y as usize..accept.bottom() as usize {
+            for x in accept.x as usize..accept.right() as usize {
+                let (r, g, b, _) = pixel(&image, x, y);
+                if b > r.saturating_add(30) && b > g.saturating_add(10) {
+                    accent_pixels += 1;
+                }
+            }
+        }
+        assert!(accent_pixels > 0, "accept checkmark uses the accent ink");
         // Select a row and check the shared Files-style blue text glow
         // replaces the old rectangular selection fill and accent edge.
         let index = window
@@ -2704,7 +2486,7 @@ mod tests {
         let layout = ChooserLayout::compute(&window);
         let top = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
         window.scroll_offset = 300.0;
-        let scrolled = render_pixels(&window, &ChooserHover::default(), 630.0, 360.0);
+        let scrolled = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
         let header_x = (layout.listing.x + 40.0) as usize;
         let header_y = (layout.header.y + 15.0) as usize;
         assert_eq!(
@@ -2795,7 +2577,7 @@ mod tests {
         let (paths, dir, home) = fixture("path-edit");
         let mut window = window_for(&paths, &home);
         let layout = ChooserLayout::compute(&window);
-        assert_eq!(layout.path_area, Rect::new(110.0, 6.0, 444.0, 34.0));
+        assert_eq!(layout.path_area, Rect::new(108.0, 6.0, 414.0, 34.0));
         assert!(layout.path_area.right() < layout.hidden_button.x);
         let base = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
         window.begin_path_edit();
@@ -2804,7 +2586,16 @@ mod tests {
             Some((0, window.path_input.char_count()))
         );
         let selected = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
-        assert_ne!(pixel(&base, 553, 20), pixel(&selected, 553, 20));
+        let mut path_changed = false;
+        for y in (layout.path_area.y as usize)..(layout.path_area.bottom() as usize) {
+            for x in (layout.path_area.x as usize)..(layout.path_area.right() as usize) {
+                if pixel(&base, x, y) != pixel(&selected, x, y) {
+                    path_changed = true;
+                    break;
+                }
+            }
+        }
+        assert!(path_changed, "path editor replaces the breadcrumb strip");
         let (red, _, blue, _) = pixel(&selected, 125, 14);
         assert!(blue > red, "selected path text carries the selection fill");
         window.path_input.clear_selection();
@@ -2907,7 +2698,8 @@ mod tests {
             &paths,
         );
         let layout = ChooserLayout::compute(&filtered);
-        assert!(layout.filter_dropdown.is_some());
+        assert!(layout.name_entry.is_none());
+        assert!(layout.preview.is_none());
         assert_eq!(filtered.visible_entries().len(), 3);
         filtered.set_filter(1);
         assert_eq!(filtered.visible_entries().len(), 2);
@@ -2957,10 +2749,22 @@ mod tests {
         for index in 0..20 {
             std::fs::write(home.join(format!("entry-{index:02}.txt")), b"row").unwrap();
         }
+        let bookmarks = paths.config_home.join("gtk-3.0/bookmarks");
+        std::fs::create_dir_all(bookmarks.parent().unwrap()).unwrap();
+        let mut bookmark_body = String::new();
+        for index in 0..8 {
+            let dir = home.join(format!("Bookmark{index}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            bookmark_body.push_str(&format!(
+                "file://{} Bookmark{index}\n",
+                dir.to_string_lossy()
+            ));
+        }
+        std::fs::write(&bookmarks, bookmark_body).unwrap();
         let mut window = window_for(&paths, &home);
         window.settings.window.default_height = 360.0;
         assert!(
-            window.places.len() >= 6,
+            window.places.len() >= 12,
             "fixture exposes a long places rail"
         );
         let layout = ChooserLayout::compute(&window);
@@ -2971,18 +2775,13 @@ mod tests {
         let blank = render_pixels(&window, &ChooserHover::default(), 630.0, 360.0);
         window.places = saved_places;
         assert_eq!(
-            pixel(&top, 50, (layout.action_bar.y + 8.0) as usize),
-            pixel(&blank, 50, (layout.action_bar.y + 8.0) as usize),
-            "rail rows never paint over the action bar"
-        );
-        assert_eq!(
             pixel(&top, 50, (layout.status.y + 8.0) as usize),
             pixel(&blank, 50, (layout.status.y + 8.0) as usize),
             "rail rows never paint over the status line"
         );
         assert!(
             !matches!(
-                hit_test(&window, false, 50.0, layout.action_bar.y + 12.0),
+                hit_test(&window, false, 50.0, layout.status.y + 12.0),
                 ChooserHit::Place(_)
             ),
             "off-rail rows are not hit targets"
@@ -3003,7 +2802,10 @@ mod tests {
         assert_eq!(window.places_scroll, step);
         let event = WindowEvent::Pointer {
             window: WindowId(0),
-            kind: PointerKind::Axis { dx: 0.0, dy: 100.0 },
+            kind: PointerKind::Axis {
+                dx: 0.0,
+                dy: max_scroll * 2.0,
+            },
             source: InputSource::Pointer,
             x: 40.0,
             y: layout.places.y + 40.0,
@@ -3082,76 +2884,6 @@ mod tests {
         window.modal = Some(long_detail);
         let wrapped = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
         assert_ne!(short.1, wrapped.1);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn filter_dropdown_arrow_and_long_labels_stay_inside_the_action_bar() {
-        let (paths, dir, home) = fixture("filter-fit");
-        let folder = home.to_string_lossy().into_owned();
-        let long_name = "All world files with long filter name".to_string();
-        let options = |filters: Vec<Filter>, name: Option<&str>| {
-            let mut options = ChooserOptions::default();
-            options.current_folder = Some(folder.clone());
-            options.current_name = name.map(str::to_string);
-            options.filters = filters;
-            options
-        };
-        let filter = |name: &str| Filter {
-            name: name.to_string(),
-            rules: Vec::new(),
-        };
-
-        let short = ChooserWindow::new(
-            ChooserMode::OpenFile,
-            options(vec![filter("PNG"), filter("Text files")], None),
-            PortalSettings::defaults(),
-            &paths,
-        );
-        let short_layout = ChooserLayout::compute(&short);
-        let short_rect = short_layout.filter_dropdown.unwrap();
-        let arrow = filter_arrow_rect(short_rect);
-        assert!(arrow.x >= short_rect.x);
-        assert!(arrow.right() <= short_rect.right());
-        assert!(arrow.x < short_rect.x + 157.0);
-        assert!(short_rect.width < filter_natural_width("Text files"));
-        let popup = filter_popup_rect(&short, &short_layout).unwrap();
-        assert!(popup.width >= short_rect.width);
-
-        let long = ChooserWindow::new(
-            ChooserMode::OpenFile,
-            options(vec![filter(&long_name), filter("Text files")], None),
-            PortalSettings::defaults(),
-            &paths,
-        );
-        let long_layout = ChooserLayout::compute(&long);
-        let long_rect = long_layout.filter_dropdown.unwrap();
-        assert!(long_rect.right() <= long_layout.cancel_button.x - 8.0 - 32.0);
-        assert!(long_layout.preview_toggle.x >= long_rect.right() + 8.0);
-        assert!(long_layout.preview_toggle.right() < long_layout.cancel_button.x);
-        let long_popup = filter_popup_rect(&long, &long_layout).unwrap();
-        assert_eq!(long_rect.width, filter_natural_width(&long_name));
-        assert!(long_popup.width >= long_rect.width);
-        assert!(long_popup.right() <= long_layout.surface.right() - 8.0 + 0.001);
-
-        let save = ChooserWindow::new(
-            ChooserMode::SaveFile,
-            options(vec![filter(&long_name)], Some("out.txt")),
-            PortalSettings::defaults(),
-            &paths,
-        );
-        let save_layout = ChooserLayout::compute(&save);
-        let save_rect = save_layout.filter_dropdown.unwrap();
-        let entry = save_layout.name_entry.unwrap();
-        assert_eq!(entry.x, save_rect.right() + 8.0);
-        assert!(save_layout.preview_toggle.x >= entry.right() + 8.0);
-        assert!(save_layout.preview_toggle.right() < save_layout.cancel_button.x);
-
-        let short_px = render_pixels(&short, &ChooserHover::default(), 630.0, 420.0);
-        let long_px = render_pixels(&long, &ChooserHover::default(), 630.0, 420.0);
-        let save_px = render_pixels(&save, &ChooserHover::default(), 630.0, 420.0);
-        assert_ne!(short_px.1, long_px.1);
-        assert_ne!(long_px.1, save_px.1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3242,7 +2974,14 @@ mod tests {
             cache.buckets.clear();
             cache.count = 0;
         });
-        let style = action_text_style(TextStyleWeight::Bold);
+        let mut plain = UiStyle::builtin();
+        plain.font_family = FONT_FAMILY.to_string();
+        let style = style_text(
+            &plain,
+            DEFAULT_FONT_SIZE,
+            Paint::new(1.0, 1.0, 1.0, 1.0),
+            TextStyleWeight::Bold,
+        );
         let first = measure_text_width("Open", &style);
         assert_eq!(text_width_cache_len(), 1);
         let second = measure_text_width("Open", &style);
@@ -3282,11 +3021,10 @@ mod tests {
         let open = window_for(&paths, &home);
         assert_eq!(open.places.len(), 10);
         let layout = ChooserLayout::compute(&open);
-        assert_eq!(layout.body.y, 47.0);
-        assert_eq!(layout.body.height, 300.0);
+        assert_eq!(layout.body.y, 45.0);
+        assert_eq!(layout.body.height, 349.0);
         assert_eq!(layout.status.height, 26.0);
-        assert_eq!(layout.action_bar.height, 46.0);
-        assert_eq!(layout.places.height, 299.0);
+        assert_eq!(layout.places.height, 348.0);
         assert_eq!(places_content_height(10), 280.0);
         assert_eq!(places_max_scroll(10, layout.places.height), 0.0);
         let last_place = place_row_rect(layout.places, 9, 0.0);
@@ -3300,19 +3038,19 @@ mod tests {
         );
         assert_eq!(
             (layout.accept_button.width, layout.accept_button.height),
-            (52.0, 34.0)
+            (28.0, 26.0)
         );
         assert_eq!(
             (layout.cancel_button.width, layout.cancel_button.height),
-            (68.0, 34.0)
+            (28.0, 26.0)
         );
-        assert_eq!(layout.preview_toggle.x, 8.0);
+        assert_eq!(layout.preview_toggle.x, 558.0);
         assert_eq!(
             (layout.preview_toggle.width, layout.preview_toggle.height),
             (32.0, 34.0)
         );
-        assert_eq!(layout.accept_button.x, 570.0);
-        assert_eq!(layout.cancel_button.x, 494.0);
+        assert_eq!(layout.accept_button.x, 598.0);
+        assert_eq!(layout.cancel_button.x, 568.0);
 
         let mut save_options = crate::chooser::ChooserOptions::default();
         save_options.current_folder = Some(home.to_string_lossy().into_owned());
@@ -3325,9 +3063,9 @@ mod tests {
         );
         let save_layout = ChooserLayout::compute(&save_files);
         let entry = save_layout.name_entry.unwrap();
-        assert_eq!(entry, Rect::new(8.0, 380.0, 299.0, 34.0));
-        assert_eq!(save_layout.preview_toggle.x, 315.0);
-        assert_eq!(save_layout.cancel_button.x, 494.0);
+        assert_eq!(entry, Rect::new(392.0, 395.0, 168.0, 24.0));
+        assert_eq!(save_layout.preview_toggle.x, 558.0);
+        assert_eq!(save_layout.cancel_button.x, 568.0);
 
         let mut name_options = crate::chooser::ChooserOptions::default();
         name_options.current_folder = Some(home.to_string_lossy().into_owned());
@@ -3340,12 +3078,12 @@ mod tests {
         );
         let name_layout = ChooserLayout::compute(&named);
         let entry = name_layout.name_entry.unwrap();
-        assert_eq!(entry, Rect::new(8.0, 380.0, 299.0, 34.0));
+        assert_eq!(entry, Rect::new(392.0, 395.0, 168.0, 24.0));
         assert_eq!(named.name_input.selection(), Some((0, 23)));
         let selected = render_pixels(&named, &ChooserHover::default(), 630.0, 420.0);
         let mut selected_max = 0u8;
-        for x in 20..245 {
-            for y in 385..405 {
+        for x in 400..550 {
+            for y in 398..414 {
                 selected_max = selected_max.max(pixel(&selected, x, y).0);
             }
         }
@@ -3356,12 +3094,255 @@ mod tests {
         named.name_input.clear_selection();
         let plain = render_pixels(&named, &ChooserHover::default(), 630.0, 420.0);
         let mut plain_max = 0u8;
-        for x in 20..245 {
-            for y in 385..405 {
+        for x in 400..550 {
+            for y in 398..414 {
                 plain_max = plain_max.max(pixel(&plain, x, y).0);
             }
         }
         assert!(plain_max >= 225);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn thin_footer_replaces_bottom_action_bar_and_places_glyph_actions_at_right() {
+        let (paths, _dir, home) = fixture("thin-footer");
+        let window = window_for(&paths, &home);
+        let layout = ChooserLayout::compute(&window);
+        assert_eq!(layout.header.height, 45.0);
+        assert_eq!(layout.status.height, 26.0);
+        assert_eq!(layout.status.bottom(), 420.0);
+        assert_eq!(layout.cancel_button.y, layout.status.y);
+        assert_eq!(layout.accept_button.y, layout.status.y);
+        assert_eq!(layout.accept_button.right(), 630.0 - 4.0);
+        assert_eq!(layout.cancel_button.right(), layout.accept_button.x - 2.0);
+        assert!(layout.preview_toggle.y < layout.header.bottom());
+        assert!(layout.preview_toggle.x > layout.hidden_button.x);
+        assert!(layout.preview_toggle.right() < layout.reload_button.x);
+        let image = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        let accept = layout.accept_button;
+        let (_, _, _, alpha) = pixel(&image, (accept.x + 1.0) as usize, (accept.y + 1.0) as usize);
+        assert_eq!(alpha, 128, "footer actions are glyph-only with no fill");
+        let mut accent = 0usize;
+        for y in accept.y as usize..accept.bottom() as usize {
+            for x in accept.x as usize..accept.right() as usize {
+                let (r, g, b, _) = pixel(&image, x, y);
+                if b > r.saturating_add(30) && b > g.saturating_add(10) {
+                    accent += 1;
+                }
+            }
+        }
+        assert!(accent > 0, "accept checkmark uses accent ink");
+        let hovered = render_pixels(
+            &window,
+            &ChooserHover {
+                accept: true,
+                cancel: true,
+                preview: true,
+                ..ChooserHover::default()
+            },
+            630.0,
+            420.0,
+        );
+        assert_ne!(image.1, hovered.1);
+    }
+
+    #[test]
+    fn portal_navigator_scrolls_clicks_edits_and_glows_like_files() {
+        let (paths, dir, home) = fixture("nav-shared");
+        let deep = home.join("alpha/bravo/charlie/delta/echo/foxtrot/golf");
+        std::fs::create_dir_all(&deep).unwrap();
+        let mut options = ChooserOptions::default();
+        options.current_folder = Some(deep.to_string_lossy().into_owned());
+        let mut window = ChooserWindow::new(
+            ChooserMode::OpenFile,
+            options,
+            PortalSettings::defaults(),
+            &paths,
+        );
+        let layout = ChooserLayout::compute(&window);
+        assert!(layout.path_nav.path_scroll.max_offset > 0.0);
+        assert_eq!(
+            layout.path_nav.path_scroll.offset,
+            layout.path_nav.path_scroll.max_offset
+        );
+        assert!(layout.path_nav.path_scroll.left_indicator.is_some());
+        let last = layout.path_nav.segments.last().unwrap();
+        assert!((last.rect.right() - layout.path_area.right()).abs() < 0.01);
+        let boxes = breadcrumb_boxes(&window, &layout);
+        assert!(!boxes.is_empty());
+        let (rect, target) = boxes
+            .iter()
+            .find(|(_, target)| !target.is_empty())
+            .cloned()
+            .unwrap();
+        let mut pointer = PortalPointerState::default();
+        let motion = WindowEvent::Pointer {
+            window: WindowId(0),
+            kind: PointerKind::Motion,
+            source: InputSource::Pointer,
+            x: rect.x + 4.0,
+            y: rect.y + rect.height / 2.0,
+            modifiers: Default::default(),
+            serial: None,
+        };
+        assert!(handle_pointer(&mut window, &mut pointer, &motion));
+        assert!(window.hover_segment.is_some());
+        let hovered = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        window.hover_segment = None;
+        let plain = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        assert_ne!(hovered.1, plain.1, "hovered breadcrumb paints glow");
+        let press = WindowEvent::Pointer {
+            window: WindowId(0),
+            kind: PointerKind::Press(0x110),
+            source: InputSource::Pointer,
+            x: rect.x + 4.0,
+            y: rect.y + rect.height / 2.0,
+            modifiers: Default::default(),
+            serial: None,
+        };
+        assert!(handle_pointer(&mut window, &mut pointer, &press));
+        assert_eq!(window.path, target);
+        window.navigate("/", true);
+        let layout = ChooserLayout::compute(&window);
+        let tail = tinshell_ui::path_navigator::breadcrumb_tail_rect(&layout.path_nav)
+            .expect("short path leaves tail space");
+        let tail_press = WindowEvent::Pointer {
+            window: WindowId(0),
+            kind: PointerKind::Press(0x110),
+            source: InputSource::Pointer,
+            x: tail.x + 4.0,
+            y: tail.y + tail.height / 2.0,
+            modifiers: Default::default(),
+            serial: None,
+        };
+        assert!(handle_pointer(&mut window, &mut pointer, &tail_press));
+        assert!(window.path_editing, "tail click opens the path editor");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn places_rail_hover_glows_without_rectangular_fill() {
+        let (paths, dir, home) = fixture("places-glow");
+        let window = window_for(&paths, &home);
+        let layout = ChooserLayout::compute(&window);
+        let row = place_row_rect(layout.places, 0, 0.0);
+        let base = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        let hovered = render_pixels(
+            &window,
+            &ChooserHover {
+                place: Some(0),
+                ..ChooserHover::default()
+            },
+            630.0,
+            420.0,
+        );
+        let (_, _, _, base_alpha) = pixel(&base, (row.x + 2.0) as usize, (row.y + 2.0) as usize);
+        let (_, _, _, hover_alpha) =
+            pixel(&hovered, (row.x + 2.0) as usize, (row.y + 2.0) as usize);
+        assert_eq!(base_alpha, hover_alpha, "hover paints no rectangular fill");
+        let mut changed = 0usize;
+        let mut white_glow = 0usize;
+        for y in row.y as usize..row.bottom() as usize {
+            for x in row.x as usize..row.right() as usize {
+                let (br, bg, bb, ba) = pixel(&base, x, y);
+                let (hr, hg, hb, ha) = pixel(&hovered, x, y);
+                if (br, bg, bb, ba) != (hr, hg, hb, ha) {
+                    changed += 1;
+                    if hr > br || hg > bg || hb > bb {
+                        white_glow += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            changed > 0 && white_glow > 0,
+            "place hover paints white glow"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tooltips_render_lowercase_from_shared_delay_state() {
+        let (paths, dir, home) = fixture("tooltips");
+        let mut window = window_for(&paths, &home);
+        let base = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        window.tooltip_state.hover(Some(TOOLTIP_BACK), 0);
+        assert_eq!(window.tooltip_state.visible(), None);
+        window.tooltip_state.tick(350);
+        assert_eq!(window.tooltip_state.visible(), Some(TOOLTIP_BACK));
+        let control_tip = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        assert_ne!(base.1, control_tip.1);
+        window.tooltip_state.clear();
+        window.tooltip_state.hover(Some(tooltip_place_id(0)), 0);
+        window.tooltip_state.tick(350);
+        let place_tip = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        assert_ne!(base.1, place_tip.1);
+        window.tooltip_state.clear();
+        window.tooltip_state.hover(Some(TOOLTIP_ACCEPT), 0);
+        window.tooltip_state.tick(350);
+        let accept_tip = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        assert_ne!(base.1, accept_tip.1);
+        assert_eq!(
+            tinshell_ui::tooltip::tooltip_label(&window.accept_text()),
+            window.accept_text().to_lowercase()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shared_divider_width_folds_and_reopens_while_held() {
+        let (paths, dir, home) = fixture("divider-fold");
+        let mut window = window_for(&paths, &home);
+        window.preview_session.enabled = true;
+        let layout = ChooserLayout::compute(&window);
+        let pane = layout.preview.expect("preview pane");
+        let divider_x = pane.x - 2.0;
+        let y = pane.y + pane.height / 2.0;
+        let start_width = window.preview_width().min(preview_max_width(&window));
+        let mut pointer = PortalPointerState::default();
+        let event = |kind| WindowEvent::Pointer {
+            window: WindowId(0),
+            kind,
+            source: InputSource::Pointer,
+            x: divider_x,
+            y,
+            modifiers: Default::default(),
+            serial: None,
+        };
+        assert!(handle_pointer(
+            &mut window,
+            &mut pointer,
+            &event(PointerKind::Press(0x110))
+        ));
+        let fold_x = divider_x + start_width - 40.0;
+        let fold = WindowEvent::Pointer {
+            window: WindowId(0),
+            kind: PointerKind::Motion,
+            source: InputSource::Pointer,
+            x: fold_x,
+            y,
+            modifiers: Default::default(),
+            serial: None,
+        };
+        assert!(handle_pointer(&mut window, &mut pointer, &fold));
+        assert!(
+            !window.preview_session.enabled,
+            "dragging back folds pane shut"
+        );
+        let reopen_x = divider_x + start_width - (PREVIEW_MIN_WIDTH + 40.0);
+        let reopen = WindowEvent::Pointer {
+            window: WindowId(0),
+            kind: PointerKind::Motion,
+            source: InputSource::Pointer,
+            x: reopen_x,
+            y,
+            modifiers: Default::default(),
+            serial: None,
+        };
+        assert!(handle_pointer(&mut window, &mut pointer, &reopen));
+        assert!(
+            window.preview_session.enabled,
+            "dragging back across the threshold reopens the pane"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

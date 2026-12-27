@@ -95,6 +95,11 @@ pub struct ChooserWindow {
     pub preview: PortalPreview,
     pub scroll_offset: f64,
     pub places_scroll: f64,
+    /// Horizontal breadcrumb strip scroll; `None` follows the path tail.
+    pub path_scroll: Option<f64>,
+    pub hover_segment: Option<usize>,
+    /// Shared delayed lowercase tooltip state for header, places and footer actions.
+    pub tooltip_state: tinshell_ui::TooltipState,
     pub flick_listing: tinshell_ui::scroll::FlickScroll,
     pub flick_places: tinshell_ui::scroll::FlickScroll,
     configured_size: Option<(f64, f64)>,
@@ -205,6 +210,9 @@ impl ChooserWindow {
             preview: PortalPreview::new(),
             scroll_offset: 0.0,
             places_scroll: 0.0,
+            path_scroll: None,
+            hover_segment: None,
+            tooltip_state: tinshell_ui::TooltipState::default(),
             flick_listing: tinshell_ui::scroll::FlickScroll::new(),
             flick_places: tinshell_ui::scroll::FlickScroll::new(),
             configured_size: None,
@@ -335,7 +343,12 @@ impl ChooserWindow {
 
     /// Show a directory and re-list it.
     pub fn show_dir(&mut self, target: &str) {
+        let changed = self.path != target;
         self.path = target.to_string();
+        if changed {
+            self.path_scroll = None;
+            self.hover_segment = None;
+        }
         self.path_input.set_text(target);
         self.error = None;
         self.reload_now();
@@ -878,6 +891,14 @@ impl ChooserWindow {
     }
 
     pub fn divider_drag(&mut self, asked_width: f64) -> f64 {
+        self.divider_drag_outcome(asked_width).width
+    }
+
+    /// Apply one shared divider drag step and report whether the pane folded.
+    pub fn divider_drag_outcome(
+        &mut self,
+        asked_width: f64,
+    ) -> tinshell_services::media_preview::DividerOutcome {
         let outcome = divider_drag(
             asked_width,
             &mut self.preview_session,
@@ -889,7 +910,30 @@ impl ChooserWindow {
         } else {
             self.follow_current_item();
         }
-        outcome.width
+        outcome
+    }
+
+    /// Re-enable the preview while the held divider crosses back over the
+    /// reopen threshold, matching Files snap-shut drag behaviour.
+    pub fn reenable_preview(&mut self) {
+        self.preview_session
+            .set_enabled(true, &mut self.preview_store, false);
+        self.preview_settings = self.preview_store.settings();
+        self.follow_current_item();
+    }
+
+    /// Scroll the breadcrumb strip horizontally, clamped to its overflow.
+    pub fn scroll_path_by(&mut self, delta: f64) -> bool {
+        let layout = crate::render::ChooserLayout::compute(self);
+        let max = layout.path_nav.path_scroll.max_offset;
+        if max <= 0.0 {
+            return false;
+        }
+        let current = layout.path_nav.path_scroll.offset;
+        let next = (current + delta).clamp(0.0, max);
+        let changed = (next - current).abs() > f64::EPSILON;
+        self.path_scroll = Some(next);
+        changed
     }
 
     /// Take the shared mode and width from the store and refresh the pane

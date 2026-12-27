@@ -512,7 +512,7 @@ mod tests {
     use super::*;
     use crate::chooser::ChooserMode;
     use crate::dbus::DbusValue;
-    use crate::render::{ChooserLayout, filter_option_boxes, preview_open_box};
+    use crate::render::{ChooserLayout, preview_open_box};
     use std::path::Path;
     use tinshell_app::{
         HostError, InputSource, PointerKind, TouchPhase, WindowBridge, WindowId, WindowPresenter,
@@ -727,98 +727,6 @@ mod tests {
         assert_eq!(deadline, service.runtime.now_ms() + DBUS_RETRY_INTERVAL_MS);
         let _ = service.poll(Some(Duration::ZERO));
         assert!(service.state.next_deadline_ms().is_some());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn pointer_filter_dropdown_opens_and_selects_option_through_bridge() {
-        let dir =
-            std::env::temp_dir().join(format!("tinshell-portal-app-filter-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let home = dir.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join("alpha.txt"), b"alpha").unwrap();
-        std::fs::write(home.join("beta.png"), b"beta").unwrap();
-        let folder = home.to_string_lossy().into_owned();
-        let folder_bytes = DbusValue::Array(
-            folder
-                .bytes()
-                .chain(std::iter::once(0))
-                .map(DbusValue::Byte)
-                .collect(),
-        );
-        let filter = |name: &str, pattern: &str| {
-            DbusValue::Struct(vec![
-                DbusValue::String(name.to_string()),
-                DbusValue::Array(vec![DbusValue::Struct(vec![
-                    DbusValue::UInt32(0),
-                    DbusValue::String(pattern.to_string()),
-                ])]),
-            ])
-        };
-        let mut options = BTreeMap::new();
-        options.insert("current_folder".to_string(), folder_bytes);
-        options.insert(
-            "filters".to_string(),
-            DbusValue::Array(vec![
-                filter("All files", "*"),
-                filter("PNG images", "*.png"),
-            ]),
-        );
-        let (mut app, handle) = mount_request(&dir, "filter", &options);
-        let mut presenter = FakePresenter::default();
-        let mut bridge = WindowBridge::new(1.0);
-        bridge.sync(&mut presenter, &app).unwrap();
-        configure(&mut presenter, &mut bridge, &mut app, &handle, 630, 420);
-        let id = bridge.window_id(&handle).unwrap();
-        let base = surface_bytes(&app.render_window(&handle, 630, 420, 1.0).unwrap());
-
-        let trigger = {
-            let window = app.backend.window(&handle).unwrap();
-            ChooserLayout::compute(window).filter_dropdown.unwrap()
-        };
-        bridge
-            .handle_event(
-                &mut presenter,
-                &mut app,
-                &pointer_event(
-                    id,
-                    PointerKind::Press(0x110),
-                    trigger.x + trigger.width / 2.0,
-                    trigger.y + trigger.height / 2.0,
-                ),
-            )
-            .unwrap();
-        let opened = surface_bytes(&app.render_window(&handle, 630, 420, 1.0).unwrap());
-        assert_ne!(base, opened);
-
-        let option = {
-            let window = app.backend.window(&handle).unwrap();
-            let layout = ChooserLayout::compute(window);
-            filter_option_boxes(window, &layout)[1].0
-        };
-        bridge
-            .handle_event(
-                &mut presenter,
-                &mut app,
-                &pointer_event(
-                    id,
-                    PointerKind::Press(0x110),
-                    option.x + option.width / 2.0,
-                    option.y + option.height / 2.0,
-                ),
-            )
-            .unwrap();
-        let window = app.backend.window(&handle).unwrap();
-        assert_eq!(window.active_filter_name(), Some("PNG images"));
-        let visible: Vec<String> = window
-            .visible_entries()
-            .into_iter()
-            .map(|entry| entry.name)
-            .collect();
-        assert_eq!(visible, vec!["beta.png".to_string()]);
-        let filtered = surface_bytes(&app.render_window(&handle, 630, 420, 1.0).unwrap());
-        assert_ne!(base, filtered);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1256,11 +1164,14 @@ mod tests {
             let window = app.backend.window(&handle).unwrap();
             let layout = ChooserLayout::compute(window);
             let pane = layout.preview.expect("preview pane visible");
+            let start_width = window
+                .preview_width()
+                .min(crate::render::preview_max_width(window));
             (
                 pane.x,
                 pane.y + pane.height / 2.0,
-                layout.surface.width - 8.0 - 320.0,
-                layout.surface.width - 8.0 - 420.0,
+                pane.x + start_width - 240.0,
+                pane.x + start_width - 420.0,
             )
         };
         bridge
@@ -1281,7 +1192,7 @@ mod tests {
             app.backend
                 .window(&handle)
                 .map(|window| window.preview_width()),
-            Some(320.0)
+            Some(240.0)
         );
         bridge
             .handle_event(
@@ -1301,7 +1212,7 @@ mod tests {
             app.backend
                 .window(&handle)
                 .map(|window| window.preview_width()),
-            Some(320.0)
+            Some(240.0)
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -7,14 +7,17 @@ use tinshell_draw::Rect;
 use tinshell_ui::file_browser::{
     COLUMN_HEADER_HEIGHT, ROW_HEIGHT, place_row_rect, places_max_scroll,
 };
+use tinshell_ui::preview_divider::{DIVIDER_HIT_WIDTH, PreviewDividerDrag};
 use tinshell_ui::scroll::ScrollSource;
 use tinshell_ui::{CursorRole, Modifiers};
 
 use crate::fs::SortKey;
 use crate::render::{
-    ChooserHover, ChooserLayout, breadcrumb_boxes, filter_option_boxes, filter_popup_rect,
+    ChooserHover, ChooserLayout, TOOLTIP_ACCEPT, TOOLTIP_BACK, TOOLTIP_CANCEL, TOOLTIP_FORWARD,
+    TOOLTIP_HIDDEN, TOOLTIP_PREVIEW, TOOLTIP_RELOAD, TOOLTIP_UP, breadcrumb_boxes,
     modal_button_boxes, name_entry_drag_to_x, name_entry_press_at_x, path_edit_drag_to_x,
-    path_edit_press_at_x, preview_open_box,
+    path_edit_press_at_x, preview_max_width, preview_open_box, tooltip_place_id,
+    tooltip_segment_id,
 };
 use crate::window::ChooserWindow;
 
@@ -38,9 +41,6 @@ pub enum ChooserHit {
     PreviewDivider,
     PreviewPane,
     PreviewOpen,
-    Filter,
-    FilterPopup,
-    FilterOption(usize),
     NameEntry,
     PreviewToggle,
     Cancel,
@@ -62,10 +62,10 @@ enum TextDragField {
 pub struct PortalPointerState {
     pub hover: ChooserHover,
     pub modifiers: Modifiers,
-    filter_open: bool,
-    dragging_preview: bool,
+    preview_drag: Option<PreviewDividerDrag>,
     text_drag: Option<(TextDragField, usize)>,
     last_row_click: Option<(usize, Instant)>,
+    epoch: Option<Instant>,
 }
 
 fn inside(rect: Rect, x: f64, y: f64) -> bool {
@@ -73,7 +73,7 @@ fn inside(rect: Rect, x: f64, y: f64) -> bool {
 }
 
 /// Resolve the control under a surface-local point.
-pub fn hit_test(window: &ChooserWindow, filter_open: bool, x: f64, y: f64) -> ChooserHit {
+pub fn hit_test(window: &ChooserWindow, _filter_open: bool, x: f64, y: f64) -> ChooserHit {
     let layout = ChooserLayout::compute(window);
     if let Some(modal) = &window.modal {
         let (primary, secondary) = modal_button_boxes(&layout, modal);
@@ -85,21 +85,12 @@ pub fn hit_test(window: &ChooserWindow, filter_open: bool, x: f64, y: f64) -> Ch
         }
         return ChooserHit::None;
     }
-    if filter_open && let Some(panel) = filter_popup_rect(window, &layout) {
-        for (rect, index) in filter_option_boxes(window, &layout) {
-            if inside(rect, x, y) {
-                return ChooserHit::FilterOption(index);
-            }
-        }
-        if inside(panel, x, y) {
-            return ChooserHit::FilterPopup;
-        }
-    }
     for (rect, hit) in [
         (layout.back_button, ChooserHit::Back),
         (layout.forward_button, ChooserHit::Forward),
         (layout.up_button, ChooserHit::Up),
         (layout.hidden_button, ChooserHit::Hidden),
+        (layout.preview_toggle, ChooserHit::PreviewToggle),
         (layout.reload_button, ChooserHit::Reload),
     ] {
         if inside(rect, x, y) {
@@ -112,7 +103,7 @@ pub fn hit_test(window: &ChooserWindow, filter_open: bool, x: f64, y: f64) -> Ch
         }
     } else if inside(layout.path_area, x, y) {
         for (rect, target) in breadcrumb_boxes(window, &layout) {
-            if inside(rect, x, y) {
+            if !target.is_empty() && inside(rect, x, y) {
                 return ChooserHit::Crumb(target);
             }
         }
@@ -129,7 +120,12 @@ pub fn hit_test(window: &ChooserWindow, filter_open: bool, x: f64, y: f64) -> Ch
         }
     }
     if let Some(pane) = layout.preview {
-        let divider = Rect::new(pane.x - 4.0, pane.y, 8.0, pane.height);
+        let divider = Rect::new(
+            pane.x - 2.0 - DIVIDER_HIT_WIDTH / 2.0,
+            pane.y,
+            DIVIDER_HIT_WIDTH,
+            pane.height,
+        );
         if inside(divider, x, y) {
             return ChooserHit::PreviewDivider;
         }
@@ -176,18 +172,12 @@ pub fn hit_test(window: &ChooserWindow, filter_open: bool, x: f64, y: f64) -> Ch
         }
         return ChooserHit::ListingEmpty;
     }
-    if let Some(rect) = layout.filter_dropdown
-        && inside(rect, x, y)
-    {
-        return ChooserHit::Filter;
-    }
     if let Some(rect) = layout.name_entry
         && inside(rect, x, y)
     {
         return ChooserHit::NameEntry;
     }
     for (rect, hit) in [
-        (layout.preview_toggle, ChooserHit::PreviewToggle),
         (layout.cancel_button, ChooserHit::Cancel),
         (layout.accept_button, ChooserHit::Accept),
     ] {
@@ -198,11 +188,8 @@ pub fn hit_test(window: &ChooserWindow, filter_open: bool, x: f64, y: f64) -> Ch
     ChooserHit::None
 }
 
-fn hover_for(hit: &ChooserHit, filter_open: bool) -> ChooserHover {
-    let mut hover = ChooserHover {
-        filter_open,
-        ..ChooserHover::default()
-    };
+fn hover_for(hit: &ChooserHit) -> ChooserHover {
+    let mut hover = ChooserHover::default();
     match hit {
         ChooserHit::Row(index) => hover.row = Some(*index),
         ChooserHit::Place(index) => hover.place = Some(*index),
@@ -211,8 +198,6 @@ fn hover_for(hit: &ChooserHit, filter_open: bool) -> ChooserHover {
         ChooserHit::Up => hover.up = true,
         ChooserHit::Hidden => hover.hidden = true,
         ChooserHit::Reload => hover.reload = true,
-        ChooserHit::Filter => hover.filter = true,
-        ChooserHit::FilterOption(index) => hover.filter_option = Some(*index),
         ChooserHit::PreviewToggle => hover.preview = true,
         ChooserHit::PreviewOpen => hover.preview_open = true,
         ChooserHit::Cancel => hover.cancel = true,
@@ -224,6 +209,87 @@ fn hover_for(hit: &ChooserHit, filter_open: bool) -> ChooserHover {
     hover
 }
 
+fn tooltip_target(
+    hit: &ChooserHit,
+    layout: &ChooserLayout,
+    window: &ChooserWindow,
+    x: f64,
+    y: f64,
+) -> Option<u64> {
+    match hit {
+        ChooserHit::Back => Some(TOOLTIP_BACK),
+        ChooserHit::Forward => Some(TOOLTIP_FORWARD),
+        ChooserHit::Up => Some(TOOLTIP_UP),
+        ChooserHit::Hidden => Some(TOOLTIP_HIDDEN),
+        ChooserHit::PreviewToggle => Some(TOOLTIP_PREVIEW),
+        ChooserHit::Reload => Some(TOOLTIP_RELOAD),
+        ChooserHit::Cancel => Some(TOOLTIP_CANCEL),
+        ChooserHit::Accept => Some(TOOLTIP_ACCEPT),
+        ChooserHit::Place(index) => Some(tooltip_place_id(*index)),
+        _ if !window.path_editing
+            && inside(layout.path_area, x, y)
+            && breadcrumb_boxes(window, layout)
+                .into_iter()
+                .find(|(rect, target)| !target.is_empty() && inside(*rect, x, y))
+                .is_some() =>
+        {
+            layout
+                .path_nav
+                .segments
+                .iter()
+                .enumerate()
+                .find_map(|(i, seg)| {
+                    inside(seg.rect.intersection_or_zero(layout.path_area), x, y)
+                        .then(|| tooltip_segment_id(i))
+                })
+        }
+        _ => None,
+    }
+}
+
+trait RectIntersect {
+    fn intersection_or_zero(self, other: Rect) -> Rect;
+}
+
+impl RectIntersect for Rect {
+    fn intersection_or_zero(self, other: Rect) -> Rect {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let right = self.right().min(other.right());
+        let bottom = self.bottom().min(other.bottom());
+        Rect::new(x, y, (right - x).max(0.0), (bottom - y).max(0.0))
+    }
+}
+
+fn update_hover(
+    window: &mut ChooserWindow,
+    state: &mut PortalPointerState,
+    hit: ChooserHit,
+    x: f64,
+    y: f64,
+) {
+    state.hover = hover_for(&hit);
+    let layout = ChooserLayout::compute(window);
+    window.hover_segment = if !window.path_editing && inside(layout.path_area, x, y) {
+        breadcrumb_boxes(window, &layout)
+            .into_iter()
+            .find(|(rect, target)| !target.is_empty() && inside(*rect, x, y))
+            .and_then(|(rect, _)| {
+                layout.path_nav.segments.iter().position(|segment| {
+                    inside(segment.rect.intersection_or_zero(layout.path_area), x, y)
+                        && inside(rect, x, y)
+                })
+            })
+    } else {
+        None
+    };
+    let target = tooltip_target(&hit, &layout, window, x, y);
+    let now = Instant::now();
+    let epoch = *state.epoch.get_or_insert(now);
+    let now_ms = now.duration_since(epoch).as_millis() as u64;
+    window.tooltip_state.hover(target, now_ms);
+}
+
 /// Pointer cursor role for the chooser at surface-local `(x, y)`.
 pub fn cursor_role(
     window: &ChooserWindow,
@@ -231,8 +297,8 @@ pub fn cursor_role(
     x: f64,
     y: f64,
 ) -> CursorRole {
-    let hit = hit_test(window, state.filter_open, x, y);
-    if state.dragging_preview || matches!(hit, ChooserHit::PreviewDivider) {
+    let hit = hit_test(window, false, x, y);
+    if state.preview_drag.is_some() || matches!(hit, ChooserHit::PreviewDivider) {
         CursorRole::EwResize
     } else if matches!(hit, ChooserHit::PathEntry | ChooserHit::NameEntry) {
         tinshell_ui::text_input_cursor()
@@ -263,10 +329,8 @@ pub fn handle_pointer(
     let now = Instant::now();
     match kind {
         PointerKind::Enter | PointerKind::Motion => {
-            if state.dragging_preview {
-                drag_preview(window, *x);
-                let hit = hit_test(window, state.filter_open, *x, *y);
-                state.hover = hover_for(&hit, state.filter_open);
+            if state.preview_drag.is_some() {
+                drag_preview(window, state, *x);
                 return true;
             }
             if let Some((field, anchor)) = state.text_drag {
@@ -281,32 +345,39 @@ pub fn handle_pointer(
                 }
                 return true;
             }
-            let hit = hit_test(window, state.filter_open, *x, *y);
-            state.hover = hover_for(&hit, state.filter_open);
+            let hit = hit_test(window, false, *x, *y);
+            update_hover(window, state, hit, *x, *y);
             true
         }
         PointerKind::Leave => {
-            state.hover = ChooserHover {
-                filter_open: state.filter_open,
-                ..ChooserHover::default()
-            };
-            state.dragging_preview = false;
+            state.hover = ChooserHover::default();
+            state.preview_drag = None;
             state.text_drag = None;
+            window.hover_segment = None;
+            window.tooltip_state.clear();
             true
         }
         PointerKind::Press(button) if *button == 0x110 => {
             window.cancel_flicks();
-            let hit = hit_test(window, state.filter_open, *x, *y);
+            window.tooltip_state.clear();
+            let hit = hit_test(window, false, *x, *y);
             begin_press(window, state, hit, now, *x)
         }
         PointerKind::Release(button) if *button == 0x110 => {
-            state.dragging_preview = false;
+            if state.preview_drag.is_some() {
+                drag_preview(window, state, *x);
+            }
+            state.preview_drag = None;
             state.text_drag = None;
             false
         }
-        PointerKind::Axis { dy, .. } if *dy != 0.0 => {
+        PointerKind::Axis { dx, dy, .. } if *dy != 0.0 || *dx != 0.0 => {
             window.cancel_flicks();
             let layout = ChooserLayout::compute(window);
+            if inside(layout.path_area, *x, *y) {
+                let delta = if *dx != 0.0 { *dx } else { *dy };
+                return window.scroll_path_by(delta);
+            }
             if inside(layout.places, *x, *y) {
                 return window.scroll_places_by(*dy);
             }
@@ -324,6 +395,10 @@ pub fn handle_pointer(
         } => {
             let source = map_axis_source(*source);
             let layout = ChooserLayout::compute(window);
+            if inside(layout.path_area, *x, *y) {
+                let delta = if *dx != 0.0 { *dx } else { *dy };
+                return window.scroll_path_by(delta);
+            }
             if inside(layout.places, *x, *y) {
                 window
                     .flick_places
@@ -362,12 +437,13 @@ pub fn handle_touch(
     match phase {
         TouchPhase::Down => {
             window.cancel_flicks();
-            let hit = hit_test(window, state.filter_open, *x, *y);
+            window.tooltip_state.clear();
+            let hit = hit_test(window, false, *x, *y);
             begin_press(window, state, hit, now, *x)
         }
         TouchPhase::Motion => {
-            if state.dragging_preview {
-                drag_preview(window, *x)
+            if state.preview_drag.is_some() {
+                drag_preview(window, state, *x)
             } else if let Some((field, anchor)) = state.text_drag {
                 let layout = ChooserLayout::compute(window);
                 match field {
@@ -384,26 +460,36 @@ pub fn handle_touch(
             }
         }
         TouchPhase::Up => {
-            state.dragging_preview = false;
+            if state.preview_drag.is_some() {
+                drag_preview(window, state, *x);
+            }
+            state.preview_drag = None;
             state.text_drag = None;
             false
         }
         TouchPhase::Cancel => {
-            state.hover = ChooserHover {
-                filter_open: state.filter_open,
-                ..ChooserHover::default()
-            };
-            state.dragging_preview = false;
+            state.hover = ChooserHover::default();
+            state.preview_drag = None;
             state.text_drag = None;
+            window.hover_segment = None;
+            window.tooltip_state.clear();
             true
         }
     }
 }
 
-fn drag_preview(window: &mut ChooserWindow, x: f64) -> bool {
-    let layout = ChooserLayout::compute(window);
-    let asked = (layout.surface.width - 8.0 - x).max(0.0);
-    let _ = window.divider_drag(asked);
+fn drag_preview(window: &mut ChooserWindow, state: &mut PortalPointerState, x: f64) -> bool {
+    let Some(mut drag) = state.preview_drag else {
+        return false;
+    };
+    let max = preview_max_width(window);
+    let asked = drag.asked_width(x, max);
+    if drag.reenable(asked) {
+        window.reenable_preview();
+    }
+    let outcome = window.divider_drag_outcome(asked);
+    drag.snapped = outcome.folded;
+    state.preview_drag = Some(drag);
     true
 }
 
@@ -414,17 +500,7 @@ fn begin_press(
     now: Instant,
     x: f64,
 ) -> bool {
-    if state.filter_open
-        && !matches!(
-            hit,
-            ChooserHit::Filter | ChooserHit::FilterPopup | ChooserHit::FilterOption(_)
-        )
-    {
-        state.filter_open = false;
-        state.hover = hover_for(&ChooserHit::None, false);
-        return true;
-    }
-    state.hover = hover_for(&hit, state.filter_open);
+    state.hover = hover_for(&hit);
     press(window, state, hit, now, x)
 }
 
@@ -521,7 +597,8 @@ fn press(
             true
         }
         ChooserHit::PreviewDivider => {
-            state.dragging_preview = true;
+            let start_width = window.preview_width().min(preview_max_width(window));
+            state.preview_drag = Some(PreviewDividerDrag::begin(x, start_width));
             true
         }
         ChooserHit::PreviewPane => false,
@@ -532,22 +609,6 @@ fn press(
             } else {
                 false
             }
-        }
-        ChooserHit::Filter => {
-            if window.active_filter_name().is_some() {
-                state.filter_open = !state.filter_open;
-                state.hover = hover_for(&hit, state.filter_open);
-                true
-            } else {
-                false
-            }
-        }
-        ChooserHit::FilterPopup => true,
-        ChooserHit::FilterOption(index) => {
-            window.set_filter(index);
-            state.filter_open = false;
-            state.hover = hover_for(&ChooserHit::None, false);
-            true
         }
         ChooserHit::NameEntry => {
             let layout = ChooserLayout::compute(window);
