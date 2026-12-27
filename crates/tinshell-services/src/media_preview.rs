@@ -157,6 +157,37 @@ impl StoredPreview {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileSignature {
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    dev: u64,
+    ino: u64,
+}
+
+fn file_signature(path: &Path) -> Option<FileSignature> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::metadata(path).ok()?;
+    Some(FileSignature {
+        len: metadata.len(),
+        mtime: metadata.mtime(),
+        mtime_nsec: metadata.mtime_nsec(),
+        ctime: metadata.ctime(),
+        ctime_nsec: metadata.ctime_nsec(),
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    })
+}
+
+#[derive(Default)]
+struct WatchState {
+    initialized: bool,
+    signature: Option<FileSignature>,
+}
+
 struct PreviewInner {
     path: PathBuf,
     stored: Mutex<StoredPreview>,
@@ -164,6 +195,9 @@ struct PreviewInner {
     listeners: Mutex<Vec<(u64, PreviewListener)>>,
     next_listener: AtomicU64,
     revision: AtomicU64,
+    watch: Mutex<WatchState>,
+    #[cfg(test)]
+    file_reads: AtomicU64,
 }
 
 impl PreviewInner {
@@ -190,10 +224,24 @@ impl PreviewInner {
     }
 
     fn poll_file(&self) {
-        let mut stored = self.stored.lock().unwrap();
+        let signature = file_signature(&self.path);
+        {
+            let watch = self.watch.lock().unwrap();
+            if watch.initialized && watch.signature == signature {
+                return;
+            }
+        }
+        #[cfg(test)]
+        self.file_reads.fetch_add(1, Ordering::SeqCst);
         let Some(disk) = StoredPreview::try_read(&self.path) else {
             return;
         };
+        {
+            let mut watch = self.watch.lock().unwrap();
+            watch.signature = signature;
+            watch.initialized = true;
+        }
+        let mut stored = self.stored.lock().unwrap();
         if *stored != disk {
             *stored = disk;
         }
@@ -237,6 +285,9 @@ impl PreviewStore {
             listeners: Mutex::new(Vec::new()),
             next_listener: AtomicU64::new(0),
             revision: AtomicU64::new(0),
+            watch: Mutex::new(WatchState::default()),
+            #[cfg(test)]
+            file_reads: AtomicU64::new(0),
         });
         let weak = Arc::downgrade(&inner);
         let _ = thread::Builder::new()
@@ -283,6 +334,11 @@ impl PreviewStore {
     /// Monotonic count of emitted setting changes.
     pub fn revision(&self) -> u64 {
         self.inner.revision.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn file_reads(&self) -> u64 {
+        self.inner.file_reads.load(Ordering::SeqCst)
     }
 
     pub fn reload(&mut self) {
@@ -608,6 +664,30 @@ mod tests {
         thread::sleep(Duration::from_millis(80));
         assert_eq!(events.lock().unwrap().len(), 1);
         drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_watch_skips_reading_unchanged_file() {
+        let dir = scratch("idle-watch");
+        let path = dir.join("state.json");
+        let mut store = PreviewStore::new(&path);
+        store.set_enabled(true);
+        thread::sleep(Duration::from_millis(80));
+        let reads = store.file_reads();
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            store.file_reads(),
+            reads,
+            "unchanged file is not reread on every watcher poll"
+        );
+        fs::write(
+            &path,
+            r#"{"version":1,"enabled":false,"mode":"pane","width":320}"#,
+        )
+        .unwrap();
+        assert!(wait_until(|| store.settings().width == 320));
+        assert!(store.file_reads() > reads);
         let _ = fs::remove_dir_all(&dir);
     }
 }
