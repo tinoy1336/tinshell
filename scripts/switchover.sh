@@ -68,6 +68,8 @@ target_paths() {
     "$bin_dir/tinshell-rebuild-restart" \
     "$bin_dir/tinshell-ensure-screengrab" \
     "$bin_dir/tinshell-notify-failed" \
+    "$bin_dir/tinshell-perf" \
+    "$bin_dir/shell-mem-probe" \
     "$bin_dir/prompt" \
     "$bin_dir/zenity" \
     "$bin_dir/pinentry-promptd" \

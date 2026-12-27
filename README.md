@@ -92,10 +92,10 @@ Other flags skip stages: `--no-packages`, `--no-root`, `--no-greeter`,
 
 The install steps are separate scripts:
 
-- `scripts/install-user.sh` links the CLI entry points and promptd clients into
-  `~/.local/bin`, installs desktop entries and the portal file, renders the
-  systemd user units, writes the Hyprland rule fragments and reloads the user
-  manager. Flags: `--dry-run`, `--force`, `--skip-xdg`.
+- `scripts/install-user.sh` links the CLI entry points, `tinshell-perf` and
+  promptd clients into `~/.local/bin`, installs desktop entries and the portal
+  file, renders the systemd user units, writes the Hyprland rule fragments and
+  reloads the user manager. Flags: `--dry-run`, `--force`, `--skip-xdg`.
 - `scripts/install-root.sh` runs as root, or under `TINSHELL_SYSROOT` for a
   staging root. It preflights the greeter artifact and `/etc/pam.d/astal-auth`
   before writing anything. Flags: `--dry-run`, `--force`, `--no-greeter`,
@@ -124,7 +124,17 @@ tinshell-route <app> <command> [args...]
 tinshell-host env|start|warm|stop|list|status|namespaces|restart
 tinshell-mode status|shell|island [app...]|toggle
 tinshell-boot boot|fleet
+tinshell-perf probe
+tinshell-perf scan [seconds] [--out PATH] [--headless] [--no-html]
+                  [--format json|text] [--unit NAME] [--route PATH] [--latency]
+                  [--samples]
 ```
+
+`tinshell-perf` reports process RSS from `/proc/<pid>/status` separately from
+cgroup memory from `memory.current` and `memory.stat` of the cgroup containing
+that pid. Cgroup `memory.current` counts pages charged to the unit, so it can
+sit below process RSS when shared libraries or page cache are charged to
+another cgroup.
 
 `tinshell-shell.service` runs `scripts/tinshell-boot boot`. It starts the
 resident shell when the build artifacts are current and falls back to the

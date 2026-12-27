@@ -1,0 +1,1880 @@
+#!/usr/bin/env python3
+"""Memory probe and live performance scan for the tinshell shell.
+
+Usage:
+    tinshell-perf [scan] [seconds] [--out PATH] [--headless] [--no-html]
+                  [--format json|text] [--unit NAME] [--route PATH] [--latency]
+                  [--samples]
+    tinshell-perf scan [seconds] [--out PATH] [--headless] [--no-html]
+                  [--format json|text] [--unit NAME] [--route PATH] [--latency]
+                  [--samples]
+    tinshell-perf probe
+
+probe appends one 32-column TSV sample to $XDG_STATE_HOME/tinshell/shell-mem.tsv
+and exits; the systemd timer owns the sampling interval. scan renders a live
+terminal dashboard (or one line per second on a non-tty) and writes a
+self-contained HTML report under $XDG_STATE_HOME/tinshell/perf-scans/ by
+default, printing the final path. --headless or --format json emits one compact
+final summary JSON line of aggregates instead of the dashboard; --samples adds
+one NDJSON sample object per second before that summary. --no-html skips the
+report, --unit NAME targets another systemd user unit, and --latency adds route
+ping timing plus summary latency aggregates. Both modes are read-only: they
+never edit files, restart services, or inject input; they only read /proc,
+cgroup memory, host /proc/stat and loadavg, and journalctl error lines for the
+shell unit.
+
+Scan samples expose voluntary_ctxt_switches and nonvoluntary_ctxt_switches as
+cumulative counters from /proc/<pid>/status; their *_delta fields are the
+per-interval increments. run_delay_ms is cumulative scheduler runqueue wait
+from /proc/<pid>/schedstat field 2 in milliseconds, with run_delay_ms_delta as
+the per-interval increment. anon_mib, file_mib, kernel_mib and slab_mib are
+read from the unit cgroup memory.stat.
+
+Process RSS comes from /proc/<pid>/status VmRSS, while cgroup bytes and the
+breakdown come from the memory.current and memory.stat files of the cgroup
+containing that same pid. Cgroup memory.current counts pages charged to the
+unit, so it can sit below process RSS when shared libraries or page cache are
+charged to another cgroup.
+"""
+
+import html
+import json
+import math
+import os
+import re
+import select
+import shutil
+import subprocess
+import sys
+import termios
+import time
+import tty
+
+DEFAULT_UNIT = "tinshell-shell.service"
+UNIT = os.environ.get("SHELL_MEM_PROBE_UNIT") or DEFAULT_UNIT
+JOURNAL_ERR_RE = re.compile(r"error|panic|protocol|failed", re.IGNORECASE)
+HZ = os.sysconf("SC_CLK_TCK")
+
+PROBE_COLUMNS = (
+    "ts_iso", "ts_epoch", "state", "mem_mib", "peak_mib", "anon_mib",
+    "anon_thp_mib", "file_mib", "swap_mib", "zswap_mib", "zswapped_mib",
+    "pids", "gjs_rss_mib", "gjs_cpu_ticks", "gjs_heap_mib", "gjs_cminflt",
+    "psi_some_avg300", "psi_some_total_us", "psi_full_total_us",
+    "memavail_mib", "swapused_mib", "pswpout", "pswpin", "zswpout", "zswpin",
+    "zswpwb", "pgscan_direct", "pgsteal_direct", "refault_anon", "pgmajfault",
+    "probe_ms", "probe_rc",
+)
+PROBE_MAX_BYTES = 8 * 1024 * 1024
+
+
+def usage(stream=sys.stderr):
+    print("usage: tinshell-perf [scan] [seconds] [OPTIONS]", file=stream)
+    print("       tinshell-perf scan [seconds] [OPTIONS]", file=stream)
+    print("       tinshell-perf probe", file=stream)
+    print(
+        "  scan: read-only live scan; positive seconds bounds the run, with none "
+        "it stops on Enter (tty), Ctrl-C or process exit; writes an HTML report "
+        "under $XDG_STATE_HOME/tinshell/perf-scans/ and prints its path.",
+        file=stream,
+    )
+    print(
+        "  probe: one-shot TSV sample appended to "
+        "$XDG_STATE_HOME/tinshell/shell-mem.tsv.",
+        file=stream,
+    )
+    print(
+        "  scan options: --out PATH, --headless (compact summary JSON line, "
+        "no TUI/ANSI), --no-html, --format json|text (json implies headless), "
+        "--unit NAME, --route PATH, --latency (route ping ms and "
+        "ipc_ping_ms for dock, promptd, notifications, clipboard), "
+        "--samples (emit NDJSON per-second sample objects before the summary).",
+        file=stream,
+    )
+    print(
+        "  scan samples include anon/file/kernel/slab MiB, cumulative context "
+        "switches with *_delta interval increments, and cumulative run_delay_ms "
+        "with run_delay_ms_delta.",
+        file=stream,
+    )
+
+
+def normalize_unit(name):
+    name = name.strip()
+    if "." not in name:
+        name += ".service"
+    return name
+
+
+def parse_scan_args(argv):
+    duration = None
+    out_path = None
+    headless = False
+    no_html = False
+    output_format = None
+    unit = None
+    route = None
+    latency = False
+    emit_samples = False
+    positional = []
+    index = 0
+
+    def option_value(arg, index):
+        if "=" in arg:
+            return arg.split("=", 1)[1], index + 1
+        if index + 1 >= len(argv):
+            print(f"{arg} requires a value", file=sys.stderr)
+            usage()
+            sys.exit(2)
+        return argv[index + 1], index + 2
+
+    while index < len(argv):
+        arg = argv[index]
+        if arg in ("-h", "--help"):
+            usage(sys.stdout)
+            sys.exit(0)
+        if arg in ("--out", "-o") or arg.startswith("--out="):
+            if out_path is not None:
+                print("out path given more than once", file=sys.stderr)
+                usage()
+                sys.exit(2)
+            out_path, index = option_value(arg, index)
+            if not out_path:
+                print("--out requires a path", file=sys.stderr)
+                usage()
+                sys.exit(2)
+            continue
+        if arg == "--headless":
+            headless = True
+            index += 1
+            continue
+        if arg == "--no-html":
+            no_html = True
+            index += 1
+            continue
+        if arg == "--latency":
+            latency = True
+            index += 1
+            continue
+        if arg == "--samples":
+            emit_samples = True
+            index += 1
+            continue
+        if arg == "--format" or arg.startswith("--format="):
+            if output_format is not None:
+                print("format given more than once", file=sys.stderr)
+                usage()
+                sys.exit(2)
+            output_format, index = option_value(arg, index)
+            if output_format not in ("json", "text"):
+                print(f"invalid format: {output_format!r} (expected json or text)", file=sys.stderr)
+                usage()
+                sys.exit(2)
+            continue
+        if arg == "--unit" or arg.startswith("--unit="):
+            if unit is not None:
+                print("unit given more than once", file=sys.stderr)
+                usage()
+                sys.exit(2)
+            raw_unit, index = option_value(arg, index)
+            if not raw_unit or any(ch.isspace() for ch in raw_unit):
+                print(f"invalid unit: {raw_unit!r}", file=sys.stderr)
+                usage()
+                sys.exit(2)
+            unit = normalize_unit(raw_unit)
+            continue
+        if arg == "--route" or arg.startswith("--route="):
+            if route is not None:
+                print("route given more than once", file=sys.stderr)
+                usage()
+                sys.exit(2)
+            route, index = option_value(arg, index)
+            if not route:
+                print("--route requires a path", file=sys.stderr)
+                usage()
+                sys.exit(2)
+            continue
+        if arg.startswith("-"):
+            print(f"unknown option: {arg}", file=sys.stderr)
+            usage()
+            sys.exit(2)
+        positional.append(arg)
+        index += 1
+    if len(positional) > 1:
+        usage()
+        sys.exit(2)
+    if positional:
+        raw = positional[0]
+        try:
+            duration = float(raw)
+        except ValueError:
+            print(f"invalid duration: {raw!r}", file=sys.stderr)
+            usage()
+            sys.exit(2)
+        if not math.isfinite(duration) or duration <= 0:
+            print(f"duration must be a positive number of seconds: {raw!r}", file=sys.stderr)
+            usage()
+            sys.exit(2)
+    if headless and output_format == "text":
+        print("--headless cannot be combined with --format text", file=sys.stderr)
+        usage()
+        sys.exit(2)
+    if emit_samples and not (headless or output_format == "json"):
+        print("--samples requires --headless or --format json", file=sys.stderr)
+        usage()
+        sys.exit(2)
+    if no_html and out_path is not None:
+        print("--out cannot be combined with --no-html", file=sys.stderr)
+        usage()
+        sys.exit(2)
+    if output_format == "json":
+        headless = True
+    if output_format is None:
+        output_format = "json" if headless else "text"
+    return {
+        "duration": duration,
+        "out_path": out_path,
+        "headless": headless,
+        "no_html": no_html,
+        "output_format": output_format,
+        "unit": unit,
+        "route": route,
+        "latency": latency,
+        "samples": emit_samples,
+    }
+
+
+def state_home():
+    xdg = os.environ.get("XDG_STATE_HOME")
+    if xdg:
+        return xdg
+    home = os.environ.get("HOME")
+    if home:
+        return os.path.join(home, ".local", "state")
+    return None
+
+
+def dev_isolation_refusal(unit=None, route=None):
+    if os.environ.get("TINSHELL_DEV") != "1":
+        return None
+    if os.environ.get("SHELL_MEM_PROBE_UNIT") or os.environ.get("SHELL_MEM_PROBE_ROUTE"):
+        return None
+    if unit and unit != DEFAULT_UNIT:
+        return None
+    if route:
+        return None
+    return (
+        "tinshell-perf: development-isolation: TINSHELL_DEV=1 refuses the production "
+        "tinshell-shell.service; set SHELL_MEM_PROBE_UNIT and SHELL_MEM_PROBE_ROUTE "
+        "or pass --unit and --route for a development instance"
+    )
+
+
+# ---- probe mode ------------------------------------------------------------
+
+def _try_read_text(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def _try_read_int(path):
+    text = _try_read_text(path)
+    if text is None:
+        return None
+    try:
+        return int(text.strip())
+    except ValueError:
+        return None
+
+
+def _bytes_to_mib(value):
+    if value is None:
+        return ""
+    return str(int(value) // 1048576)
+
+
+def _probe_unit_state(unit):
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", "show", unit, "-p", "ActiveState", "-p", "ControlGroup"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "", ""
+    state = ""
+    cgpath = ""
+    for line in proc.stdout.splitlines():
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key == "ActiveState":
+            state = value
+        elif key == "ControlGroup":
+            cgpath = value
+    return state, cgpath
+
+
+def _probe_cgroup(cgpath):
+    fields = {
+        "mem_mib": "", "peak_mib": "", "anon_mib": "", "anon_thp_mib": "",
+        "file_mib": "", "swap_mib": "", "zswap_mib": "", "zswapped_mib": "",
+        "pids": "", "gjs_rss_mib": "", "gjs_cpu_ticks": "", "gjs_heap_mib": "",
+        "gjs_cminflt": "",
+    }
+    if not cgpath:
+        return fields
+    cg = "/sys/fs/cgroup" + cgpath
+    current = _try_read_int(os.path.join(cg, "memory.current"))
+    if current is None:
+        return fields
+    fields["mem_mib"] = _bytes_to_mib(current)
+    fields["peak_mib"] = _bytes_to_mib(_try_read_int(os.path.join(cg, "memory.peak")))
+    fields["swap_mib"] = _bytes_to_mib(_try_read_int(os.path.join(cg, "memory.swap.current")))
+    fields["zswap_mib"] = _bytes_to_mib(_try_read_int(os.path.join(cg, "memory.zswap.current")))
+    pids_text = _try_read_text(os.path.join(cg, "pids.current"))
+    if pids_text is not None:
+        fields["pids"] = pids_text.strip().splitlines()[0] if pids_text.strip() else ""
+    stat_text = _try_read_text(os.path.join(cg, "memory.stat"))
+    if stat_text is not None:
+        values = {}
+        for line in stat_text.splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    values[parts[0]] = int(parts[1])
+                except ValueError:
+                    values[parts[0]] = 0
+        fields["anon_mib"] = _bytes_to_mib(values.get("anon", 0))
+        fields["anon_thp_mib"] = _bytes_to_mib(values.get("anon_thp", 0))
+        fields["file_mib"] = _bytes_to_mib(values.get("file", 0))
+        fields["zswapped_mib"] = _bytes_to_mib(values.get("zswapped", 0))
+
+    # The shell process is the memory owner in a unit whose ExecStart is a wrapper.
+    procs_text = _try_read_text(os.path.join(cg, "cgroup.procs"))
+    gjs_pid = None
+    if procs_text is not None:
+        for pid in procs_text.split():
+            comm = _try_read_text(f"/proc/{pid}/comm")
+            if comm is not None and comm.strip() == "tinshell-host":
+                gjs_pid = pid
+                break
+    if gjs_pid is not None:
+        rss_kb = None
+        status_text = _try_read_text(f"/proc/{gjs_pid}/status")
+        if status_text is not None:
+            for line in status_text.splitlines():
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        try:
+                            rss_kb = int(parts[1])
+                        except ValueError:
+                            rss_kb = None
+                    break
+        fields["gjs_rss_mib"] = str((rss_kb or 0) // 1024)
+        ticks = 0
+        cminflt = 0
+        shell_stat = _try_read_text(f"/proc/{gjs_pid}/stat")
+        if shell_stat is not None:
+            try:
+                rest = shell_stat[shell_stat.rindex(")") + 2:].split()
+                ticks = int(rest[11]) + int(rest[12])
+                cminflt = int(rest[8])
+            except (ValueError, IndexError):
+                ticks = 0
+                cminflt = 0
+        fields["gjs_cpu_ticks"] = str(ticks)
+        fields["gjs_cminflt"] = str(cminflt)
+        maps_text = _try_read_text(f"/proc/{gjs_pid}/maps")
+        if maps_text is not None:
+            for line in maps_text.splitlines():
+                parts = line.split(None, 5)
+                if len(parts) >= 6 and parts[5].strip() == "[heap]":
+                    try:
+                        start_s, end_s = parts[0].split("-", 1)
+                        fields["gjs_heap_mib"] = str(
+                            (int(end_s, 16) - int(start_s, 16)) // 1048576
+                        )
+                    except (ValueError, IndexError):
+                        pass
+                    break
+    return fields
+
+
+def _probe_pressure():
+    result = {"psi_some_avg300": "", "psi_some_total_us": "", "psi_full_total_us": ""}
+    text = _try_read_text("/proc/pressure/memory")
+    if text is None:
+        return result
+    for line in text.splitlines():
+        tokens = line.split()
+        if not tokens:
+            continue
+        values = {}
+        for token in tokens[1:]:
+            if "=" in token:
+                key, value = token.split("=", 1)
+                values[key] = value
+        if tokens[0] == "some":
+            result["psi_some_avg300"] = values.get("avg300", "")
+            result["psi_some_total_us"] = values.get("total", "")
+        elif tokens[0] == "full":
+            result["psi_full_total_us"] = values.get("total", "")
+    return result
+
+
+def _probe_meminfo():
+    result = {"memavail_mib": "", "swapused_mib": ""}
+    text = _try_read_text("/proc/meminfo")
+    if text is None:
+        return result
+    values = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, rest = line.split(":", 1)
+        parts = rest.split()
+        if parts:
+            try:
+                values[key] = int(parts[0])
+            except ValueError:
+                pass
+    memavail = values.get("MemAvailable", 0)
+    total = values.get("SwapTotal", 0)
+    free = values.get("SwapFree", 0)
+    result["memavail_mib"] = str(memavail // 1024)
+    result["swapused_mib"] = str((total - free) // 1024)
+    return result
+
+
+def _probe_vmstat():
+    fields = (
+        "pswpout", "pswpin", "zswpout", "zswpin", "zswpwb", "pgscan_direct",
+        "pgsteal_direct", "refault_anon", "pgmajfault",
+    )
+    result = {field: "" for field in fields}
+    text = _try_read_text("/proc/vmstat")
+    if text is None:
+        return result
+    values = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            try:
+                values[parts[0]] = int(parts[1])
+            except ValueError:
+                values[parts[0]] = 0
+    mapping = (
+        ("pswpout", "pswpout"), ("pswpin", "pswpin"),
+        ("zswpout", "zswpout"), ("zswpin", "zswpin"),
+        ("zswpwb", "zswpwb"), ("pgscan_direct", "pgscan_direct"),
+        ("pgsteal_direct", "pgsteal_direct"),
+        ("refault_anon", "workingset_refault_anon"), ("pgmajfault", "pgmajfault"),
+    )
+    for field, key in mapping:
+        result[field] = str(values.get(key, 0))
+    return result
+
+
+def _probe_ping(route, app):
+    if not route or not os.access(route, os.X_OK):
+        return "", ""
+    start = time.monotonic()
+    try:
+        proc = subprocess.run(
+            [route, "--no-start", app, "ping"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        rc = proc.returncode
+        if rc < 0:
+            rc = 128 - rc
+    except subprocess.TimeoutExpired:
+        rc = 124
+    except OSError:
+        rc = 127
+    elapsed_ms = int((time.monotonic() - start) * 1000)
+    return str(elapsed_ms), str(rc)
+
+
+def run_probe():
+    unit = os.environ.get("SHELL_MEM_PROBE_UNIT") or UNIT
+    app = os.environ.get("SHELL_MEM_PROBE_APP") or "dock"
+    route = os.environ.get("SHELL_MEM_PROBE_ROUTE") or ""
+    if not route:
+        home = os.environ.get("HOME")
+        candidate = os.path.join(home, ".local", "bin", "tinshell-route") if home else None
+        if candidate and os.access(candidate, os.X_OK):
+            route = candidate
+    if not route:
+        route = shutil.which("tinshell-route") or ""
+    log_path = os.environ.get("SHELL_MEM_PROBE_LOG") or ""
+    if not log_path:
+        base = state_home()
+        if not base:
+            print(
+                "tinshell-perf: cannot resolve XDG_STATE_HOME or HOME for the probe log",
+                file=sys.stderr,
+            )
+            return 1
+        log_path = os.path.join(base, "tinshell", "shell-mem.tsv")
+
+    try:
+        parent = os.path.dirname(log_path) or "."
+        os.makedirs(parent, exist_ok=True)
+        if os.path.exists(log_path):
+            try:
+                size = os.path.getsize(log_path)
+            except OSError:
+                size = 0
+            if size > PROBE_MAX_BYTES:
+                os.replace(log_path, log_path + ".1")
+        if not os.path.exists(log_path):
+            with open(log_path, "a", encoding="utf-8") as handle:
+                handle.write("\t".join(PROBE_COLUMNS) + "\n")
+    except OSError as exc:
+        print(f"tinshell-perf: cannot prepare probe log {log_path}: {exc}", file=sys.stderr)
+        return 1
+
+    fields = {column: "" for column in PROBE_COLUMNS}
+    state, cgpath = _probe_unit_state(unit)
+    fields["state"] = state
+    fields.update(_probe_cgroup(cgpath))
+    fields.update(_probe_pressure())
+    fields.update(_probe_meminfo())
+    fields.update(_probe_vmstat())
+    probe_enabled = os.environ.get("SHELL_MEM_PROBE_PROBE", "1") != "0"
+    if probe_enabled:
+        fields["probe_ms"], fields["probe_rc"] = _probe_ping(route, app)
+    fields["ts_iso"] = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime())
+    fields["ts_epoch"] = str(int(time.time()))
+    row = [fields.get(column, "") for column in PROBE_COLUMNS]
+    try:
+        with open(log_path, "a", encoding="utf-8") as handle:
+            handle.write("\t".join(row) + "\n")
+    except OSError as exc:
+        print(f"tinshell-perf: cannot append probe log {log_path}: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+# ---- process discovery -----------------------------------------------------
+
+def _read_text(path):
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def _proc_matches_shell(pid, unit=UNIT):
+    """True when pid is a tinshell-host process in the target unit."""
+    try:
+        if os.stat(f"/proc/{pid}").st_uid != os.getuid():
+            return False
+        comm = _read_text(f"/proc/{pid}/comm").strip()
+        if comm != "tinshell-host":
+            return False
+        cmdline = _read_text(f"/proc/{pid}/cmdline").split("\0")
+        cgroup = _read_text(f"/proc/{pid}/cgroup")
+    except (OSError, ValueError):
+        return False
+    if any(part == unit for part in cgroup.strip().split("/")):
+        return True
+    if unit != DEFAULT_UNIT:
+        return False
+    if "internal-serve" not in cmdline:
+        return False
+    for i, arg in enumerate(cmdline[:-1]):
+        if arg == "--name" and cmdline[i + 1] == "shell":
+            return True
+    return False
+
+
+def find_shell_pid(unit=UNIT):
+    unit_main = None
+    try:
+        out = subprocess.run(
+            ["systemctl", "--user", "show", "-p", "MainPID", "--value", unit],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        ).stdout.strip()
+        if out.isdigit() and int(out) > 0:
+            unit_main = int(out)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        unit_main = None
+
+    candidates = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        entries = []
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if _proc_matches_shell(pid, unit):
+            candidates.append(pid)
+    if not candidates:
+        return None
+    if unit_main in candidates:
+        return unit_main
+    return candidates[0]
+
+
+# ---- /proc and cgroup readers ---------------------------------------------
+
+def proc_stat(pid):
+    """Return (cpu_ticks, state, start_ticks)."""
+    data = _read_text(f"/proc/{pid}/stat")
+    r = data.rindex(")")
+    rest = data[r + 2:].split()
+    cpu_ticks = int(rest[11]) + int(rest[12])
+    start_ticks = int(rest[19])
+    return cpu_ticks, rest[0], start_ticks
+
+
+def _proc_schedstat(pid):
+    """Return (cpu_ns, run_delay_ns) from schedstat, or (None, None)."""
+    try:
+        fields = _read_text(f"/proc/{pid}/schedstat").split()
+        return int(fields[0]), int(fields[1])
+    except (OSError, ValueError, IndexError):
+        return None, None
+
+
+def proc_schedstat_cpu_ns(pid):
+    """Return nanoseconds spent on CPU from schedstat, or None if unreadable."""
+    return _proc_schedstat(pid)[0]
+
+
+def proc_schedstat_run_delay_ms(pid):
+    """Return cumulative scheduler runqueue wait (schedstat field 2) in ms."""
+    _, delay_ns = _proc_schedstat(pid)
+    return None if delay_ns is None else round(delay_ns / 1e6, 3)
+
+
+def proc_rss_kb(pid):
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def proc_ctxt_switches(pid):
+    """Return (voluntary, nonvoluntary) cumulative counters from status."""
+    voluntary = None
+    nonvoluntary = None
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("voluntary_ctxt_switches:"):
+                    voluntary = int(line.split()[1])
+                elif line.startswith("nonvoluntary_ctxt_switches:"):
+                    nonvoluntary = int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return voluntary, nonvoluntary
+
+
+def thread_count(pid):
+    try:
+        return len(os.listdir(f"/proc/{pid}/task"))
+    except OSError:
+        return None
+
+
+def fd_count(pid):
+    try:
+        return len(os.listdir(f"/proc/{pid}/fd"))
+    except OSError:
+        return None
+
+
+def proc_cgroup_rel(pid):
+    try:
+        for line in _read_text(f"/proc/{pid}/cgroup").splitlines():
+            if line.startswith("0::"):
+                return line.split("::", 1)[1]
+    except OSError:
+        pass
+    return None
+
+
+def resolve_cgroup_dir(pid):
+    cgroup_rel = proc_cgroup_rel(pid)
+    if cgroup_rel is None:
+        return None
+    try:
+        mount = "/sys/fs/cgroup"
+        for line in _read_text("/proc/self/mountinfo").splitlines():
+            fields = line.split()
+            if " - cgroup2 " in line and len(fields) > 4:
+                mount = fields[4]
+                break
+        path = os.path.join(mount, cgroup_rel.lstrip("/"))
+        if os.path.isdir(path):
+            return path
+    except OSError:
+        pass
+    return None
+
+
+def cgroup_memory_bytes(cgroup_dir):
+    if not cgroup_dir:
+        return None
+    try:
+        return int(_read_text(os.path.join(cgroup_dir, "memory.current")).strip())
+    except (OSError, ValueError):
+        return None
+
+
+def sample_process_cgroup(pid):
+    """Return (cgroup_dir, memory.current bytes, memory.stat breakdown) for pid."""
+    cgroup_dir = resolve_cgroup_dir(pid)
+    return cgroup_dir, cgroup_memory_bytes(cgroup_dir), cgroup_memory_stat(cgroup_dir)
+
+
+def cgroup_memory_stat(cgroup_dir):
+    """Return anon/file/kernel/slab breakdown in MiB from memory.stat."""
+    result = {"anon_mib": None, "file_mib": None, "kernel_mib": None, "slab_mib": None}
+    if not cgroup_dir:
+        return result
+    try:
+        lines = _read_text(os.path.join(cgroup_dir, "memory.stat")).splitlines()
+    except OSError:
+        return result
+    wanted = {
+        "anon": "anon_mib",
+        "file": "file_mib",
+        "kernel": "kernel_mib",
+        "slab": "slab_mib",
+    }
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 2 or parts[0] not in wanted:
+            continue
+        try:
+            result[wanted[parts[0]]] = round(int(parts[1]) / (1024 * 1024), 2)
+        except ValueError:
+            continue
+    return result
+
+
+def host_cpu_times():
+    with open("/proc/stat", "r", encoding="utf-8") as f:
+        line = f.readline()
+    vals = [int(x) for x in line.split()[1:]]
+    idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+    return sum(vals), idle
+
+
+def loadavg():
+    try:
+        vals = _read_text("/proc/loadavg").split()
+        return [float(vals[0]), float(vals[1]), float(vals[2])]
+    except (OSError, ValueError, IndexError):
+        return [None, None, None]
+
+
+def uptime_seconds(pid):
+    try:
+        uptime = float(_read_text("/proc/uptime").split()[0])
+        _, _, start_ticks = proc_stat(pid)
+        return uptime - start_ticks / HZ
+    except (OSError, ValueError):
+        return None
+
+
+def journal_error_count(since_str, unit=UNIT):
+    """Count error/panic/protocol/failed lines for the unit since since_str."""
+    try:
+        proc = subprocess.run(
+            [
+                "journalctl",
+                "--user",
+                "-u",
+                unit,
+                "--since",
+                since_str,
+                "--no-pager",
+                "-o",
+                "cat",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return sum(1 for line in proc.stdout.splitlines() if JOURNAL_ERR_RE.search(line))
+
+
+# ---- formatting helpers ----------------------------------------------------
+
+def fmt_pct(v):
+    return "n/a" if v is None else f"{v:.2f}%"
+
+
+def fmt_mb(byte_val):
+    if byte_val is None:
+        return "n/a"
+    return f"{byte_val / (1024 * 1024):.2f} MB"
+
+
+def fmt_load(load):
+    return " ".join("n/a" if v is None else f"{v:.2f}" for v in load)
+
+
+# ---- live display ----------------------------------------------------------
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+SPARK_BLOCKS = "▁▂▃▄▅▆▇█"
+FRAME_WIDTH = 78
+CONTENT_WIDTH = FRAME_WIDTH - 4
+
+
+def _vlen(text):
+    return len(ANSI_RE.sub("", text))
+
+
+def _fit(text, width):
+    if _vlen(text) <= width:
+        return text + " " * (width - _vlen(text))
+    return ANSI_RE.sub("", text)[:width]
+
+
+def _elapsed_label(elapsed):
+    minutes = int(elapsed // 60)
+    seconds = elapsed - minutes * 60
+    return f"{minutes:02d}:{seconds:04.1f}"
+
+
+def _pad(text, width, align="left"):
+    pad = max(0, width - _vlen(text))
+    if align == "right":
+        return " " * pad + text
+    return text + " " * pad
+
+
+def _pct_cell(v):
+    return "n/a" if v is None else f"{v:.2f}%"
+
+
+def _count_cell(v):
+    return "n/a" if v is None else str(v)
+
+
+def _rss_cell(v):
+    return "n/a" if v is None else f"{v} kB"
+
+
+def _mb_cell(v):
+    return "n/a" if v is None else f"{v / (1024 * 1024):.2f} MB"
+
+
+def _load_cell(v):
+    return "n/a" if v is None else f"{v:.2f}"
+
+
+def _mib_cell(v):
+    return "n/a" if v is None else f"{v:.2f} MiB"
+
+
+def _ms_cell(v):
+    return "n/a" if v is None else f"{v:.2f} ms"
+
+
+def _sparkline(values, lo, hi, width=30):
+    vals = [v for v in values if v is not None][-width:]
+    if not vals:
+        return " " * width
+    if hi <= lo:
+        hi = lo + 1.0
+    chars = []
+    span = hi - lo
+    for v in vals:
+        ratio = max(0.0, min(1.0, (v - lo) / span))
+        chars.append(SPARK_BLOCKS[int(round(ratio * (len(SPARK_BLOCKS) - 1)))])
+    return "".join(chars)
+
+
+def _cell(value, width, suffix=""):
+    text = "n/a" if value is None else f"{value}{suffix}"
+    return f"{text:>{width}}"
+
+
+def render_terminal(sample, elapsed, duration, pid, tty_output, first_frame, cpu_history=None, mem_history=None, unit=None, no_html=False):
+    if not tty_output:
+        def _val(v, suffix=""):
+            return "n/a" if v is None else f"{v}{suffix}"
+
+        sys.stdout.write(
+            f"t={elapsed:.1f}s cpu={fmt_pct(sample['cpu_current'])} avg={fmt_pct(sample['cpu_avg'])} "
+            f"peak={fmt_pct(sample['cpu_peak'])} rss={_val(sample['rss_kb'], 'kB')} "
+            f"cgroup={fmt_mb(sample['cgroup_bytes'])} threads={_val(sample['threads'])} "
+            f"fds={_val(sample['fds'])} host={fmt_pct(sample['host_cpu'])} "
+            f"load={fmt_load(sample['load'])} jerr={_val(sample['journal_errors'])}"
+            f"(+{_val(sample['journal_error_delta'])})\n"
+        )
+        sys.stdout.flush()
+        return
+
+    no_color = bool(os.environ.get("NO_COLOR")) or os.environ.get("TERM") == "dumb"
+
+    def style(text, code):
+        if no_color or not code:
+            return text
+        return f"\x1b[{code}m{text}\x1b[0m"
+
+    def label(text, code="1;36"):
+        return style(text, code)
+
+    def dim(text):
+        return style(text, "2")
+
+    accent = "1;36"
+    red = "1;31"
+    green = "32"
+
+    def hbar(n):
+        return style("─" * n, "2")
+
+    cpu_hist = list(cpu_history) if cpu_history is not None else [sample["cpu_current"]]
+    mem_hist = list(mem_history) if mem_history is not None else ([sample["cgroup_bytes"]] if sample.get("cgroup_bytes") is not None else [])
+
+    KEY_W = 11
+    VAL_W = 11
+    CHART_W = 30
+
+    def grid_row(pairs):
+        out = "  "
+        for i in range(3):
+            if i:
+                out += "  "
+            if i < len(pairs):
+                key, val, key_code, val_code = pairs[i]
+            else:
+                key, val, key_code, val_code = "", "", None, None
+            key_txt = style(key, key_code) if key_code else dim(key)
+            val_txt = style(val, val_code) if val_code else val
+            out += _pad(key_txt, KEY_W) + _pad(val_txt, VAL_W, "right")
+        return out
+
+    def section_title(title):
+        return style(title, accent)
+
+    def history_row(spark_text, color_code, annotation):
+        spark = style(spark_text, color_code) + dim("·" * (CHART_W - len(spark_text)))
+        return f"  {_pad(dim('history'), KEY_W)}{spark}  {dim(annotation)}"
+
+    mode = f"duration {duration:g}s" if duration is not None else "open-ended"
+    header = (
+        f"{dim('PID')} {pid:<8}  {dim('MODE')} {mode:<14}  "
+        f"{dim('ELAPSED')} {_elapsed_label(elapsed):>7}  {dim('READ-ONLY')}"
+    )
+
+    host_avg = sample.get("host_cpu_avg")
+    host_peak = sample.get("host_cpu_peak")
+    cpu_row1 = grid_row([
+        ("current", _pct_cell(sample["cpu_current"]), None, None),
+        ("avg", _pct_cell(sample["cpu_avg"]), None, None),
+        ("peak", _pct_cell(sample["cpu_peak"]), None, None),
+    ])
+    cpu_row2 = grid_row([
+        ("host", _pct_cell(sample["host_cpu"]), None, None),
+        ("host avg", _pct_cell(host_avg), None, None),
+        ("host peak", _pct_cell(host_peak), None, None),
+    ])
+    cpu_hi = max(10.0, max(cpu_hist)) if cpu_hist else 10.0
+    cpu_spark = _sparkline(cpu_hist, 0.0, cpu_hi, CHART_W)
+    cpu_hist_row = history_row(cpu_spark, accent, f"scale 0–{cpu_hi:>5.1f}%")
+
+    mem_row1 = grid_row([
+        ("proc RSS", _rss_cell(sample["rss_kb"]), None, None),
+        ("min", _rss_cell(sample["rss_min_kb"]), None, None),
+        ("max", _rss_cell(sample["rss_max_kb"]), None, None),
+    ])
+    mem_row2 = grid_row([
+        ("cgroup chg", _mb_cell(sample["cgroup_bytes"]), None, None),
+        ("min", _mb_cell(sample["cgroup_min_bytes"]), None, None),
+        ("max", _mb_cell(sample["cgroup_max_bytes"]), None, None),
+    ])
+    mem_breakdown_row = (
+        "  "
+        + f"{dim('anon')} {_pad(_mib_cell(sample.get('anon_mib')), 11, 'right')}  "
+        + f"{dim('file')} {_pad(_mib_cell(sample.get('file_mib')), 11, 'right')}  "
+        + f"{dim('kernel')} {_pad(_mib_cell(sample.get('kernel_mib')), 11, 'right')}  "
+        + f"{dim('slab')} {_pad(_mib_cell(sample.get('slab_mib')), 11, 'right')}"
+    )
+    if mem_hist:
+        mlo, mhi = min(mem_hist), max(mem_hist)
+        if mhi - mlo < 1024 * 1024:
+            mid = (mlo + mhi) / 2
+            mlo, mhi = max(0, mid - 512 * 1024), mid + 512 * 1024
+        mem_spark = _sparkline(mem_hist, mlo, mhi, CHART_W)
+        mem_span = (max(mem_hist) - min(mem_hist)) / (1024 * 1024)
+        mem_note = f"span {mem_span:>5.2f} MB"
+    else:
+        mem_spark = ""
+        mem_note = "span   n/a"
+    mem_hist_row = history_row(mem_spark, green, mem_note)
+
+    load = sample["load"]
+    jerr = sample["journal_errors"]
+    jdelta = sample["journal_error_delta"]
+    jval = (
+        "n/a"
+        if jerr is None
+        else f"{jerr} (+{jdelta if jdelta is not None else 'n/a'})"
+    )
+    if jerr is not None and jerr > 0:
+        journal_pair = ("journal err", jval, red, red)
+    else:
+        journal_pair = ("journal err", jval, None, None)
+    state_row1 = grid_row([
+        ("threads", _count_cell(sample["threads"]), None, None),
+        ("fds", _count_cell(sample["fds"]), None, None),
+        ("load 1m", _load_cell(load[0]), None, None),
+    ])
+    state_row2 = grid_row([
+        ("load 5m", _load_cell(load[1]), None, None),
+        ("load 15m", _load_cell(load[2]), None, None),
+        journal_pair,
+    ])
+    state_row3 = grid_row([
+        ("vol ctxt", _count_cell(sample.get("voluntary_ctxt_switches")), None, None),
+        ("nonvol", _count_cell(sample.get("nonvoluntary_ctxt_switches")), None, None),
+        ("run delay", _ms_cell(sample.get("run_delay_ms")), None, None),
+    ])
+
+    if duration is None:
+        hint = (
+            "Enter or Ctrl-C stops the scan (no HTML report)"
+            if no_html
+            else "Enter or Ctrl-C stops and writes the HTML report"
+        )
+    else:
+        hint = (
+            "Ctrl-C stops early (no HTML report)"
+            if no_html
+            else "Ctrl-C stops early and writes the HTML report"
+        )
+
+    body = [
+        header,
+        None,
+        section_title("CPU"),
+        cpu_row1,
+        cpu_row2,
+        cpu_hist_row,
+        "",
+        section_title("MEMORY"),
+        mem_row1,
+        mem_row2,
+        mem_breakdown_row,
+        mem_hist_row,
+        "",
+        section_title("STATE"),
+        state_row1,
+        state_row2,
+        state_row3,
+    ]
+
+    lines = []
+    display_unit = unit or UNIT
+    title = f"tinshell perf scan · {display_unit}"
+    if _vlen(title) > 68:
+        title = title[:67] + "…"
+    fill = FRAME_WIDTH - 5 - len(title)
+    lines.append(f"┌─ {style(title, accent)} {hbar(fill)}┐")
+    for row in body:
+        if row is None:
+            lines.append(f"├{hbar(FRAME_WIDTH - 2)}┤")
+        else:
+            lines.append(f"│ {_fit(row, CONTENT_WIDTH)} │")
+    lines.append(f"├{hbar(FRAME_WIDTH - 2)}┤")
+    lines.append(f"│ {_fit(dim(hint), CONTENT_WIDTH)} │")
+    lines.append(f"└{hbar(FRAME_WIDTH - 2)}┘")
+
+    out = []
+    if first_frame:
+        out.append("\x1b[?25l\x1b[2J")
+    out.append("\x1b[H")
+    for idx, line in enumerate(lines):
+        out.append(line + "\x1b[K")
+        if idx != len(lines) - 1:
+            out.append("\r\n")
+    out.append("\x1b[J")
+    sys.stdout.write("".join(out))
+    sys.stdout.flush()
+
+
+# ---- HTML report -----------------------------------------------------------
+
+def svg_cpu_chart(samples):
+    w, h = 640, 170
+    left, right, top, bottom = 46, 12, 14, 24
+    plot_w = w - left - right
+    plot_h = h - top - bottom
+    if not samples:
+        return (
+            f'<svg viewBox="0 0 {w} {h}" role="img" aria-label="CPU per second">'
+            f'<text x="{w/2}" y="{h/2}" text-anchor="middle" fill="#667">no samples</text></svg>'
+        )
+    peak = max(20.0, max(s["cpu_current"] for s in samples))
+    peak = math.ceil(peak / 10.0) * 10.0
+    n = len(samples)
+    slot = plot_w / n
+    parts = [
+        f'<svg viewBox="0 0 {w} {h}" role="img" aria-label="CPU per second bars">',
+        f'<rect x="{left}" y="{top}" width="{plot_w}" height="{plot_h}" fill="none" stroke="#ccd"/>',
+    ]
+    mid_y = top + plot_h / 2
+    parts.append(f'<line x1="{left}" y1="{mid_y:.1f}" x2="{left+plot_w}" y2="{mid_y:.1f}" stroke="#e3e8ef"/>')
+    parts.append(f'<text x="{left-6}" y="{top+4}" text-anchor="end" font-size="10" fill="#556">{peak:.0f}%</text>')
+    parts.append(f'<text x="{left-6}" y="{top+plot_h}" text-anchor="end" font-size="10" fill="#556">0%</text>')
+    for i, s in enumerate(samples):
+        val = s["cpu_current"]
+        bh = val / peak * plot_h
+        x = left + i * slot + slot * 0.15
+        bw = max(1.0, slot * 0.7)
+        y = top + plot_h - bh
+        parts.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{bw:.1f}" height="{bh:.1f}" fill="#3b82f6"/>')
+        if n <= 14 or i % max(1, n // 10) == 0:
+            parts.append(
+                f'<text x="{x+bw/2:.1f}" y="{h-6}" text-anchor="middle" font-size="9" fill="#667">{i+1}</text>'
+            )
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def svg_memory_chart(samples):
+    w, h = 640, 170
+    left, right, top, bottom = 58, 12, 14, 24
+    plot_w = w - left - right
+    plot_h = h - top - bottom
+    vals = [(i, s["cgroup_bytes"]) for i, s in enumerate(samples) if s["cgroup_bytes"] is not None]
+    if not vals:
+        return (
+            f'<svg viewBox="0 0 {w} {h}" role="img" aria-label="cgroup memory current">'
+            f'<text x="{w/2}" y="{h/2}" text-anchor="middle" fill="#667">no samples</text></svg>'
+        )
+    ys = [v for _, v in vals]
+    lo, hi = min(ys), max(ys)
+    if hi - lo < 1024 * 1024:
+        mid = (hi + lo) / 2
+        lo = max(0, mid - 512 * 1024)
+        hi = mid + 512 * 1024
+    span = hi - lo
+    n = len(samples)
+    slot = plot_w / max(1, n - 1) if n > 1 else plot_w
+    points = []
+    for i, v in vals:
+        x = left + (i * slot if n > 1 else plot_w / 2)
+        y = top + plot_h - (v - lo) / span * plot_h
+        points.append((x, y))
+    poly = " ".join(f"{x:.1f},{y:.1f}" for x, y in points)
+    parts = [
+        f'<svg viewBox="0 0 {w} {h}" role="img" aria-label="cgroup memory current">',
+        f'<rect x="{left}" y="{top}" width="{plot_w}" height="{plot_h}" fill="none" stroke="#ccd"/>',
+        f'<polyline fill="none" stroke="#10b981" stroke-width="2" points="{poly}"/>',
+    ]
+    for x, y in points:
+        parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.2" fill="#10b981"/>')
+    parts.append(
+        f'<text x="{left-6}" y="{top+4}" text-anchor="end" font-size="10" fill="#556">{fmt_mb(int(hi))}</text>'
+    )
+    parts.append(
+        f'<text x="{left-6}" y="{top+plot_h}" text-anchor="end" font-size="10" fill="#556">{fmt_mb(int(lo))}</text>'
+    )
+    parts.append(f'<text x="{w/2}" y="{h-6}" text-anchor="middle" font-size="10" fill="#667">seconds</text>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def write_html_report(samples, meta, out_path=None):
+    esc = html.escape
+    last = samples[-1] if samples else None
+    peak_cpu = max((s["cpu_current"] for s in samples), default=None)
+    avg_cpu = last["cpu_avg"] if last else None
+    avg_host = last["host_cpu_avg"] if last else None
+    peak_host = max((s["host_cpu"] for s in samples if s["host_cpu"] is not None), default=None)
+    rss_min = last["rss_min_kb"] if last else None
+    rss_max = last["rss_max_kb"] if last else None
+    rss_end = last["rss_kb"] if last else None
+    cg_min = last["cgroup_min_bytes"] if last else None
+    cg_max = last["cgroup_max_bytes"] if last else None
+    cg_end = last["cgroup_bytes"] if last else None
+    threads = last["threads"] if last else None
+    fds = last["fds"] if last else None
+    load = last["load"] if last else [None, None, None]
+    jerr = last["journal_errors"] if last else None
+    jdelta = last["journal_error_delta"] if last else None
+    anon_last = last.get("anon_mib") if last else None
+    file_last = last.get("file_mib") if last else None
+    kernel_last = last.get("kernel_mib") if last else None
+    slab_last = last.get("slab_mib") if last else None
+    vol_last = last.get("voluntary_ctxt_switches") if last else None
+    nonvol_last = last.get("nonvoluntary_ctxt_switches") if last else None
+    vol_delta_last = last.get("voluntary_ctxt_switches_delta") if last else None
+    nonvol_delta_last = last.get("nonvoluntary_ctxt_switches_delta") if last else None
+    run_delay_last = last.get("run_delay_ms") if last else None
+
+    def card(label, value, sub=""):
+        sub_html = f'<div class="s">{esc(sub)}</div>' if sub else ""
+        return (
+            f'<div class="card"><div class="k">{esc(label)}</div>'
+            f'<div class="v">{esc(value)}</div>{sub_html}</div>'
+        )
+
+    cards = "".join(
+        [
+            card("Duration", f"{meta['elapsed']:.1f}s", f"reason: {meta['reason']}"),
+            card("CPU average", fmt_pct(avg_cpu), f"peak 1s {fmt_pct(peak_cpu)}"),
+            card("Host CPU", fmt_pct(avg_host), f"peak 1s {fmt_pct(peak_host)}"),
+            card("Process RSS", f"{rss_end} kB" if rss_end is not None else "n/a", f"min {rss_min} kB / max {rss_max} kB"),
+            card("Cgroup charged memory", fmt_mb(cg_end), f"min {fmt_mb(cg_min)} / max {fmt_mb(cg_max)}"),
+            card(
+                "Memory breakdown",
+                f"anon {_mib_cell(anon_last)} / file {_mib_cell(file_last)}",
+                f"kernel {_mib_cell(kernel_last)} / slab {_mib_cell(slab_last)}",
+            ),
+            card("Threads / fds", f"{threads if threads is not None else 'n/a'} / {fds if fds is not None else 'n/a'}"),
+            card("Load average", fmt_load(load), "1 / 5 / 15 min"),
+            card(
+                "Scheduler",
+                f"run delay {_ms_cell(run_delay_last)}",
+                f"ctxt vol {vol_last if vol_last is not None else 'n/a'} (+{vol_delta_last if vol_delta_last is not None else 'n/a'}) "
+                f"/ nonvol {nonvol_last if nonvol_last is not None else 'n/a'} (+{nonvol_delta_last if nonvol_delta_last is not None else 'n/a'})",
+            ),
+            card(
+                "Journal errors",
+                str(jerr if jerr is not None else "n/a"),
+                f"delta since start: +{jdelta if jdelta is not None else 'n/a'}",
+            ),
+        ]
+    )
+
+    rows = []
+    for i, s in enumerate(samples, 1):
+        rows.append(
+            "<tr>"
+            f"<td>{i}</td>"
+            f"<td>{fmt_pct(s['cpu_current'])}</td>"
+            f"<td>{fmt_pct(s['cpu_avg'])}</td>"
+            f"<td>{fmt_pct(s['cpu_peak'])}</td>"
+            f"<td>{s['rss_kb'] if s['rss_kb'] is not None else 'n/a'}</td>"
+            f"<td>{fmt_mb(s['cgroup_bytes'])}</td>"
+            f"<td>{_mib_cell(s.get('anon_mib'))}</td>"
+            f"<td>{_mib_cell(s.get('file_mib'))}</td>"
+            f"<td>{_mib_cell(s.get('kernel_mib'))}</td>"
+            f"<td>{_mib_cell(s.get('slab_mib'))}</td>"
+            f"<td>{s['threads'] if s['threads'] is not None else 'n/a'}</td>"
+            f"<td>{s['fds'] if s['fds'] is not None else 'n/a'}</td>"
+            f"<td>{fmt_load(s['load'])}</td>"
+            f"<td>{fmt_pct(s['host_cpu'])}</td>"
+            f"<td>{s['journal_errors'] if s['journal_errors'] is not None else 'n/a'}</td>"
+            f"<td>{s.get('voluntary_ctxt_switches') if s.get('voluntary_ctxt_switches') is not None else 'n/a'}</td>"
+            f"<td>{s.get('nonvoluntary_ctxt_switches') if s.get('nonvoluntary_ctxt_switches') is not None else 'n/a'}</td>"
+            f"<td>{_ms_cell(s.get('run_delay_ms'))}</td>"
+            "</tr>"
+        )
+    rows_html = "".join(rows) if rows else '<tr><td colspan="18">no samples</td></tr>'
+
+    doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tinshell perf scan {esc(meta['timestamp'])}</title>
+<style>
+  :root {{ color-scheme: light dark; }}
+  body {{ font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; margin: 0; padding: 24px; background: #f6f8fb; color: #172033; }}
+  h1 {{ font-size: 1.35rem; margin: 0 0 4px; }}
+  h2 {{ font-size: 1rem; margin: 26px 0 8px; }}
+  .sub {{ margin: 0 0 18px; color: #5b6478; font-size: 0.86rem; }}
+  .cards {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }}
+  .card {{ background: #fff; border: 1px solid #dde3ec; border-radius: 10px; padding: 12px 14px; }}
+  .card .k {{ font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; color: #667085; }}
+  .card .v {{ font-size: 1.15rem; font-weight: 600; margin-top: 4px; }}
+  .card .s {{ font-size: 0.74rem; color: #667085; margin-top: 3px; }}
+  .chart {{ background: #fff; border: 1px solid #dde3ec; border-radius: 10px; padding: 10px; max-width: 660px; }}
+  .chart svg {{ width: 100%; height: auto; display: block; }}
+  table {{ border-collapse: collapse; width: 100%; background: #fff; border: 1px solid #dde3ec; border-radius: 10px; overflow: hidden; font-size: 0.82rem; }}
+  th, td {{ padding: 6px 8px; text-align: right; border-bottom: 1px solid #eef1f6; }}
+  th {{ background: #eef2f8; font-weight: 600; text-align: right; }}
+  th:first-child, td:first-child {{ text-align: left; }}
+  tr:last-child td {{ border-bottom: none; }}
+  footer {{ margin-top: 16px; color: #667085; font-size: 0.78rem; }}
+</style>
+</head>
+<body>
+<h1>tinshell production shell performance scan</h1>
+<p class="sub">pid {meta['pid']} &middot; uptime {meta['uptime_sec']:.0f}s &middot; started {esc(meta['started_iso'])} &middot; ended {esc(meta['ended_iso'])} &middot; read-only &middot; unit {esc(meta.get('unit', DEFAULT_UNIT))} &middot; cgroup {esc(meta['cgroup'] or 'n/a')}</p>
+<section class="cards">{cards}</section>
+<h2>CPU per second (% of one core)</h2>
+<div class="chart">{svg_cpu_chart(samples)}</div>
+<h2>Cgroup memory current</h2>
+<div class="chart">{svg_memory_chart(samples)}</div>
+<h2>Per-second samples</h2>
+<table>
+<thead><tr><th>#</th><th>CPU</th><th>CPU avg</th><th>CPU peak</th><th>RSS kB</th><th>Cgroup mem</th><th>Anon</th><th>File</th><th>Kernel</th><th>Slab</th><th>Threads</th><th>Fds</th><th>Load 1/5/15</th><th>Host CPU</th><th>Journal err</th><th>Ctxt vol</th><th>Ctxt nonvol</th><th>Run delay</th></tr></thead>
+<tbody>{rows_html}</tbody>
+</table>
+<footer>Generated by tinshell-perf &middot; read-only /proc and cgroup sampling &middot; no input, edits or restarts.</footer>
+</body>
+</html>
+"""
+
+    if out_path:
+        path = os.path.abspath(out_path)
+        parent = os.path.dirname(path) or "."
+        os.makedirs(parent, exist_ok=True)
+    else:
+        base = state_home()
+        if not base:
+            raise OSError("cannot resolve XDG_STATE_HOME or HOME for the HTML report")
+        directory = os.path.join(base, "tinshell", "perf-scans")
+        os.makedirs(directory, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        base_name = os.path.join(directory, f"tinshell-perf-{stamp}")
+        path = base_name + ".html"
+        if os.path.exists(path):
+            path = f"{base_name}-{os.getpid()}.html"
+        suffix = 1
+        while os.path.exists(path):
+            path = f"{base_name}-{os.getpid()}-{suffix}.html"
+            suffix += 1
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(doc)
+    return path
+
+
+# ---- scan loop -------------------------------------------------------------
+
+def wait_for_next(target_time, stdin_fd):
+    """Wait until target_time; return 'enter' if Enter pressed on the tty."""
+    while True:
+        remaining = target_time - time.monotonic()
+        if remaining <= 0:
+            return None
+        if stdin_fd is not None:
+            timeout = min(remaining, 0.1)
+            readable, _, _ = select.select([stdin_fd], [], [], timeout)
+            if readable:
+                try:
+                    ch = os.read(stdin_fd, 1)
+                except OSError:
+                    stdin_fd = None
+                    continue
+                if ch in (b"\n", b"\r"):
+                    return "enter"
+        else:
+            time.sleep(min(remaining, 0.1))
+
+
+IPC_APPS = ("dock", "promptd", "notifications", "clipboard")
+
+
+def resolve_route(route_override=None):
+    route = route_override or os.environ.get("SHELL_MEM_PROBE_ROUTE") or ""
+    if not route:
+        home = os.environ.get("HOME")
+        candidate = os.path.join(home, ".local", "bin", "tinshell-route") if home else None
+        if candidate and os.access(candidate, os.X_OK):
+            route = candidate
+    if not route:
+        route = shutil.which("tinshell-route") or ""
+    return route
+
+
+def ipc_ping_latency_ms(route):
+    """Measure bounded route --no-start APP ping latency for the fixed app set."""
+    result = {}
+    for app in IPC_APPS:
+        ms, rc = _probe_ping(route, app)
+        if ms == "" or rc != "0":
+            result[app] = None
+            continue
+        try:
+            result[app] = int(ms)
+        except ValueError:
+            result[app] = None
+    return result
+
+
+def json_scan_sample(sample, ts_wall):
+    def r3(v):
+        return None if v is None else round(v, 3)
+
+    rec = {
+        "type": "sample",
+        "ts": round(ts_wall, 3),
+        "ts_iso": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(ts_wall)),
+        "elapsed": round(sample["t"], 3),
+        "cpu_current": round(sample["cpu_current"], 3),
+        "cpu_avg": round(sample["cpu_avg"], 3),
+        "cpu_peak": round(sample["cpu_peak"], 3),
+        "host_cpu": r3(sample["host_cpu"]),
+        "host_cpu_avg": r3(sample["host_cpu_avg"]),
+        "host_cpu_peak": r3(sample["host_cpu_peak"]),
+        "host_load": [None if v is None else round(v, 2) for v in sample["load"]],
+        "rss_kb": sample["rss_kb"],
+        "rss_min_kb": sample["rss_min_kb"],
+        "rss_max_kb": sample["rss_max_kb"],
+        "cgroup_bytes": sample["cgroup_bytes"],
+        "cgroup_min_bytes": sample["cgroup_min_bytes"],
+        "cgroup_max_bytes": sample["cgroup_max_bytes"],
+        "anon_mib": sample.get("anon_mib"),
+        "file_mib": sample.get("file_mib"),
+        "kernel_mib": sample.get("kernel_mib"),
+        "slab_mib": sample.get("slab_mib"),
+        "threads": sample["threads"],
+        "fds": sample["fds"],
+        "voluntary_ctxt_switches": sample.get("voluntary_ctxt_switches"),
+        "nonvoluntary_ctxt_switches": sample.get("nonvoluntary_ctxt_switches"),
+        "voluntary_ctxt_switches_delta": sample.get("voluntary_ctxt_switches_delta"),
+        "nonvoluntary_ctxt_switches_delta": sample.get("nonvoluntary_ctxt_switches_delta"),
+        "run_delay_ms": sample.get("run_delay_ms"),
+        "run_delay_ms_delta": sample.get("run_delay_ms_delta"),
+        "journal_errors": sample["journal_errors"],
+        "journal_error_delta": sample["journal_error_delta"],
+    }
+    if "route_ping_ms" in sample:
+        rec["route_ping_ms"] = sample["route_ping_ms"]
+    if "ipc_ping_ms" in sample:
+        rec["ipc_ping_ms"] = sample["ipc_ping_ms"]
+    return rec
+
+
+def _latency_aggregate(values):
+    vals = [v for v in values if v is not None]
+    if not vals:
+        return None
+    return {
+        "min": min(vals),
+        "max": max(vals),
+        "avg": round(sum(vals) / len(vals), 2),
+        "count": len(vals),
+    }
+
+
+def _delta_total(samples, key):
+    vals = [s.get(key) for s in samples if s.get(key) is not None]
+    if not vals:
+        return None
+    return round(sum(vals), 3)
+
+
+def build_scan_summary(samples, meta, html_path, latency=False, duration=None):
+    last = samples[-1] if samples else None
+    cpu_peak = max((s["cpu_current"] for s in samples), default=None)
+    host_peak = max(
+        (s["host_cpu"] for s in samples if s.get("host_cpu") is not None),
+        default=None,
+    )
+    summary = {
+        "type": "summary",
+        "reason": meta["reason"],
+        "sample_count": len(samples),
+        "duration": duration,
+        "elapsed": round(meta["elapsed"], 3),
+        "unit": meta["unit"],
+        "pid": meta["pid"],
+        "cpu_avg": None if last is None else round(last["cpu_avg"], 3),
+        "cpu_peak": None if cpu_peak is None else round(cpu_peak, 3),
+        "host_cpu": None if last is None or last["host_cpu"] is None else round(last["host_cpu"], 3),
+        "host_cpu_avg": None if last is None or last["host_cpu_avg"] is None else round(last["host_cpu_avg"], 3),
+        "host_cpu_peak": None if host_peak is None else round(host_peak, 3),
+        "host_load": [None, None, None] if last is None else [
+            None if v is None else round(v, 2) for v in last["load"]
+        ],
+        "rss_kb": None if last is None else last["rss_kb"],
+        "rss_min_kb": None if last is None else last["rss_min_kb"],
+        "rss_max_kb": None if last is None else last["rss_max_kb"],
+        "cgroup_bytes": None if last is None else last["cgroup_bytes"],
+        "cgroup_min_bytes": None if last is None else last["cgroup_min_bytes"],
+        "cgroup_max_bytes": None if last is None else last["cgroup_max_bytes"],
+        "anon_mib": None if last is None else last.get("anon_mib"),
+        "file_mib": None if last is None else last.get("file_mib"),
+        "kernel_mib": None if last is None else last.get("kernel_mib"),
+        "slab_mib": None if last is None else last.get("slab_mib"),
+        "threads": None if last is None else last["threads"],
+        "fds": None if last is None else last["fds"],
+        "voluntary_ctxt_switches_total": _delta_total(samples, "voluntary_ctxt_switches_delta"),
+        "nonvoluntary_ctxt_switches_total": _delta_total(samples, "nonvoluntary_ctxt_switches_delta"),
+        "run_delay_ms_total": _delta_total(samples, "run_delay_ms_delta"),
+        "journal_errors": None if last is None else last["journal_errors"],
+        "journal_error_delta": None if last is None else last["journal_error_delta"],
+        "html_path": html_path,
+    }
+    if latency:
+        summary["route_ping_ms"] = _latency_aggregate(
+            [s.get("route_ping_ms") for s in samples if "route_ping_ms" in s]
+        )
+        ipc = {}
+        for app in IPC_APPS:
+            ipc[app] = _latency_aggregate(
+                [
+                    (s.get("ipc_ping_ms") or {}).get(app)
+                    for s in samples
+                    if "ipc_ping_ms" in s
+                ]
+            )
+        summary["ipc_ping_ms"] = ipc
+    return summary
+
+
+def run_scan(duration, out_path, *, headless=False, no_html=False, output_format="text", unit=None, route=None, latency=False, emit_samples=False):
+    unit = normalize_unit(unit or os.environ.get("SHELL_MEM_PROBE_UNIT") or DEFAULT_UNIT)
+    json_output = headless or output_format == "json"
+    pid = find_shell_pid(unit)
+    if pid is None:
+        print(f"no running tinshell shell found for unit {unit}", file=sys.stderr)
+        return 1
+
+    cgroup_rel = proc_cgroup_rel(pid) or "unknown"
+    scan_route = resolve_route(route) if latency else ""
+    scan_app = os.environ.get("SHELL_MEM_PROBE_APP") or "dock"
+
+    tty_output = sys.stdout.isatty()
+    tui_output = tty_output and not json_output
+    stdin_fd = None
+    saved_term = None
+    if sys.stdin.isatty():
+        try:
+            saved_term = tty.tcgetattr(sys.stdin.fileno())
+            tty.setcbreak(sys.stdin.fileno())
+            stdin_fd = sys.stdin.fileno()
+        except (OSError, termios.error):
+            saved_term = None
+            stdin_fd = None
+
+    samples = []
+    reason = "stopped"
+    start_wall = time.time()
+    start_iso = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(start_wall))
+    since_str = start_iso
+    t0 = time.monotonic()
+
+    try:
+        start_cpu_ticks, _, _ = proc_stat(pid)
+        prev_cpu_ticks = start_cpu_ticks
+        sched_cpu_ns0, sched_delay_ns0 = _proc_schedstat(pid)
+        prev_sched_ns = sched_cpu_ns0
+        prev_run_delay_ns = sched_delay_ns0
+        cumulative_cpu_s = 0.0
+        prev_t = t0
+        h_total0, h_idle0 = host_cpu_times()
+        prev_host_total, prev_host_idle = h_total0, h_idle0
+
+        journal_base = journal_error_count(since_str, unit)
+        if journal_base is None:
+            journal_base = 0
+        prev_journal_errors = journal_base
+
+        rss0 = proc_rss_kb(pid)
+        cgroup_dir, cg0, mem_stat0 = sample_process_cgroup(pid)
+        rss_min = rss0
+        rss_max = rss0
+        cg_min = cg0
+        cg_max = cg0
+
+        vol_ctxt0, nonvol_ctxt0 = proc_ctxt_switches(pid)
+        prev_vol_ctxt = vol_ctxt0
+        prev_nonvol_ctxt = nonvol_ctxt0
+
+        peak_cpu = 0.0
+        host_cpu_peak = 0.0
+        reason = "duration reached" if duration is not None else "stopped"
+        first_frame = True
+
+        initial = {
+            "t": 0.0,
+            "cpu_current": 0.0,
+            "cpu_avg": 0.0,
+            "cpu_peak": 0.0,
+            "rss_kb": rss0,
+            "rss_min_kb": rss_min,
+            "rss_max_kb": rss_max,
+            "cgroup_bytes": cg0,
+            "cgroup_min_bytes": cg_min,
+            "cgroup_max_bytes": cg_max,
+            "anon_mib": mem_stat0["anon_mib"],
+            "file_mib": mem_stat0["file_mib"],
+            "kernel_mib": mem_stat0["kernel_mib"],
+            "slab_mib": mem_stat0["slab_mib"],
+            "threads": thread_count(pid),
+            "fds": fd_count(pid),
+            "load": loadavg(),
+            "voluntary_ctxt_switches": vol_ctxt0,
+            "nonvoluntary_ctxt_switches": nonvol_ctxt0,
+            "voluntary_ctxt_switches_delta": 0 if vol_ctxt0 is not None else None,
+            "nonvoluntary_ctxt_switches_delta": 0 if nonvol_ctxt0 is not None else None,
+            "run_delay_ms": None if sched_delay_ns0 is None else round(sched_delay_ns0 / 1e6, 3),
+            "run_delay_ms_delta": 0 if sched_delay_ns0 is not None else None,
+            "host_cpu": None,
+            "host_cpu_avg": None,
+            "host_cpu_peak": 0.0,
+            "journal_errors": journal_base,
+            "journal_error_delta": 0,
+        }
+        cpu_history = [0.0]
+        mem_history = [cg0] if cg0 is not None else []
+        if not json_output:
+            render_terminal(
+                initial, 0.0, duration, pid, tty_output, first_frame,
+                cpu_history=cpu_history, mem_history=mem_history,
+                unit=unit, no_html=no_html,
+            )
+        first_frame = False
+
+        tick = 0
+        while True:
+            tick += 1
+            target = t0 + tick
+            if duration is not None:
+                target = min(target, t0 + duration)
+            early = wait_for_next(target, stdin_fd)
+            if early == "enter":
+                reason = "enter pressed"
+                break
+
+            now = time.monotonic()
+            try:
+                cur_cpu_ticks, _, _ = proc_stat(pid)
+            except (OSError, ValueError):
+                reason = "process disappeared"
+                break
+            cur_sched_ns, cur_delay_ns = _proc_schedstat(pid)
+
+            elapsed = now - t0
+            dt = now - prev_t
+            if dt <= 0:
+                dt = 1e-6
+            if cur_sched_ns is not None and prev_sched_ns is not None:
+                cpu_delta_s = (cur_sched_ns - prev_sched_ns) / 1e9
+            else:
+                cpu_delta_s = (cur_cpu_ticks - prev_cpu_ticks) / HZ
+            if cpu_delta_s < 0:
+                cpu_delta_s = 0.0
+            cumulative_cpu_s += cpu_delta_s
+            cpu_current = cpu_delta_s / dt * 100.0
+            cpu_avg = cumulative_cpu_s / elapsed * 100.0 if elapsed > 0 else 0.0
+            peak_cpu = max(peak_cpu, cpu_current)
+
+            host_total, host_idle = host_cpu_times()
+            dh = host_total - prev_host_total
+            dhi = host_idle - prev_host_idle
+            host_cpu = 100.0 * (1.0 - dhi / dh) if dh > 0 else None
+            if host_cpu is not None:
+                host_cpu_peak = max(host_cpu_peak, host_cpu)
+            host_avg = (
+                100.0 * (1.0 - (host_idle - h_idle0) / (host_total - h_total0))
+                if (host_total - h_total0) > 0
+                else None
+            )
+
+            rss = proc_rss_kb(pid)
+            cgroup_dir, cg, mem_stat = sample_process_cgroup(pid)
+            cgroup_rel = proc_cgroup_rel(pid) or cgroup_rel
+            if rss is not None:
+                rss_min = rss if rss_min is None else min(rss_min, rss)
+                rss_max = rss if rss_max is None else max(rss_max, rss)
+            if cg is not None:
+                cg_min = cg if cg_min is None else min(cg_min, cg)
+                cg_max = cg if cg_max is None else max(cg_max, cg)
+
+            vol_ctxt, nonvol_ctxt = proc_ctxt_switches(pid)
+            vol_ctxt_delta = (
+                max(0, vol_ctxt - prev_vol_ctxt)
+                if vol_ctxt is not None and prev_vol_ctxt is not None
+                else None
+            )
+            nonvol_ctxt_delta = (
+                max(0, nonvol_ctxt - prev_nonvol_ctxt)
+                if nonvol_ctxt is not None and prev_nonvol_ctxt is not None
+                else None
+            )
+            run_delay_ms = None if cur_delay_ns is None else round(cur_delay_ns / 1e6, 3)
+            run_delay_delta = (
+                round(max(0, cur_delay_ns - prev_run_delay_ns) / 1e6, 3)
+                if cur_delay_ns is not None and prev_run_delay_ns is not None
+                else None
+            )
+
+            jerr = journal_error_count(since_str, unit)
+            if jerr is not None:
+                prev_journal_errors = jerr
+                jdelta = max(0, jerr - journal_base)
+            else:
+                jerr = prev_journal_errors
+                jdelta = max(0, jerr - journal_base)
+
+            sample = {
+                "t": elapsed,
+                "cpu_current": cpu_current,
+                "cpu_avg": cpu_avg,
+                "cpu_peak": peak_cpu,
+                "rss_kb": rss,
+                "rss_min_kb": rss_min,
+                "rss_max_kb": rss_max,
+                "cgroup_bytes": cg,
+                "cgroup_min_bytes": cg_min,
+                "cgroup_max_bytes": cg_max,
+                "anon_mib": mem_stat["anon_mib"],
+                "file_mib": mem_stat["file_mib"],
+                "kernel_mib": mem_stat["kernel_mib"],
+                "slab_mib": mem_stat["slab_mib"],
+                "threads": thread_count(pid),
+                "fds": fd_count(pid),
+                "load": loadavg(),
+                "voluntary_ctxt_switches": vol_ctxt,
+                "nonvoluntary_ctxt_switches": nonvol_ctxt,
+                "voluntary_ctxt_switches_delta": vol_ctxt_delta,
+                "nonvoluntary_ctxt_switches_delta": nonvol_ctxt_delta,
+                "run_delay_ms": run_delay_ms,
+                "run_delay_ms_delta": run_delay_delta,
+                "host_cpu": host_cpu,
+                "host_cpu_avg": host_avg,
+                "host_cpu_peak": host_cpu_peak,
+                "journal_errors": jerr,
+                "journal_error_delta": jdelta,
+            }
+            if latency:
+                ping_ms, ping_rc = _probe_ping(scan_route, scan_app)
+                try:
+                    sample["route_ping_ms"] = int(ping_ms) if ping_ms != "" and ping_rc == "0" else None
+                except ValueError:
+                    sample["route_ping_ms"] = None
+                sample["ipc_ping_ms"] = ipc_ping_latency_ms(scan_route)
+            samples.append(sample)
+            cpu_history.append(cpu_current)
+            if cg is not None:
+                mem_history.append(cg)
+            if json_output:
+                if emit_samples:
+                    record = json_scan_sample(sample, time.time())
+                    sys.stdout.write(json.dumps(record, separators=(",", ":")) + "\n")
+                    sys.stdout.flush()
+            else:
+                render_terminal(
+                    sample, elapsed, duration, pid, tty_output, first_frame,
+                    cpu_history=cpu_history, mem_history=mem_history,
+                    unit=unit, no_html=no_html,
+                )
+
+            prev_cpu_ticks = cur_cpu_ticks
+            prev_sched_ns = cur_sched_ns
+            if cur_delay_ns is not None:
+                prev_run_delay_ns = cur_delay_ns
+            if vol_ctxt is not None:
+                prev_vol_ctxt = vol_ctxt
+            if nonvol_ctxt is not None:
+                prev_nonvol_ctxt = nonvol_ctxt
+            prev_t = now
+            prev_host_total, prev_host_idle = host_total, host_idle
+
+            if duration is not None and elapsed >= duration - 0.001:
+                reason = "duration reached"
+                break
+    except KeyboardInterrupt:
+        reason = "ctrl-c"
+    finally:
+        if saved_term is not None:
+            try:
+                tty.tcsetattr(sys.stdin.fileno(), tty.TCSADRAIN, saved_term)
+            except (OSError, termios.error):
+                pass
+        if tui_output:
+            sys.stdout.write("\x1b[?25h\n")
+            sys.stdout.flush()
+
+    end_wall = time.time()
+    ended_iso = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(end_wall))
+    elapsed_total = time.monotonic() - t0
+    up = uptime_seconds(pid)
+    meta = {
+        "pid": pid,
+        "unit": unit,
+        "cgroup": cgroup_rel,
+        "uptime_sec": up if up is not None else 0.0,
+        "started_iso": start_iso,
+        "ended_iso": ended_iso,
+        "elapsed": elapsed_total,
+        "reason": reason,
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(end_wall)),
+    }
+
+    html_path = None
+    if not no_html:
+        try:
+            html_path = write_html_report(samples, meta, out_path)
+        except OSError as exc:
+            print(f"tinshell-perf: cannot write report: {exc}", file=sys.stderr)
+            return 1
+    if json_output:
+        summary = build_scan_summary(
+            samples, meta, html_path, latency=latency, duration=duration
+        )
+        sys.stdout.write(json.dumps(summary, separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+        return 0
+    if tui_output:
+        print(f"scan ended ({reason}) after {elapsed_total:.1f}s, {len(samples)} samples")
+    if html_path is not None:
+        print(html_path)
+    return 0
+
+
+def main(argv):
+    if argv and argv[0] in ("-h", "--help"):
+        usage(sys.stdout)
+        return 0
+    if argv and argv[0] == "probe":
+        if len(argv) > 1:
+            usage()
+            return 2
+        refusal = dev_isolation_refusal()
+        if refusal:
+            print(refusal, file=sys.stderr)
+            return 2
+        return run_probe()
+    if argv and argv[0] == "scan":
+        scan_argv = argv[1:]
+    else:
+        scan_argv = argv
+    cfg = parse_scan_args(scan_argv)
+    refusal = dev_isolation_refusal(cfg["unit"], cfg["route"])
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 2
+    return run_scan(
+        cfg["duration"],
+        cfg["out_path"],
+        headless=cfg["headless"],
+        no_html=cfg["no_html"],
+        output_format=cfg["output_format"],
+        unit=cfg["unit"],
+        route=cfg["route"],
+        latency=cfg["latency"],
+        emit_samples=cfg["samples"],
+    )
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except BrokenPipeError:
+        sys.exit(0)

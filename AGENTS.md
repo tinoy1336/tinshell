@@ -837,9 +837,9 @@ Systemd units and installed files:
   types for media.
 - `~/.local/bin` links `tinshell-mode`, `tinshell-host`, `tinshell-route`,
   `tinshell-boot`, `tinshell-restart-shell`, `tinshell-rebuild-restart`,
-  `tinshell-ensure-screengrab`,
-  `tinshell-notify-failed` and the promptd wrappers `prompt`, `zenity`,
-  `pinentry-promptd`, `ssh-askpass-promptd`, `sudo-approve-askpass` and
+  `tinshell-ensure-screengrab`, `tinshell-notify-failed`, `tinshell-perf` and
+  the promptd wrappers `prompt`, `zenity`, `pinentry-promptd`,
+  `ssh-askpass-promptd`, `sudo-approve-askpass` and
   `sudo-approve-password-cat`.
 - Root machine configuration: `input` group membership, `asus_nb_wmi`
   `tablet_mode_sw=2`, charge-threshold udev rule, `/var/lib/tinshell/charge-cap`,
@@ -852,6 +852,7 @@ Script layout:
 | `scripts/tinshell-route`, `tinshell-host`, `tinshell-mode`, `tinshell-boot` | Launchers selecting a compiled binary from `TINSHELL_BIN_DIR`, `target/release` or `target/debug`; exit 127 when missing. |
 | `scripts/route-map.conf` | App to instance map with shell first and island fallback; `applets` stays unlisted and is live-scan only. |
 | `scripts/ensure-*.sh`, `notify-failed.sh`, `restart-shell.sh`, `rebuild-shell.sh` | Keybind and desktop handlers; `rebuild-shell.sh` runs `build-all.sh --quiet` then `restart-shell.sh`. |
+| `scripts/tinshell-perf` | Python 3 memory probe and live scan. `probe` appends one 32-column TSV row to `$XDG_STATE_HOME/tinshell/shell-mem.tsv` under the `SHELL_MEM_PROBE_*` env contract; `scan [seconds] [--out PATH]` renders the live dashboard/HTML report under `$XDG_STATE_HOME/tinshell/perf-scans/`. `--headless` or `--format json` emits one compact final summary JSON line of scan aggregates, and `--samples` adds the per-second NDJSON sample objects before that summary. `--no-html` skips the report, `--unit NAME` targets another systemd user unit, and `--latency` adds route ping and per-app `ipc_ping_ms` timings for dock, promptd, notifications and clipboard plus summary latency aggregates. Scan samples carry `anon_mib`/`file_mib`/`kernel_mib`/`slab_mib` from cgroup `memory.stat` of the cgroup containing the sampled pid, cumulative context switches with `*_delta` interval increments, and cumulative `run_delay_ms` from schedstat field 2 with `run_delay_ms_delta`. Process RSS comes from `/proc/<pid>/status` `VmRSS`; cgroup `memory.current` counts pages charged to the unit and can sit below process RSS when shared libraries or page cache are charged to another cgroup. |
 | `scripts/clients/` | Promptd client library and the six installed wrappers. Requests use separate tokens `promptd <command> <base64>`. |
 | `scripts/hypr-rules.json`, `gen-hypr-rules.py`, `gen-hypr-rules.sh`, `check-hypr-rules.sh` | Hyprland rule and bind data, renderer and stale check. |
 | `scripts/lib/deploy-config.sh`, `lib/common.sh`, `lib/install.sh`, `lib/tinshell-bin.sh`, `lib/palette_pin_check.py` | Template rendering, binary lookup, install helpers and deploy rules. |
@@ -862,7 +863,7 @@ Script layout:
 | `scripts/palette/pin.json`, `check-palette.sh`, `check-emoji.sh`, `check-boot-splash.sh` | Pinned palette inputs and external-data gates. |
 | `scripts/boot-splash/` | C boot splash source and `tinshell-boot-refresh` build step. |
 | `scripts/greeter/templates/` | Greetd config, greeter compositor config, handoff script, PAM stack and lock launcher. |
-| `scripts/tests/run.sh`, `test_scripts.sh`, `test_rules.py`, `test_tools.py` | Static, dry-run and unit checks. |
+| `scripts/tests/run.sh`, `test_scripts.sh`, `test_rules.py`, `test_tools.py`, `test_perf.py` | Static, dry-run and unit checks. |
 
 Hyprland fragments:
 

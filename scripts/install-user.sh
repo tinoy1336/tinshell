@@ -53,6 +53,7 @@ link_file "$script_dir/restart-shell.sh" "$bin_dir/tinshell-restart-shell"
 link_file "$script_dir/rebuild-shell.sh" "$bin_dir/tinshell-rebuild-restart"
 link_file "$script_dir/ensure-screengrab.sh" "$bin_dir/tinshell-ensure-screengrab"
 link_file "$script_dir/notify-failed.sh" "$bin_dir/tinshell-notify-failed"
+link_file "$script_dir/tinshell-perf" "$bin_dir/tinshell-perf"
 
 for client in prompt zenity pinentry-promptd ssh-askpass-promptd \
   sudo-approve-askpass sudo-approve-password-cat; do
