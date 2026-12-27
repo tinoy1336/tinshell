@@ -1,24 +1,10 @@
 //! Clipboard config schema and defaults.
 
-use serde_json::Value;
-use tinshell_config::{ConfigStore, Schema};
-use tinshell_paths::Paths;
-
-pub const APP: &str = "clipboard";
-pub const SCHEMA_JSON: &str = include_str!("../config.schema.json");
-pub const DEFAULTS_JSON: &str = include_str!("../config.defaults.json");
-
-pub fn schema() -> Schema {
-    Schema::from_json(SCHEMA_JSON).expect("clipboard config schema parses")
-}
-
-pub fn defaults() -> Value {
-    serde_json::from_str(DEFAULTS_JSON).expect("clipboard config defaults parse")
-}
-
-pub fn open(paths: &Paths) -> ConfigStore {
-    ConfigStore::for_app(paths, APP, schema(), defaults())
-}
+tinshell_config::app_config!(
+    "clipboard",
+    "../config.schema.json",
+    "../config.defaults.json"
+);
 
 #[cfg(test)]
 mod tests {
@@ -54,26 +40,7 @@ mod tests {
             std::env::temp_dir().join(format!("tinshell-clipboard-config-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let env = tinshell_paths::MapEnv::new()
-            .with("HOME", dir.join("home").to_string_lossy())
-            .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
-            .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
-            .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
-            .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
-            .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
-            .with("TINSHELL_DEV", "1")
-            .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
-            .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
-            .with(
-                "TINSHELL_GREETER_DIR",
-                dir.join("greeter").to_string_lossy(),
-            )
-            .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
-            .with(
-                "TINSHELL_CRASH_LOG",
-                dir.join("crash.log").to_string_lossy(),
-            );
-        let paths = Paths::resolve(&env).unwrap();
+        let paths = crate::test_support::paths(&dir);
         let mut store = open(&paths);
         assert!(store.set("maxEntries", json!(0)).is_err());
         assert!(store.set("maxEntries", json!(501)).is_err());

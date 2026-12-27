@@ -1,30 +1,12 @@
 //! Files config schema and defaults.
 
-use serde_json::Value;
-use tinshell_config::{ConfigStore, Schema};
-use tinshell_paths::Paths;
-
-pub const APP: &str = "files";
-pub const SCHEMA_JSON: &str = include_str!("../config.schema.json");
-pub const DEFAULTS_JSON: &str = include_str!("../config.defaults.json");
-
-pub fn schema() -> Schema {
-    Schema::from_json(SCHEMA_JSON).expect("files config schema parses")
-}
-
-pub fn defaults() -> Value {
-    serde_json::from_str(DEFAULTS_JSON).expect("files config defaults parse")
-}
-
-pub fn open(paths: &Paths) -> ConfigStore {
-    ConfigStore::for_app(paths, APP, schema(), defaults())
-}
+tinshell_config::app_config!("files", "../config.schema.json", "../config.defaults.json");
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-    use tinshell_config::Tier;
+    use tinshell_config::{ConfigStore, Tier};
 
     #[test]
     fn defaults_match_shipped_files_values() {

@@ -358,6 +358,44 @@ impl ConfigStore {
     }
 }
 
+/// Define an app's config constants and wrappers from its schema and defaults files.
+///
+/// Expands to `APP`, `SCHEMA_JSON`, `DEFAULTS_JSON`, `schema()`, `defaults()` and
+/// `open(paths)`. Pass `path: |paths| ...` when the config file is not the app's
+/// default config path.
+#[macro_export]
+macro_rules! app_config {
+    ($app:literal, $schema:literal, $defaults:literal) => {
+        $crate::app_config!(@define $app, $schema, $defaults);
+
+        pub fn open(paths: &tinshell_paths::Paths) -> $crate::ConfigStore {
+            $crate::ConfigStore::for_app(paths, APP, schema(), defaults())
+        }
+    };
+    ($app:literal, $schema:literal, $defaults:literal, path: $path:expr) => {
+        $crate::app_config!(@define $app, $schema, $defaults);
+
+        pub fn open(paths: &tinshell_paths::Paths) -> $crate::ConfigStore {
+            $crate::ConfigStore::new(($path)(paths), schema(), defaults())
+        }
+    };
+    (@define $app:literal, $schema:literal, $defaults:literal) => {
+        pub const APP: &str = $app;
+        pub const SCHEMA_JSON: &str = include_str!($schema);
+        pub const DEFAULTS_JSON: &str = include_str!($defaults);
+
+        pub fn schema() -> $crate::Schema {
+            $crate::Schema::from_json(SCHEMA_JSON)
+                .expect(concat!($app, " config schema parses"))
+        }
+
+        pub fn defaults() -> serde_json::Value {
+            serde_json::from_str(DEFAULTS_JSON)
+                .expect(concat!($app, " config defaults parse"))
+        }
+    };
+}
+
 fn initial_live(path: &Path, defaults: &Value) -> Value {
     let mut live = defaults.clone();
     let Ok(contents) = fs::read_to_string(path) else {

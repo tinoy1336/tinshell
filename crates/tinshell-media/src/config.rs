@@ -1,24 +1,9 @@
 //! Media config schema and defaults.
 
 use serde_json::Value;
-use tinshell_config::{ConfigStore, Schema};
-use tinshell_paths::Paths;
+use tinshell_config::ConfigStore;
 
-pub const APP: &str = "media";
-pub const SCHEMA_JSON: &str = include_str!("../config.schema.json");
-pub const DEFAULTS_JSON: &str = include_str!("../config.defaults.json");
-
-pub fn schema() -> Schema {
-    Schema::from_json(SCHEMA_JSON).expect("media config schema parses")
-}
-
-pub fn defaults() -> Value {
-    serde_json::from_str(DEFAULTS_JSON).expect("media config defaults parse")
-}
-
-pub fn open(paths: &Paths) -> ConfigStore {
-    ConfigStore::for_app(paths, APP, schema(), defaults())
-}
+tinshell_config::app_config!("media", "../config.schema.json", "../config.defaults.json");
 
 /// Drop appearance keys the closed schema no longer declares so a live config
 /// carrying them still reloads. Writes nothing when none are present.

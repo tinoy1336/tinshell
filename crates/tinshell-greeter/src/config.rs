@@ -3,27 +3,18 @@
 use std::path::Path;
 
 use serde_json::Value;
-use tinshell_config::{ConfigStore, Schema};
+use tinshell_config::ConfigStore;
 use tinshell_paths::Paths;
 
-pub const APP: &str = "greeter";
-pub const SCHEMA_JSON: &str = include_str!("../config.schema.json");
-pub const DEFAULTS_JSON: &str = include_str!("../config.defaults.json");
-
-pub fn schema() -> Schema {
-    Schema::from_json(SCHEMA_JSON).expect("greeter config schema parses")
-}
-
-pub fn defaults() -> Value {
-    serde_json::from_str(DEFAULTS_JSON).expect("greeter config defaults parse")
-}
-
-/// Live greeter config store under the deployed greeter directory. The file
-/// is read-only for the greeter; deploy seeds an absent file and preserves an
-/// existing one.
-pub fn open(paths: &Paths) -> ConfigStore {
-    ConfigStore::new(paths.greeter_dir.join("config.json"), schema(), defaults())
-}
+// Live greeter config store under the deployed greeter directory. The file is
+// read-only for the greeter; deploy seeds an absent file and preserves an
+// existing one.
+tinshell_config::app_config!(
+    "greeter",
+    "../config.schema.json",
+    "../config.defaults.json",
+    path: |paths: &Paths| paths.greeter_dir.join("config.json")
+);
 
 /// Typed view of the greeter config values.
 #[derive(Debug, Clone, PartialEq)]
@@ -51,7 +42,11 @@ impl Default for GreeterSettings {
 impl GreeterSettings {
     pub fn from_store(store: &ConfigStore) -> Self {
         let defaults = defaults();
-        let get = |path: &str| store.get(path).or_else(|| dotted(&defaults, path));
+        let get = |path: &str| {
+            store
+                .get(path)
+                .or_else(|| tinshell_config::dotted_get(&defaults, path))
+        };
         Self {
             default_user: get("defaultUser")
                 .and_then(Value::as_str)
@@ -98,14 +93,6 @@ impl GreeterSettings {
                 .unwrap_or(8.0),
         }
     }
-}
-
-fn dotted<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
-    let mut node = value;
-    for part in path.split('.') {
-        node = node.get(part)?;
-    }
-    Some(node)
 }
 
 /// Dock config store used by the strip. Prefers the live dock config when it

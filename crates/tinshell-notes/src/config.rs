@@ -1,24 +1,9 @@
 //! Notes config schema and defaults.
 
 use serde_json::Value;
-use tinshell_config::{ConfigStore, Schema};
-use tinshell_paths::Paths;
+use tinshell_config::ConfigStore;
 
-pub const APP: &str = "notes";
-pub const SCHEMA_JSON: &str = include_str!("../config.schema.json");
-pub const DEFAULTS_JSON: &str = include_str!("../config.defaults.json");
-
-pub fn schema() -> Schema {
-    Schema::from_json(SCHEMA_JSON).expect("notes config schema parses")
-}
-
-pub fn defaults() -> Value {
-    serde_json::from_str(DEFAULTS_JSON).expect("notes config defaults parse")
-}
-
-pub fn open(paths: &Paths) -> ConfigStore {
-    ConfigStore::for_app(paths, APP, schema(), defaults())
-}
+tinshell_config::app_config!("notes", "../config.schema.json", "../config.defaults.json");
 
 /// Configured default window size.
 pub fn window_size(store: &ConfigStore) -> (f64, f64) {

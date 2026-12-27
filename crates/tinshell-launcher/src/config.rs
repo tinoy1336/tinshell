@@ -1,29 +1,18 @@
 //! Launcher config schema, defaults and typed reads.
 
 use serde_json::Value;
-use tinshell_config::{ConfigStore, Schema};
-use tinshell_paths::Paths;
+use tinshell_config::ConfigStore;
 
-pub const APP: &str = "launcher";
-pub const SCHEMA_JSON: &str = include_str!("../config.schema.json");
-pub const DEFAULTS_JSON: &str = include_str!("../config.defaults.json");
+tinshell_config::app_config!(
+    "launcher",
+    "../config.schema.json",
+    "../config.defaults.json"
+);
 
 /// Default insert mode.
 pub const DEFAULT_INSERT_MODE: &str = "paste";
 /// Default typer.
 pub const DEFAULT_TYPER: &str = "wtype";
-
-pub fn schema() -> Schema {
-    Schema::from_json(SCHEMA_JSON).expect("launcher config schema parses")
-}
-
-pub fn defaults() -> Value {
-    serde_json::from_str(DEFAULTS_JSON).expect("launcher config defaults parse")
-}
-
-pub fn open(paths: &Paths) -> ConfigStore {
-    ConfigStore::for_app(paths, APP, schema(), defaults())
-}
 
 fn value<'a>(store: &'a ConfigStore, path: &str) -> Option<&'a Value> {
     store.get(path)

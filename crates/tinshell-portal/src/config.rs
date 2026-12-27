@@ -1,24 +1,9 @@
 //! Portal config schema, defaults and typed read access.
 
 use serde_json::Value;
-use tinshell_config::{ConfigStore, Schema};
-use tinshell_paths::Paths;
+use tinshell_config::ConfigStore;
 
-pub const APP: &str = "portal";
-pub const SCHEMA_JSON: &str = include_str!("../config.schema.json");
-pub const DEFAULTS_JSON: &str = include_str!("../config.defaults.json");
-
-pub fn schema() -> Schema {
-    Schema::from_json(SCHEMA_JSON).expect("portal config schema parses")
-}
-
-pub fn defaults() -> Value {
-    serde_json::from_str(DEFAULTS_JSON).expect("portal config defaults parse")
-}
-
-pub fn open(paths: &Paths) -> ConfigStore {
-    ConfigStore::for_app(paths, APP, schema(), defaults())
-}
+tinshell_config::app_config!("portal", "../config.schema.json", "../config.defaults.json");
 
 /// Appearance values read from the live config.
 #[derive(Debug, Clone, PartialEq)]
@@ -51,7 +36,11 @@ impl PortalSettings {
     pub fn from_store(store: &ConfigStore) -> Self {
         let defaults = defaults();
         let fallback = &defaults;
-        let get = |path: &str| store.get(path).or_else(|| dotted(fallback, path));
+        let get = |path: &str| {
+            store
+                .get(path)
+                .or_else(|| tinshell_config::dotted_get(fallback, path))
+        };
         Self {
             appearance: PortalAppearance {
                 card_colour: get("appearance.cardColour")
@@ -111,14 +100,6 @@ impl PortalSettings {
     pub fn list_meta_size(&self) -> f64 {
         (self.appearance.font_size - 3.0).max(10.0)
     }
-}
-
-fn dotted<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
-    let mut node = value;
-    for segment in path.split('.') {
-        node = node.get(segment)?;
-    }
-    Some(node)
 }
 
 #[cfg(test)]

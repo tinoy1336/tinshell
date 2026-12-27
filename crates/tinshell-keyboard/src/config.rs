@@ -1,12 +1,13 @@
 //! Keyboard config schema, defaults and live value helpers.
 
 use serde_json::Value;
-use tinshell_config::{ConfigError, ConfigStore, Schema};
-use tinshell_paths::Paths;
+use tinshell_config::{ConfigError, ConfigStore};
 
-pub const APP: &str = "keyboard";
-pub const SCHEMA_JSON: &str = include_str!("../config.schema.json");
-pub const DEFAULTS_JSON: &str = include_str!("../config.defaults.json");
+tinshell_config::app_config!(
+    "keyboard",
+    "../config.schema.json",
+    "../config.defaults.json"
+);
 
 /// Default key scale.
 pub const DEFAULT_KEY_SCALE: f64 = 0.375;
@@ -18,18 +19,6 @@ pub const DEFAULT_REPEAT_RATE_HZ: f64 = 30.0;
 /// Default startup gate state.
 pub fn enabled_default() -> bool {
     false
-}
-
-pub fn schema() -> Schema {
-    Schema::from_json(SCHEMA_JSON).expect("keyboard config schema parses")
-}
-
-pub fn defaults() -> Value {
-    serde_json::from_str(DEFAULTS_JSON).expect("keyboard config defaults parse")
-}
-
-pub fn open(paths: &Paths) -> ConfigStore {
-    ConfigStore::for_app(paths, APP, schema(), defaults())
 }
 
 /// Show policy for the keyboard window.

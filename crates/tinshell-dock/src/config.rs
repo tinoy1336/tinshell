@@ -4,11 +4,8 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::Value;
-use tinshell_config::{ConfigStore, Schema};
+use tinshell_config::ConfigStore;
 use tinshell_draw::Paint;
-use tinshell_paths::Paths;
-
-pub const APP: &str = "dock";
 
 /// Applet and overflow panel keys shared by config, commands, host and live models.
 pub(crate) const APPLET_WIFI: &str = "wifi";
@@ -24,20 +21,7 @@ pub(crate) const APPLET_PERFORMANCE: &str = "performance";
 pub(crate) const APPLET_POWER: &str = "power";
 pub(crate) const APPLET_MEDIA: &str = "media";
 pub(crate) const APPLET_OVERFLOW: &str = "overflow";
-pub const SCHEMA_JSON: &str = include_str!("../config.schema.json");
-pub const DEFAULTS_JSON: &str = include_str!("../config.defaults.json");
-
-pub fn schema() -> Schema {
-    Schema::from_json(SCHEMA_JSON).expect("dock config schema parses")
-}
-
-pub fn defaults() -> Value {
-    serde_json::from_str(DEFAULTS_JSON).expect("dock config defaults parse")
-}
-
-pub fn open(paths: &Paths) -> ConfigStore {
-    ConfigStore::for_app(paths, APP, schema(), defaults())
-}
+tinshell_config::app_config!("dock", "../config.schema.json", "../config.defaults.json");
 
 /// Colour in config form: three 0..1 channels and an alpha.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
