@@ -1308,7 +1308,9 @@ impl StripState {
     /// `now_ms`.
     pub fn advance(&mut self, now_ms: u64, config: &DockConfig) -> bool {
         self.now_ms = now_ms;
-        self.config = config.clone();
+        if self.config != *config {
+            self.config = config.clone();
+        }
         let now = now_ms as f64;
         let mut changed = false;
         let panel_before = self.panel.clone();

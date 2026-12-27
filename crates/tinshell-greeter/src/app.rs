@@ -73,6 +73,9 @@ pub struct GreeterApp {
     last_volume_request_ms: Option<u64>,
     strip_action_sink: Option<StripActionSink>,
     pub(crate) strip_paths: crate::strip::StripPaths,
+    strip_config_cache: std::cell::RefCell<Option<(Option<Value>, DockConfig)>>,
+    #[cfg(test)]
+    pub(crate) strip_config_builds: std::cell::Cell<u64>,
 }
 
 impl GreeterApp {
@@ -172,6 +175,9 @@ impl GreeterApp {
             last_volume_request_ms: None,
             strip_action_sink: None,
             strip_paths: crate::strip::StripPaths::default(),
+            strip_config_cache: std::cell::RefCell::new(None),
+            #[cfg(test)]
+            strip_config_builds: std::cell::Cell::new(0),
         })
     }
 
@@ -203,24 +209,38 @@ impl GreeterApp {
             })
     }
 
-    fn strip_config(&self) -> DockConfig {
-        self.dock_config
+    fn ensure_strip_config(&self, current: Option<&Value>) {
+        let cached = self
+            .strip_config_cache
+            .borrow()
             .as_ref()
-            .map(DockConfig::from_store)
-            .unwrap_or_default()
+            .is_some_and(|(key, _)| key.as_ref() == current);
+        if !cached {
+            let config = current.map(DockConfig::from_value).unwrap_or_default();
+            *self.strip_config_cache.borrow_mut() = Some((current.cloned(), config));
+            #[cfg(test)]
+            self.strip_config_builds
+                .set(self.strip_config_builds.get().saturating_add(1));
+        }
     }
 
     /// Advance strip fades, eased values and readout ticks.
     pub fn advance_strip(&mut self, now_ms: u64) -> bool {
-        let config = self.strip_config();
-        self.strip.state.advance(now_ms, &config)
+        let current = self.dock_config.as_ref().map(|store| store.config());
+        self.ensure_strip_config(current);
+        let borrow = self.strip_config_cache.borrow();
+        let config = &borrow.as_ref().expect("strip config cache populated").1;
+        self.strip.state.advance(now_ms, config)
     }
 
     /// Next strip animation, media progress or clock tick deadline.
     pub fn next_strip_deadline_ms(&self) -> Option<u64> {
-        let config = self.strip_config();
         let now = self.strip.state.now_ms();
-        self.strip.state.next_deadline_ms(now, &config)
+        let current = self.dock_config.as_ref().map(|store| store.config());
+        self.ensure_strip_config(current);
+        let borrow = self.strip_config_cache.borrow();
+        let config = &borrow.as_ref().expect("strip config cache populated").1;
+        self.strip.state.next_deadline_ms(now, config)
     }
 
     pub fn next_deadline_ms(&self) -> Option<u64> {
@@ -2920,6 +2940,58 @@ mod tests {
         assert_eq!(app.clock_next_deadline_ms, Some(1_250));
         let _ = app.tick_clock_at(jumped_wall_ms + 600, 1_250);
         assert_eq!(app.clock_next_deadline_ms, Some(2_250));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn strip_config_cache_reuses_builds_and_invalidates_on_store_change() {
+        let environment = env();
+        let dir = environment
+            .paths
+            .greeter_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut app = GreeterApp::mount_with_sessions(
+            environment,
+            RunMode::PreviewLogin,
+            &[],
+            vec![session()],
+        )
+        .unwrap();
+        let _ = app.next_deadline_ms();
+        let _ = app.advance_strip(100);
+        let builds = app.strip_config_builds.get();
+        for step in 0..10u64 {
+            let _ = app.next_deadline_ms();
+            let _ = app.advance_strip(100 + step * 16);
+        }
+        assert_eq!(
+            app.strip_config_builds.get(),
+            builds,
+            "repeated ticks reuse cache"
+        );
+        let path = app.env.paths.config_file("dock");
+        app.dock_config = Some(tinshell_config::ConfigStore::new(
+            path,
+            tinshell_dock::config::schema(),
+            tinshell_dock::config::defaults(),
+        ));
+        let _ = app.next_deadline_ms();
+        assert_eq!(app.strip_config_builds.get(), builds + 1);
+        app.dock_config
+            .as_mut()
+            .unwrap()
+            .set("layout.iconSize", json!(20))
+            .unwrap();
+        let _ = app.next_deadline_ms();
+        assert_eq!(
+            app.strip_config_builds.get(),
+            builds + 2,
+            "changed dock config rebuilds cached DockConfig"
+        );
+        let _ = app.advance_strip(400);
+        assert_eq!(app.strip_config_builds.get(), builds + 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
