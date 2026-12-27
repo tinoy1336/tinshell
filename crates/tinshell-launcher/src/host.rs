@@ -1389,7 +1389,8 @@ mod integration_tests {
     #[test]
     fn non_interactive_debug_conversions_leave_history_unchanged() {
         let fixture = Fixture::new("history-chain");
-        let (mut app, _) = fixture.app("history-chain");
+        let (app, _) = fixture.app("history-chain");
+        let mut app = app.with_async_runner(Arc::new(StubCalcRunner));
         let _ = app.debug_query("50 cad to usd");
         let _ = app.debug_query("500 cad to cny");
         assert!(app.window.history.is_empty());

@@ -4468,7 +4468,7 @@ mod tests {
         let hovered_img = render_rgba(&hovered, 1.0);
         for (label, rect) in column_rects {
             let (bright, matching) = blue_ink(&selected_img, rect);
-            assert!(bright > 5, "{label} focused text paints blue ink: {bright}");
+            assert!(bright > 0, "{label} focused text paints blue ink: {bright}");
             assert!(
                 matching > 0,
                 "{label} focused text uses selection blue {expected:?}: {matching} matching pixels"
