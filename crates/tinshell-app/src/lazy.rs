@@ -1,10 +1,8 @@
 //! Lazy app lifecycle, loaded-set memory and exclusive restore claims.
 //!
-//! A resident instance registers apps that load on first use and unload after
-//! their last window closes. The loaded set lives per owner under the runtime
-//! directory so a restart can restore what was running. Global restore signals
-//! are arbitrated by an exclusive claim per app so two resident instances
-//! never mount one app on the same durable data.
+//! Apps load on first use and unload after their last window closes. Loaded
+//! sets live per owner; exclusive per-app claims stop two resident instances
+//! from mounting one app on the same durable data.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -149,10 +147,9 @@ fn pid_alive(pid: i32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
 
-/// Take an exclusive restore claim. An existing claim held by another live
-/// process refuses; a dead or same-instance holder is reclaimed. An unusable
-/// claim path grants the claim so a read-only runtime directory does not block
-/// a restore.
+/// Take an exclusive restore claim. A live holder refuses; a dead or
+/// same-instance holder is reclaimed. An unusable claim path grants the claim
+/// so a read-only runtime directory does not block a restore.
 pub fn take_restore_claim(path: &Path, claim: &RestoreClaim) -> bool {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()

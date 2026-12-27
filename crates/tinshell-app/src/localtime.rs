@@ -1,7 +1,6 @@
 //! Local timezone offset from the system TZif database.
-//!
-//! `TZ` overrides the zone file when set. With no override the offset comes
-//! from `/etc/localtime`, matching the system's civil time.
+//! `TZ` overrides the zone file; with no override the offset comes from
+//! `/etc/localtime`, matching the system's civil time.
 
 use std::env;
 use std::fs;

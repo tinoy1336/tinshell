@@ -10,7 +10,7 @@ use crate::common::{
     LONG_RUNNING_APPS, apply_session_env, bin_path, live_instances, manifest_unit, output_timeout,
     probe_namespaces, status_timeout,
 };
-use crate::host::{consume_restart_skip_warm, restart_skip_warm_path};
+use crate::host::restart::{consume_restart_skip_warm, restart_skip_warm_path};
 
 /// Default probe window in seconds for a booting shell.
 pub const PROBE_WINDOW_S: u64 = 45;

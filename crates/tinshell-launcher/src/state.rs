@@ -1,5 +1,4 @@
 //! Emoji usage state with recency and frequency ranking.
-//!
 //! The file keeps the version 1 emoji map: glyph to `{count, last}` with
 //! `last` in epoch milliseconds. A legacy `recents` array migrates once.
 

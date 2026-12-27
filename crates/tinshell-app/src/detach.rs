@@ -3,10 +3,8 @@
 use std::process::{Command, Stdio};
 
 /// Build the command line that runs `argv` in its own transient user scope.
-///
-/// The scope lands in `app.slice` so a restart of the shell unit cgroup does
-/// not reap launched applications. Variable expansion is disabled so command
-/// arguments reach the application unchanged.
+/// The scope lands in `app.slice`, so a shell restart does not reap launched
+/// applications. Variable expansion is disabled.
 pub fn scoped_spawn_argv(argv: &[String]) -> Vec<String> {
     let mut out = vec![
         "systemd-run".to_string(),

@@ -10,10 +10,8 @@ const HISTORY_LIMIT: usize = 20;
 const RECENT_ON_EMPTY_LIMIT: usize = 5;
 
 /// Rows for past queries matching the current input. An empty query shows the
-/// most recent five lookups. App queries resolve to the app's normal result
-/// row so activation launches it; other queries commit directly when their
-/// query has an executable result.
-/// Entries echoing the current query and duplicate entries are dropped.
+/// five most recent lookups; duplicates and entries echoing the current query
+/// are dropped. App queries resolve to the app's normal result row.
 pub fn history_rows(query: &str, history: &[String], apps: &AppIndex) -> Vec<LauncherRow> {
     let q = query.trim();
     let limit = if q.is_empty() {

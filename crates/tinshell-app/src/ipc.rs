@@ -19,10 +19,8 @@ use crate::event::{CommandResponder, IpcRequest, RuntimeEvent};
 use crate::runtime::{LoopData, RuntimeError};
 
 /// Bind a command socket and insert its accept source into the event loop.
-///
-/// Each accepted connection gets one request. The request is delivered to the
-/// app loop through a channel event; the accept thread waits for the reply and
-/// writes it back to the client.
+/// Each accepted connection gets one request, delivered through a channel
+/// event; the accept thread waits for the reply and writes it back.
 pub(crate) fn attach_ipc(
     handle: &LoopHandle<'static, LoopData>,
     path: &Path,
