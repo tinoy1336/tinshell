@@ -547,14 +547,14 @@ mod tests {
         assert_eq!(
             config.appearance.ring_colours.wifi_rate.get("down"),
             Some(&ConfigColour {
-                rgb: [0.56, 0.84, 0.64],
+                rgb: [0.38, 0.82, 0.42],
                 alpha: 1.0,
             })
         );
         assert_eq!(
             config.appearance.ring_colours.wifi_rate.get("up"),
             Some(&ConfigColour {
-                rgb: [0.96, 0.73, 0.55],
+                rgb: [0.98, 0.67, 0.35],
                 alpha: 1.0,
             })
         );

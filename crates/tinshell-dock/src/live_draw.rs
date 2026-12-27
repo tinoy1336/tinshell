@@ -334,7 +334,7 @@ pub fn draw_step_icon(
                     .get("down")
                     .copied()
                     .unwrap_or(ConfigColour {
-                        rgb: [0.56, 0.84, 0.64],
+                        rgb: [0.38, 0.82, 0.42],
                         alpha: 1.0,
                     });
                 let up = config
@@ -344,7 +344,7 @@ pub fn draw_step_icon(
                     .get("up")
                     .copied()
                     .unwrap_or(ConfigColour {
-                        rgb: [0.96, 0.73, 0.55],
+                        rgb: [0.98, 0.67, 0.35],
                         alpha: 1.0,
                     });
                 let rings = [
