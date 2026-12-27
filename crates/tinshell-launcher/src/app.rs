@@ -347,6 +347,7 @@ pub struct LauncherApp {
     pub async_due_ms: Option<u64>,
     pub async_sequence: Option<u64>,
     async_job: Option<AsyncJob>,
+    pending_query_commit: Option<String>,
     pending_debug_reply: Option<CommandResponder>,
     async_runner: Arc<dyn AsyncTaskRunner>,
     wake_notifier: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -388,6 +389,7 @@ impl LauncherApp {
             async_due_ms: None,
             async_sequence: None,
             async_job: None,
+            pending_query_commit: None,
             pending_debug_reply: None,
             async_runner: Arc::new(SystemTaskRunner),
             wake_notifier: None,
@@ -428,6 +430,7 @@ impl LauncherApp {
             async_due_ms: None,
             async_sequence: None,
             async_job: None,
+            pending_query_commit: None,
             pending_debug_reply: None,
             async_runner: Arc::new(SystemTaskRunner),
             wake_notifier: None,
@@ -524,34 +527,40 @@ impl LauncherApp {
         let Some(job) = self.async_job.as_ref() else {
             return false;
         };
-        if !self.window.combiner.accepts_sequence(job.sequence) {
+        let sequence = job.sequence;
+        let query = job.query.clone();
+        let poll = job.poll();
+        if !self.window.combiner.accepts_sequence(sequence) {
             self.async_job = None;
             self.window.busy = false;
             self.cancel_debug_reply();
+            self.discard_pending_query_commit(&query);
             return true;
         }
-        match job.poll() {
+        match poll {
             JobPoll::Pending => false,
             JobPoll::Done(result) => {
-                let query = self
-                    .async_job
-                    .as_ref()
-                    .map(|job| job.query.clone())
-                    .unwrap_or_default();
                 self.async_job = None;
                 match result {
                     AsyncResult::Done(task) => {
-                        let _ = self.apply_async_result(&query, AsyncResult::Done(task));
+                        let applied = self.apply_async_result(&query, AsyncResult::Done(task));
                         self.window.busy = false;
                         self.reply_debug_snapshot();
+                        if applied {
+                            self.complete_pending_query_commit(&query);
+                        } else {
+                            self.discard_pending_query_commit(&query);
+                        }
                     }
                     AsyncResult::Cancelled => {
                         self.window.busy = false;
                         self.cancel_debug_reply();
+                        self.discard_pending_query_commit(&query);
                     }
                     AsyncResult::Failed(message) => {
                         self.window.busy = false;
                         self.fail_debug_reply(&message);
+                        self.discard_pending_query_commit(&query);
                     }
                 }
                 true
@@ -560,9 +569,47 @@ impl LauncherApp {
                 self.async_job = None;
                 self.window.busy = false;
                 self.fail_debug_reply("background task disconnected");
+                self.discard_pending_query_commit(&query);
                 true
             }
         }
+    }
+
+    fn start_pending_query_commit(&mut self, query: &str) {
+        self.pending_query_commit = Some(query.to_string());
+        self.async_due_ms = None;
+        self.async_sequence = None;
+        self.async_job = None;
+        self.window.busy = false;
+        let Some(work) = self.window.combiner.take_pending_work() else {
+            self.pending_query_commit = None;
+            return;
+        };
+        if !self.start_async_work(&work) {
+            self.pending_query_commit = None;
+        }
+    }
+
+    fn discard_pending_query_commit(&mut self, query: &str) {
+        if self.pending_query_commit.as_deref() == Some(query) {
+            self.pending_query_commit = None;
+        }
+    }
+
+    fn complete_pending_query_commit(&mut self, query: &str) {
+        if self.pending_query_commit.as_deref() != Some(query) {
+            return;
+        }
+        self.pending_query_commit = None;
+        self.window.busy = false;
+        if !self.window.visible || self.window.combiner.query().trim() != query.trim() {
+            return;
+        }
+        let activation = self.window_context(|window, ctx| window.activate_selected(ctx));
+        if !activation.ran || matches!(activation.action, RowAction::CommitQuery(_)) {
+            return;
+        }
+        self.execute_activation(&activation);
     }
 
     fn start_async_work(&mut self, work: &AsyncWork) -> bool {
@@ -592,6 +639,7 @@ impl LauncherApp {
         if self.async_job.take().is_some() {
             self.window.busy = false;
         }
+        self.pending_query_commit = None;
         self.cancel_debug_reply();
     }
 
@@ -604,6 +652,7 @@ impl LauncherApp {
             self.async_job = None;
             self.window.busy = false;
             self.cancel_debug_reply();
+            self.pending_query_commit = None;
         }
     }
 
@@ -875,6 +924,7 @@ impl LauncherApp {
     }
 
     pub fn set_query(&mut self, text: &str) {
+        self.pending_query_commit = None;
         self.window_context(|window, ctx| window.set_query(text, ctx));
         self.cancel_stale_async();
     }
@@ -962,8 +1012,13 @@ impl LauncherApp {
         let result = self
             .async_runner
             .run(task, Arc::new(AtomicBool::new(false)));
-        let _ = self.apply_async_result(&work.query, result);
+        let applied = self.apply_async_result(&work.query, result);
         self.window.busy = false;
+        if applied {
+            self.complete_pending_query_commit(&work.query);
+        } else {
+            self.discard_pending_query_commit(&work.query);
+        }
     }
 
     /// Run one debug query through the background worker and reply through
@@ -1039,6 +1094,9 @@ impl LauncherApp {
 
     pub(crate) fn execute_activation(&mut self, activation: &Activation) {
         self.flush_pending_effects();
+        if !matches!(activation.action, RowAction::CommitQuery(_)) {
+            self.pending_query_commit = None;
+        }
         match &activation.action {
             RowAction::Copy(text) => {
                 let _ = self.executor.copy(text);
@@ -1059,6 +1117,9 @@ impl LauncherApp {
             }
             RowAction::CreateOpen { path, directory } => {
                 let _ = self.executor.create_open(path, *directory);
+            }
+            RowAction::CommitQuery(query) => {
+                self.start_pending_query_commit(query);
             }
             RowAction::Refuse
             | RowAction::ApplyBang(_)
@@ -1086,6 +1147,7 @@ impl LauncherApp {
                 key,
                 tinshell_ui::input::Key::Character('c' | 'C' | 'x' | 'X' | 'v' | 'V')
             );
+        let text_before = self.window.input.text().to_string();
         let outcome = if clipboard_shortcut {
             let mut clipboard = tinshell_ui::SystemTextClipboard;
             self.window_context(|window, ctx| {
@@ -1096,6 +1158,17 @@ impl LauncherApp {
         };
         if let crate::window::KeyOutcome::Activate(activation) = &outcome {
             self.execute_activation(activation);
+        }
+        let pending_commit = matches!(
+            &outcome,
+            crate::window::KeyOutcome::Activate(activation)
+                if matches!(activation.action, RowAction::CommitQuery(_))
+        );
+        if !pending_commit
+            && (matches!(outcome, crate::window::KeyOutcome::Hide)
+                || self.window.input.text() != text_before)
+        {
+            self.pending_query_commit = None;
         }
         if matches!(outcome, crate::window::KeyOutcome::Hide) {
             self.flush_records();

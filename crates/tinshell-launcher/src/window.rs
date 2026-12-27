@@ -1636,6 +1636,7 @@ impl LauncherWindow {
                     ran: true,
                 })
             }
+            RowAction::CommitQuery(query) => self.commit_recent_query(&query, ctx),
             RowAction::Copy(_) => {
                 if let Some(query) = self.activation_query(&row, ctx) {
                     self.record_activation_history(&query);
@@ -1669,6 +1670,29 @@ impl LauncherWindow {
             }
             RowAction::Emoji => None,
         }
+    }
+
+    fn commit_recent_query(&mut self, query: &str, ctx: &SourceContext<'_>) -> Option<Activation> {
+        self.set_query(query, ctx);
+        if self
+            .results
+            .first()
+            .is_some_and(|row| row_executes(&row.action))
+        {
+            return self.activate_index(0, ctx);
+        }
+        let action = if self.combiner.pending_work().is_some() {
+            RowAction::CommitQuery(query.to_string())
+        } else {
+            RowAction::SetQuery(query.to_string())
+        };
+        Some(Activation {
+            action,
+            hide: false,
+            selected: self.selected,
+            count: self.results.len(),
+            ran: true,
+        })
     }
 
     fn activation_query(&self, row: &LauncherRow, ctx: &SourceContext<'_>) -> Option<String> {
@@ -1850,7 +1874,9 @@ impl LauncherWindow {
     pub fn activate_selected(&mut self, ctx: &SourceContext<'_>) -> Activation {
         let index = self.selected;
         let count = self.results.len();
-        let ran = self.activate_index(index, ctx).is_some();
+        if let Some(activation) = self.activate_index(index, ctx) {
+            return activation;
+        }
         Activation {
             action: self
                 .results
@@ -1860,7 +1886,7 @@ impl LauncherWindow {
             hide: !self.visible,
             selected: index,
             count,
-            ran,
+            ran: false,
         }
     }
 
@@ -2035,7 +2061,7 @@ impl LauncherWindow {
                     }
                 } else {
                     let activation = self.activate_selected(ctx);
-                    if activation.hide {
+                    if activation.hide || matches!(activation.action, RowAction::CommitQuery(_)) {
                         KeyOutcome::Activate(activation)
                     } else {
                         KeyOutcome::Handled
@@ -3083,7 +3109,7 @@ mod tests {
     }
 
     #[test]
-    fn recent_query_activation_sets_query_or_launches_the_resolved_app() {
+    fn recent_query_activation_commits_or_launches_in_one_press() {
         let mut fixture = Fixture::new("window-history-activation");
         std::fs::write(
             fixture.dir.join("apps/annotate.desktop"),
@@ -3105,16 +3131,17 @@ mod tests {
             .unwrap();
         window.selected = history_index;
         let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
-        assert!(matches!(outcome, KeyOutcome::Handled));
-        assert_eq!(window.input.text(), "1 cup to ml");
-        assert!(window.visible);
-        assert!(
-            window
-                .results
-                .iter()
-                .any(|row| row.title == "1 cup = 250 mL")
-        );
+        let KeyOutcome::Activate(activation) = outcome else {
+            panic!("recent conversion activation should commit in one press");
+        };
+        assert_eq!(activation.action, RowAction::Copy("1 cup = 250 mL".into()));
+        assert!(activation.hide);
+        assert!(!window.visible);
+        assert_eq!(window.history[0], "1 cup to ml");
 
+        let mut window = LauncherWindow::new();
+        window.history = history.clone();
+        window.visible = true;
         window.set_query("ann", &ctx);
         let app_index = window
             .results
@@ -3137,6 +3164,39 @@ mod tests {
         assert!(matches!(activation.action, RowAction::Launch { .. }));
         assert!(activation.hide);
         assert!(!window.visible);
+    }
+
+    #[test]
+    fn empty_query_recent_conversion_commits_and_plain_lookup_keeps_query() {
+        let fixture = Fixture::new("window-empty-recents-commit");
+        let history = vec!["1 cup to ml".to_string(), "plain lookup".to_string()];
+        let ctx = fixture.context(&history);
+        let mut window = LauncherWindow::new();
+        window.history = history.clone();
+        window.show(&ctx);
+        assert_eq!(window.results[0].title, "1 cup to ml");
+        assert_eq!(
+            window.results[0].action,
+            RowAction::CommitQuery("1 cup to ml".into())
+        );
+        let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
+        assert!(matches!(
+            outcome,
+            KeyOutcome::Activate(activation)
+                if activation.action == RowAction::Copy("1 cup = 250 mL".into())
+                    && activation.hide
+        ));
+        assert!(!window.visible);
+        assert_eq!(window.history[0], "1 cup to ml");
+
+        let mut window = LauncherWindow::new();
+        window.history = history.clone();
+        window.show(&ctx);
+        window.selected = 1;
+        let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
+        assert!(matches!(outcome, KeyOutcome::Handled));
+        assert!(window.visible);
+        assert_eq!(window.input.text(), "plain lookup");
     }
 
     #[test]

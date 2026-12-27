@@ -1134,6 +1134,74 @@ mod integration_tests {
     }
 
     #[test]
+    fn enter_once_on_empty_recent_rows_commits_conversion_and_launches_app() {
+        let fixture = Fixture::new("recent-direct");
+        let apps_dir = fixture.dir.join("apps");
+        std::fs::create_dir_all(&apps_dir).unwrap();
+        std::fs::write(
+            apps_dir.join("annotate.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Annotate\nIcon=annotate\nExec=annotate\n",
+        )
+        .unwrap();
+        let (mut app, calls) =
+            fixture.app_with_apps("recent-direct", AppIndex::from_dir(&apps_dir));
+        app.window.history = vec!["1 cup to ml".into(), "annotate".into()];
+        app.show();
+        let conversion = app
+            .window
+            .results
+            .iter()
+            .position(|row| row.title == "1 cup to ml")
+            .unwrap();
+        assert_eq!(
+            app.window.results[conversion].action,
+            RowAction::CommitQuery("1 cup to ml".into())
+        );
+        app.window.selected = conversion;
+        app.handle_window_event(&key_event(0xff0d, "\r", true));
+        assert_eq!(calls.borrow().copies, vec!["1 cup = 250 mL"]);
+        assert!(!app.window.visible);
+        assert_eq!(app.window.history[0], "1 cup to ml");
+
+        app.show();
+        let app_row = app
+            .window
+            .results
+            .iter()
+            .position(|row| row.title == "Annotate")
+            .unwrap();
+        app.window.selected = app_row;
+        app.handle_window_event(&key_event(0xff0d, "\r", true));
+        assert_eq!(calls.borrow().launches.len(), 1);
+        assert_eq!(calls.borrow().launches[0].0, "'annotate'");
+        assert!(!app.window.visible);
+        assert_eq!(app.window.history[0], "annotate");
+    }
+
+    #[test]
+    fn enter_once_on_recent_async_conversion_runs_when_result_merges() {
+        let fixture = Fixture::new("recent-async");
+        let (app, calls) = fixture.app("recent-async");
+        let mut app = app.with_async_runner(Arc::new(StubCalcRunner));
+        app.window.history = vec!["50 cad to usd".into()];
+        app.show();
+        assert_eq!(app.window.results[0].title, "50 cad to usd");
+        assert_eq!(
+            app.window.results[0].action,
+            RowAction::CommitQuery("50 cad to usd".into())
+        );
+        app.handle_window_event(&key_event(0xff0d, "\r", true));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while calls.borrow().copies.is_empty() && Instant::now() < deadline {
+            app.tick(0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(calls.borrow().copies, vec!["answer"]);
+        assert!(!app.window.visible);
+        assert_eq!(app.window.history, vec!["50 cad to usd"]);
+    }
+
+    #[test]
     fn non_interactive_query_chain_records_only_its_committed_final_query() {
         let fixture = Fixture::new("history-chain");
         let (mut app, _) = fixture.app("history-chain");

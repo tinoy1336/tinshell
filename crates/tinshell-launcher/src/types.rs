@@ -60,6 +60,8 @@ pub enum RowAction {
     CreateOpen { path: String, directory: bool },
     /// Put this text back in the entry and keep the card open.
     SetQuery(String),
+    /// Run the query's committed Enter action directly.
+    CommitQuery(String),
     /// Emoji section; handled by the grid.
     Emoji,
 }

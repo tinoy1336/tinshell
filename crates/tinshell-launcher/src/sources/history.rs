@@ -11,7 +11,8 @@ const RECENT_ON_EMPTY_LIMIT: usize = 5;
 
 /// Rows for past queries matching the current input. An empty query shows the
 /// most recent five lookups. App queries resolve to the app's normal result
-/// row so activation launches it; other queries keep their set-query action.
+/// row so activation launches it; other queries commit directly when their
+/// query has an executable result.
 /// Entries echoing the current query and duplicate entries are dropped.
 pub fn history_rows(query: &str, history: &[String], apps: &AppIndex) -> Vec<LauncherRow> {
     let q = query.trim();
@@ -40,7 +41,7 @@ pub fn history_rows(query: &str, history: &[String], apps: &AppIndex) -> Vec<Lau
             )
             .description("recent query")
             .icon("document-open-recent")
-            .action(RowAction::SetQuery(trimmed.to_string()))
+            .action(RowAction::CommitQuery(trimmed.to_string()))
         };
         if rows.iter().any(|existing| existing.id == row.id) {
             continue;
@@ -77,7 +78,7 @@ mod tests {
         let rows = history_rows("fire", &history, &apps);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].title, "firefox");
-        assert_eq!(rows[0].action, RowAction::SetQuery("firefox".into()));
+        assert_eq!(rows[0].action, RowAction::CommitQuery("firefox".into()));
         assert_eq!(rows[0].category, RowCategory::History);
         assert_eq!(history_rows("", &history, &apps).len(), 2);
         assert!(history_rows("zzz", &history, &apps).is_empty());
@@ -102,7 +103,7 @@ mod tests {
         assert_eq!(titles, vec!["one", "two", "three", "four", "five"]);
         assert!(
             rows.iter()
-                .all(|row| row.action == RowAction::SetQuery(row.title.clone()))
+                .all(|row| row.action == RowAction::CommitQuery(row.title.clone()))
         );
     }
 

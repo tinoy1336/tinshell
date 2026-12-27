@@ -673,7 +673,7 @@ mod tests {
         assert_eq!(row.title, "firefox");
         assert_eq!(
             row.action,
-            crate::types::RowAction::SetQuery("firefox".into())
+            crate::types::RowAction::CommitQuery("firefox".into())
         );
     }
 
