@@ -3,6 +3,7 @@
 
 use cairo::{Format, ImageSurface};
 use tinshell_draw::{Canvas, CornerRadii, GskShadow, Paint, Rect, TextStyle, TextStyleWeight};
+use tinshell_ui::chrome::{draw_status_fallback_line, status_bar_rect};
 use tinshell_ui::text::style_text;
 use tinshell_ui::{
     HeadlessSurface, HitMap, HitRegion, LayoutMetrics, RenderTarget, TextAlign, UiError, UiStyle,
@@ -216,6 +217,13 @@ fn draw_logical_text_with_glow(
     }
     canvas.draw_layout(x, y, &layout);
     metrics
+}
+
+/// Empty-window footer label shown when no media is loaded.
+pub const EMPTY_FOOTER_LABEL: &str = "no media";
+
+fn empty_footer_label(state: &MediaWindowState) -> Option<&'static str> {
+    state.empty.then_some(EMPTY_FOOTER_LABEL)
 }
 
 /// Gtk entry content box inside the footer name slot.
@@ -465,7 +473,12 @@ pub fn draw_media_window(canvas: &Canvas, input: &MediaRenderInput<'_>) -> Media
     canvas.fill_rect(surface, input.style.card);
 
     let state = input.state;
-    if !state.empty {
+    if let Some(label) = empty_footer_label(state) {
+        if let Some(footer) = layout.footer {
+            let muted = input.style.text.with_alpha(0.5);
+            draw_status_fallback_line(canvas, &input.ui.font_family, footer, label, muted);
+        }
+    } else {
         match state.mode {
             MediaWindowMode::Viewer => draw_viewer(canvas, input, &mut layout),
             MediaWindowMode::Transport => draw_transport(canvas, input, &mut layout),
@@ -491,6 +504,7 @@ pub fn compute_media_layout(canvas: &Canvas, input: &MediaRenderInput<'_>) -> Me
         ..MediaLayout::default()
     };
     if state.empty {
+        layout.footer = Some(status_bar_rect(input.width, input.height));
         return layout;
     }
     let muted = input.style.text.with_alpha(0.5);
@@ -1005,16 +1019,48 @@ mod tests {
     }
 
     #[test]
-    fn empty_window_paints_only_the_card_background() {
+    fn empty_window_paints_card_and_no_media_footer() {
         let state =
             MediaWindowState::new(MediaWindowSpec::new(0, 670.0, 380.0), PathBuf::from("/tmp"));
         let (layout, surface) = render(&state, MediaHover::default());
-        assert_eq!(layout.footer, None);
+        let footer = layout.footer.expect("empty footer status bar");
+        assert_eq!(footer, status_bar_rect(670.0, 380.0));
+        assert_eq!(footer.height, tinshell_ui::chrome::STATUS_HEIGHT);
         assert_eq!(layout.controls, None);
         assert_eq!(layout.name, None);
-        let (r, g, b, a) = pixel(&surface, 300, 300);
+        assert_eq!(layout.zoom, None);
+        assert_eq!(layout.seek, None);
+        assert_eq!(layout.picture, None);
+        assert!(media_hit_map(&layout).regions().is_empty());
+        let card = pixel(&surface, 300, 300);
+        let (r, g, b, a) = card;
         assert_eq!((r, g, b), (5, 6, 8));
         assert!(a == 127 || a == 128);
+        let painted = (footer.y as i32 + 2..footer.bottom() as i32 - 2)
+            .flat_map(|y| (5..200).map(move |x| (x, y)))
+            .filter(|&(x, y)| pixel(&surface, x, y) != card)
+            .count();
+        assert!(painted > 0, "empty footer must paint the no media label");
+        assert_eq!(empty_footer_label(&state), Some("no media"));
+    }
+
+    #[test]
+    fn loaded_media_does_not_paint_the_empty_footer() {
+        let viewer = state_with_viewer();
+        assert_eq!(empty_footer_label(&viewer), None);
+        let (layout, _) = render(&viewer, MediaHover::default());
+        let footer = layout.footer.expect("viewer footer");
+        assert_eq!(footer.height, 24.0);
+        assert_ne!(footer, status_bar_rect(670.0, 380.0));
+
+        let mut transport =
+            MediaWindowState::new(MediaWindowSpec::new(0, 670.0, 380.0), PathBuf::from("/tmp"));
+        transport.configure(670.0, 380.0, 1.0);
+        transport.load("/tmp/song.mp3");
+        assert!(!transport.empty);
+        assert_eq!(empty_footer_label(&transport), None);
+        let (layout, _) = render(&transport, MediaHover::default());
+        assert_eq!(layout.footer, None);
     }
 
     #[test]
