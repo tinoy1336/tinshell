@@ -33,7 +33,7 @@ pub const OPEN_FILE_SIGNATURE: &str = "ssa{sv}";
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(8);
 const PICK_TIMEOUT: Duration = Duration::from_secs(600);
-const READ_SLICE: Duration = Duration::from_millis(500);
+const READ_SLICE: Duration = Duration::from_millis(100);
 static REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// One FileChooser filter rule: a filename glob or a MIME pattern.
@@ -431,6 +431,16 @@ fn add_match(
     .map(|_| ())
 }
 
+fn send_request_close(bus: &mut SessionBus, path: &str) {
+    let serial = bus.allocate_serial();
+    let Ok(message) =
+        Message::method_call(serial, PORTAL_BUS, path, REQUEST_IFACE, "Close", "", &[])
+    else {
+        return;
+    };
+    let _ = bus.write_message(&message);
+}
+
 fn wait_response(
     bus: &mut SessionBus,
     path: &str,
@@ -439,6 +449,7 @@ fn wait_response(
     let deadline = Instant::now() + PICK_TIMEOUT;
     loop {
         if cancel.load(Ordering::Relaxed) {
+            send_request_close(bus, path);
             return Err(FileChooserError::Cancelled);
         }
         if Instant::now() >= deadline {
@@ -585,13 +596,54 @@ impl FileChooserPrompt {
     pub fn focus_existing(&self) -> bool {
         focus_existing_file_chooser(&self.title, None)
     }
+
+    /// Focus any open chooser belonging to the compositor class, regardless
+    /// of the request title.
+    pub fn focus_existing_in_class(&self, class: &str) -> bool {
+        focus_existing_file_chooser(&self.title, Some(class))
+    }
 }
 
 /// Focus and raise an existing portal chooser window matching `title` (and
 /// optional compositor class), switching workspace when needed. Uses bounded
 /// `hyprctl` calls and returns false when no matching window exists.
 pub fn focus_existing_file_chooser(title: &str, class: Option<&str>) -> bool {
-    let Some(raw) = hyprctl_bounded(&["-j", "clients"]) else {
+    focus_existing_file_chooser_with(title, class, &mut HyprctlFocus)
+}
+
+/// Compositor query and Lua-dispatch surface used by chooser focus reuse.
+pub trait HyprlandFocus {
+    fn clients_json(&mut self) -> Option<Vec<u8>>;
+    fn active_workspace(&mut self) -> Option<f64>;
+    fn dispatch_lua(&mut self, code: &str) -> bool;
+}
+
+struct HyprctlFocus;
+
+impl HyprlandFocus for HyprctlFocus {
+    fn clients_json(&mut self) -> Option<Vec<u8>> {
+        hyprctl_bounded(&["-j", "clients"])
+    }
+
+    fn active_workspace(&mut self) -> Option<f64> {
+        let raw = hyprctl_bounded(&["-j", "activeworkspace"])?;
+        let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+        value.get("id").and_then(|id| id.as_f64())
+    }
+
+    fn dispatch_lua(&mut self, code: &str) -> bool {
+        hyprctl_bounded(&["dispatch", code]).is_some()
+    }
+}
+
+/// Focus an existing matching chooser through the given compositor surface,
+/// switching workspace only when the chooser sits on another workspace.
+pub fn focus_existing_file_chooser_with(
+    title: &str,
+    class: Option<&str>,
+    hypr: &mut dyn HyprlandFocus,
+) -> bool {
+    let Some(raw) = hypr.clients_json() else {
         return false;
     };
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
@@ -600,6 +652,7 @@ pub fn focus_existing_file_chooser(title: &str, class: Option<&str>) -> bool {
     let Some(clients) = value.as_array() else {
         return false;
     };
+    let active = hypr.active_workspace();
     for client in clients {
         let client_title = client
             .get("title")
@@ -609,20 +662,26 @@ pub fn focus_existing_file_chooser(title: &str, class: Option<&str>) -> bool {
             .get("class")
             .and_then(|value| value.as_str())
             .unwrap_or("");
-        if client_title != title || class.is_some_and(|expected| expected != client_class) {
+        let matches = match class {
+            Some(expected) => client_class == expected,
+            None => client_title == title,
+        };
+        if !matches {
             continue;
         }
         let workspace = client
             .get("workspace")
             .and_then(|value| value.get("id"))
             .and_then(|value| value.as_f64());
-        if let Some(workspace) = workspace {
+        if let Some(workspace) = workspace
+            && active.is_none_or(|current| (current - workspace).abs() > f64::EPSILON)
+        {
             let id = if workspace.fract() == 0.0 {
                 format!("{}", workspace as i64)
             } else {
                 format!("{workspace}")
             };
-            let _ = hyprctl_bounded(&["dispatch", "workspace", &id]);
+            let _ = hypr.dispatch_lua(&format!("hl.dsp.focus({{ workspace = {id} }})"));
         }
         let address = client
             .get("address")
@@ -631,7 +690,7 @@ pub fn focus_existing_file_chooser(title: &str, class: Option<&str>) -> bool {
         if address.is_empty() {
             return workspace.is_some();
         }
-        if hyprctl_bounded(&["dispatch", "focuswindow", &format!("address:{address}")]).is_some() {
+        if hypr.dispatch_lua(&format!("hl.dsp.focus({{ window = 'address:{address}' }})")) {
             return true;
         }
     }
@@ -950,5 +1009,62 @@ mod tests {
         let outcome = PortalFileChooser::new(Some("unix:path=/nonexistent".to_string()))
             .save_file(&save_request(), &cancel);
         assert_eq!(outcome.unwrap_err(), FileChooserError::Cancelled);
+    }
+
+    struct FakeHypr {
+        clients: String,
+        active: Option<f64>,
+        dispatches: Vec<String>,
+    }
+
+    impl HyprlandFocus for FakeHypr {
+        fn clients_json(&mut self) -> Option<Vec<u8>> {
+            Some(self.clients.as_bytes().to_vec())
+        }
+
+        fn active_workspace(&mut self) -> Option<f64> {
+            self.active
+        }
+
+        fn dispatch_lua(&mut self, code: &str) -> bool {
+            self.dispatches.push(code.to_string());
+            true
+        }
+    }
+
+    #[test]
+    fn focus_existing_chooser_switches_workspace_only_when_needed_and_dispatches_lua() {
+        let clients = r#"[{"title":"save annotation as","class":"io.Astal.portal","address":"0xabc","workspace":{"id":3}}]"#;
+        let mut hypr = FakeHypr {
+            clients: clients.to_string(),
+            active: Some(1.0),
+            dispatches: Vec::new(),
+        };
+        assert!(focus_existing_file_chooser_with(
+            "ignored title",
+            Some("io.Astal.portal"),
+            &mut hypr
+        ));
+        assert_eq!(
+            hypr.dispatches,
+            vec![
+                "hl.dsp.focus({ workspace = 3 })".to_string(),
+                "hl.dsp.focus({ window = 'address:0xabc' })".to_string(),
+            ]
+        );
+        hypr.dispatches.clear();
+        hypr.active = Some(3.0);
+        assert!(focus_existing_file_chooser_with(
+            "save annotation as",
+            None,
+            &mut hypr
+        ));
+        assert_eq!(
+            hypr.dispatches,
+            vec!["hl.dsp.focus({ window = 'address:0xabc' })".to_string()]
+        );
+        assert!(!focus_existing_file_chooser_with(
+            "missing", None, &mut hypr
+        ));
     }
 }
