@@ -326,7 +326,7 @@ pub fn draw_step_icon(
             down_ring,
             up_ring,
         } => {
-            if rf > 0.001 {
+            if rf > 0.001 && (*down_ring > 0.0 || *up_ring > 0.0) {
                 let down = config
                     .appearance
                     .ring_colours
@@ -2010,6 +2010,34 @@ mod tests {
         bytes
     }
 
+    fn render_wifi_step(glyph: &str, down_ring: f64, up_ring: f64, config: &DockConfig) -> Vec<u8> {
+        let (surface, cr) = Canvas::new_surface(34, 34).unwrap();
+        let canvas = Canvas::new(&cr);
+        canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+        draw_step_icon(
+            &canvas,
+            config,
+            "wifi",
+            &crate::live::StepIcon::Wifi {
+                glyph: glyph.to_string(),
+                down_ring,
+                up_ring,
+            },
+            17.0,
+            17.0,
+            34.0,
+            1.0,
+            1.0,
+            false,
+        );
+        surface.flush();
+        let mut bytes = Vec::new();
+        surface
+            .with_data(|data| bytes.extend_from_slice(data))
+            .unwrap();
+        bytes
+    }
+
     fn count_bluetooth_pixels(
         bytes: &[u8],
         inner: bool,
@@ -2107,6 +2135,25 @@ mod tests {
         }));
         let red_connected = render_bluetooth_step("bluetoothConnected", 0.0, 0.0, &overridden);
         assert!(count_bluetooth_pixels(&red_connected, true, red_dominant) > 0);
+    }
+
+    #[test]
+    fn wifi_zero_throughput_paints_no_rings() {
+        let config = DockConfig::from_value(&serde_json::json!({
+            "appearance": {"ringColours": {"wifiRate": {
+                "down": {"rgb": [0.0, 0.5, 1.0], "alpha": 1.0},
+                "up": {"rgb": [1.0, 0.0, 0.0], "alpha": 1.0}
+            }}}
+        }));
+        let zero = render_wifi_step("wifiConnectedStrong", 0.0, 0.0, &config);
+        assert_eq!(count_bluetooth_pixels(&zero, false, blue_dominant), 0);
+        assert_eq!(count_bluetooth_pixels(&zero, false, red_dominant), 0);
+        let down = render_wifi_step("wifiConnectedStrong", 80.0, 0.0, &config);
+        assert!(count_bluetooth_pixels(&down, false, blue_dominant) > 0);
+        assert_eq!(count_bluetooth_pixels(&down, false, red_dominant), 0);
+        let up = render_wifi_step("wifiConnectedStrong", 0.0, 80.0, &config);
+        assert_eq!(count_bluetooth_pixels(&up, false, blue_dominant), 0);
+        assert!(count_bluetooth_pixels(&up, false, red_dominant) > 0);
     }
 
     #[test]

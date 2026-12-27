@@ -4658,6 +4658,165 @@ mod tests {
     }
 
     #[test]
+    fn wifi_and_bluetooth_rate_rings_decay_to_zero_on_frame_deadlines() {
+        use std::sync::{Arc, Mutex};
+
+        struct WifiNetDomain {
+            down: Arc<Mutex<f64>>,
+            up: Arc<Mutex<f64>>,
+        }
+        impl tinshell_applets::domains::Domain for WifiNetDomain {
+            fn name(&self) -> &'static str {
+                "network"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["netState"]
+            }
+            fn call(
+                &mut self,
+                _member: &str,
+                _args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                Ok(serde_json::json!({
+                    "downRing": *self.down.lock().unwrap(),
+                    "upRing": *self.up.lock().unwrap()
+                }))
+            }
+        }
+        struct BluetoothRateDomain {
+            down: Arc<Mutex<f64>>,
+            up: Arc<Mutex<f64>>,
+        }
+        impl tinshell_applets::domains::Domain for BluetoothRateDomain {
+            fn name(&self) -> &'static str {
+                "bluetooth"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["bluetoothRate"]
+            }
+            fn call(
+                &mut self,
+                _member: &str,
+                _args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                Ok(serde_json::json!({
+                    "downRing": *self.down.lock().unwrap(),
+                    "upRing": *self.up.lock().unwrap()
+                }))
+            }
+        }
+
+        let config = crate::config::DockConfig::default();
+        let wifi_down = Arc::new(Mutex::new(80.0));
+        let wifi_up = Arc::new(Mutex::new(60.0));
+        let bt_down = Arc::new(Mutex::new(80.0));
+        let bt_up = Arc::new(Mutex::new(60.0));
+        let mut backend = Backend::empty();
+        backend.register_domain(Box::new(WifiNetDomain {
+            down: Arc::clone(&wifi_down),
+            up: Arc::clone(&wifi_up),
+        }));
+        backend.register_domain(Box::new(BluetoothRateDomain {
+            down: Arc::clone(&bt_down),
+            up: Arc::clone(&bt_up),
+        }));
+        let mut models = crate::applet_live::LiveModels::new();
+        models.wifi.hidden = false;
+        models.bluetooth.hidden = false;
+        models.refresh_group(&mut backend, &config, "wifi.net", 0, None, None);
+        models.refresh_group(&mut backend, &config, "bluetooth.net", 0, None, None);
+        assert_eq!(models.wifi.down_ring, 80.0);
+        assert_eq!(models.wifi.up_ring, 60.0);
+        assert_eq!(models.bluetooth.down_ring, 80.0);
+        assert_eq!(models.bluetooth.up_ring, 60.0);
+
+        *wifi_down.lock().unwrap() = 0.0;
+        *wifi_up.lock().unwrap() = 0.0;
+        *bt_down.lock().unwrap() = 0.0;
+        *bt_up.lock().unwrap() = 0.0;
+        models.refresh_group(&mut backend, &config, "wifi.net", 1500, None, None);
+        models.refresh_group(&mut backend, &config, "bluetooth.net", 1500, None, None);
+        assert_eq!(models.wifi.down_ring, 80.0, "wifi must not snap to zero");
+        assert_eq!(
+            models.bluetooth.down_ring, 80.0,
+            "bluetooth must not snap to zero"
+        );
+        assert!(models.wifi.down_smoother.is_running());
+        assert!(models.wifi.up_smoother.is_running());
+        assert!(models.bluetooth.down_smoother.is_running());
+        assert!(models.bluetooth.up_smoother.is_running());
+        assert!(models.next_deadline_ms(1500.0, &config).is_some());
+
+        let mut now = 1500u64;
+        let mut frames = 0usize;
+        let mut wifi_down_steps = 0usize;
+        let mut wifi_up_steps = 0usize;
+        let mut bt_down_steps = 0usize;
+        let mut bt_up_steps = 0usize;
+        loop {
+            let Some(next) = models.next_deadline_ms(now as f64, &config) else {
+                break;
+            };
+            let tick_ms = next.ceil() as u64;
+            models.tick(&mut backend, &config, tick_ms);
+            now = tick_ms.max(now + 1);
+            if models.wifi.down_ring > 0.0 && models.wifi.down_ring < 80.0 {
+                wifi_down_steps += 1;
+            }
+            if models.wifi.up_ring > 0.0 && models.wifi.up_ring < 60.0 {
+                wifi_up_steps += 1;
+            }
+            if models.bluetooth.down_ring > 0.0 && models.bluetooth.down_ring < 80.0 {
+                bt_down_steps += 1;
+            }
+            if models.bluetooth.up_ring > 0.0 && models.bluetooth.up_ring < 60.0 {
+                bt_up_steps += 1;
+            }
+            frames += 1;
+            assert!(frames < 500, "ring decay did not settle");
+            if !models.wifi.down_smoother.is_running()
+                && !models.wifi.up_smoother.is_running()
+                && !models.bluetooth.down_smoother.is_running()
+                && !models.bluetooth.up_smoother.is_running()
+            {
+                break;
+            }
+        }
+        assert!(
+            wifi_down_steps >= 3,
+            "wifi down decay frames {wifi_down_steps}"
+        );
+        assert!(wifi_up_steps >= 3, "wifi up decay frames {wifi_up_steps}");
+        assert!(
+            bt_down_steps >= 3,
+            "bluetooth down decay frames {bt_down_steps}"
+        );
+        assert!(bt_up_steps >= 3, "bluetooth up decay frames {bt_up_steps}");
+        assert_eq!(models.wifi.down_ring, 0.0);
+        assert_eq!(models.wifi.up_ring, 0.0);
+        assert_eq!(models.bluetooth.down_ring, 0.0);
+        assert_eq!(models.bluetooth.up_ring, 0.0);
+        assert!(models.next_deadline_ms(now as f64, &config).is_none());
+
+        *wifi_down.lock().unwrap() = 80.0;
+        *wifi_up.lock().unwrap() = 60.0;
+        *bt_down.lock().unwrap() = 80.0;
+        *bt_up.lock().unwrap() = 60.0;
+        models.refresh_group(&mut backend, &config, "wifi.net", now, None, None);
+        models.refresh_group(&mut backend, &config, "bluetooth.net", now, None, None);
+        assert_eq!(models.wifi.down_ring, 0.0);
+        assert_eq!(models.bluetooth.down_ring, 0.0);
+        assert!(models.wifi.down_smoother.is_running());
+        assert!(models.bluetooth.down_smoother.is_running());
+        let next = models.next_deadline_ms(now as f64, &config).unwrap();
+        models.tick(&mut backend, &config, next.ceil() as u64);
+        assert!(models.wifi.down_ring > 0.0 && models.wifi.down_ring < 80.0);
+        assert!(models.wifi.up_ring > 0.0 && models.wifi.up_ring < 60.0);
+        assert!(models.bluetooth.down_ring > 0.0 && models.bluetooth.down_ring < 80.0);
+        assert!(models.bluetooth.up_ring > 0.0 && models.bluetooth.up_ring < 60.0);
+    }
+
+    #[test]
     fn bluetooth_net_hidden_applet_arms_no_easing_deadline() {
         use std::sync::{Arc, Mutex};
         struct RateDomain {
