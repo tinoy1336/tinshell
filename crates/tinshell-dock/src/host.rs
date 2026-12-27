@@ -250,7 +250,6 @@ impl WindowApplication for DockApp {
         let now_ms = self.current_host_now_ms();
         let _ = self.handle_window_event(event, now_ms);
         self.deadline_cache = Some(0);
-        self.bindings_revision = self.bindings_revision.wrapping_add(1);
     }
 
     fn render_window(
@@ -331,7 +330,7 @@ impl DockApp {
     pub fn host_hooks() -> ServiceHooks<Self> {
         ServiceHooks::new()
             .with_deadline(|app: &Self| app.next_deadline_ms())
-            .with_tick(|app, now_ms| app.tick(now_ms))
+            .with_tick(|app, now_ms| app.host_tick(now_ms))
     }
 
     pub fn register_window(&mut self, window: WindowId, role: DockWindowRole) {
@@ -2545,6 +2544,24 @@ impl DockApp {
     /// Advance clock, fade, input and row timers using the system clock.
     pub fn tick(&mut self, now_ms: u64) {
         self.tick_with_clock(now_ms, None);
+    }
+
+    /// Host loop tick: skip full timer work when no deadline is due and no
+    /// state or backend wake needs draining.
+    pub fn host_tick(&mut self, now_ms: u64) {
+        if self
+            .deadline_cache
+            .is_some_and(|deadline| now_ms < deadline)
+            && !self.scene_dirty
+            && !self.backend.wake_pending()
+        {
+            self.host_now_ms = now_ms;
+            self.host_anchor = std::time::Instant::now();
+            self.host_anchor_ms = now_ms;
+            return;
+        }
+        self.full_tick_count = self.full_tick_count.wrapping_add(1);
+        self.tick(now_ms);
     }
 
     /// Advance all dock timers for `now_ms`, optionally stamping `wall`.
@@ -7009,6 +7026,71 @@ mod tests {
         assert_eq!(writes.lock().unwrap().as_slice(), ["balanced"]);
         models.refresh_group(&mut backend, &config, "performance", 2_000, None, None);
         assert_eq!(writes.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn idle_tick_skips_full_work_until_deadline_or_scene_dirty() {
+        let mut app = app("idle-tick");
+        app.backend = tinshell_applets::Backend::empty();
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(OverflowMode::Hide);
+        app.commit_position("top-right");
+        app.sync_model_visibility();
+        app.router.note_geometry_commit(-1000.0);
+        app.host_tick(10_000);
+        let deadline = app.cached_deadline_ms().expect("dock deadline");
+        assert!(deadline > 10_000);
+        let full = app.full_tick_count;
+        for _ in 0..16 {
+            app.host_tick(10_001);
+        }
+        assert_eq!(
+            app.full_tick_count, full,
+            "idle host ticks before the deadline skip full timer work"
+        );
+        app.mark_scene_dirty();
+        app.host_tick(10_002);
+        assert_eq!(app.full_tick_count, full + 1);
+        let due = app.cached_deadline_ms().expect("dock deadline");
+        app.host_tick(due);
+        assert_eq!(app.full_tick_count, full + 2);
+    }
+
+    #[test]
+    fn window_event_keeps_bindings_revision_until_signature_changes() {
+        use tinshell_app::WindowApplication;
+        let mut app = app("binding-event");
+        app.backend = tinshell_applets::Backend::empty();
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(OverflowMode::Hide);
+        app.commit_position("top-right");
+        app.sync_model_visibility();
+        app.router.note_geometry_commit(-1000.0);
+        app.tick(10_000);
+        let revision = app.bindings_revision;
+        WindowApplication::window_event(
+            &mut app,
+            "pill",
+            &WindowEvent::Focus {
+                window: WindowId(1),
+                focused: true,
+            },
+        );
+        app.tick(10_000);
+        assert_eq!(
+            app.bindings_revision, revision,
+            "window events without binding changes reuse the revision"
+        );
+        app.mark_scene_dirty();
+        app.tick(10_000);
+        assert_eq!(app.bindings_revision, revision);
+        app.commit_position("top-left");
+        app.mark_scene_dirty();
+        app.tick(10_000);
+        assert_ne!(
+            app.bindings_revision, revision,
+            "layout changes still bump the bindings revision"
+        );
     }
 
     #[test]

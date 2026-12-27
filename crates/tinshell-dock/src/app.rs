@@ -286,6 +286,7 @@ pub struct DockApp {
     pub scene_dirty: bool,
     pub config_generation: u64,
     pub(crate) sample_refresh_count: u64,
+    pub(crate) full_tick_count: u64,
     pub deadline_cache: Option<u64>,
     pub bindings_revision: u64,
     pub binding_signature: Option<u64>,
@@ -388,6 +389,7 @@ impl DockApp {
             scene_dirty: false,
             config_generation: 0,
             sample_refresh_count: 0,
+            full_tick_count: 0,
             deadline_cache: Some(0),
             bindings_revision: 0,
             binding_signature: None,
@@ -1203,7 +1205,6 @@ impl DockApp {
     pub fn mark_scene_dirty(&mut self) {
         self.scene_dirty = true;
         self.deadline_cache = Some(0);
-        self.bindings_revision = self.bindings_revision.wrapping_add(1);
     }
 
     /// Stable hash of the painted clock state for change detection.
