@@ -8,14 +8,13 @@ pub fn unit_rows(query: &str) -> Vec<LauncherRow> {
     unit_conversions(query)
         .into_iter()
         .map(|conversion| {
-            let copy = conversion.title.clone();
             let mut row = LauncherRow::new(
                 format!("unit:{}", conversion.title),
                 conversion.title,
                 RowCategory::Calc,
             )
             .icon("accessories-calculator")
-            .action(RowAction::Copy(copy));
+            .action(RowAction::Preview);
             if let Some(description) = conversion.description {
                 row = row.description(description);
             }
@@ -48,7 +47,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unit_rows_carry_atom_calculator_category_and_copy() {
+    fn unit_rows_carry_atom_calculator_category_and_preview_action() {
         let rows = unit_rows("1 cup to ml");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].title, "1 cup = 250 mL");
@@ -58,6 +57,6 @@ mod tests {
         );
         assert_eq!(rows[0].category, RowCategory::Calc);
         assert_eq!(rows[0].icon.as_deref(), Some("accessories-calculator"));
-        assert_eq!(rows[0].action, RowAction::Copy("1 cup = 250 mL".into()));
+        assert_eq!(rows[0].action, RowAction::Preview);
     }
 }

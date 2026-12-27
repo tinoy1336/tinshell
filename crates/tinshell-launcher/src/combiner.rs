@@ -219,7 +219,6 @@ impl Combiner {
             }
             if !is_bang {
                 for shape in shape_rows(trimmed, ctx.now_ms as i64) {
-                    let copy = shape.copy.unwrap_or_else(|| shape.title.clone());
                     pending.shapes.push(
                         LauncherRow::new(
                             format!("shape:{}", shape.title),
@@ -228,7 +227,7 @@ impl Combiner {
                         )
                         .description(shape.description)
                         .icon("accessories-calculator")
-                        .action(crate::types::RowAction::Copy(copy)),
+                        .action(crate::types::RowAction::Preview),
                     );
                 }
             }
@@ -472,6 +471,7 @@ mod tests {
         assert!(combiner.pending_work().is_none());
         let shapes = combiner.query_did_change("#ff0000", &ctx);
         assert_eq!(shapes.results[0].title, "#FF0000 — rgb(255, 0, 0)");
+        assert_eq!(shapes.results[0].action, crate::types::RowAction::Preview);
         assert!(combiner.pending_work().is_none());
         let math = combiner.query_did_change("15% of 200", &ctx);
         assert!(math.results.is_empty());

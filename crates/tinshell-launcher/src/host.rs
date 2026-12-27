@@ -583,7 +583,7 @@ mod integration_tests {
         let (mut app, calls) = fixture.app("copy-once");
         app.show();
         app.window.results = vec![
-            LauncherRow::new("calc", "Answer", RowCategory::Calc)
+            LauncherRow::new("bang:b64", "Answer", RowCategory::Bang)
                 .action(RowAction::Copy("answer".into())),
         ];
         app.window.selected = 0;
@@ -1183,7 +1183,7 @@ mod integration_tests {
     }
 
     #[test]
-    fn enter_once_on_empty_recent_rows_commits_conversion_and_launches_app() {
+    fn enter_once_on_empty_recent_rows_keeps_conversion_noop_and_launches_app() {
         let fixture = Fixture::new("recent-direct");
         let apps_dir = fixture.dir.join("apps");
         std::fs::create_dir_all(&apps_dir).unwrap();
@@ -1206,11 +1206,15 @@ mod integration_tests {
             app.window.results[conversion].action,
             RowAction::CommitQuery("1 cup to ml".into())
         );
+        let before = app.window.results.clone();
         app.window.selected = conversion;
         app.handle_window_event(&key_event(0xff0d, "\r", true));
-        assert_eq!(calls.borrow().copies, vec!["1 cup = 250 mL"]);
-        assert!(!app.window.visible);
-        assert_eq!(app.window.history[0], "1 cup to ml");
+        assert!(app.window.visible, "recent conversion Enter stays open");
+        assert!(app.window.input.text().is_empty());
+        assert_eq!(app.window.selected, conversion);
+        assert_eq!(app.window.results, before);
+        assert_eq!(app.window.history, vec!["1 cup to ml", "annotate"]);
+        assert!(calls.borrow().copies.is_empty());
 
         app.show();
         let app_row = app
@@ -1226,7 +1230,6 @@ mod integration_tests {
         assert!(!app.window.visible);
         assert_eq!(app.window.history[0], "annotate");
     }
-
     #[test]
     fn enter_on_recent_pending_conversion_is_a_noop_without_starting_work() {
         let fixture = Fixture::new("recent-async");
@@ -1257,7 +1260,7 @@ mod integration_tests {
     }
 
     #[test]
-    fn enter_during_pending_conversion_waits_for_settled_result_row() {
+    fn enter_on_settled_cad_conversion_result_is_a_noop() {
         let fixture = Fixture::new("typed-async-enter");
         let (app, calls) = fixture.app("typed-async-enter");
         let mut app = app.with_async_runner(Arc::new(StubCalcRunner));
@@ -1268,29 +1271,63 @@ mod integration_tests {
         app.tick(0);
         app.tick(175);
         assert!(app.window.busy, "calculator job is pending");
-        app.handle_window_event(&key_event(0xff0d, "\r", true));
-        assert!(app.window.visible, "pending conversion Enter stays open");
-        assert_eq!(app.window.input.text(), "50 cad to usd");
         let deadline = Instant::now() + Duration::from_secs(2);
         while app.window.busy && Instant::now() < deadline {
             app.tick(200);
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!app.window.busy);
-        assert!(app.window.visible, "settling does not hide the launcher");
-        assert!(calls.borrow().copies.is_empty());
-        let row = app
-            .window
-            .results
-            .iter()
-            .position(|row| matches!(row.action, RowAction::Copy(_)))
-            .expect("settled result row");
-        app.window.selected = row;
+        assert_eq!(app.window.results.len(), 1);
+        assert_eq!(app.window.results[0].id, "calc:qalc");
+        assert_eq!(app.window.results[0].title, "USD 34.8099");
+        assert_eq!(app.window.results[0].action, RowAction::Preview);
+        let before = app.window.results.clone();
+        let selected = app.window.selected;
+        let history = app.window.history.clone();
         app.handle_window_event(&key_event(0xff0d, "\r", true));
-        assert_eq!(calls.borrow().copies, vec!["answer"]);
-        assert!(!app.window.visible);
+        assert!(app.window.visible, "calculator result Enter stays open");
+        assert_eq!(app.window.input.text(), "50 cad to usd");
+        assert_eq!(app.window.selected, selected);
+        assert_eq!(app.window.results, before);
+        assert_eq!(app.window.history, history);
+        assert!(calls.borrow().copies.is_empty());
+        assert!(calls.borrow().opens.is_empty());
+        assert!(calls.borrow().launches.is_empty());
     }
 
+    #[test]
+    fn enter_on_unit_conversion_result_is_a_noop() {
+        let fixture = Fixture::new("unit-enter-noop");
+        let (mut app, calls) = fixture.app("unit-enter-noop");
+        app.show();
+        app.set_query("1 cup to ml");
+        assert_eq!(app.window.results.len(), 1);
+        assert_eq!(app.window.results[0].id, "unit:1 cup = 250 mL");
+        assert_eq!(app.window.results[0].action, RowAction::Preview);
+        let before = app.window.results.clone();
+        app.handle_window_event(&key_event(0xff0d, "\r", true));
+        assert!(app.window.visible);
+        assert_eq!(app.window.input.text(), "1 cup to ml");
+        assert_eq!(app.window.selected, 0);
+        assert_eq!(app.window.results, before);
+        assert!(app.window.history.is_empty());
+        assert!(calls.borrow().copies.is_empty());
+    }
+
+    #[test]
+    fn enter_on_bang_copy_result_still_commits_and_hides() {
+        let fixture = Fixture::new("bang-copy-enter");
+        let (mut app, calls) = fixture.app("bang-copy-enter");
+        app.show();
+        app.set_query("!b64 hello");
+        assert_eq!(app.window.results.len(), 1);
+        assert_eq!(app.window.results[0].category, RowCategory::Bang);
+        assert!(matches!(app.window.results[0].action, RowAction::Copy(_)));
+        let expected = app.window.results[0].title.clone();
+        app.handle_window_event(&key_event(0xff0d, "\r", true));
+        assert_eq!(calls.borrow().copies, vec![expected]);
+        assert!(!app.window.visible);
+    }
     #[test]
     fn enter_on_refuse_and_set_query_rows_leaves_state_unchanged() {
         let fixture = Fixture::new("nonexec-rows");
@@ -1318,7 +1355,7 @@ mod integration_tests {
     }
 
     #[test]
-    fn non_interactive_query_chain_records_only_its_committed_final_query() {
+    fn non_interactive_debug_conversions_leave_history_unchanged() {
         let fixture = Fixture::new("history-chain");
         let (mut app, _) = fixture.app("history-chain");
         let _ = app.debug_query("50 cad to usd");
@@ -1326,10 +1363,10 @@ mod integration_tests {
         assert!(app.window.history.is_empty());
         app.window.selected = 0;
         let activation = app.activate_selected();
-        assert!(activation.ran);
-        assert_eq!(app.window.history, vec!["500 cad to cny"]);
+        assert!(!activation.ran);
+        assert_eq!(activation.action, RowAction::Preview);
+        assert!(app.window.history.is_empty());
     }
-
     struct StubNoneCalcRunner;
 
     impl crate::async_job::AsyncTaskRunner for StubNoneCalcRunner {
@@ -1346,6 +1383,24 @@ mod integration_tests {
         }
     }
 
+    struct CadQalc;
+
+    impl crate::sources::calc::QalcRunner for CadQalc {
+        fn run(&self, args: &[String], _timeout_ms: u64) -> Option<String> {
+            let expr = args.last().map(String::as_str)?;
+            let output = match expr {
+                "50 cad to usd" => "USD 34.8099",
+                "50 cad" => "CAD 50",
+                "1 cad to usd" => "USD 0.6962",
+                "500 cad to cny" => "CNY 2671.2",
+                "500 cad" => "CAD 500",
+                "1 cad to cny" => "CNY 5.3424",
+                _ => return None,
+            };
+            Some(output.to_string())
+        }
+    }
+
     struct StubCalcRunner;
 
     impl crate::async_job::AsyncTaskRunner for StubCalcRunner {
@@ -1355,10 +1410,14 @@ mod integration_tests {
             _cancelled: Arc<AtomicBool>,
         ) -> crate::async_job::AsyncResult {
             let mut result = crate::async_job::AsyncTaskResult::default();
-            if task.calc_query.is_some() {
-                result.calc = Some(Some(
-                    LauncherRow::new("calc:stub", "answer", RowCategory::Calc)
-                        .action(RowAction::Copy("answer".into())),
+            if let Some(query) = task.calc_query {
+                let mut refresh = 0u64;
+                result.calc = Some(crate::sources::calc::calc_with(
+                    &query,
+                    &task.config,
+                    &CadQalc,
+                    &mut refresh,
+                    1_700_000_000_000,
                 ));
             }
             crate::async_job::AsyncResult::Done(Box::new(result))
@@ -1377,7 +1436,7 @@ mod integration_tests {
             app.window
                 .results
                 .iter()
-                .any(|row| matches!(row.action, RowAction::Copy(_))),
+                .any(|row| row.action == RowAction::Preview),
             "calculator conversion result is present"
         );
         assert_eq!(app.window.history, vec!["50 cad to usd"]);
@@ -1398,22 +1457,18 @@ mod integration_tests {
                 .any(|row| row.title == "500 cad to cny")
         );
         app.set_query("1 cup to ml");
-        let copy = app
+        let preview = app
             .window
             .results
             .iter()
-            .position(|row| matches!(row.action, RowAction::Copy(_)))
+            .position(|row| row.action == RowAction::Preview)
             .unwrap();
-        app.window.selected = copy;
+        app.window.selected = preview;
         let activation = app.activate_selected();
-        assert!(activation.ran);
-        assert_eq!(
-            app.window.history,
-            vec!["1 cup to ml", "500 cad to cny"],
-            "Enter-executed lookup stays in front of the settled final chain"
-        );
+        assert!(!activation.ran);
+        assert!(app.window.visible);
+        assert_eq!(app.window.history, vec!["500 cad to cny"]);
     }
-
     #[test]
     fn typing_non_conversion_queries_without_enter_records_nothing() {
         let fixture = Fixture::new("typed-no-record");
@@ -1675,18 +1730,21 @@ mod integration_tests {
     }
 
     #[test]
-    fn enter_on_typed_conversion_records_it_immediately() {
+    fn enter_on_typed_conversion_is_noop() {
         let fixture = Fixture::new("typed-conversion-enter");
         let (mut app, calls) = fixture.app("typed-conversion-enter");
         app.show();
         app.set_query("1 cup to ml");
         assert!(app.window.history.is_empty());
+        let before = app.window.results.clone();
         app.handle_window_event(&key_event(0xff0d, "\r", true));
-        assert_eq!(calls.borrow().copies, vec!["1 cup = 250 mL"]);
-        assert_eq!(app.window.history, vec!["1 cup to ml"]);
-        assert!(!app.window.visible);
+        assert!(app.window.visible);
+        assert_eq!(app.window.input.text(), "1 cup to ml");
+        assert_eq!(app.window.selected, 0);
+        assert_eq!(app.window.results, before);
+        assert!(app.window.history.is_empty());
+        assert!(calls.borrow().copies.is_empty());
     }
-
     #[test]
     fn conversion_chain_edited_before_settle_records_only_final_query() {
         let fixture = Fixture::new("conversion-chain");

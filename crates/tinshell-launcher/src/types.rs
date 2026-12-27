@@ -41,6 +41,8 @@ impl RowCategory {
 pub enum RowAction {
     /// Row does nothing and keeps the card open.
     Refuse,
+    /// Display-only calculation or conversion result; activation keeps the card open unchanged.
+    Preview,
     /// Copy the text and close.
     Copy(String),
     /// Open a path or URL with the desktop handler.

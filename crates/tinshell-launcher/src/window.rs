@@ -282,8 +282,10 @@ fn row_auto_commits(row: &LauncherRow) -> bool {
 }
 
 fn rows_settle_history(rows: &[LauncherRow]) -> bool {
-    rows.iter()
-        .any(|row| row_auto_commits(row) && row_executes(&row.action))
+    rows.iter().any(|row| {
+        row_auto_commits(row)
+            && (row_executes(&row.action) || matches!(row.action, RowAction::Preview))
+    })
 }
 
 struct RecentCommitSnapshot {
@@ -1660,6 +1662,13 @@ impl LauncherWindow {
                 });
                 self.last_activation.clone()
             }
+            RowAction::Preview => Some(Activation {
+                action,
+                hide: false,
+                selected: index,
+                count: self.results.len(),
+                ran: false,
+            }),
             RowAction::ApplyBang(prefix) => {
                 let next = splice_bang_token(self.input.text(), &prefix);
                 self.set_query(&next, ctx);
@@ -2173,7 +2182,7 @@ impl LauncherWindow {
                 } else if self.results.is_empty()
                     || matches!(
                         self.results.get(self.selected).map(|row| &row.action),
-                        Some(RowAction::Refuse | RowAction::SetQuery(_))
+                        Some(RowAction::Refuse | RowAction::Preview | RowAction::SetQuery(_))
                     )
                 {
                     KeyOutcome::Handled
@@ -3243,7 +3252,7 @@ mod tests {
     }
 
     #[test]
-    fn recent_query_activation_commits_or_launches_in_one_press() {
+    fn recent_query_activation_keeps_conversion_noop_and_launches_app() {
         let mut fixture = Fixture::new("window-history-activation");
         std::fs::write(
             fixture.dir.join("apps/annotate.desktop"),
@@ -3263,15 +3272,15 @@ mod tests {
             .iter()
             .position(|row| row.category == RowCategory::History && row.title == "1 cup to ml")
             .unwrap();
+        let before = window.results.clone();
         window.selected = history_index;
         let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
-        let KeyOutcome::Activate(activation) = outcome else {
-            panic!("recent conversion activation should commit in one press");
-        };
-        assert_eq!(activation.action, RowAction::Copy("1 cup = 250 mL".into()));
-        assert!(activation.hide);
-        assert!(!window.visible);
-        assert_eq!(window.history[0], "1 cup to ml");
+        assert!(matches!(outcome, KeyOutcome::Handled));
+        assert!(window.visible);
+        assert_eq!(window.input.text(), "1 c");
+        assert_eq!(window.selected, history_index);
+        assert_eq!(window.results, before);
+        assert_eq!(window.history, history);
 
         let mut window = LauncherWindow::new();
         window.history = history.clone();
@@ -3299,11 +3308,14 @@ mod tests {
         assert!(activation.hide);
         assert!(!window.visible);
     }
-
     #[test]
     fn auto_commit_classifies_conversions_and_approved_bang_lookups() {
         let row = |id: &str, category: RowCategory| {
-            LauncherRow::new(id, id, category).action(RowAction::Copy(id.to_string()))
+            let action = match category {
+                RowCategory::Calc | RowCategory::Time => RowAction::Preview,
+                _ => RowAction::Copy(id.to_string()),
+            };
+            LauncherRow::new(id, id, category).action(action)
         };
         for id in [
             "unit:1 cup = 250 mL",
@@ -3365,6 +3377,17 @@ mod tests {
             };
             assert!(!row_auto_commits(&row(id, category)), "{id} needs Enter");
         }
+        assert!(rows_settle_history(&[row("calc:qalc", RowCategory::Calc)]));
+        assert!(rows_settle_history(&[row(
+            "unit:1 cup = 250 mL",
+            RowCategory::Calc
+        )]));
+        assert!(!rows_settle_history(&[row(
+            "shape:#ff0000",
+            RowCategory::Calc
+        )]));
+        assert!(!rows_settle_history(&[row("time", RowCategory::Time)]));
+        assert!(rows_settle_history(&[row("bang:b64", RowCategory::Bang)]));
     }
 
     #[test]
@@ -3396,8 +3419,15 @@ mod tests {
             window
                 .results
                 .iter()
-                .any(|row| matches!(row.action, RowAction::Copy(_)))
+                .any(|row| row.action == RowAction::Preview)
         );
+        let before = window.results.clone();
+        let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
+        assert!(matches!(outcome, KeyOutcome::Handled));
+        assert!(window.visible);
+        assert_eq!(window.input.text(), "1 cup to ml");
+        assert_eq!(window.results, before);
+        assert_eq!(window.history, history);
 
         let mut window = LauncherWindow::new();
         window.history = history.clone();
@@ -3425,9 +3455,8 @@ mod tests {
         );
         assert!(!window.visible);
     }
-
     #[test]
-    fn empty_query_recent_conversion_commits_and_plain_lookup_is_noop() {
+    fn empty_query_recent_conversion_and_plain_lookup_are_noops() {
         let fixture = Fixture::new("window-empty-recents-commit");
         let history = vec!["1 cup to ml".to_string(), "plain lookup".to_string()];
         let ctx = fixture.context(&history);
@@ -3439,28 +3468,29 @@ mod tests {
             window.results[0].action,
             RowAction::CommitQuery("1 cup to ml".into())
         );
+        let before = window.results.clone();
         let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
-        assert!(matches!(
-            outcome,
-            KeyOutcome::Activate(activation)
-                if activation.action == RowAction::Copy("1 cup = 250 mL".into())
-                    && activation.hide
-        ));
-        assert!(!window.visible);
-        assert_eq!(window.history[0], "1 cup to ml");
+        assert!(matches!(outcome, KeyOutcome::Handled));
+        assert!(window.visible);
+        assert!(window.input.text().is_empty());
+        assert_eq!(window.selected, 0);
+        assert_eq!(window.results, before);
+        assert_eq!(window.history, history);
 
         let mut window = LauncherWindow::new();
         window.history = history.clone();
         window.show(&ctx);
         window.selected = 1;
+        let before = window.results.clone();
         let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
         assert!(matches!(outcome, KeyOutcome::Handled));
         assert!(window.visible);
         assert!(window.input.text().is_empty());
         assert_eq!(window.selected, 1);
+        assert_eq!(window.results, before);
         assert_eq!(window.results[1].title, "plain lookup");
+        assert_eq!(window.history, history);
     }
-
     #[test]
     fn empty_query_shows_five_recents_and_commit_records_only_final_query() {
         let fixture = Fixture::new("window-empty-recents");
@@ -3482,14 +3512,19 @@ mod tests {
         window.set_query("50 cup to ml", &ctx);
         window.set_query("500 cup to ml", &ctx);
         assert_eq!(window.history, history);
-        let copy_index = window
+        let preview_index = window
             .results
             .iter()
-            .position(|row| matches!(row.action, RowAction::Copy(_)))
+            .position(|row| row.action == RowAction::Preview)
             .unwrap();
-        window.selected = copy_index;
+        let before = window.results.clone();
+        window.selected = preview_index;
         let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
-        assert!(matches!(outcome, KeyOutcome::Activate(_)));
+        assert!(matches!(outcome, KeyOutcome::Handled));
+        assert!(window.visible);
+        assert_eq!(window.results, before);
+        assert_eq!(window.history, history);
+        window.tick(10_000);
         assert_eq!(window.history[0], "500 cup to ml");
         assert!(!window.history.iter().any(|entry| entry == "50 cup to ml"));
         assert_eq!(
@@ -3558,21 +3593,21 @@ mod tests {
         window.results = vec![
             LauncherRow::new("refuse", "Nothing to run", RowCategory::Bang)
                 .action(RowAction::Refuse),
+            LauncherRow::new("calc:qalc", "USD 34.8099", RowCategory::Calc)
+                .action(RowAction::Preview),
             LauncherRow::new("set-query", "Fill query", RowCategory::History)
                 .action(RowAction::SetQuery("fill me".into())),
         ];
-        window.selected = 0;
         let rows = window.results.clone();
-        let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
-        assert!(matches!(outcome, KeyOutcome::Handled));
-        assert_eq!(window.results, rows);
-        assert_eq!(window.selected, 0);
-        window.selected = 1;
-        let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
-        assert!(matches!(outcome, KeyOutcome::Handled));
-        assert_eq!(window.results, rows);
-        assert_eq!(window.selected, 1);
-        assert_eq!(window.input.text(), "zzzz qqqq");
+        for index in 0..3 {
+            window.selected = index;
+            let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
+            assert!(matches!(outcome, KeyOutcome::Handled));
+            assert!(window.visible);
+            assert_eq!(window.results, rows);
+            assert_eq!(window.selected, index);
+            assert_eq!(window.input.text(), "zzzz qqqq");
+        }
     }
 
     #[test]

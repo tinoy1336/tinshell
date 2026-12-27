@@ -1134,6 +1134,7 @@ impl LauncherApp {
                 self.start_pending_query_commit(query);
             }
             RowAction::Refuse
+            | RowAction::Preview
             | RowAction::ApplyBang(_)
             | RowAction::SetQuery(_)
             | RowAction::Emoji => {}

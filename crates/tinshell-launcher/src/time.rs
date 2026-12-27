@@ -549,7 +549,7 @@ pub fn time_convert_at(q: &str, now_ms: i64) -> Vec<LauncherRow> {
         LauncherRow::new("time", title, RowCategory::Time)
             .description(description)
             .icon("x-office-calendar")
-            .action(RowAction::Copy(String::new())),
+            .action(RowAction::Preview),
     ]
 }
 
@@ -623,5 +623,6 @@ mod tests {
         assert!(row.title.contains('→'));
         assert!(row.description.is_some());
         assert_eq!(row.category, RowCategory::Time);
+        assert_eq!(row.action, RowAction::Preview);
     }
 }

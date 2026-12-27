@@ -372,7 +372,7 @@ pub fn calc_with(
             LauncherRow::new("calc:rate", line.clone(), RowCategory::Calc)
                 .description(raw)
                 .icon("accessories-calculator")
-                .action(RowAction::Copy(line)),
+                .action(RowAction::Preview),
         );
     }
     let mut args = Vec::new();
@@ -414,7 +414,7 @@ pub fn calc_with(
         LauncherRow::new("calc:qalc", answer.clone(), RowCategory::Calc)
             .description(description)
             .icon("accessories-calculator")
-            .action(RowAction::Copy(answer)),
+            .action(RowAction::Preview),
     )
 }
 
@@ -543,6 +543,18 @@ mod tests {
             row.description.as_deref(),
             Some("1 usd = 0.9  (1 usd to cad)")
         );
+
+        let mut refresh = 0u64;
+        let runner = StubQalc::new(vec![
+            Some("USD 34.8099"),
+            Some("CAD 50"),
+            Some("USD 0.6962"),
+        ]);
+        let row = calc_with("50 cad to usd", &store, &runner, &mut refresh, 1000).unwrap();
+        assert_eq!(row.id, "calc:qalc");
+        assert_eq!(row.title, "USD 34.8099");
+        assert_eq!(row.category, RowCategory::Calc);
+        assert_eq!(row.action, RowAction::Preview);
         let _ = std::fs::remove_dir_all(dir);
     }
 
