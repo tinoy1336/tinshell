@@ -24,7 +24,7 @@ use tinshell_ui::{CursorRole, HitMap, HitRegion, LIVE_INHERITED_FONT_SIZE, UiSty
 
 use crate::browser::{
     BreadcrumbMenu, BrowserControl, BrowserWindow, COLUMN_HEADER_HEIGHT, HEADER_HEIGHT, ROW_HEIGHT,
-    STATUS_HEIGHT, STATUS_SEPARATOR,
+    STATUS_HEIGHT, STATUS_SEPARATOR, SwipeDirection,
 };
 use crate::fs::{DirEntry, SortKey, glyph_for, listing_modified_text, listing_size_text};
 use crate::preview::{PreviewContent, PreviewMode, PreviewView};
@@ -2277,6 +2277,13 @@ fn popup_surface_cache_key(
         .pressed_control
         .map(BrowserControl::id)
         .hash(&mut hasher);
+    window
+        .swipe_glow
+        .map(|direction| match direction {
+            SwipeDirection::Back => 0u8,
+            SwipeDirection::Forward => 1,
+        })
+        .hash(&mut hasher);
     window.show_hidden.hash(&mut hasher);
     window.order.ascending.hash(&mut hasher);
     let order_key = match window.order.key {
@@ -2698,6 +2705,11 @@ fn draw_header(
             || window.header_state.hovered == Some(WidgetId(control.id()));
         let pressed = window.pressed_control == Some(control)
             || window.header_state.pressed == Some(WidgetId(control.id()));
+        let swipe_glow = match control {
+            BrowserControl::Back => window.swipe_glow == Some(SwipeDirection::Back),
+            BrowserControl::Forward => window.swipe_glow == Some(SwipeDirection::Forward),
+            _ => false,
+        };
         if pressed && enabled {
             canvas.fill_rounded_rect_masked(
                 placement.rect,
@@ -2713,7 +2725,7 @@ fn draw_header(
                 placement.rect,
                 glyph,
                 window.style.ink,
-                hovered,
+                hovered || swipe_glow,
             );
         } else {
             canvas.paint_group(0.5, |group| {
@@ -7300,6 +7312,63 @@ mod tests {
             peak_max - peak_min <= peak_max / 3,
             "all header button glows share one peak strength: {peak_deltas:?}"
         );
+    }
+
+    #[test]
+    fn swipe_glow_lights_only_corresponding_history_arrow() {
+        let make_window = || {
+            let mut window = sample_window(false, 620.0, 390.0);
+            window.back_stack.push("/tmp".into());
+            window.forward_stack.push("/tmp/other".into());
+            window
+        };
+        let plain_window = make_window();
+        let layout = compute_layout(&plain_window);
+        let plain = render_rgba(&plain_window, 1.0);
+        let max_delta = |image: &(i32, i32, usize, Vec<u8>), control: BrowserControl| {
+            let button = layout.control_rect(control).unwrap();
+            let mut delta = 0i64;
+            for y in button.y as i32..button.bottom() as i32 {
+                for x in button.x as i32..button.right() as i32 {
+                    let before = pixel(&plain, x, y);
+                    let after = pixel(image, x, y);
+                    delta = delta.max(
+                        (i64::from(after.0) - i64::from(before.0))
+                            .abs()
+                            .max((i64::from(after.1) - i64::from(before.1)).abs())
+                            .max((i64::from(after.2) - i64::from(before.2)).abs()),
+                    );
+                }
+            }
+            delta
+        };
+        for (direction, lit, dark) in [
+            (
+                SwipeDirection::Back,
+                BrowserControl::Back,
+                BrowserControl::Forward,
+            ),
+            (
+                SwipeDirection::Forward,
+                BrowserControl::Forward,
+                BrowserControl::Back,
+            ),
+        ] {
+            let mut window = make_window();
+            window.swipe_glow = Some(direction);
+            let rendered = render_rgba(&window, 1.0);
+            assert!(
+                max_delta(&rendered, lit) > 30,
+                "{direction:?} swipe glows {lit:?}"
+            );
+            assert!(
+                max_delta(&rendered, dark) < 10,
+                "{direction:?} swipe leaves {dark:?} unchanged"
+            );
+        }
+        let mut cleared = make_window();
+        cleared.swipe_glow = None;
+        assert_eq!(render_rgba(&cleared, 1.0), plain);
     }
 
     #[test]

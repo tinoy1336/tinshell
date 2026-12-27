@@ -33,7 +33,7 @@ use crate::actions::{
 };
 use crate::browser::{
     BrowserControl, BrowserKeyOutcome, BrowserOptions, BrowserRegistry, BrowserWindow,
-    ControlOutcome, TrashConfig,
+    ControlOutcome, SwipeDirection, TrashConfig,
 };
 use crate::commands;
 use crate::config;
@@ -112,10 +112,14 @@ enum SwipeAxis {
     Vertical,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SwipeDirection {
-    Back,
-    Forward,
+fn swipe_direction_for_dx(dx: f64) -> Option<SwipeDirection> {
+    if dx > 0.0 {
+        Some(SwipeDirection::Forward)
+    } else if dx < 0.0 {
+        Some(SwipeDirection::Back)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -123,7 +127,9 @@ struct SwipeGesture {
     window_id: u64,
     dx_total: f64,
     dy_total: f64,
+    dx_active: f64,
     axis: SwipeAxis,
+    direction: Option<SwipeDirection>,
     last_timestamp_ms: u64,
 }
 
@@ -431,9 +437,7 @@ impl FilesApp {
         let Some(mut window) = self.registry.remove(id) else {
             return false;
         };
-        if self.swipe.is_some_and(|gesture| gesture.window_id == id) {
-            self.swipe = None;
-        }
+        self.cancel_swipe_for_window(id);
         let key = window.key.clone();
         window.teardown();
         if mode.removes_record() {
@@ -1005,6 +1009,13 @@ impl FilesApp {
                 .pressed_control
                 .map(BrowserControl::id)
                 .hash(&mut hasher);
+            window
+                .swipe_glow
+                .map(|direction| match direction {
+                    SwipeDirection::Back => 0u8,
+                    SwipeDirection::Forward => 1,
+                })
+                .hash(&mut hasher);
             window.show_hidden.hash(&mut hasher);
             window.order.ascending.hash(&mut hasher);
             let order_key = match window.order.key {
@@ -1490,7 +1501,7 @@ impl FilesApp {
             return false;
         }
         if matches!(kind, PointerKind::Press(_)) {
-            self.swipe = None;
+            self.cancel_swipe();
             if let Some(window) = self.registry.get_mut(window_id) {
                 window.cancel_flicks();
             }
@@ -1684,12 +1695,7 @@ impl FilesApp {
                 self.path_drag = None;
                 self.pressed_path_caret = None;
                 self.path_touch = None;
-                if self
-                    .swipe
-                    .is_some_and(|gesture| gesture.window_id == window_id)
-                {
-                    self.swipe = None;
-                }
+                self.cancel_swipe_for_window(window_id);
                 let now = self.now;
                 if let Some(window) = self.registry.get_mut(window_id) {
                     window.hover_control = None;
@@ -2092,7 +2098,7 @@ impl FilesApp {
                 true
             }
             PointerKind::Axis { dx, dy } => {
-                self.swipe = None;
+                self.cancel_swipe();
                 self.handle_scroll_input(
                     window_id,
                     x,
@@ -2117,7 +2123,7 @@ impl FilesApp {
                     return true;
                 }
                 if !source.is_touchpad() {
-                    self.swipe = None;
+                    self.cancel_swipe();
                 }
                 let source = match source {
                     AxisSource::Wheel => ScrollSource::Wheel,
@@ -2149,6 +2155,36 @@ impl FilesApp {
             && x < layout.surface.width
     }
 
+    fn swipe_direction_available(&self, window_id: u64, direction: SwipeDirection) -> bool {
+        self.registry
+            .get(window_id)
+            .is_some_and(|window| match direction {
+                SwipeDirection::Back => window.can_go_back(),
+                SwipeDirection::Forward => window.can_go_forward(),
+            })
+    }
+
+    fn set_swipe_glow(&mut self, window_id: u64, direction: Option<SwipeDirection>) {
+        if let Some(window) = self.registry.get_mut(window_id) {
+            window.swipe_glow = direction;
+        }
+    }
+
+    fn cancel_swipe(&mut self) {
+        if let Some(gesture) = self.swipe.take() {
+            self.set_swipe_glow(gesture.window_id, None);
+        }
+    }
+
+    fn cancel_swipe_for_window(&mut self, window_id: u64) {
+        if self
+            .swipe
+            .is_some_and(|gesture| gesture.window_id == window_id)
+        {
+            self.cancel_swipe();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_swipe_axis(
         &mut self,
@@ -2164,14 +2200,14 @@ impl FilesApp {
             .swipe
             .is_some_and(|gesture| gesture.window_id != window_id)
         {
-            self.swipe = None;
+            self.cancel_swipe();
         }
         if !stop
             && self.swipe.is_some_and(|gesture| {
                 timestamp_ms.saturating_sub(gesture.last_timestamp_ms) > SWIPE_TIMEOUT_MS
             })
         {
-            self.swipe = None;
+            self.cancel_swipe();
         }
         if self.swipe.is_none() {
             if stop || !self.swipe_allowed(window_id, x, y) {
@@ -2181,7 +2217,9 @@ impl FilesApp {
                 window_id,
                 dx_total: 0.0,
                 dy_total: 0.0,
+                dx_active: 0.0,
                 axis: SwipeAxis::Undecided,
+                direction: None,
                 last_timestamp_ms: timestamp_ms,
             });
         }
@@ -2204,19 +2242,41 @@ impl FilesApp {
             }
             if gesture.axis == SwipeAxis::Horizontal {
                 consume = true;
-                if stop {
-                    if gesture.dx_total <= -SWIPE_NAV_THRESHOLD_PX {
-                        navigate = Some(SwipeDirection::Back);
-                    } else if gesture.dx_total >= SWIPE_NAV_THRESHOLD_PX {
-                        navigate = Some(SwipeDirection::Forward);
+                if gesture.direction.is_none() {
+                    gesture.direction = swipe_direction_for_dx(gesture.dx_total);
+                    gesture.dx_active = gesture.dx_total;
+                } else if let Some(frame_direction) = swipe_direction_for_dx(dx)
+                    && gesture.direction != Some(frame_direction)
+                {
+                    gesture.direction = Some(frame_direction);
+                    gesture.dx_active = dx;
+                } else {
+                    gesture.dx_active += dx;
+                }
+                if stop && let Some(direction) = gesture.direction {
+                    let travelled = match direction {
+                        SwipeDirection::Back => -gesture.dx_active,
+                        SwipeDirection::Forward => gesture.dx_active,
+                    };
+                    if travelled >= SWIPE_NAV_THRESHOLD_PX {
+                        navigate = Some(direction);
                     }
                 }
             }
         }
         if stop {
-            self.swipe = None;
+            self.cancel_swipe();
+        } else {
+            let glow = self
+                .swipe
+                .as_ref()
+                .and_then(|gesture| gesture.direction)
+                .filter(|direction| self.swipe_direction_available(window_id, *direction));
+            self.set_swipe_glow(window_id, glow);
         }
-        if let Some(direction) = navigate {
+        if let Some(direction) = navigate
+            && self.swipe_direction_available(window_id, direction)
+        {
             self.swipe_navigate(window_id, direction);
         }
         consume
@@ -2226,6 +2286,7 @@ impl FilesApp {
         let hub = &self.hub;
         if let Some(window) = self.registry.get_mut(window_id) {
             window.cancel_flicks();
+            window.swipe_glow = None;
             match direction {
                 SwipeDirection::Back => window.back(hub),
                 SwipeDirection::Forward => window.forward(hub),
@@ -2369,12 +2430,7 @@ impl FilesApp {
     fn handle_touch(&mut self, window_id: u64, phase: TouchPhase, x: f64, y: f64) -> bool {
         match phase {
             TouchPhase::Down => {
-                if self
-                    .swipe
-                    .is_some_and(|gesture| gesture.window_id == window_id)
-                {
-                    self.swipe = None;
-                }
+                self.cancel_swipe_for_window(window_id);
                 if let Some(window) = self.registry.get_mut(window_id) {
                     window.cancel_flicks();
                 }
@@ -2571,12 +2627,7 @@ impl FilesApp {
         key: Key,
         modifiers: Modifiers,
     ) -> BrowserKeyOutcome {
-        if self
-            .swipe
-            .is_some_and(|gesture| gesture.window_id == window_id)
-        {
-            self.swipe = None;
-        }
+        self.cancel_swipe_for_window(window_id);
         let before_scroll = self
             .registry
             .get(window_id)
@@ -2903,9 +2954,7 @@ impl WindowApplication for FilesApp {
                 self.registry.focus(id);
             }
             WindowEvent::Focus { focused: false, .. } => {
-                if self.swipe.is_some_and(|gesture| gesture.window_id == id) {
-                    self.swipe = None;
-                }
+                self.cancel_swipe_for_window(id);
                 if let Some(window) = self.registry.get_mut(id) {
                     window.blur_text_inputs();
                 }
@@ -2917,9 +2966,7 @@ impl WindowApplication for FilesApp {
                 modifiers,
                 ..
             } => {
-                if self.swipe.is_some_and(|gesture| gesture.window_id == id) {
-                    self.swipe = None;
-                }
+                self.cancel_swipe_for_window(id);
                 if let Some(window) = self.registry.get_mut(id) {
                     window.cancel_flicks();
                 }
@@ -4237,6 +4284,177 @@ mod tests {
             sub_path,
             "header swipes leave controls and path bar alone"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn touchpad_swipe_glow_tracks_direction_reversal_and_clears_on_stop() {
+        let dir = scratch("swipe-glow");
+        let work = dir.join("work");
+        let sub_a = work.join("a");
+        let sub_b = sub_a.join("b");
+        std::fs::create_dir_all(&sub_b).unwrap();
+        std::fs::write(work.join("alpha.txt"), b"a").unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let sub_a_path = sub_a.to_string_lossy().into_owned();
+        let sub_b_path = sub_b.to_string_lossy().into_owned();
+        {
+            let hub = &app.hub;
+            let window = app.registry.get_mut(id).unwrap();
+            window.navigate(&sub_a_path, hub);
+        }
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        {
+            let hub = &app.hub;
+            app.registry.get_mut(id).unwrap().navigate(&sub_b_path, hub);
+        }
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        {
+            let hub = &app.hub;
+            app.registry.get_mut(id).unwrap().back(hub);
+        }
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert_eq!(app.registry.get(id).unwrap().path, sub_a_path);
+        assert!(app.registry.get(id).unwrap().can_go_back());
+        assert!(app.registry.get(id).unwrap().can_go_forward());
+        let touchpad = |dx: f64, dy: f64, stop: bool, timestamp_ms: u64| PointerKind::ScrollAxis {
+            dx,
+            dy,
+            source: AxisSource::Finger,
+            stop,
+            timestamp_ms,
+        };
+        let (x, y) = (300.0, 200.0);
+        let glow = |app: &FilesApp| app.registry.get(id).unwrap().swipe_glow;
+        let plain = app.render_fingerprint();
+
+        assert!(app.handle_pointer(id, touchpad(-50.0, 0.0, false, 100), x, y));
+        assert_eq!(glow(&app), Some(SwipeDirection::Back));
+        let glow_back = app.render_fingerprint();
+        assert_ne!(glow_back, plain);
+        assert!(app.handle_pointer(id, touchpad(-50.0, 0.0, false, 116), x, y));
+        assert_eq!(glow(&app), Some(SwipeDirection::Back));
+        assert!(app.handle_pointer(id, touchpad(20.0, 0.0, false, 132), x, y));
+        assert_eq!(glow(&app), Some(SwipeDirection::Forward));
+        assert_ne!(app.render_fingerprint(), glow_back);
+        assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 148), x, y));
+        assert_eq!(glow(&app), None);
+        assert_eq!(
+            app.registry.get(id).unwrap().path,
+            sub_a_path,
+            "reversal cancels the aborted back swipe"
+        );
+
+        assert!(app.handle_pointer(id, touchpad(-60.0, 0.0, false, 200), x, y));
+        assert_eq!(glow(&app), Some(SwipeDirection::Back));
+        assert!(app.handle_pointer(id, touchpad(-60.0, 0.0, false, 216), x, y));
+        assert!(app.handle_pointer(id, touchpad(20.0, 0.0, false, 232), x, y));
+        assert_eq!(glow(&app), Some(SwipeDirection::Forward));
+        assert!(app.handle_pointer(id, touchpad(80.0, 0.0, false, 248), x, y));
+        assert_eq!(glow(&app), Some(SwipeDirection::Forward));
+        assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 264), x, y));
+        assert_eq!(glow(&app), None);
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert_eq!(
+            app.registry.get(id).unwrap().path,
+            sub_b_path,
+            "armed opposite direction navigates after its own threshold"
+        );
+
+        assert!(app.handle_pointer(id, touchpad(-50.0, 0.0, false, 300), x, y));
+        assert_eq!(glow(&app), Some(SwipeDirection::Back));
+        assert!(app.handle_pointer(id, touchpad(20.0, 0.0, false, 316), x, y));
+        assert_eq!(glow(&app), None);
+        assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 332), x, y));
+        assert_eq!(glow(&app), None);
+        assert_eq!(app.registry.get(id).unwrap().path, sub_b_path);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn non_swipe_inputs_do_not_glow_history_arrows() {
+        let dir = scratch("swipe-glow-none");
+        let work = dir.join("work");
+        let sub = work.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        for index in 0..30 {
+            std::fs::write(sub.join(format!("entry-{index:02}.txt")), b"x").unwrap();
+        }
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let sub_path = sub.to_string_lossy().into_owned();
+        {
+            let hub = &app.hub;
+            app.registry.get_mut(id).unwrap().navigate(&sub_path, hub);
+        }
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let glow = |app: &FilesApp| app.registry.get(id).unwrap().swipe_glow;
+        let (x, y) = (300.0, 200.0);
+        assert!(app.registry.get(id).unwrap().can_go_back());
+        assert!(!app.registry.get(id).unwrap().can_go_forward());
+
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Axis {
+                dx: -120.0,
+                dy: 0.0
+            },
+            x,
+            y
+        ));
+        assert_eq!(glow(&app), None);
+        let touchpad = |dx: f64, dy: f64, stop: bool, timestamp_ms: u64| PointerKind::ScrollAxis {
+            dx,
+            dy,
+            source: AxisSource::Finger,
+            stop,
+            timestamp_ms,
+        };
+        assert!(app.handle_pointer(id, touchpad(0.0, 30.0, false, 100), x, y));
+        assert_eq!(glow(&app), None);
+        assert!(app.handle_pointer(id, touchpad(0.0, 30.0, false, 116), x, y));
+        assert_eq!(glow(&app), None);
+        assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 132), x, y));
+        assert_eq!(glow(&app), None);
+        for kind in [
+            PointerKind::Motion,
+            PointerKind::Enter,
+            PointerKind::Press(POINTER_PRIMARY),
+            PointerKind::Release(POINTER_PRIMARY),
+            PointerKind::Leave,
+        ] {
+            let _ = app.handle_pointer(id, kind, x, y);
+            assert_eq!(glow(&app), None, "{kind:?} does not glow swipe arrows");
+        }
+        assert!(app.handle_pointer(id, touchpad(-60.0, 0.0, false, 200), 300.0, 20.0));
+        assert_eq!(glow(&app), None, "header swipe does not glow arrows");
+        assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 216), 300.0, 20.0));
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::ScrollAxis {
+                dx: -120.0,
+                dy: 0.0,
+                source: AxisSource::Wheel,
+                stop: false,
+                timestamp_ms: 300,
+            },
+            x,
+            y
+        ));
+        assert_eq!(glow(&app), None);
+        assert!(app.handle_pointer(id, touchpad(60.0, 0.0, false, 400), x, y));
+        assert_eq!(glow(&app), None, "unavailable forward direction stays dark");
+        assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 416), x, y));
+        assert!(app.handle_pointer(id, touchpad(-60.0, 0.0, false, 500), x, y));
+        assert_eq!(glow(&app), Some(SwipeDirection::Back));
+        assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), x, y));
+        assert_eq!(glow(&app), None, "press cancels swipe glow");
+        assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 516), x, y));
+        assert_eq!(glow(&app), None);
+        assert_eq!(app.registry.get(id).unwrap().path, sub_path);
         let _ = std::fs::remove_dir_all(dir);
     }
 

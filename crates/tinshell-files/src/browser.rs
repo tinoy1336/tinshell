@@ -71,6 +71,13 @@ pub struct BrowserOptions {
     pub reload_debounce_ms: u64,
 }
 
+/// Direction of an active touchpad horizontal history swipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwipeDirection {
+    Back,
+    Forward,
+}
+
 /// Header and path bar controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserControl {
@@ -315,6 +322,7 @@ pub struct BrowserWindow {
     pub header_state: CardHeaderState,
     pub hover_control: Option<BrowserControl>,
     pub pressed_control: Option<BrowserControl>,
+    pub swipe_glow: Option<SwipeDirection>,
     pub tooltip: Option<BrowserControl>,
     pub tooltip_since: Option<Instant>,
     pub path_tooltip: Option<usize>,
@@ -410,6 +418,7 @@ impl BrowserWindow {
             header_state: CardHeaderState::default(),
             hover_control: None,
             pressed_control: None,
+            swipe_glow: None,
             tooltip: None,
             tooltip_since: None,
             path_tooltip: None,
