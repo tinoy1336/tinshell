@@ -1,12 +1,16 @@
 //! XDG desktop portal FileChooser client.
 //!
-//! Media calls `org.freedesktop.portal.FileChooser.OpenFile` on the session
-//! bus; the desktop portal daemon routes the request to the configured backend
-//! (including `org.freedesktop.impl.portal.desktop.tinshell-portal`). The call
-//! returns a request object path and the answer arrives later as a
+//! Media and Annotate call `org.freedesktop.portal.FileChooser.OpenFile` and
+//! `SaveFile` on the session bus; the desktop portal daemon routes the request
+//! to the configured backend (including
+//! `org.freedesktop.impl.portal.desktop.tinshell-portal`). The call returns a
+//! request object path and the answer arrives later as a
 //! `org.freedesktop.portal.Request.Response` signal.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::dbus::{
@@ -44,6 +48,46 @@ pub struct FileFilter {
     pub rules: Vec<FileFilterRule>,
 }
 
+fn push_filters(entries: &mut Vec<(DbusValue, DbusValue)>, filters: &[FileFilter]) {
+    if filters.is_empty() {
+        return;
+    }
+    let filters = filters
+        .iter()
+        .map(|filter| {
+            let rules = filter
+                .rules
+                .iter()
+                .map(|rule| {
+                    let (kind, pattern) = match rule {
+                        FileFilterRule::Glob(pattern) => (0u32, pattern.clone()),
+                        FileFilterRule::Mime(pattern) => (1u32, pattern.clone()),
+                    };
+                    DbusValue::Struct(vec![DbusValue::UInt32(kind), DbusValue::String(pattern)])
+                })
+                .collect();
+            DbusValue::Struct(vec![
+                DbusValue::String(filter.name.clone()),
+                DbusValue::Array(rules),
+            ])
+        })
+        .collect();
+    entries.push((
+        DbusValue::String("filters".to_string()),
+        DbusValue::Variant("a(sa(us))".to_string(), Box::new(DbusValue::Array(filters))),
+    ));
+}
+
+fn push_option_string(entries: &mut Vec<(DbusValue, DbusValue)>, key: &str, value: &str) {
+    entries.push((
+        DbusValue::String(key.to_string()),
+        DbusValue::Variant(
+            "s".to_string(),
+            Box::new(DbusValue::String(value.to_string())),
+        ),
+    ));
+}
+
 /// One single-file `OpenFile` request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenFileRequest {
@@ -72,49 +116,13 @@ impl OpenFileRequest {
 
     /// Options dictionary (`a{sv}`) sent with `OpenFile`.
     pub fn options(&self) -> DbusValue {
-        let mut entries = vec![
-            (
-                DbusValue::String("handle_token".to_string()),
-                DbusValue::Variant(
-                    "s".to_string(),
-                    Box::new(DbusValue::String(self.handle_token.clone())),
-                ),
-            ),
-            (
-                DbusValue::String("multiple".to_string()),
-                DbusValue::Variant("b".to_string(), Box::new(DbusValue::Bool(self.multiple))),
-            ),
-        ];
-        if !self.filters.is_empty() {
-            let filters = self
-                .filters
-                .iter()
-                .map(|filter| {
-                    let rules = filter
-                        .rules
-                        .iter()
-                        .map(|rule| {
-                            let (kind, pattern) = match rule {
-                                FileFilterRule::Glob(pattern) => (0u32, pattern.clone()),
-                                FileFilterRule::Mime(pattern) => (1u32, pattern.clone()),
-                            };
-                            DbusValue::Struct(vec![
-                                DbusValue::UInt32(kind),
-                                DbusValue::String(pattern),
-                            ])
-                        })
-                        .collect();
-                    DbusValue::Struct(vec![
-                        DbusValue::String(filter.name.clone()),
-                        DbusValue::Array(rules),
-                    ])
-                })
-                .collect();
-            entries.push((
-                DbusValue::String("filters".to_string()),
-                DbusValue::Variant("a(sa(us))".to_string(), Box::new(DbusValue::Array(filters))),
-            ));
-        }
+        let mut entries = Vec::new();
+        push_option_string(&mut entries, "handle_token", &self.handle_token);
+        entries.push((
+            DbusValue::String("multiple".to_string()),
+            DbusValue::Variant("b".to_string(), Box::new(DbusValue::Bool(self.multiple))),
+        ));
+        push_filters(&mut entries, &self.filters);
         DbusValue::Dict(entries)
     }
 
@@ -136,9 +144,82 @@ impl OpenFileRequest {
     }
 }
 
-/// Outcome of one completed `OpenFile` request.
+/// One single-file `SaveFile` request.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OpenFileOutcome {
+pub struct SaveFileRequest {
+    pub parent_window: String,
+    pub title: String,
+    pub handle_token: String,
+    pub current_name: String,
+    pub current_folder: Option<String>,
+    pub filters: Vec<FileFilter>,
+}
+
+impl SaveFileRequest {
+    /// Build a save request with a suggested file name and generated token.
+    pub fn new(
+        parent_window: impl Into<String>,
+        title: impl Into<String>,
+        current_name: impl Into<String>,
+        filters: Vec<FileFilter>,
+    ) -> Self {
+        Self {
+            parent_window: parent_window.into(),
+            title: title.into(),
+            handle_token: next_handle_token(),
+            current_name: current_name.into(),
+            current_folder: None,
+            filters,
+        }
+    }
+
+    /// Start the chooser in `folder`.
+    pub fn with_folder(mut self, folder: impl Into<String>) -> Self {
+        self.current_folder = Some(folder.into());
+        self
+    }
+
+    /// Options dictionary (`a{sv}`) sent with `SaveFile`.
+    pub fn options(&self) -> DbusValue {
+        let mut entries = Vec::new();
+        push_option_string(&mut entries, "handle_token", &self.handle_token);
+        push_option_string(&mut entries, "current_name", &self.current_name);
+        if let Some(folder) = &self.current_folder {
+            let bytes = folder
+                .bytes()
+                .chain(std::iter::once(0))
+                .map(DbusValue::Byte)
+                .collect();
+            entries.push((
+                DbusValue::String("current_folder".to_string()),
+                DbusValue::Variant("ay".to_string(), Box::new(DbusValue::Array(bytes))),
+            ));
+        }
+        push_filters(&mut entries, &self.filters);
+        DbusValue::Dict(entries)
+    }
+
+    /// Build the `SaveFile` method call for `serial`.
+    pub fn message(&self, serial: u32) -> Result<Message, DbusError> {
+        Message::method_call(
+            serial,
+            PORTAL_BUS,
+            PORTAL_PATH,
+            CHOOSER_IFACE,
+            "SaveFile",
+            OPEN_FILE_SIGNATURE,
+            &[
+                DbusValue::String(self.parent_window.clone()),
+                DbusValue::String(self.title.clone()),
+                self.options(),
+            ],
+        )
+    }
+}
+
+/// Outcome of one completed FileChooser request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileChooserOutcome {
     Selected(String),
     Cancelled,
 }
@@ -233,7 +314,7 @@ pub fn extract_uris(result: &DbusValue) -> Vec<String> {
 }
 
 /// Decode one Response signal body `(u response, a{sv} results)`.
-pub fn parse_response(values: &[DbusValue]) -> Result<OpenFileOutcome, FileChooserError> {
+pub fn parse_response(values: &[DbusValue]) -> Result<FileChooserOutcome, FileChooserError> {
     let code = match values.first() {
         Some(DbusValue::UInt32(code)) => *code,
         _ => return Err(FileChooserError::Failed("response has no code".to_string())),
@@ -251,9 +332,9 @@ pub fn parse_response(values: &[DbusValue]) -> Result<OpenFileOutcome, FileChoos
                     "portal returned a non-local URI: {uri}"
                 )));
             };
-            Ok(OpenFileOutcome::Selected(path))
+            Ok(FileChooserOutcome::Selected(path))
         }
-        1 => Ok(OpenFileOutcome::Cancelled),
+        1 => Ok(FileChooserOutcome::Cancelled),
         other => Err(FileChooserError::Failed(format!(
             "portal responded with code {other}"
         ))),
@@ -352,7 +433,7 @@ fn wait_response(
     bus: &mut SessionBus,
     path: &str,
     cancel: &AtomicBool,
-) -> Result<OpenFileOutcome, FileChooserError> {
+) -> Result<FileChooserOutcome, FileChooserError> {
     let deadline = Instant::now() + PICK_TIMEOUT;
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -394,12 +475,12 @@ impl PortalFileChooser {
         Self { address }
     }
 
-    /// Open one FileChooser request and wait for the selected file.
-    pub fn open_file(
+    fn request_outcome(
         &self,
-        request: &OpenFileRequest,
+        handle_token: &str,
+        build: impl FnOnce(u32) -> Result<Message, DbusError>,
         cancel: &AtomicBool,
-    ) -> Result<OpenFileOutcome, FileChooserError> {
+    ) -> Result<FileChooserOutcome, FileChooserError> {
         if cancel.load(Ordering::Relaxed) {
             return Err(FileChooserError::Cancelled);
         }
@@ -409,12 +490,10 @@ impl PortalFileChooser {
         }
         .map_err(|error| FileChooserError::Unavailable(error.to_string()))?;
         bus.set_read_timeout(READ_SLICE);
-        let predicted = request_path(bus.unique_name(), &request.handle_token);
+        let predicted = request_path(bus.unique_name(), handle_token);
         add_match(&mut bus, &predicted, cancel)?;
         let serial = bus.allocate_serial();
-        let message = request
-            .message(serial)
-            .map_err(|error| FileChooserError::Failed(error.to_string()))?;
+        let message = build(serial).map_err(|error| FileChooserError::Failed(error.to_string()))?;
         bus.write_message(&message)
             .map_err(|error| FileChooserError::Failed(error.to_string()))?;
         let reply = wait_reply(&mut bus, serial, CALL_TIMEOUT, cancel)?;
@@ -427,6 +506,105 @@ impl PortalFileChooser {
         };
         wait_response(&mut bus, &path, cancel)
     }
+
+    /// Open one FileChooser request and wait for the selected file.
+    pub fn open_file(
+        &self,
+        request: &OpenFileRequest,
+        cancel: &AtomicBool,
+    ) -> Result<FileChooserOutcome, FileChooserError> {
+        self.request_outcome(
+            &request.handle_token,
+            |serial| request.message(serial),
+            cancel,
+        )
+    }
+
+    /// Open one SaveFile request and wait for the chosen path.
+    pub fn save_file(
+        &self,
+        request: &SaveFileRequest,
+        cancel: &AtomicBool,
+    ) -> Result<FileChooserOutcome, FileChooserError> {
+        self.request_outcome(
+            &request.handle_token,
+            |serial| request.message(serial),
+            cancel,
+        )
+    }
+}
+
+/// One portal FileChooser request run off the event loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileChooserPromptRequest {
+    Open(OpenFileRequest),
+    Save(SaveFileRequest),
+}
+
+/// Result delivered when a prompt worker finishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileChooserPromptResult {
+    Selected(String),
+    Cancelled,
+    Failed(FileChooserError),
+}
+
+/// Running prompt worker with its cancellation flag.
+pub struct FileChooserPrompt {
+    receiver: Receiver<FileChooserPromptResult>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl FileChooserPrompt {
+    /// Non-blocking poll; `None` while the prompt is still open.
+    pub fn poll(&self) -> Option<FileChooserPromptResult> {
+        match self.receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(FileChooserPromptResult::Failed(
+                FileChooserError::Failed("file prompt stopped".to_string()),
+            )),
+        }
+    }
+
+    /// Ask the worker to abort its portal wait.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Start one portal prompt worker and call `wake` when it finishes.
+///
+/// The worker thread never blocks the app loop; cancel with
+/// [`FileChooserPrompt::cancel`] when the requesting window closes.
+pub fn spawn_file_chooser_prompt(
+    address: Option<String>,
+    request: FileChooserPromptRequest,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> FileChooserPrompt {
+    let (sender, receiver) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    let _ = thread::Builder::new()
+        .name("tinshell-file-chooser".to_string())
+        .spawn(move || {
+            let client = PortalFileChooser::new(address);
+            let result = match request {
+                FileChooserPromptRequest::Open(request) => client.open_file(&request, &flag),
+                FileChooserPromptRequest::Save(request) => client.save_file(&request, &flag),
+            };
+            let outcome = match result {
+                Ok(FileChooserOutcome::Selected(path)) => FileChooserPromptResult::Selected(path),
+                Ok(FileChooserOutcome::Cancelled) => FileChooserPromptResult::Cancelled,
+                Err(FileChooserError::Cancelled) => FileChooserPromptResult::Cancelled,
+                Err(error) => FileChooserPromptResult::Failed(error),
+            };
+            let _ = sender.send(outcome);
+            if let Some(wake) = wake {
+                wake();
+            }
+        });
+    FileChooserPrompt { receiver, cancel }
 }
 
 #[cfg(test)]
@@ -535,11 +713,11 @@ mod tests {
         )]);
         assert_eq!(
             parse_response(&[DbusValue::UInt32(0), result]).unwrap(),
-            OpenFileOutcome::Selected("/tmp/a b.png".to_string())
+            FileChooserOutcome::Selected("/tmp/a b.png".to_string())
         );
         assert_eq!(
             parse_response(&[DbusValue::UInt32(1), DbusValue::Dict(vec![])]).unwrap(),
-            OpenFileOutcome::Cancelled
+            FileChooserOutcome::Cancelled
         );
         assert!(matches!(
             parse_response(&[DbusValue::UInt32(2), DbusValue::Dict(vec![])]),
@@ -569,6 +747,103 @@ mod tests {
         let cancel = AtomicBool::new(true);
         let outcome = PortalFileChooser::new(Some("unix:path=/nonexistent".to_string()))
             .open_file(&media_request(), &cancel);
+        assert_eq!(outcome.unwrap_err(), FileChooserError::Cancelled);
+    }
+
+    fn save_request() -> SaveFileRequest {
+        let mut request = SaveFileRequest::new(
+            "",
+            "save annotation as",
+            "shot-annotated.png",
+            vec![FileFilter {
+                name: "PNG image".to_string(),
+                rules: vec![
+                    FileFilterRule::Mime("image/png".to_string()),
+                    FileFilterRule::Glob("*.png".to_string()),
+                ],
+            }],
+        );
+        request.handle_token = "save_token".to_string();
+        request
+    }
+
+    #[test]
+    fn save_file_message_has_suggested_name_filters_and_folder() {
+        let request = save_request().with_folder("/tmp/downloads");
+        let message = request.message(9).unwrap();
+        assert_eq!(message.body_signature, "ssa{sv}");
+        assert_eq!(message.header_string(HEADER_MEMBER), Some("SaveFile"));
+        let values = message.body_values().unwrap();
+        assert_eq!(values[0], DbusValue::String(String::new()));
+        assert_eq!(
+            values[1],
+            DbusValue::String("save annotation as".to_string())
+        );
+        let DbusValue::Dict(entries) = &values[2] else {
+            panic!("options must be a dictionary");
+        };
+        let find = |key: &str| {
+            entries.iter().find_map(|(name, value)| match name {
+                DbusValue::String(name) if name == key => Some(value),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            find("handle_token"),
+            Some(&DbusValue::Variant(
+                "s".to_string(),
+                Box::new(DbusValue::String("save_token".to_string()))
+            ))
+        );
+        assert_eq!(
+            find("current_name"),
+            Some(&DbusValue::Variant(
+                "s".to_string(),
+                Box::new(DbusValue::String("shot-annotated.png".to_string()))
+            ))
+        );
+        let folder = find("current_folder").expect("current_folder option");
+        let DbusValue::Variant(signature, inner) = folder else {
+            panic!("folder is a variant");
+        };
+        assert_eq!(signature, "ay");
+        assert_eq!(
+            inner.as_ref(),
+            &DbusValue::Array(
+                "/tmp/downloads"
+                    .bytes()
+                    .chain(std::iter::once(0))
+                    .map(DbusValue::Byte)
+                    .collect()
+            )
+        );
+        let filters = find("filters").expect("filters option");
+        assert_eq!(
+            filters,
+            &DbusValue::Variant(
+                "a(sa(us))".to_string(),
+                Box::new(DbusValue::Array(vec![DbusValue::Struct(vec![
+                    DbusValue::String("PNG image".to_string()),
+                    DbusValue::Array(vec![
+                        DbusValue::Struct(vec![
+                            DbusValue::UInt32(1),
+                            DbusValue::String("image/png".to_string())
+                        ]),
+                        DbusValue::Struct(vec![
+                            DbusValue::UInt32(0),
+                            DbusValue::String("*.png".to_string())
+                        ]),
+                    ])
+                ])]))
+            )
+        );
+    }
+
+    #[test]
+    fn pre_cancelled_save_request_stops_without_a_bus() {
+        let cancel = AtomicBool::new(true);
+        let outcome = PortalFileChooser::new(Some("unix:path=/nonexistent".to_string()))
+            .save_file(&save_request(), &cancel);
         assert_eq!(outcome.unwrap_err(), FileChooserError::Cancelled);
     }
 }
