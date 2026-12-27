@@ -51,38 +51,38 @@ pub fn scale_surface(
     let target_w = ((f64::from(width) * scale).round() as i32).max(1);
     let target_h = ((f64::from(height) * scale).round() as i32).max(1);
     let src_stride = source.stride() as usize;
-    let mut src_bytes = Vec::new();
-    let _ = source.with_data(|data| src_bytes.extend_from_slice(data));
     let surface = ImageSurface::create(Format::ARgb32, target_w, target_h)
         .map_err(|error| ThumbError::Decode(error.to_string()))?;
     let dst_stride = surface.stride() as usize;
     let mut dst = vec![0u8; dst_stride * target_h as usize];
     let sx_ratio = f64::from(width) / f64::from(target_w);
     let sy_ratio = f64::from(height) / f64::from(target_h);
-    for ty in 0..target_h {
-        let sy = ((f64::from(ty) + 0.5) * sy_ratio - 0.5).clamp(0.0, f64::from(height - 1));
-        let y0 = sy.floor() as i32;
-        let y1 = (y0 + 1).min(height - 1);
-        let fy = sy - f64::from(y0);
-        for tx in 0..target_w {
-            let sx = ((f64::from(tx) + 0.5) * sx_ratio - 0.5).clamp(0.0, f64::from(width - 1));
-            let x0 = sx.floor() as i32;
-            let x1 = (x0 + 1).min(width - 1);
-            let fx = sx - f64::from(x0);
-            let mut channels = [0u8; 4];
-            for (channel, out) in channels.iter_mut().enumerate() {
-                let sample = |px: i32, py: i32| -> f64 {
-                    let offset = py as usize * src_stride + px as usize * 4 + channel;
-                    f64::from(src_bytes[offset])
-                };
-                let top = sample(x0, y0) * (1.0 - fx) + sample(x1, y0) * fx;
-                let bottom = sample(x0, y1) * (1.0 - fx) + sample(x1, y1) * fx;
-                *out = (top * (1.0 - fy) + bottom * fy) as u8;
+    let _ = source.with_data(|src| {
+        for ty in 0..target_h {
+            let sy = ((f64::from(ty) + 0.5) * sy_ratio - 0.5).clamp(0.0, f64::from(height - 1));
+            let y0 = sy.floor() as i32;
+            let y1 = (y0 + 1).min(height - 1);
+            let fy = sy - f64::from(y0);
+            for tx in 0..target_w {
+                let sx = ((f64::from(tx) + 0.5) * sx_ratio - 0.5).clamp(0.0, f64::from(width - 1));
+                let x0 = sx.floor() as i32;
+                let x1 = (x0 + 1).min(width - 1);
+                let fx = sx - f64::from(x0);
+                let mut channels = [0u8; 4];
+                for (channel, out) in channels.iter_mut().enumerate() {
+                    let sample = |px: i32, py: i32| -> f64 {
+                        let offset = py as usize * src_stride + px as usize * 4 + channel;
+                        f64::from(src[offset])
+                    };
+                    let top = sample(x0, y0) * (1.0 - fx) + sample(x1, y0) * fx;
+                    let bottom = sample(x0, y1) * (1.0 - fx) + sample(x1, y1) * fx;
+                    *out = (top * (1.0 - fy) + bottom * fy) as u8;
+                }
+                let dst_offset = ty as usize * dst_stride + tx as usize * 4;
+                dst[dst_offset..dst_offset + 4].copy_from_slice(&channels);
             }
-            let dst_offset = ty as usize * dst_stride + tx as usize * 4;
-            dst[dst_offset..dst_offset + 4].copy_from_slice(&channels);
         }
-    }
+    });
     let out =
         ImageSurface::create_for_data(dst, Format::ARgb32, target_w, target_h, dst_stride as i32)
             .map_err(|error| ThumbError::Decode(error.to_string()))?;

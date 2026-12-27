@@ -1,7 +1,8 @@
 //! Clipboard picker state, row filtering, interactions and deterministic
 //! Cairo/Pango rendering.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
@@ -12,6 +13,7 @@ use tinshell_draw::{
 };
 use tinshell_paths::Deployment;
 use tinshell_ui::input::{Key, Modifiers};
+use tinshell_ui::pango::Layout;
 use tinshell_ui::scroll::{
     FlickScroll, ScrollSource, ScrollState, Scrollbar, ScrollbarHit, ScrollbarLayout, ScrollbarSpec,
 };
@@ -51,6 +53,38 @@ pub const PIN_FONT_SIZE: f64 = 11.0;
 pub const CONTROL_FONT_SIZE: f64 = 12.0;
 pub const MONO_ADVANCE_RATIO: f64 = 0.6;
 pub const PICKER_SCROLLBAR_HIT_WIDTH: f64 = 14.0;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MeasureKey {
+    text: String,
+    family: String,
+    size_bits: u64,
+    width_bits: u64,
+    width_some: bool,
+    ellipsize: bool,
+}
+
+const MEASURE_CACHE_CAP: usize = 1024;
+
+thread_local! {
+    static MEASURE_CACHE: RefCell<HashMap<MeasureKey, LayoutMetrics>> =
+        RefCell::new(HashMap::new());
+}
+
+fn cached_metrics(key: MeasureKey, compute: impl FnOnce() -> LayoutMetrics) -> LayoutMetrics {
+    MEASURE_CACHE.with(|cache| {
+        if let Some(metrics) = cache.borrow().get(&key) {
+            return *metrics;
+        }
+        let metrics = compute();
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= MEASURE_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(key, metrics);
+        metrics
+    })
+}
 
 /// Interactive notes-style thin strip anchored to the rows viewport edge.
 pub fn picker_scrollbar_spec() -> ScrollbarSpec {
@@ -154,23 +188,19 @@ pub fn compute_rows(
                 .contains(&q);
         image_match || text_match
     };
-    let shown: Vec<ClipboardEntry> = entries
-        .iter()
-        .filter(|entry| matches(entry))
-        .cloned()
-        .collect();
+    let shown: Vec<&ClipboardEntry> = entries.iter().filter(|entry| matches(entry)).collect();
     let mut rows = Vec::with_capacity(shown.len());
     rows.extend(
         shown
             .iter()
             .filter(|entry| pinned.contains(&entry.id))
-            .cloned(),
+            .map(|entry| (*entry).clone()),
     );
     rows.extend(
         shown
             .iter()
             .filter(|entry| !pinned.contains(&entry.id))
-            .cloned(),
+            .map(|entry| (*entry).clone()),
     );
     rows
 }
@@ -874,6 +904,10 @@ impl From<UiError> for PickerRenderError {
 
 /// Compute the picker card geometry for one frame.
 pub fn compute_layout(state: &PickerRenderState<'_>) -> PickerLayout {
+    compute_layout_with_rows(state).0
+}
+
+fn compute_layout_with_rows(state: &PickerRenderState<'_>) -> (PickerLayout, Vec<ClipboardEntry>) {
     let rows = compute_rows(state.query, state.entries, state.pinned);
     let width = state.style.card_width(state.monitor_width);
     let max_height = state.style.max_card_height(state.monitor_height);
@@ -1010,30 +1044,53 @@ pub fn compute_layout(state: &PickerRenderState<'_>) -> PickerLayout {
             visible,
         });
     }
-    PickerLayout {
-        card: Rect::new(0.0, 0.0, natural_width, natural_height),
-        entry_rect: map(natural_entry),
-        rows_viewport: map(natural_viewport),
-        rows: layout_rows,
-        row_heights,
-        content_height,
-        scroll,
-        scrollbar,
-        timestamp_labels,
-        scale_x,
-        scale_y,
-    }
+    (
+        PickerLayout {
+            card: Rect::new(0.0, 0.0, natural_width, natural_height),
+            entry_rect: map(natural_entry),
+            rows_viewport: map(natural_viewport),
+            rows: layout_rows,
+            row_heights,
+            content_height,
+            scroll,
+            scrollbar,
+            timestamp_labels,
+            scale_x,
+            scale_y,
+        },
+        rows,
+    )
 }
 
 fn measure_natural(family: &str, size: f64, text: &str) -> f64 {
-    let Ok((_surface, cr)) = Canvas::new_surface(1, 1) else {
-        return text.chars().count() as f64 * size * MONO_ADVANCE_RATIO;
+    let key = MeasureKey {
+        text: text.to_string(),
+        family: family.to_string(),
+        size_bits: size.to_bits(),
+        width_bits: 0,
+        width_some: false,
+        ellipsize: false,
     };
-    let canvas = Canvas::new(&cr);
-    let mut style = TextStyle::new(size, Paint::from_rgb8(255, 255, 255, 1.0));
-    style.family = family.to_string();
-    let layout = canvas.pango_layout_logical(text, &style);
-    canvas.layout_metrics(&layout).logical_width.ceil()
+    let metrics = cached_metrics(key, || {
+        let Ok((_surface, cr)) = Canvas::new_surface(1, 1) else {
+            return LayoutMetrics {
+                logical_x: 0.0,
+                logical_y: 0.0,
+                logical_width: text.chars().count() as f64 * size * MONO_ADVANCE_RATIO,
+                logical_height: size,
+                ink_x: 0.0,
+                ink_y: 0.0,
+                ink_width: 0.0,
+                ink_height: 0.0,
+            };
+        };
+        let canvas = Canvas::new(&cr);
+        let mut style = TextStyle::new(size, Paint::from_rgb8(255, 255, 255, 1.0));
+        style.family = family.to_string();
+        let layout = canvas.pango_layout_logical(text, &style);
+        canvas.layout_metrics(&layout)
+    });
+    metrics.logical_width.ceil()
 }
 
 /// Hit result for one pointer position in picker-local coordinates.
@@ -1206,14 +1263,42 @@ fn measure_layout(
     width: Option<f64>,
     ellipsize: bool,
 ) -> LayoutMetrics {
+    let key = MeasureKey {
+        text: text.to_string(),
+        family: family.to_string(),
+        size_bits: size.to_bits(),
+        width_bits: width.unwrap_or(0.0).to_bits(),
+        width_some: width.is_some(),
+        ellipsize,
+    };
+    cached_metrics(key, || {
+        let mut style = TextStyle::new(size, colour);
+        style.family = family.to_string();
+        if ellipsize || width.is_some() {
+            style.wrap_width = width;
+            style.ellipsize = ellipsize;
+        }
+        let layout = canvas.pango_layout_logical(text, &style);
+        canvas.layout_metrics(&layout)
+    })
+}
+
+fn build_text_layout(
+    canvas: &Canvas,
+    text: &str,
+    size: f64,
+    colour: Paint,
+    family: &str,
+    width: Option<f64>,
+    ellipsize: bool,
+) -> Layout {
     let mut style = TextStyle::new(size, colour);
     style.family = family.to_string();
     if ellipsize || width.is_some() {
         style.wrap_width = width;
         style.ellipsize = ellipsize;
     }
-    let layout = canvas.pango_layout_logical(text, &style);
-    canvas.layout_metrics(&layout)
+    canvas.pango_layout_logical(text, &style)
 }
 
 fn draw_centered_glyph(
@@ -1225,21 +1310,12 @@ fn draw_centered_glyph(
     colour: Paint,
     ink_shift: f64,
 ) {
-    let metrics = measure_layout(canvas, glyph, size, colour, &style.font_family, None, false);
+    let layout = build_text_layout(canvas, glyph, size, colour, &style.font_family, None, false);
+    let metrics = canvas.layout_metrics(&layout);
     let effective_width = (rect.width - ink_shift * 2.0).max(0.0);
     let x = rect.x + ((effective_width - metrics.logical_width.round()) / 2.0).floor();
     let y = rect.y + ((rect.height - metrics.logical_height.round()) / 2.0).floor();
-    let _ = draw_text_layout(
-        canvas,
-        glyph,
-        size,
-        colour,
-        &style.font_family,
-        None,
-        false,
-        x,
-        y,
-    );
+    canvas.draw_layout(x, y, &layout);
 }
 
 fn draw_label_at(
@@ -1251,7 +1327,7 @@ fn draw_label_at(
     colour: Paint,
     ellipsize: bool,
 ) {
-    let metrics = measure_layout(
+    let layout = build_text_layout(
         canvas,
         text,
         size,
@@ -1260,19 +1336,10 @@ fn draw_label_at(
         Some(rect.width),
         ellipsize,
     );
+    let metrics = canvas.layout_metrics(&layout);
     let x = rect.x;
     let y = rect.y + ((rect.height - metrics.logical_height.round()) / 2.0).floor();
-    let _ = draw_text_layout(
-        canvas,
-        text,
-        size,
-        colour,
-        &style.font_family,
-        Some(rect.width),
-        ellipsize,
-        x,
-        y,
-    );
+    canvas.draw_layout(x, y, &layout);
 }
 
 fn draw_thumbnail(canvas: &Canvas, rect: Rect, surface: &cairo::ImageSurface, radius: f64) {
@@ -1303,9 +1370,13 @@ fn fill_gtk_rounded_rect(canvas: &Canvas, rect: Rect, radii: CornerRadii, colour
     canvas.fill_rounded_rect_masked(rect, radii, colour);
 }
 
-fn draw_picker(canvas: &Canvas, state: &mut PickerRenderState<'_>, layout: &PickerLayout) {
+fn draw_picker(
+    canvas: &Canvas,
+    state: &mut PickerRenderState<'_>,
+    layout: &PickerLayout,
+    rows: &[ClipboardEntry],
+) {
     let style = state.style;
-    let rows = compute_rows(state.query, state.entries, state.pinned);
     let sx = layout.scale_x;
     let sy = layout.scale_y;
     let cr = canvas.context();
@@ -1442,6 +1513,17 @@ fn draw_picker(canvas: &Canvas, state: &mut PickerRenderState<'_>, layout: &Pick
         let _ = cr.restore();
     }
 
+    let preview_dx = measure_layout(
+        canvas,
+        PREVIEW_GLYPH,
+        CONTROL_FONT_SIZE,
+        style.muted,
+        &style.font_family,
+        None,
+        false,
+    )
+    .ink_center_offset_x()
+    .max(0.0);
     let viewport_natural = unscale(layout.rows_viewport, sx, sy);
     let cr = canvas.context();
     let _ = cr.save();
@@ -1504,17 +1586,6 @@ fn draw_picker(canvas: &Canvas, state: &mut PickerRenderState<'_>, layout: &Pick
         }
         if let Some(preview) = row_layout.preview_rect {
             let preview_natural = unscale(preview, sx, sy);
-            let dx = measure_layout(
-                canvas,
-                PREVIEW_GLYPH,
-                CONTROL_FONT_SIZE,
-                style.muted,
-                &style.font_family,
-                None,
-                false,
-            )
-            .ink_center_offset_x()
-            .max(0.0);
             draw_centered_glyph(
                 canvas,
                 preview_natural,
@@ -1522,7 +1593,7 @@ fn draw_picker(canvas: &Canvas, state: &mut PickerRenderState<'_>, layout: &Pick
                 style,
                 CONTROL_FONT_SIZE,
                 control_colour(RowControl::Preview),
-                dx,
+                preview_dx,
             );
         }
         if let Some(pin) = row_layout.pin_rect {
@@ -1611,13 +1682,13 @@ pub fn render_picker_png(
     state: &mut PickerRenderState<'_>,
     scale: f64,
 ) -> Result<Vec<u8>, PickerRenderError> {
-    let layout = compute_layout(state);
+    let (layout, rows) = compute_layout_with_rows(state);
     if layout.card.width <= 0.0 || layout.card.height <= 0.0 {
         return Err(PickerRenderError::InvalidSize);
     }
     let target = RenderTarget::new(layout.card.width, layout.card.height, scale);
     Ok(HeadlessSurface::render_png(target, |canvas| {
-        draw_picker(canvas, state, &layout);
+        draw_picker(canvas, state, &layout, &rows);
     })?)
 }
 
@@ -1626,13 +1697,13 @@ pub fn render_picker_surface(
     state: &mut PickerRenderState<'_>,
     scale: f64,
 ) -> Result<cairo::ImageSurface, PickerRenderError> {
-    let layout = compute_layout(state);
+    let (layout, rows) = compute_layout_with_rows(state);
     if layout.card.width <= 0.0 || layout.card.height <= 0.0 {
         return Err(PickerRenderError::InvalidSize);
     }
     let target = RenderTarget::new(layout.card.width, layout.card.height, scale);
     Ok(HeadlessSurface::render(target, |canvas| {
-        draw_picker(canvas, state, &layout);
+        draw_picker(canvas, state, &layout, &rows);
     })?)
 }
 
@@ -1792,6 +1863,36 @@ mod tests {
         assert!(rows.is_empty());
         // Pinned order stays stable.
         assert_eq!(pinned.len(), 1);
+    }
+
+    #[test]
+    fn layout_and_render_measure_cache_reuses_text_metrics() {
+        MEASURE_CACHE.with(|cache| cache.borrow_mut().clear());
+        let dir = scratch("measure-cache");
+        let p = paths(&dir);
+        let store = config::open(&p);
+        let style = ClipboardStyle::from_config(&store);
+        let entries = entries();
+        let pinned = pinned_long();
+        let mut state = render_state(&style, &entries, &pinned);
+        let _ = compute_layout(&state);
+        let after_layout = MEASURE_CACHE.with(|cache| cache.borrow().len());
+        assert!(after_layout > 0, "layout measured timestamp labels");
+        let _ = compute_layout(&state);
+        assert_eq!(
+            MEASURE_CACHE.with(|cache| cache.borrow().len()),
+            after_layout,
+            "repeated layout must reuse cached natural widths"
+        );
+        let _ = render_picker_surface(&mut state, 1.0).unwrap();
+        let after_first = MEASURE_CACHE.with(|cache| cache.borrow().len());
+        let _ = render_picker_surface(&mut state, 1.0).unwrap();
+        assert_eq!(
+            MEASURE_CACHE.with(|cache| cache.borrow().len()),
+            after_first,
+            "repeated render must reuse cached label and glyph metrics"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
