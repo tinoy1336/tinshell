@@ -1216,7 +1216,9 @@ Launcher:
   app result is already present; non-app history rows commit directly on Enter,
   and Right on a selected recent row fills its query into the entry without
   executing it. An empty query shows the five most recent lookups from the
-  history source instead of an empty card. Lookups are recorded when an
+  history source instead of an empty card. Recent rows, app-resolved or not,
+  sort together by persisted store recency rank so launching an app moves it to
+  the top. Lookups are recorded when an
   executable result is committed by Enter or activation; without Enter only
   calculator, unit and currency conversions and the approved pure lookup bangs
   (`!q`, `!def`, `!tr`, `!port`, `!epoch`, `!cron`, `!jwt`, `!rgb`, `!b64`,
@@ -1227,7 +1229,9 @@ Launcher:
   query in the same edit chain replaces; typed intermediate states never enter
   history, and Enter/activation promote the query durably. Enter on a query
   or recent row with no executable or pending result is a no-op that keeps the
-  launcher open with entry, results and selection unchanged.
+  launcher open with entry, results and selection unchanged; when a recent
+  query's async evaluation settles with no executable result, the captured
+  entry, results and selection are restored.
 - Debounced python, calculator and bang preview work runs on a worker thread
   and wakes the host loop through the runtime wake handle when finished.
   Dropping a job cancels its token between requests, stale sequences are
@@ -1270,7 +1274,11 @@ Notes, files, annotate and media:
   The text viewport keeps symmetric padding on all four sides and centres the
   retractable thin scrollbar strip inside the right padding gutter without
   overlapping the text edge or changing wrapping. Window movement stays with
-  the compositor move binding. Up/Down move one wrapped visual line and
+  the compositor move binding. Pointer cursor shows the hand/grab role only
+  over checkbox and link interiors; edges that place a caret or reveal raw
+  markdown keep the text cursor. Fresh notes pick unique timestamped paths
+  against open and on-disk notes so repeated `notes fresh` opens new windows
+  immediately alongside existing notes. Up/Down move one wrapped visual line and
   preserve horizontal offset across wraps and paragraph boundaries; Down on
   the last visual line moves the caret to the end of that line. Dragging a
   primary selection past the top or bottom of the text viewport auto-scrolls
@@ -1549,9 +1557,15 @@ Notes, files, annotate and media:
   the response or failure arrives. The picked file loads through the normal
   deferred load path: empty loads it, a loaded window replaces its content,
   cancel and portal errors leave state unchanged, non-media files are refused,
-  and duplicate clicks while a request is open do not spawn another. No
-  bottom-left path entry field or inline filename editing remains; transport
-  controls, viewer zoom/dims and other window status stay unchanged.
+  and duplicate clicks while a request is open, including from another media
+  window, focus and reuse that chooser through
+  `FileChooserPrompt::focus_existing` instead of spawning another. An empty
+  media window's first frame paints its static card and `no media` footer
+  immediately with no app-level opacity ramp or reveal delay; a loading window
+  paints the shared placeholder on its first frame, and window animation stays
+  with the compositor. No bottom-left path entry field or inline filename
+  editing remains; transport controls, viewer zoom/dims and other window status
+  stay unchanged.
   Video, album-art and animated frames try `try_paint_rgba_gpu` before the CPU
   premultiply path; CPU fallback caches one
   premultiplied ARGB32 surface per slot (video, art, current animation frame)
@@ -1770,7 +1784,10 @@ Dock and applets:
   ignored. Press inside and release outside closes the panel; release never
   opens; touch auto-close restarts on touch and selection. The pill layer
   geometry follows the settled visible band so its configured size and
-  committed buffer agree. Closed menu and corner layers carry explicit empty
+  committed buffer agree. The router pins the union of every overflow mode's
+  full reveal envelope as the band allocation floor, so settling, mode changes
+  and moves keep the preallocated pill extent instead of shrinking to the
+  resting width on the first reveal. Closed menu and corner layers carry explicit empty
   input regions. The pill input region is the union of the painted pill strip
   band with its rounded caps and the open panel stadiums; gaps, disc corners
   and band caps inside the painted strip absorb pointer and touch events as
@@ -1827,6 +1844,10 @@ Dock and applets:
   toggle) synchronously clears move and parked overflow state, switches the
   overflow applet to the clock face immediately, rearms the clock tick deadline
   and repaints without waiting for a clock tick, reappear delay or fade timer.
+  Closing an overflow panel clears the router hover target and
+  `cursor_in_overflow` together so the temporary overflow clock display
+  re-arms the clock reappear deadline even while the pointer stays over
+  overflow.
 - Media applet progress ticks only while playing and visible: closed applets
   quantize the progress ring to 0.5% steps on a 1 s cadence, open panels keep
   the 50 ms smooth cadence with exact progress, and applets hidden in overflow
