@@ -577,7 +577,7 @@ pub fn file_details(
         display_name.to_string()
     };
     let mut rows = vec![DetailRow {
-        label: "Name".to_string(),
+        label: "name".to_string(),
         value: name,
     }];
     if let Some((width, height)) = still
@@ -883,14 +883,14 @@ mod tests {
             }
             other => panic!("expected decoded still, got {other:?}"),
         }
-        assert_eq!(view.details[0].label, "Name");
+        assert_eq!(view.details[0].label, "name");
         assert_eq!(view.details[0].value, "shot.png");
         assert_eq!(
             view.details
                 .iter()
                 .map(|row| row.label.as_str())
                 .collect::<Vec<_>>(),
-            vec!["Name", "dimensions", "size", "modified", "type"]
+            vec!["name", "dimensions", "size", "modified", "type"]
         );
         assert!(
             view.details
@@ -921,7 +921,7 @@ mod tests {
         wait_loaded(&mut view);
         assert!(view.openable, "plain files keep the open action");
         let video = file_details("/tmp/clip.mp4", "clip.mp4", MediaKind::Video, None);
-        assert_eq!(video[0].label, "Name");
+        assert_eq!(video[0].label, "name");
         assert_eq!(video[0].value, "clip.mp4");
         assert!(
             video
@@ -934,7 +934,7 @@ mod tests {
             "note stays after existing rows"
         );
         let animated = file_details("/tmp/loop.gif", "loop.gif", MediaKind::AnimatedImage, None);
-        assert_eq!(animated[0].label, "Name");
+        assert_eq!(animated[0].label, "name");
         assert_eq!(animated[0].value, "loop.gif");
         assert!(
             animated

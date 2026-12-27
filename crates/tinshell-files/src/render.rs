@@ -168,7 +168,7 @@ pub(crate) fn listing_scrollbar_spec() -> ScrollbarSpec {
 }
 const PANE_DETAILS_COLUMN_SPACING: f64 = 10.0;
 const PREVIEW_DETAIL_LABELS: &[&str] = &[
-    "Name",
+    "name",
     "dimensions",
     "megapixels",
     "size",
@@ -5612,7 +5612,7 @@ mod tests {
         window.rerender();
         let short_rows = vec![
             crate::preview::DetailRow {
-                label: "Name".into(),
+                label: "name".into(),
                 value: "a".into(),
             },
             crate::preview::DetailRow {
@@ -5634,7 +5634,7 @@ mod tests {
         ];
         let long_rows = vec![
             crate::preview::DetailRow {
-                label: "Name".into(),
+                label: "name".into(),
                 value: "a-very-long-file-name-that-wraps-or-ellipsizes-in-the-value-column.png"
                     .into(),
             },
@@ -5673,7 +5673,7 @@ mod tests {
         );
         let ui_style = UiStyle::builtin();
         let note_size = (window.style.font_size - 3.0).max(10.0);
-        for label in ["Name", "dimensions", "modified"] {
+        for label in ["name", "dimensions", "modified"] {
             assert!(
                 text_width(&ui_style, note_size, label, TextStyleWeight::Normal).ceil()
                     <= short.details_label_width,

@@ -1265,7 +1265,7 @@ Notes, files, annotate and media:
   hidden when rows fit and without overlapping modified column content or
   changing layout. Scrollbar hit bands sit above the divider strip, support
   thumb drag and track clicks with clamping, and preview details use the same
-  interactive component. Preview details start with a Name row carrying the
+  interactive component. Preview details start with a lowercase name row carrying the
   entry display name, followed by dimensions/megapixels, size, modified, type
   and note in order; the label column uses a fixed canonical width (Name through
   note, with a fixed minimum value reserve on narrow panels) independent of the
