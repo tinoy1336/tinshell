@@ -7,42 +7,46 @@ use crate::text::fuzzy_score;
 use crate::types::{LauncherRow, LauncherSource, RowAction, RowCategory};
 
 const HISTORY_LIMIT: usize = 20;
+const RECENT_ON_EMPTY_LIMIT: usize = 5;
 
-/// Rows for past queries matching the current input. App queries resolve to
-/// the app's normal result row so activation launches it; other queries keep
-/// their set-query action. Entries echoing the current query and duplicate
-/// entries are dropped.
+/// Rows for past queries matching the current input. An empty query shows the
+/// most recent five lookups. App queries resolve to the app's normal result
+/// row so activation launches it; other queries keep their set-query action.
+/// Entries echoing the current query and duplicate entries are dropped.
 pub fn history_rows(query: &str, history: &[String], apps: &AppIndex) -> Vec<LauncherRow> {
     let q = query.trim();
-    if q.is_empty() {
-        return Vec::new();
-    }
+    let limit = if q.is_empty() {
+        RECENT_ON_EMPTY_LIMIT
+    } else {
+        HISTORY_LIMIT
+    };
     let mut seen = HashSet::new();
-    let mut rows = Vec::new();
+    let mut rows: Vec<LauncherRow> = Vec::new();
     for (index, entry) in history.iter().enumerate() {
         let trimmed = entry.trim();
-        if trimmed.is_empty()
-            || trimmed.eq_ignore_ascii_case(q)
-            || !seen.insert(trimmed.to_string())
-            || fuzzy_score(q, trimmed) <= 0.0
-        {
+        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
             continue;
         }
-        if let Some(row) = apps.search(trimmed).into_iter().next() {
-            rows.push(row);
-        } else {
-            rows.push(
-                LauncherRow::new(
-                    format!("history:{index}:{trimmed}"),
-                    trimmed.to_string(),
-                    RowCategory::History,
-                )
-                .description("recent query")
-                .icon("document-open-recent")
-                .action(RowAction::SetQuery(trimmed.to_string())),
-            );
+        if !q.is_empty() && (trimmed.eq_ignore_ascii_case(q) || fuzzy_score(q, trimmed) <= 0.0) {
+            continue;
         }
-        if rows.len() == HISTORY_LIMIT {
+        let row = if let Some(row) = apps.search(trimmed).into_iter().next() {
+            row
+        } else {
+            LauncherRow::new(
+                format!("history:{index}:{trimmed}"),
+                trimmed.to_string(),
+                RowCategory::History,
+            )
+            .description("recent query")
+            .icon("document-open-recent")
+            .action(RowAction::SetQuery(trimmed.to_string()))
+        };
+        if rows.iter().any(|existing| existing.id == row.id) {
+            continue;
+        }
+        rows.push(row);
+        if rows.len() == limit {
             break;
         }
     }
@@ -75,8 +79,31 @@ mod tests {
         assert_eq!(rows[0].title, "firefox");
         assert_eq!(rows[0].action, RowAction::SetQuery("firefox".into()));
         assert_eq!(rows[0].category, RowCategory::History);
-        assert!(history_rows("", &history, &apps).is_empty());
+        assert_eq!(history_rows("", &history, &apps).len(), 2);
         assert!(history_rows("zzz", &history, &apps).is_empty());
+        assert!(history_rows("", &[], &apps).is_empty());
+    }
+
+    #[test]
+    fn empty_query_shows_most_recent_five_unique_lookups() {
+        let apps = AppIndex::default();
+        let history = vec![
+            "one".to_string(),
+            "two".to_string(),
+            "two".to_string(),
+            "three".to_string(),
+            "four".to_string(),
+            "five".to_string(),
+            "six".to_string(),
+        ];
+        let rows = history_rows("  ", &history, &apps);
+        assert_eq!(rows.len(), 5);
+        let titles: Vec<&str> = rows.iter().map(|row| row.title.as_str()).collect();
+        assert_eq!(titles, vec!["one", "two", "three", "four", "five"]);
+        assert!(
+            rows.iter()
+                .all(|row| row.action == RowAction::SetQuery(row.title.clone()))
+        );
     }
 
     #[test]
@@ -111,5 +138,8 @@ mod tests {
         assert_eq!(rows[0].icon.as_deref(), Some("annotate"));
         assert!(matches!(rows[0].action, RowAction::Launch { .. }));
         assert!(history_rows("annotate", &history, &apps).is_empty());
+        let recent = history_rows("", &history, &apps);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].id, "app:annotate.desktop");
     }
 }

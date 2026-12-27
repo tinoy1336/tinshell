@@ -1567,7 +1567,9 @@ impl LauncherWindow {
                 })
             }
             RowAction::Copy(_) => {
-                self.record_history();
+                if let Some(query) = self.activation_query(&row, ctx) {
+                    self.record_history(&query);
+                }
                 self.hide();
                 Some(Activation {
                     action,
@@ -1581,7 +1583,9 @@ impl LauncherWindow {
             | RowAction::Launch { .. }
             | RowAction::Spawn(_)
             | RowAction::CreateOpen { .. } => {
-                self.record_history();
+                if let Some(query) = self.activation_query(&row, ctx) {
+                    self.record_history(&query);
+                }
                 self.hide();
                 let activation = Activation {
                     action,
@@ -1597,8 +1601,30 @@ impl LauncherWindow {
         }
     }
 
-    fn record_history(&mut self) {
-        let query = self.input.text().trim().to_string();
+    fn activation_query(&self, row: &LauncherRow, ctx: &SourceContext<'_>) -> Option<String> {
+        let input = self.input.text();
+        let trimmed = input.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+        if let Some(entry) = self.history.iter().find(|entry| {
+            let candidate = entry.trim();
+            !candidate.is_empty()
+                && ctx
+                    .apps
+                    .search(candidate)
+                    .into_iter()
+                    .next()
+                    .is_some_and(|app| app.id == row.id)
+        }) {
+            return Some(entry.trim().to_string());
+        }
+        let current = self.combiner.query().trim();
+        (!current.is_empty()).then(|| current.to_string())
+    }
+
+    fn record_history(&mut self, query: &str) {
+        let query = query.trim().to_string();
         if query.is_empty() {
             return;
         }
@@ -1745,7 +1771,9 @@ impl LauncherWindow {
             action,
             RowAction::Launch { .. } | RowAction::Open(_) | RowAction::Spawn(_)
         ) {
-            self.record_history();
+            if let Some(query) = self.activation_query(&row, ctx) {
+                self.record_history(&query);
+            }
             self.hide();
         }
         let activation = Activation {
@@ -2961,6 +2989,75 @@ mod tests {
         assert!(matches!(activation.action, RowAction::Launch { .. }));
         assert!(activation.hide);
         assert!(!window.visible);
+    }
+
+    #[test]
+    fn empty_query_shows_five_recents_and_commit_records_only_final_query() {
+        let fixture = Fixture::new("window-empty-recents");
+        let history = vec![
+            "one".to_string(),
+            "two".to_string(),
+            "three".to_string(),
+            "four".to_string(),
+            "five".to_string(),
+            "six".to_string(),
+        ];
+        let ctx = fixture.context(&history);
+        let mut window = LauncherWindow::new();
+        window.history = history.clone();
+        window.show(&ctx);
+        assert_eq!(window.results.len(), 5);
+        assert_eq!(window.results[0].title, "one");
+
+        window.set_query("50 cup to ml", &ctx);
+        window.set_query("500 cup to ml", &ctx);
+        assert_eq!(window.history, history);
+        let copy_index = window
+            .results
+            .iter()
+            .position(|row| matches!(row.action, RowAction::Copy(_)))
+            .unwrap();
+        window.selected = copy_index;
+        let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
+        assert!(matches!(outcome, KeyOutcome::Activate(_)));
+        assert_eq!(window.history[0], "500 cup to ml");
+        assert!(!window.history.iter().any(|entry| entry == "50 cup to ml"));
+        assert_eq!(
+            window
+                .history
+                .iter()
+                .filter(|entry| *entry == "500 cup to ml")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn empty_query_recent_app_activation_moves_its_query_to_front() {
+        let mut fixture = Fixture::new("window-empty-app-recent");
+        std::fs::write(
+            fixture.dir.join("apps/annotate.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Annotate\nIcon=annotate\nExec=annotate\n",
+        )
+        .unwrap();
+        fixture.apps = crate::sources::applications::AppIndex::from_dir(&fixture.dir.join("apps"));
+        let history = vec!["other".to_string(), "annotate".to_string()];
+        let ctx = fixture.context(&history);
+        let mut window = LauncherWindow::new();
+        window.history = history.clone();
+        window.show(&ctx);
+        let app_index = window
+            .results
+            .iter()
+            .position(|row| row.id == "app:annotate.desktop")
+            .unwrap();
+        window.selected = app_index;
+        let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
+        assert!(
+            matches!(outcome, KeyOutcome::Activate(activation) if matches!(activation.action, RowAction::Launch { .. }))
+        );
+        assert_eq!(window.history[0], "annotate");
+        assert_eq!(window.history, vec!["annotate", "other"]);
     }
 
     #[test]

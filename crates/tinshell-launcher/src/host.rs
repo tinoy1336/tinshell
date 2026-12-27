@@ -1134,6 +1134,19 @@ mod integration_tests {
     }
 
     #[test]
+    fn non_interactive_query_chain_records_only_its_committed_final_query() {
+        let fixture = Fixture::new("history-chain");
+        let (mut app, _) = fixture.app("history-chain");
+        let _ = app.debug_query("50 cad to usd");
+        let _ = app.debug_query("500 cad to cny");
+        assert!(app.window.history.is_empty());
+        app.window.selected = 0;
+        let activation = app.activate_selected();
+        assert!(activation.ran);
+        assert_eq!(app.window.history, vec!["500 cad to cny"]);
+    }
+
+    #[test]
     fn height_animation_steps_binding_and_deadline() {
         use tinshell_app::WindowApplication;
         use tinshell_window::{LayerSurfaceSpec, SurfaceDimension, WindowKind};

@@ -1109,7 +1109,11 @@ Launcher:
   the current query. A history query that resolves to an app renders that
   app's normal row (icon, display name, launch action) and is dropped when the
   app result is already present; non-app history rows keep the set-query
-  action.
+  action. An empty query shows the five most recent lookups from the history
+  source instead of an empty card. Lookups are recorded only when an executable
+  result is committed by Enter or activation, or when the final query of a
+  non-interactive command chain is committed; typed states, debounced queries
+  and display-only settles never enter history.
 - Debounced python, calculator and bang preview work runs on a worker thread
   and wakes the host loop through the runtime wake handle when finished.
   Dropping a job cancels its token between requests, stale sequences are
