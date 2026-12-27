@@ -24,8 +24,6 @@ pub const SCROLLBAR_WIDTH: f64 = SCROLLBAR_THIN_WIDTH;
 pub const SCROLLBAR_RADIUS: f64 = 1.0;
 /// Caret width in logical pixels.
 pub const CARET_WIDTH: f64 = 1.0;
-/// Horizontal inset that keeps selection fill off the card edge.
-pub const SELECTION_EDGE_INSET: f64 = 4.0;
 /// GTK gtk-cursor-blink-time cycle length in milliseconds.
 pub const CARET_BLINK_CYCLE_MS: u64 = 1200;
 /// Half-cycle delay before the initial fade-out begins.
@@ -899,6 +897,11 @@ fn viewport_rects(width: f64, height: f64, padding: f64) -> (Rect, Rect) {
     (pad_rect, viewport)
 }
 
+/// Inner content radius stays concentric with the card radius at this padding.
+fn content_clip_radius(style: &NotesStyle) -> f64 {
+    (style.panel_radius - style.padding.max(0.0)).max(0.0)
+}
+
 /// Rectangular text viewport inside the card padding.
 pub(crate) fn notes_viewport(style: &NotesStyle, width: f64, height: f64) -> Rect {
     viewport_rects(width, height, style.padding).1
@@ -1016,7 +1019,7 @@ fn selection_rects_model(
             let x_start = f64::from(start_pos.x()) / scale;
             let mut x_end = f64::from(last_pos.x() + last_pos.width()) / scale;
             if seg_end > line_end {
-                x_end = x_end.max((wrap_width - 1.0).max(x_start));
+                x_end = x_end.max(wrap_width.max(x_start));
             }
             let y = line.top + f64::from(start_pos.y()) / scale;
             let height = f64::from(start_pos.height()) / scale;
@@ -1880,10 +1883,12 @@ fn render_with_cache(
         }
         return geometry;
     }
+    let content_radius = content_clip_radius(style);
     let mut draw_content = |group: &Canvas| {
         let context = group.context();
         let _ = context.save();
-        context.rectangle(viewport.x, viewport.y, viewport.width, viewport.height);
+        context.new_path();
+        group.rounded_rect_path(viewport, CornerRadii::uniform(content_radius));
         context.clip();
         let (model, layouts, cap) =
             cache_parts(cache, frame, style, viewport.width, viewport.height);
@@ -1915,25 +1920,9 @@ fn render_with_cache(
             }
         }
         if !geometry.selection.is_empty() {
-            let clip_x0 = viewport.x.max(geometry.card.x + SELECTION_EDGE_INSET);
-            let clip_x1 = viewport
-                .right()
-                .min(geometry.card.right() - SELECTION_EDGE_INSET);
-            let _ = context.save();
-            if clip_x1 > clip_x0 {
-                context.rectangle(clip_x0, viewport.y, clip_x1 - clip_x0, viewport.height);
-                context.clip();
-            } else {
-                context.rectangle(0.0, 0.0, 0.0, 0.0);
-                context.clip();
-            }
-            context.new_path();
-            group.rounded_rect_path(geometry.card, CornerRadii::uniform(style.panel_radius));
-            context.clip();
             for rect in &geometry.selection {
                 draw_selection(group, *rect, style.selection);
             }
-            let _ = context.restore();
         }
         if let Some(caret) = geometry.caret {
             draw_caret(group, caret, style, geometry.caret_opacity);
@@ -2233,19 +2222,41 @@ mod tests {
     }
 
     #[test]
-    fn selection_fill_clips_to_card_rounded_path_and_edge_inset() {
-        let mut style = style();
-        style.padding = 0.0;
-        let text = "a".repeat(400);
+    fn selection_rects_fill_the_symmetric_viewport_width() {
+        let style = style();
+        let text = "word ".repeat(120);
+        let mut frame = input(&text);
+        frame.selection = Some((0, text.chars().count()));
+        let geometry = note_geometry(&style, &frame, 250.0, 250.0);
+        assert_eq!(geometry.viewport.x, style.padding);
+        assert_eq!(
+            geometry.card.right() - geometry.viewport.right(),
+            style.padding
+        );
+        assert_eq!(
+            geometry.card.bottom() - geometry.viewport.bottom(),
+            style.padding
+        );
+        let first = geometry
+            .selection
+            .iter()
+            .find(|rect| (rect.y - geometry.viewport.y).abs() < 0.01)
+            .expect("first visual line selection");
+        assert_eq!(first.x, geometry.viewport.x);
+        assert_eq!(first.width, geometry.viewport.width);
+    }
+
+    #[test]
+    fn note_content_padding_is_even_and_clips_rounded_inner_viewport() {
+        let style = style();
+        let text = "word ".repeat(120);
         let mut selected = input(&text);
         selected.focused = false;
         selected.selection = Some((0, text.chars().count()));
-        let geometry = note_geometry(&style, &selected, 250.0, 250.0);
-        let rect = geometry.selection[0];
-        assert_eq!(rect.x, 0.0);
-        assert!(rect.width > 240.0);
         let mut plain = selected.clone();
         plain.selection = None;
+        let geometry = note_geometry(&style, &selected, 250.0, 250.0);
+        let viewport = geometry.viewport;
         let target = RenderTarget::new(250.0, 250.0, 1.0);
         let selected_surface = render_note_surface(&style, &selected, target).unwrap();
         let plain_surface = render_note_surface(&style, &plain, target).unwrap();
@@ -2260,22 +2271,51 @@ mod tests {
                 .unwrap();
             bytes
         };
-        let mid_y = (rect.y + rect.height / 2.0).floor() as usize;
-        assert_eq!(pixel(&selected_surface, 1, 1), pixel(&plain_surface, 1, 1));
-        assert!(pixel(&plain_surface, 2, mid_y)[3] > 0);
-        assert!(pixel(&plain_surface, 248, mid_y)[3] > 0);
-        assert_eq!(
-            pixel(&selected_surface, 2, mid_y),
-            pixel(&plain_surface, 2, mid_y)
-        );
-        assert_eq!(
-            pixel(&selected_surface, 248, mid_y),
-            pixel(&plain_surface, 248, mid_y)
-        );
-        assert_ne!(
-            pixel(&selected_surface, 40, mid_y),
-            pixel(&plain_surface, 40, mid_y)
-        );
+        let left = viewport.x as usize;
+        let right = (viewport.right() - 1.0).ceil() as usize;
+        let top = viewport.y as usize;
+        let bottom = (viewport.bottom() - 1.0).ceil() as usize;
+        let mid_x = (viewport.x + viewport.width / 2.0).floor() as usize;
+        let mid_y = (viewport.y + viewport.height / 2.0).floor() as usize;
+        for (x, y) in [(left, mid_y), (right, mid_y), (mid_x, top), (mid_x, bottom)] {
+            assert_ne!(
+                pixel(&selected_surface, x, y),
+                pixel(&plain_surface, x, y),
+                "content missing at {x},{y}"
+            );
+        }
+        for (x, y) in [
+            (left - 1, mid_y),
+            (right + 1, mid_y),
+            (mid_x, top - 1),
+            (mid_x, bottom + 1),
+        ] {
+            assert_eq!(
+                pixel(&selected_surface, x, y),
+                pixel(&plain_surface, x, y),
+                "padding mismatch at {x},{y}"
+            );
+        }
+        let radius = content_clip_radius(&style);
+        assert!(radius > 0.0);
+        let inside_offset = (radius / 2.0).floor() as usize;
+        for (corner_x, corner_y, ax, ay) in [
+            (left, top, left + inside_offset, top + inside_offset),
+            (right, top, right - inside_offset, top + inside_offset),
+            (left, bottom, left + inside_offset, bottom - inside_offset),
+            (right, bottom, right - inside_offset, bottom - inside_offset),
+        ] {
+            assert_eq!(
+                pixel(&selected_surface, corner_x, corner_y),
+                pixel(&plain_surface, corner_x, corner_y),
+                "square corner leaked at {corner_x},{corner_y}"
+            );
+            assert_ne!(
+                pixel(&selected_surface, ax, ay),
+                pixel(&plain_surface, ax, ay),
+                "inner corner should stay filled at {ax},{ay}"
+            );
+        }
     }
 
     #[test]
