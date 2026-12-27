@@ -1532,13 +1532,22 @@ struct HostState {
     claim_retry_at: Option<Instant>,
     restoring_lazy: bool,
     quit: bool,
+    wake: Option<RuntimeControl>,
 }
 
 impl HostState {
     fn attach_wake(&mut self, wake: RuntimeControl) {
+        self.wake = Some(wake.clone());
         for service in self.services.values_mut() {
             service.attach_wake(wake.clone());
         }
+    }
+
+    fn attach_and_insert(&mut self, name: &str, mut service: Box<dyn HostService>) {
+        if let Some(wake) = &self.wake {
+            service.attach_wake(wake.clone());
+        }
+        self.services.insert(name.to_string(), service);
     }
 
     fn poll_timeout(&mut self) -> Option<Duration> {
@@ -1579,7 +1588,7 @@ impl HostState {
             return Ok(());
         }
         let service = build_app_service(&self.paths, &self.instance, self.resident, app, args)?;
-        self.services.insert(app.to_string(), service);
+        self.attach_and_insert(app, service);
         self.send_outputs_to(app);
         if lazy_restore && let Some(service) = self.services.get_mut(app) {
             service.restore_session();
@@ -2139,6 +2148,7 @@ fn build_app_service(
             let boxed = HostServiceBox::new_windowed(service)
                 .on_deadline(|app: &MediaApp| app.next_deadline_ms())
                 .on_fingerprint(|app: &MediaApp| app.render_fingerprint())
+                .on_wake_attach(|app: &mut MediaApp, wake: RuntimeControl| app.attach_wake(wake))
                 .on_unload(|app: &mut MediaApp| app.take_unload_request())
                 .on_restore(|app: &mut MediaApp| {
                     let _ = app.mount_lazy();
@@ -2261,6 +2271,7 @@ fn serve_host(set: &[String], instance: &str, extra_argv: &[String]) -> Result<(
         claim_retry_at: None,
         restoring_lazy: false,
         quit: false,
+        wake: None,
     };
     let logger = Logger::new("[host]");
     if resident && tinshell_ui::image::warm_gpu_images() {
@@ -3301,6 +3312,38 @@ mod tests {
     }
 
     #[test]
+    fn host_state_attaches_wake_to_services_mounted_after_attach() {
+        use std::rc::Rc;
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-host-late-wake-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = host_paths_at(&dir);
+        let called = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&called);
+        let service = Service::new(
+            PollTestApp { deadline: None },
+            tinshell_app::CommandRegistry::new("late"),
+        )
+        .unwrap();
+        let boxed =
+            HostServiceBox::new(service).on_wake_attach(move |_app: &mut PollTestApp, wake| {
+                wake.wake();
+                flag.set(true);
+            });
+        let mut state = empty_host_state(&paths);
+        let runtime = Runtime::new().unwrap();
+        state.attach_wake(runtime.control());
+        assert!(!called.get());
+        state.attach_and_insert("late", Box::new(boxed));
+        assert!(
+            called.get(),
+            "service mounted after attach receives the wake handle"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn notifications_fingerprint_tracks_replacement_content_and_centre_state() {
         use tinshell_notifications::notifd::NotificationInput;
         use tinshell_notifications::persistence::MemoryPersistence;
@@ -3392,6 +3435,7 @@ mod tests {
             claim_retry_at: None,
             restoring_lazy: false,
             quit: false,
+            wake: None,
         }
     }
 
