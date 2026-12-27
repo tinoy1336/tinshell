@@ -533,9 +533,13 @@ impl BrowserWindow {
     }
 
     pub fn close_breadcrumb_menu(&mut self) {
-        if let Some(menu) = self.breadcrumb_menu.take()
-            && let Some(layout) = crate::render::compute_layout(self).breadcrumb_menu
-        {
+        let layout = crate::render::compute_layout(self).breadcrumb_menu;
+        let Some(menu) = self.breadcrumb_menu.take() else {
+            self.breadcrumb_fade = None;
+            self.hover_breadcrumb_menu_row = None;
+            return;
+        };
+        if let Some(layout) = layout {
             self.closing_breadcrumb_menu = Some(ClosingBreadcrumbMenu {
                 menu,
                 layout,
@@ -596,7 +600,7 @@ impl BrowserWindow {
         self.generation += 1;
         self.debounce.cancel();
         self.path = path.to_string();
-        self.close_pending_confirmation_for_fade();
+        let _ = self.take_pending_confirmation_for_fade();
         self.path_autofill.reset();
         self.rename_autofill
             .set_base_dir(Some(std::path::PathBuf::from(path)));
@@ -1548,10 +1552,15 @@ impl BrowserWindow {
         Ok(())
     }
 
-    fn close_pending_confirmation_for_fade(&mut self) {
-        if let Some(pending) = self.pending_confirmation.take()
-            && let Some(layout) = crate::render::compute_layout(self).confirm_popup
-        {
+    /// Remove the active confirmation so its retained visual copy can fade
+    /// out without keeping hit regions or keyboard focus active.
+    fn take_pending_confirmation_for_fade(&mut self) -> Option<PendingConfirmationKind> {
+        let layout = crate::render::compute_layout(self).confirm_popup;
+        let Some(pending) = self.pending_confirmation.take() else {
+            self.confirm_fade = None;
+            return None;
+        };
+        if let Some(layout) = layout {
             self.closing_confirmation = Some(ClosingConfirmation {
                 popup: pending.popup,
                 layout,
@@ -1559,28 +1568,18 @@ impl BrowserWindow {
             });
         }
         self.confirm_fade = None;
+        Some(pending.kind)
     }
 
     pub fn cancel_pending_confirmation(&mut self) {
-        self.close_pending_confirmation_for_fade();
+        let _ = self.take_pending_confirmation_for_fade();
     }
 
     pub fn confirm_pending_confirmation(&mut self, hub: &ListingHub) -> Result<(), String> {
-        if let Some(layout) = crate::render::compute_layout(self).confirm_popup
-            && let Some(pending) = self.pending_confirmation.take()
-        {
-            self.closing_confirmation = Some(ClosingConfirmation {
-                popup: pending.popup,
-                layout,
-                fade: PopupFade::closing(self.now_ms),
-            });
-            self.confirm_fade = None;
-            return self.apply_pending_confirmation(pending.kind, hub);
-        }
-        let Some(pending) = self.pending_confirmation.take() else {
+        let Some(kind) = self.take_pending_confirmation_for_fade() else {
             return Ok(());
         };
-        self.apply_pending_confirmation(pending.kind, hub)
+        self.apply_pending_confirmation(kind, hub)
     }
 
     fn apply_pending_confirmation(
@@ -2396,6 +2395,199 @@ mod tests {
             window.pending_reveal.as_deref(),
             Some(dest_dir.join("draft.txt").to_string_lossy().as_ref())
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn breadcrumb_menu_close_fades_out_then_dismisses_and_releases_input() {
+        use tinshell_draw::Point;
+        use tinshell_ui::WidgetId;
+        use tinshell_ui::popup_surface::{POPUP_FADE_MS, PopupFadePhase};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-files-breadcrumb-fade-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        let beta = root.join("beta");
+        std::fs::create_dir_all(root.join("alpha")).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        let hub = ListingHub::new();
+        let mut window = BrowserWindow::new(1, beta.to_string_lossy(), options());
+        window.tick(1_000, &hub);
+        let arrow_index = window.path_bar.items().len() - 2;
+        window.open_breadcrumb_menu(arrow_index);
+        window.tick(1_000 + POPUP_FADE_MS, &hub);
+        assert_eq!(window.breadcrumb_fade.unwrap().phase, PopupFadePhase::Open);
+        let layout = crate::render::compute_layout(&window);
+        let menu = layout.breadcrumb_menu.as_ref().unwrap();
+        let row = menu.rows[0];
+        let point = Point::new(row.rect.x + 4.0, row.rect.y + row.rect.height / 2.0);
+        assert_eq!(
+            layout.hit_map(&window).hit(point),
+            Some(WidgetId(
+                crate::render::BREADCRUMB_ROW_HIT_BASE + row.index as u64
+            ))
+        );
+
+        let close_at = 1_000 + POPUP_FADE_MS;
+        window.close_breadcrumb_menu();
+        assert!(window.breadcrumb_menu.is_none());
+        assert!(!window.breadcrumb_menu_interactive());
+        let closing = window.closing_breadcrumb_menu.as_ref().unwrap();
+        assert_eq!(closing.fade.phase, PopupFadePhase::Closing);
+        assert_eq!(closing.fade.opacity(close_at), 1.0);
+        assert_eq!(
+            window.popup_deadline_ms(close_at),
+            Some(close_at + POPUP_FADE_MS)
+        );
+        let closed_layout = crate::render::compute_layout(&window);
+        assert!(closed_layout.breadcrumb_menu.is_none());
+        let hit = closed_layout.hit_map(&window).hit(point);
+        assert_ne!(hit, Some(WidgetId(crate::render::BREADCRUMB_MENU_HIT_ID)));
+        assert_ne!(
+            hit,
+            Some(WidgetId(
+                crate::render::BREADCRUMB_ROW_HIT_BASE + row.index as u64
+            ))
+        );
+
+        let start_render = crate::render::render_browser_png(&window, 1.0).unwrap();
+        let mid = close_at + POPUP_FADE_MS / 2;
+        let opacity = window
+            .closing_breadcrumb_menu
+            .as_ref()
+            .unwrap()
+            .fade
+            .opacity(mid);
+        assert!(opacity > 0.0 && opacity < 1.0, "mid fade opacity {opacity}");
+        window.tick(mid, &hub);
+        assert!(window.closing_breadcrumb_menu.is_some());
+        let mid_render = crate::render::render_browser_png(&window, 1.0).unwrap();
+        assert_ne!(
+            start_render, mid_render,
+            "closing menu fades rendered pixels"
+        );
+        assert_eq!(
+            window.popup_deadline_ms(mid),
+            Some(close_at + POPUP_FADE_MS)
+        );
+        let end = close_at + POPUP_FADE_MS;
+        assert_eq!(
+            window
+                .closing_breadcrumb_menu
+                .as_ref()
+                .unwrap()
+                .fade
+                .opacity(end),
+            0.0
+        );
+        window.tick(end, &hub);
+        assert!(window.closing_breadcrumb_menu.is_none());
+        assert_eq!(window.popup_deadline_ms(end), None);
+        let end_render = crate::render::render_browser_png(&window, 1.0).unwrap();
+        assert_ne!(mid_render, end_render, "dismissed menu leaves the frame");
+        assert!(!window.path_bar.is_editing());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn confirmation_popup_cancel_and_confirm_fade_out_then_dismiss() {
+        use tinshell_draw::Point;
+        use tinshell_ui::WidgetId;
+        use tinshell_ui::popup_surface::{POPUP_FADE_MS, PopupFadePhase};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-files-confirm-fade-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let source_dir = dir.join("source");
+        let dest_dir = dir.join("dest");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        let source = source_dir.join("draft.txt");
+        std::fs::write(&source, b"new").unwrap();
+        std::fs::write(dest_dir.join("draft.txt"), b"old").unwrap();
+        let hub = ListingHub::new();
+        let mut window = BrowserWindow::new(1, dest_dir.to_string_lossy(), options());
+        window.tick(1_000, &hub);
+        window
+            .paste_from_clipboard(&[source.to_string_lossy().into_owned()], &hub)
+            .unwrap();
+        window.tick(1_000 + POPUP_FADE_MS, &hub);
+        let layout = crate::render::compute_layout(&window);
+        let popup = layout.confirm_popup.as_ref().unwrap();
+        let point = Point::new(
+            popup.confirm.x + popup.confirm.width / 2.0,
+            popup.confirm.y + popup.confirm.height / 2.0,
+        );
+        assert_eq!(layout.hit_map(&window).hit(point), Some(WidgetId(601)));
+
+        let close_at = 1_000 + POPUP_FADE_MS;
+        window.cancel_pending_confirmation();
+        assert!(window.pending_confirmation.is_none());
+        assert!(!window.confirmation_interactive());
+        let closing = window.closing_confirmation.as_ref().unwrap();
+        assert_eq!(closing.fade.phase, PopupFadePhase::Closing);
+        assert_eq!(closing.fade.opacity(close_at), 1.0);
+        assert_eq!(
+            window.popup_deadline_ms(close_at),
+            Some(close_at + POPUP_FADE_MS)
+        );
+        let closed_layout = crate::render::compute_layout(&window);
+        assert!(closed_layout.confirm_popup.is_none());
+        let hit = closed_layout.hit_map(&window).hit(point);
+        assert!(!matches!(hit, Some(WidgetId(600..=602))));
+        let start_render = crate::render::render_browser_png(&window, 1.0).unwrap();
+        let mid = close_at + POPUP_FADE_MS / 2;
+        let opacity = window
+            .closing_confirmation
+            .as_ref()
+            .unwrap()
+            .fade
+            .opacity(mid);
+        assert!(opacity > 0.0 && opacity < 1.0, "mid fade opacity {opacity}");
+        window.tick(mid, &hub);
+        assert!(window.closing_confirmation.is_some());
+        let mid_render = crate::render::render_browser_png(&window, 1.0).unwrap();
+        assert_ne!(
+            start_render, mid_render,
+            "closing confirmation fades rendered pixels"
+        );
+        let end = close_at + POPUP_FADE_MS;
+        assert_eq!(
+            window
+                .closing_confirmation
+                .as_ref()
+                .unwrap()
+                .fade
+                .opacity(end),
+            0.0
+        );
+        window.tick(end, &hub);
+        assert!(window.closing_confirmation.is_none());
+        assert_eq!(window.popup_deadline_ms(end), None);
+        let end_render = crate::render::render_browser_png(&window, 1.0).unwrap();
+        assert_ne!(
+            mid_render, end_render,
+            "dismissed confirmation leaves the frame"
+        );
+        assert_eq!(std::fs::read(dest_dir.join("draft.txt")).unwrap(), b"old");
+
+        window
+            .paste_from_clipboard(&[source.to_string_lossy().into_owned()], &hub)
+            .unwrap();
+        window.confirm_pending_confirmation(&hub).unwrap();
+        assert!(window.pending_confirmation.is_none());
+        assert_eq!(
+            window.closing_confirmation.as_ref().unwrap().fade.phase,
+            PopupFadePhase::Closing
+        );
+        window.tick(end + POPUP_FADE_MS, &hub);
+        assert!(window.closing_confirmation.is_none());
+        assert_eq!(std::fs::read(dest_dir.join("draft.txt")).unwrap(), b"new");
         let _ = std::fs::remove_dir_all(dir);
     }
 

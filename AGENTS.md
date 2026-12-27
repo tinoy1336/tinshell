@@ -1229,7 +1229,14 @@ Notes, files, annotate and media:
   cycling with Right acceptance and Enter navigation/commit. Confirmations
   (trash and rename collisions) use the shared content-sized confirmation
   popup with glowing glyph cancel/confirm actions and never overwrite existing
-  files until confirmed. The breadcrumb path bar scrolls horizontally on
+  files until confirmed. Breadcrumb menus and confirmation popups retain a
+  closing copy with the shared `PopupFade` timeline so close, cancel, confirm
+  and navigation all fade out over the popup duration; active hit regions and
+  interaction clear immediately, opacity advances on window ticks, and the
+  closing copy is dismissed at the fade deadline. Regression tests:
+  `tinshell-files/src/browser.rs::breadcrumb_menu_close_fades_out_then_dismisses_and_releases_input`
+  and `tinshell-files/src/browser.rs::confirmation_popup_cancel_and_confirm_fade_out_then_dismiss`.
+  The breadcrumb path bar scrolls horizontally on
   overflow with edge chevrons, drag and wheel input and auto-scroll to the
   current directory; breadcrumb popups toggle on release with symmetric glow
   padding, and meta column values reserve dedicated left and right cell inset.
