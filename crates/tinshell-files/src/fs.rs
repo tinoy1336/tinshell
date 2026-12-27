@@ -761,6 +761,36 @@ pub const GLYPH_WORD: &str = "\u{f022c}";
 pub const GLYPH_XLS: &str = "\u{f021b}";
 pub const GLYPH_PPT: &str = "\u{f0227}";
 
+/// Every glyph `glyph_for` can return, used to size the fixed row icon cell.
+pub const ROW_GLYPHS: &[&str] = &[
+    GLYPH_FOLDER,
+    GLYPH_FILE,
+    GLYPH_TEXT,
+    GLYPH_IMAGE,
+    GLYPH_AUDIO,
+    GLYPH_VIDEO,
+    GLYPH_ARCHIVE,
+    GLYPH_PDF,
+    GLYPH_CODE,
+    GLYPH_EXEC,
+    GLYPH_LINK,
+    GLYPH_DB,
+    GLYPH_HTML,
+    GLYPH_CSS,
+    GLYPH_JS,
+    GLYPH_PY,
+    GLYPH_C,
+    GLYPH_CPP,
+    GLYPH_GO,
+    GLYPH_JPG,
+    GLYPH_PNG,
+    GLYPH_GIF,
+    GLYPH_ZIP,
+    GLYPH_WORD,
+    GLYPH_XLS,
+    GLYPH_PPT,
+];
+
 /// Clean a directory or file name: strip slashes and NULs, then trim.
 pub fn clean_name(name: &str) -> String {
     name.replace(['/', '\0'], "").trim().to_string()

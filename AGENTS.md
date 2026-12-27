@@ -1226,7 +1226,9 @@ Notes, files, annotate and media:
   their Name, Size and Modified column text in the selection colour blue and
   glow it in the same blue, while a non-selected hovered row keeps normal ink
   and glows its column text white, using the shared glow blur and row-bounded
-  clip so the glow stays inside the row. Drops move
+  clip so the glow stays inside the row. Row icons sit centered in a fixed-width
+  cell measured from the file-type glyph metrics, so every row's Name text
+  starts at the same x regardless of glyph width or type. Drops move
   within a filesystem and fall back to copy plus delete across devices, or copy
   for the copy drop action; self and descendant targets are refused, valid
   targets are folder rows, breadcrumb segments/popups and the listing
