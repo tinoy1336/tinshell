@@ -366,7 +366,7 @@ impl PreviewView {
         if is_still_image(&entry.path) {
             let kind = media_kind(&entry.path);
             let dimensions = still_header_dimensions(&entry.path);
-            self.details = file_details(&entry.path, kind, dimensions);
+            self.details = file_details(&entry.path, &entry.display_name, kind, dimensions);
         }
         self.content = PreviewContent::Loading { frame: 0 };
         self.start_loading(entry);
@@ -509,7 +509,12 @@ fn load_preview_payload(entry: &DirEntry, cancel: &AtomicBool) -> Option<Preview
                                 stride,
                                 data,
                             },
-                            details: file_details(path, kind, Some((width as u32, height as u32))),
+                            details: file_details(
+                                path,
+                                &entry.display_name,
+                                kind,
+                                Some((width as u32, height as u32)),
+                            ),
                             openable: false,
                         });
                     }
@@ -519,7 +524,7 @@ fn load_preview_payload(entry: &DirEntry, cancel: &AtomicBool) -> Option<Preview
                         glyph: PREVIEW_GLYPH_IMAGE,
                         note: "cannot preview",
                     },
-                    details: file_details(path, kind, None),
+                    details: file_details(path, &entry.display_name, kind, None),
                     openable: true,
                 })
             }
@@ -532,7 +537,7 @@ fn load_preview_payload(entry: &DirEntry, cancel: &AtomicBool) -> Option<Preview
                         glyph: PREVIEW_GLYPH_IMAGE,
                         note: "cannot preview",
                     },
-                    details: file_details(path, kind, None),
+                    details: file_details(path, &entry.display_name, kind, None),
                     openable: true,
                 })
             }
@@ -553,15 +558,28 @@ fn load_preview_payload(entry: &DirEntry, cancel: &AtomicBool) -> Option<Preview
         };
         Some(PreviewPayload {
             content: PreviewPayloadContent::Placeholder { glyph, note },
-            details: file_details(path, kind, None),
+            details: file_details(path, &entry.display_name, kind, None),
             openable: true,
         })
     }
 }
 
 /// Detail rows for one previewed item.
-pub fn file_details(path: &str, kind: MediaKind, still: Option<(u32, u32)>) -> Vec<DetailRow> {
-    let mut rows = Vec::new();
+pub fn file_details(
+    path: &str,
+    display_name: &str,
+    kind: MediaKind,
+    still: Option<(u32, u32)>,
+) -> Vec<DetailRow> {
+    let name = if display_name.is_empty() {
+        crate::fs::basename(path)
+    } else {
+        display_name.to_string()
+    };
+    let mut rows = vec![DetailRow {
+        label: "Name".to_string(),
+        value: name,
+    }];
     if let Some((width, height)) = still
         && width > 0
         && height > 0
@@ -865,6 +883,15 @@ mod tests {
             }
             other => panic!("expected decoded still, got {other:?}"),
         }
+        assert_eq!(view.details[0].label, "Name");
+        assert_eq!(view.details[0].value, "shot.png");
+        assert_eq!(
+            view.details
+                .iter()
+                .map(|row| row.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Name", "dimensions", "size", "modified", "type"]
+        );
         assert!(
             view.details
                 .iter()
@@ -893,13 +920,22 @@ mod tests {
         assert!(matches!(view.content, PreviewContent::Loading { .. }));
         wait_loaded(&mut view);
         assert!(view.openable, "plain files keep the open action");
-        let video = file_details("/tmp/clip.mp4", MediaKind::Video, None);
+        let video = file_details("/tmp/clip.mp4", "clip.mp4", MediaKind::Video, None);
+        assert_eq!(video[0].label, "Name");
+        assert_eq!(video[0].value, "clip.mp4");
         assert!(
             video
                 .iter()
                 .any(|row| row.label == "note" && row.value == "opens in the media app")
         );
-        let animated = file_details("/tmp/loop.gif", MediaKind::AnimatedImage, None);
+        assert_eq!(
+            video.last().unwrap().label,
+            "note",
+            "note stays after existing rows"
+        );
+        let animated = file_details("/tmp/loop.gif", "loop.gif", MediaKind::AnimatedImage, None);
+        assert_eq!(animated[0].label, "Name");
+        assert_eq!(animated[0].value, "loop.gif");
         assert!(
             animated
                 .iter()

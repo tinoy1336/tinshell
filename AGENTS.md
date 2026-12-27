@@ -1265,7 +1265,12 @@ Notes, files, annotate and media:
   hidden when rows fit and without overlapping modified column content or
   changing layout. Scrollbar hit bands sit above the divider strip, support
   thumb drag and track clicks with clamping, and preview details use the same
-  interactive component. The breadcrumb sibling popup overlays the shared
+  interactive component. Preview details start with a Name row carrying the
+  entry display name, followed by dimensions/megapixels, size, modified, type
+  and note in order; the label column uses a fixed canonical width (Name through
+  note, with a fixed minimum value reserve on narrow panels) independent of the
+  current row text, so the value column keeps one indentation across entries
+  and the longest labels fit without ellipsis on normal panels. The breadcrumb sibling popup overlays the shared
   horizontal scrollbar only when entries overflow, tracking dx wheel, track
   clicks and thumb drags with clamped offsets and a capped popup width.
   Address edit and inline rename complete via tinshell-ui::path_autofill Tab

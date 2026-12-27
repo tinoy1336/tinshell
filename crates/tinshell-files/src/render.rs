@@ -167,6 +167,16 @@ pub(crate) fn listing_scrollbar_spec() -> ScrollbarSpec {
     spec
 }
 const PANE_DETAILS_COLUMN_SPACING: f64 = 10.0;
+const PREVIEW_DETAIL_LABELS: &[&str] = &[
+    "Name",
+    "dimensions",
+    "megapixels",
+    "size",
+    "modified",
+    "type",
+    "note",
+];
+const PREVIEW_DETAIL_VALUE_MIN_CHARS: f64 = 16.0;
 const PANE_DETAILS_ROW_SPACING: f64 = 2.0;
 const PLACEHOLDER_GAP: f64 = 8.0;
 const PANE_BUTTON_PAD_X: f64 = 10.0;
@@ -528,7 +538,6 @@ pub struct PreviewLayout {
     pub pane: Rect,
     pub inner: Rect,
     pub view: Rect,
-    pub caption: Option<Rect>,
     pub details: Option<Rect>,
     pub details_content: Option<Rect>,
     pub details_content_height: f64,
@@ -1884,25 +1893,14 @@ fn compute_preview_layout(
     } else {
         (0.0, 0.0)
     };
-    let has_caption = preview.current.is_some();
     let has_details = !preview.details.is_empty();
     let has_button = button_height > 0.0;
     let mut gaps = 0.0;
-    let mut previous: Option<&str> = Some("view");
-    for (present, name) in [
-        (has_caption, "caption"),
-        (has_details, "details"),
-        (has_button, "button"),
-    ] {
-        if !present {
-            continue;
-        }
-        gaps += if previous == Some("caption") && name == "details" {
-            PANE_DETAILS_ROW_SPACING
-        } else {
-            PANE_SPACING
-        };
-        previous = Some(name);
+    if has_details {
+        gaps += PANE_SPACING;
+    }
+    if has_button {
+        gaps += PANE_SPACING;
     }
     let glyph_size = icon_size * 2.0;
     let (placeholder_glyph, placeholder_note) = preview_placeholder_content(preview);
@@ -1923,9 +1921,7 @@ fn compute_preview_layout(
             )
         }
     };
-    let other_fixed = (if has_caption { row_height } else { 0.0 })
-        + (if has_button { button_height } else { 0.0 })
-        + gaps;
+    let other_fixed = (if has_button { button_height } else { 0.0 }) + gaps;
     let available_details = (pane.height - compact_view.unwrap_or(0.0) - other_fixed).max(0.0);
     let details_height = if has_details {
         natural_details_height.min(available_details)
@@ -1943,24 +1939,8 @@ fn compute_preview_layout(
         Rect::new(pane.x, pane.y, pane.width, view_height)
     };
     let mut y = view.bottom();
-    let caption = has_caption.then(|| {
-        y = (y + PANE_SPACING).round();
-        let rect = Rect::new(
-            pane.x + PANE_DETAILS_PAD_X,
-            y,
-            (pane.width - 2.0 * PANE_DETAILS_PAD_X).max(0.0),
-            row_height,
-        );
-        y = rect.bottom();
-        rect
-    });
     let details = has_details.then(|| {
-        y = (y + if has_caption {
-            PANE_DETAILS_ROW_SPACING
-        } else {
-            PANE_SPACING
-        })
-        .round();
+        y = (y + PANE_SPACING).round();
         let rect = Rect::new(pane.x, y, pane.width, details_height);
         y = rect.bottom();
         rect
@@ -2028,7 +2008,6 @@ fn compute_preview_layout(
         pane,
         inner: pane,
         view,
-        caption,
         details,
         details_content,
         details_content_height: natural_details_height,
@@ -3412,24 +3391,19 @@ fn draw_undershoot_top(canvas: &Canvas, list: Rect) {
 fn preview_detail_label_width(
     ui_style: &UiStyle,
     note_size: f64,
-    details: &[crate::preview::DetailRow],
+    _details: &[crate::preview::DetailRow],
     available_width: f64,
 ) -> f64 {
     let advance = (text_width(ui_style, note_size, "000000", TextStyleWeight::Normal) / 6.0).ceil();
     let min_label = advance * 6.0;
-    let natural_label = details
+    let natural_label = PREVIEW_DETAIL_LABELS
         .iter()
-        .map(|row| text_width(ui_style, note_size, &row.label, TextStyleWeight::Normal).ceil())
+        .map(|label| text_width(ui_style, note_size, label, TextStyleWeight::Normal).ceil())
         .fold(0.0_f64, f64::max);
-    let natural_value = details
-        .iter()
-        .map(|row| text_width(ui_style, note_size, &row.value, TextStyleWeight::Normal).ceil())
-        .fold(0.0_f64, f64::max);
+    let min_value = advance * PREVIEW_DETAIL_VALUE_MIN_CHARS;
     let available_for_label =
-        (available_width - PANE_DETAILS_COLUMN_SPACING - natural_value).max(min_label);
-    natural_label
-        .min(available_for_label)
-        .max(natural_label.min(min_label))
+        (available_width - PANE_DETAILS_COLUMN_SPACING - min_value).max(min_label);
+    natural_label.min(available_for_label)
 }
 
 fn draw_preview(
@@ -3454,21 +3428,6 @@ fn draw_preview(
     }
     let note_size = (window.style.font_size - 3.0).max(10.0);
     draw_preview_view(canvas, window, preview_layout, note_size, ui_style);
-    if let (Some(caption), Some(entry)) = (&preview_layout.caption, &window.preview.current) {
-        let (caption_layout, metrics) = styled_layout(
-            canvas,
-            ui_style,
-            &entry.display_name,
-            LayoutSpec {
-                size: note_size,
-                colour: window.style.ink.with_alpha(0.65),
-                weight: TextStyleWeight::Normal,
-                wrap_width: Some(caption.width),
-                ellipsize: true,
-            },
-        );
-        draw_aligned(canvas, *caption, &caption_layout, &metrics, 0.0, 0.5);
-    }
     if let (Some(details), Some(_content)) =
         (preview_layout.details, preview_layout.details_content)
     {
@@ -5048,9 +5007,9 @@ mod tests {
             },
         ];
         let ui_style = UiStyle::builtin();
-        let natural_label = rows
+        let natural_label = PREVIEW_DETAIL_LABELS
             .iter()
-            .map(|row| text_width(&ui_style, 13.0, &row.label, TextStyleWeight::Normal).ceil())
+            .map(|label| text_width(&ui_style, 13.0, label, TextStyleWeight::Normal).ceil())
             .fold(0.0_f64, f64::max);
         assert_eq!(
             preview_detail_label_width(&ui_style, 13.0, &rows, 500.0),
@@ -5647,6 +5606,83 @@ mod tests {
     }
 
     #[test]
+    fn preview_detail_columns_stay_fixed_across_value_lengths_and_fit_labels() {
+        let mut window = sample_window(false, 620.0, 390.0);
+        window.preview_session = PreviewSession { enabled: true };
+        window.rerender();
+        let short_rows = vec![
+            crate::preview::DetailRow {
+                label: "Name".into(),
+                value: "a".into(),
+            },
+            crate::preview::DetailRow {
+                label: "dimensions".into(),
+                value: "1 × 1".into(),
+            },
+            crate::preview::DetailRow {
+                label: "size".into(),
+                value: "1 B".into(),
+            },
+            crate::preview::DetailRow {
+                label: "modified".into(),
+                value: "1 Jan 2026 00:00".into(),
+            },
+            crate::preview::DetailRow {
+                label: "type".into(),
+                value: "image/png".into(),
+            },
+        ];
+        let long_rows = vec![
+            crate::preview::DetailRow {
+                label: "Name".into(),
+                value: "a-very-long-file-name-that-wraps-or-ellipsizes-in-the-value-column.png"
+                    .into(),
+            },
+            crate::preview::DetailRow {
+                label: "dimensions".into(),
+                value: "12345 × 67890".into(),
+            },
+            crate::preview::DetailRow {
+                label: "size".into(),
+                value: "1023.9 GiB".into(),
+            },
+            crate::preview::DetailRow {
+                label: "modified".into(),
+                value: "31 Dec 2026 23:59".into(),
+            },
+            crate::preview::DetailRow {
+                label: "type".into(),
+                value: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                    .into(),
+            },
+        ];
+        window.preview.details = short_rows;
+        window.preview.openable = false;
+        let short = compute_layout(&window).preview.unwrap();
+        window.preview.details = long_rows;
+        let long = compute_layout(&window).preview.unwrap();
+        assert_eq!(short.details_label_width, long.details_label_width);
+        assert_eq!(short.details_value_x, long.details_value_x);
+        assert_eq!(
+            short.details_row_geometry(0).unwrap().0.x,
+            long.details_row_geometry(0).unwrap().0.x
+        );
+        assert_eq!(
+            short.details_row_geometry(0).unwrap().1.x,
+            long.details_row_geometry(0).unwrap().1.x
+        );
+        let ui_style = UiStyle::builtin();
+        let note_size = (window.style.font_size - 3.0).max(10.0);
+        for label in ["Name", "dimensions", "modified"] {
+            assert!(
+                text_width(&ui_style, note_size, label, TextStyleWeight::Normal).ceil()
+                    <= short.details_label_width,
+                "fixed label column fits {label} without ellipsis"
+            );
+        }
+    }
+
+    #[test]
     fn loading_placeholder_is_dots_only_centered_on_image_view() {
         for (window_width, window_height, mode, image_width, image_height, rows) in [
             (620.0, 390.0, PreviewMode::Pane, 40, 20, 4usize),
@@ -5973,10 +6009,6 @@ mod tests {
             (content.x + expected_label + PANE_DETAILS_COLUMN_SPACING).round()
         );
 
-        let caption = preview_layout.caption.unwrap();
-        assert_eq!(caption.x, content.x);
-        assert_eq!(caption.width, content.width);
-        assert_eq!(caption.height, row_height);
         let mut previous_y = None;
         for index in 0..rows.len() {
             let (label_rect, value_rect) = preview_layout.details_row_geometry(index).unwrap();
@@ -5999,10 +6031,7 @@ mod tests {
             previous_y = Some(label_rect.y);
         }
         let (first_label, _) = preview_layout.details_row_geometry(0).unwrap();
-        assert_eq!(
-            first_label.y,
-            (caption.bottom() + PANE_DETAILS_ROW_SPACING).round()
-        );
+        assert_eq!(first_label.y, content.y);
 
         window.preview.details_scroll.offset = 1_000_000.0;
         let scrolled = compute_layout(&window).preview.unwrap();
@@ -6354,9 +6383,15 @@ mod tests {
         let view_center = view.x + view.width / 2.0;
         assert!((glyph.x + glyph.width / 2.0 - view_center).abs() <= 1.0);
         assert!((label.x + label.width / 2.0 - view_center).abs() <= 1.0);
-        let caption = preview_layout.caption.unwrap();
-        assert!(caption.y >= label.bottom());
-        assert!(caption.y - label.bottom() <= PANE_SPACING + 1.0);
+        let details = preview_layout
+            .details
+            .expect("folder details start below the placeholder");
+        assert!(details.y >= label.bottom());
+        assert!(details.y - label.bottom() <= PANE_SPACING + 1.0);
+        assert_eq!(
+            preview_layout.details_row_geometry(0).unwrap().0.y,
+            preview_layout.details_content.unwrap().y
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -6373,9 +6408,9 @@ mod tests {
             },
         ];
         let ui_style = UiStyle::builtin();
-        let natural = rows
+        let natural = PREVIEW_DETAIL_LABELS
             .iter()
-            .map(|row| text_width(&ui_style, 13.0, &row.label, TextStyleWeight::Normal).ceil())
+            .map(|label| text_width(&ui_style, 13.0, label, TextStyleWeight::Normal).ceil())
             .fold(0.0_f64, f64::max);
         let mut window = sample_window(false, 620.0, 390.0);
         window.preview.enabled = true;
