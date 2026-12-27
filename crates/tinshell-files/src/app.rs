@@ -1397,18 +1397,14 @@ impl FilesApp {
             ScrollbarTarget::BreadcrumbHorizontal => {
                 if let Some(menu_layout) = &layout.breadcrumb_menu
                     && let Some(menu) = window.breadcrumb_menu.as_mut()
+                    && let Some(offset) =
+                        tinshell_ui::path_navigator::drag_breadcrumb_popup_scrollbar(
+                            menu_layout,
+                            point,
+                            drag.grab_offset,
+                        )
                 {
-                    let state = ScrollState {
-                        offset: menu.horizontal_scroll_offset,
-                        content: menu_layout.content_width,
-                        viewport: menu_layout.label_viewport_width,
-                    };
-                    if let Some(offset) = Scrollbar::new(crate::render::BREADCRUMB_H_SCROLLBAR_SPEC)
-                        .drag_offset(menu_layout.rect, &state, point, drag.grab_offset)
-                    {
-                        menu.horizontal_scroll_offset =
-                            offset.clamp(0.0, menu_layout.max_horizontal_scroll);
-                    }
+                    menu.horizontal_scroll_offset = offset;
                 }
             }
             ScrollbarTarget::PreviewDetails => {
@@ -2577,14 +2573,9 @@ impl FilesApp {
                 .flicks
                 .breadcrumb
                 .input(dx, dy, source, stop, timestamp_ms);
+            let _ = (max_scroll, max_horizontal);
             if let Some(menu) = window.breadcrumb_menu.as_mut() {
-                if dx != 0.0 && max_horizontal > 0.0 {
-                    menu.horizontal_scroll_offset =
-                        (menu.horizontal_scroll_offset + dx).clamp(0.0, max_horizontal);
-                }
-                if dy != 0.0 {
-                    menu.scroll_offset = (menu.scroll_offset + dy).clamp(0.0, max_scroll);
-                }
+                tinshell_ui::path_navigator::scroll_breadcrumb_popup(menu, menu_layout, dx, dy);
             }
             return true;
         }
@@ -2980,20 +2971,7 @@ impl FilesApp {
         else {
             return;
         };
-        if let Some(current_index) = menu.entries.iter().position(|entry| entry.current) {
-            let row_height = crate::render::BREADCRUMB_MENU_ROW_HEIGHT;
-            let top = current_index as f64 * row_height;
-            let bottom = top + row_height;
-            let offset = menu.scroll_offset;
-            let desired = if top < offset {
-                top
-            } else if bottom > offset + menu_layout.viewport_height {
-                bottom - menu_layout.viewport_height
-            } else {
-                offset
-            };
-            menu.scroll_offset = desired.clamp(0.0, menu_layout.max_scroll);
-        }
+        tinshell_ui::path_navigator::reveal_breadcrumb_popup_current(menu, &menu_layout);
     }
 
     fn activate_segment_hit(&mut self, window_id: u64, index: usize) {
@@ -11064,6 +11042,82 @@ mod tests {
         assert!(app.wait_for_listings(Duration::from_secs(2)));
         assert!(work.join("copy.txt").exists());
         assert_eq!(std::fs::read(dest.join("copy.txt")).unwrap(), b"copy");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn breadcrumb_popup_keyboard_escape_and_enter_match_shared_routing() {
+        let dir = scratch("breadcrumb-keys");
+        let root = dir.join("root");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        for name in ["alpha", "beta", "zeta"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        let work_text = work.to_string_lossy().into_owned();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work_text);
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        app.registry.get_mut(id).unwrap().width = 2400.0;
+        let (arrow_index, arrow_rect) = {
+            let window = app.registry.get(id).unwrap();
+            let layout = crate::render::compute_layout(window);
+            let index = layout
+                .segments
+                .iter()
+                .enumerate()
+                .find(|(index, segment)| {
+                    segment.target.is_empty()
+                        && layout
+                            .segments
+                            .get(index + 1)
+                            .is_some_and(|next| next.target.as_ref() == work_text.as_str())
+                })
+                .map(|(index, _)| index)
+                .unwrap();
+            (index, layout.segments[index].rect)
+        };
+        let (x, y) = center(arrow_rect);
+        let open = |app: &mut FilesApp| {
+            assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), x, y));
+            assert!(app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), x, y));
+            assert!(app.registry.get(id).unwrap().breadcrumb_menu.is_some());
+        };
+        open(&mut app);
+        assert_eq!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .breadcrumb_menu
+                .as_ref()
+                .unwrap()
+                .arrow_index,
+            arrow_index
+        );
+        let _ = app.handle_key(id, Key::Escape, Modifiers::default());
+        assert!(app.registry.get(id).unwrap().breadcrumb_menu.is_none());
+
+        open(&mut app);
+        let _ = app.handle_key(id, Key::Down, Modifiers::default());
+        let hovered = app
+            .registry
+            .get(id)
+            .unwrap()
+            .hover_breadcrumb_menu_row
+            .expect("Down hovers a sibling row");
+        let target = app
+            .registry
+            .get(id)
+            .unwrap()
+            .breadcrumb_menu
+            .as_ref()
+            .unwrap()
+            .entries[hovered]
+            .path
+            .clone();
+        let _ = app.handle_key(id, Key::Enter, Modifiers::default());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert!(app.registry.get(id).unwrap().breadcrumb_menu.is_none());
+        assert_eq!(app.registry.get(id).unwrap().path, target);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

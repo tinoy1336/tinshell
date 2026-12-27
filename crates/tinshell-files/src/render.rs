@@ -73,15 +73,12 @@ const CELL_PAD_X: f64 = 6.0;
 const CELL_PAD_Y: f64 = 8.0;
 const GRAB_RESERVE: f64 = 8.0;
 const COLUMN_SEPARATOR_HIT_WIDTH: f64 = 10.0;
-pub const BREADCRUMB_MENU_ROW_HEIGHT: f64 = 24.0;
-const BREADCRUMB_MENU_FONT_SIZE: f64 = 12.0;
-const BREADCRUMB_MENU_PAD_X: f64 = glow::HOVER_GLOW_EXTENT + 4.0;
-const BREADCRUMB_MENU_GLOW_PAD_Y: f64 = glow::HOVER_GLOW_EXTENT;
-const BREADCRUMB_MENU_OUTER_PAD: f64 = 2.0;
-const BREADCRUMB_MENU_GAP: f64 = 4.0;
-const BREADCRUMB_MENU_MIN_WIDTH: f64 = 96.0;
-pub(crate) const BREADCRUMB_MENU_MAX_WIDTH: f64 = 260.0;
-const BREADCRUMB_MENU_MAX_HEIGHT: f64 = 240.0;
+pub const BREADCRUMB_MENU_ROW_HEIGHT: f64 = path_navigator::BREADCRUMB_MENU_ROW_HEIGHT;
+pub const BREADCRUMB_MENU_FONT_SIZE: f64 = path_navigator::BREADCRUMB_MENU_FONT_SIZE;
+pub const BREADCRUMB_MENU_PAD_X: f64 = path_navigator::BREADCRUMB_MENU_PAD_X;
+pub const BREADCRUMB_MENU_GLOW_PAD_Y: f64 = path_navigator::BREADCRUMB_MENU_GLOW_PAD_Y;
+pub const BREADCRUMB_MENU_OUTER_PAD: f64 = path_navigator::BREADCRUMB_MENU_OUTER_PAD;
+pub const BREADCRUMB_MENU_MAX_WIDTH: f64 = path_navigator::BREADCRUMB_MENU_MAX_WIDTH;
 pub const HEADER_ABSORB_HIT_ID: u64 = 15;
 pub const PATH_SEGMENT_HIT_BASE: u64 = 20_000;
 pub const PATH_SEGMENT_HIT_END: u64 = 29_999;
@@ -89,24 +86,8 @@ pub const BREADCRUMB_MENU_HIT_ID: u64 = 14;
 pub const BREADCRUMB_ROW_HIT_BASE: u64 = 10_000;
 #[cfg(test)]
 const BREADCRUMB_MENU_BLUR_RADIUS: f64 = popup_surface::POPUP_MENU_BLUR_RADIUS;
-const BREADCRUMB_H_SCROLLBAR_BAND: f64 = 8.0;
-pub(crate) const BREADCRUMB_H_SCROLLBAR_SPEC: ScrollbarSpec = ScrollbarSpec {
-    orientation: ScrollbarOrientation::Horizontal,
-    visibility: ScrollbarVisibility::OverflowOnly,
-    retractible: false,
-    interactive: true,
-    thin_width: SCROLLBAR_THIN_WIDTH,
-    hit_width: 8.0,
-    rest_radius: 1.0,
-    inset: 4.0,
-    margin: 8.0,
-    min_thumb_length: SCROLLBAR_MIN_THUMB,
-    colour: Paint::new(1.0, 1.0, 1.0, 1.0),
-    thin_alpha: SCROLLBAR_THIN_ALPHA,
-    transition_ms: 0.0,
-    proximity_px: 0.0,
-    retract_delay_ms: 0.0,
-};
+pub(crate) const BREADCRUMB_H_SCROLLBAR_SPEC: ScrollbarSpec =
+    path_navigator::BREADCRUMB_H_SCROLLBAR_SPEC;
 const EMPTY_FONT_SIZE: f64 = 14.0;
 const PANE_SPACING: f64 = 6.0;
 const PANE_DETAILS_PAD_X: f64 = 10.0;
@@ -537,31 +518,10 @@ impl BrowserRenderCache {
     }
 }
 
-/// Visible sibling-directory row in a breadcrumb popup.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BreadcrumbMenuRowLayout {
-    pub index: usize,
-    pub rect: Rect,
-    pub active: bool,
-}
-
 /// Geometry of an open breadcrumb sibling-directory popup.
-#[derive(Debug, Clone, PartialEq)]
-pub struct BreadcrumbMenuLayout {
-    pub rect: Rect,
-    pub inner: Rect,
-    pub content_clip: Rect,
-    pub rows: Vec<BreadcrumbMenuRowLayout>,
-    pub content_height: f64,
-    pub viewport_height: f64,
-    pub max_scroll: f64,
-    pub scroll_offset: f64,
-    pub content_width: f64,
-    pub label_viewport_width: f64,
-    pub max_horizontal_scroll: f64,
-    pub horizontal_scroll_offset: f64,
-    pub horizontal_scrollbar: Option<Rect>,
-}
+pub use tinshell_ui::path_navigator::BreadcrumbPopupLayout as BreadcrumbMenuLayout;
+/// Visible sibling-directory row in a breadcrumb popup.
+pub use tinshell_ui::path_navigator::BreadcrumbPopupRowLayout as BreadcrumbMenuRowLayout;
 
 /// Listing column rectangles.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -804,30 +764,14 @@ impl BrowserLayout {
             && window.breadcrumb_menu_interactive()
         {
             map.push(HitRegion::new(WidgetId(BREADCRUMB_MENU_HIT_ID), menu.rect).scrollable());
-            for row in &menu.rows {
-                let top = row.rect.y.max(menu.inner.y);
-                let bottom = row.rect.bottom().min(menu.inner.bottom());
-                if bottom > top {
-                    map.push(
-                        HitRegion::new(
-                            WidgetId(BREADCRUMB_ROW_HIT_BASE + row.index as u64),
-                            Rect::new(row.rect.x, top, row.rect.width, bottom - top),
-                        )
+            for (rect, index) in path_navigator::breadcrumb_popup_hit_rows(menu) {
+                map.push(
+                    HitRegion::new(WidgetId(BREADCRUMB_ROW_HIT_BASE + index as u64), rect)
                         .focusable(),
-                    );
-                }
+                );
             }
-            if menu.max_horizontal_scroll > 0.0 {
-                let state = ScrollState {
-                    offset: menu.horizontal_scroll_offset,
-                    content: menu.content_width,
-                    viewport: menu.label_viewport_width,
-                };
-                if let Some(hit) =
-                    Scrollbar::new(BREADCRUMB_H_SCROLLBAR_SPEC).hit_rect(menu.rect, &state)
-                {
-                    map.push(HitRegion::new(WidgetId(660), hit).cursor(CursorRole::Grab));
-                }
+            if let Some(hit) = path_navigator::breadcrumb_popup_scrollbar_hit(menu) {
+                map.push(HitRegion::new(WidgetId(660), hit).cursor(CursorRole::Grab));
             }
         }
         if let Some(list) = self.list {
@@ -1399,7 +1343,9 @@ pub fn compute_layout(window: &BrowserWindow) -> BrowserLayout {
     };
     let breadcrumb_menu = window.breadcrumb_menu.as_ref().and_then(|menu| {
         let arrow = segments.get(menu.arrow_index)?.rect;
-        Some(compute_breadcrumb_menu_layout(menu, arrow, surface, &style))
+        Some(path_navigator::layout_breadcrumb_popup(
+            menu, arrow, surface, &style,
+        ))
     });
     let listing_scrollbar = list.and_then(|list| {
         let viewport = listing_scrollbar_viewport(list);
@@ -1433,127 +1379,6 @@ pub fn compute_layout(window: &BrowserWindow) -> BrowserLayout {
         breadcrumb_menu,
         listing_scrollbar,
         confirm_popup,
-    }
-}
-
-fn compute_breadcrumb_menu_layout(
-    menu: &BreadcrumbMenu,
-    arrow: Rect,
-    surface: Rect,
-    style: &UiStyle,
-) -> BreadcrumbMenuLayout {
-    let max_label_width = menu
-        .entries
-        .iter()
-        .map(|entry| {
-            text_width(
-                style,
-                BREADCRUMB_MENU_FONT_SIZE,
-                &entry.label,
-                TextStyleWeight::Normal,
-            )
-        })
-        .fold(0.0_f64, f64::max);
-    let available_width = (surface.width - 8.0).max(0.0);
-    let max_width = BREADCRUMB_MENU_MAX_WIDTH.min(available_width);
-    let min_width = BREADCRUMB_MENU_MIN_WIDTH.min(max_width);
-    let width = (max_label_width + 2.0 * BREADCRUMB_MENU_PAD_X + 4.0)
-        .clamp(min_width, max_width.max(min_width));
-    let content_height = menu.entries.len() as f64 * BREADCRUMB_MENU_ROW_HEIGHT;
-    let max_inner = (BREADCRUMB_MENU_MAX_HEIGHT
-        - 2.0 * BREADCRUMB_MENU_OUTER_PAD
-        - 2.0 * BREADCRUMB_MENU_GLOW_PAD_Y)
-        .max(BREADCRUMB_MENU_ROW_HEIGHT);
-    let viewport_height = content_height
-        .min(max_inner)
-        .max(if menu.entries.is_empty() {
-            0.0
-        } else {
-            BREADCRUMB_MENU_ROW_HEIGHT
-        });
-    let inner_width = (width - 2.0 * BREADCRUMB_MENU_OUTER_PAD).max(0.0);
-    let label_viewport_width = (inner_width - 2.0 * BREADCRUMB_MENU_PAD_X).max(0.0);
-    let content_width = max_label_width.max(0.0);
-    let max_horizontal_scroll = (content_width - label_viewport_width).max(0.0);
-    let horizontal_scrollbar_band = if max_horizontal_scroll > 0.0 {
-        BREADCRUMB_H_SCROLLBAR_BAND
-    } else {
-        0.0
-    };
-    let panel_height = viewport_height
-        + 2.0 * BREADCRUMB_MENU_OUTER_PAD
-        + 2.0 * BREADCRUMB_MENU_GLOW_PAD_Y
-        + horizontal_scrollbar_band;
-    let mut x = arrow.x.floor();
-    let mut y = (arrow.bottom() + BREADCRUMB_MENU_GAP).round();
-    if y + panel_height > surface.bottom() - 4.0 {
-        y = (surface.bottom() - 4.0 - panel_height).round();
-    }
-    let max_x = (surface.right() - 4.0 - width).max(4.0);
-    let max_y = (surface.bottom() - 4.0 - panel_height).max(4.0);
-    x = x.clamp(4.0, max_x);
-    y = y.clamp(4.0, max_y);
-    let rect = Rect::new(x, y, width, panel_height);
-    let content_clip = Rect::new(
-        rect.x + BREADCRUMB_MENU_OUTER_PAD,
-        rect.y + BREADCRUMB_MENU_OUTER_PAD,
-        inner_width,
-        viewport_height + 2.0 * BREADCRUMB_MENU_GLOW_PAD_Y,
-    );
-    let inner = Rect::new(
-        rect.x + BREADCRUMB_MENU_OUTER_PAD,
-        rect.y + BREADCRUMB_MENU_OUTER_PAD + BREADCRUMB_MENU_GLOW_PAD_Y,
-        inner_width,
-        viewport_height,
-    );
-    let max_scroll = (content_height - viewport_height).max(0.0);
-    let scroll_offset = menu.scroll_offset.clamp(0.0, max_scroll);
-    let horizontal_scroll_offset = menu
-        .horizontal_scroll_offset
-        .clamp(0.0, max_horizontal_scroll);
-    let horizontal_scrollbar = if max_horizontal_scroll > 0.0 {
-        Scrollbar::new(BREADCRUMB_H_SCROLLBAR_SPEC)
-            .layout(
-                rect,
-                &ScrollState {
-                    offset: horizontal_scroll_offset,
-                    content: content_width,
-                    viewport: label_viewport_width,
-                },
-            )
-            .map(|layout| layout.thumb)
-    } else {
-        None
-    };
-    let start = (scroll_offset / BREADCRUMB_MENU_ROW_HEIGHT)
-        .floor()
-        .max(0.0) as usize;
-    let end = (((scroll_offset + viewport_height) / BREADCRUMB_MENU_ROW_HEIGHT).ceil() as usize)
-        .min(menu.entries.len())
-        .max(start);
-    let mut rows = Vec::new();
-    for index in start..end {
-        let y = inner.y + index as f64 * BREADCRUMB_MENU_ROW_HEIGHT - scroll_offset;
-        rows.push(BreadcrumbMenuRowLayout {
-            index,
-            rect: Rect::new(inner.x, y, inner.width, BREADCRUMB_MENU_ROW_HEIGHT),
-            active: menu.entries[index].current,
-        });
-    }
-    BreadcrumbMenuLayout {
-        rect,
-        inner,
-        content_clip,
-        rows,
-        content_height,
-        viewport_height,
-        max_scroll,
-        scroll_offset,
-        content_width,
-        label_viewport_width,
-        max_horizontal_scroll,
-        horizontal_scroll_offset,
-        horizontal_scrollbar,
     }
 }
 
@@ -2222,134 +2047,33 @@ fn draw_breadcrumb_menu_pane(
     if opacity <= 0.0 {
         return;
     }
-    let spec = popup_surface::frosted_menu_spec(ui_style, window.style.card);
     let (scale_x, scale_y) = canvas
         .context()
         .user_to_device_distance(1.0, 1.0)
         .map(|(sx, sy)| (sx.abs(), sy.abs()))
         .unwrap_or((1.0, 1.0));
     let key = popup_surface_cache_key(window, layout, menu_layout.rect, ui_style, scale_x, scale_y);
-    let hover_row = window.hover_breadcrumb_menu_row;
     let drop_hover_row = match window.drop_target {
         Some(DropHoverTarget::BreadcrumbPopupRow(index)) => Some(index),
         _ => None,
     };
-    let drop_pulse = window.drop_pulse_alpha();
     let mut cache = window.menu_frost_cache.borrow_mut();
-    let _ = popup_surface::paint_frosted_popup(
+    let _ = path_navigator::draw_breadcrumb_popup(
         canvas,
-        menu_layout.rect,
-        &spec,
+        ui_style,
+        ui_style.ink,
+        ui_style.accent,
+        menu,
+        menu_layout,
+        path_navigator::BreadcrumbPopupState {
+            hover_row: window.hover_breadcrumb_menu_row,
+            drop_row: drop_hover_row,
+            drop_pulse: window.drop_pulse_alpha(),
+        },
+        window.style.card,
         key,
         &mut cache,
         opacity,
-        |group| {
-            let cr = group.context();
-            let _ = cr.save();
-            cr.rectangle(
-                menu_layout.content_clip.x,
-                menu_layout.content_clip.y,
-                menu_layout.content_clip.width.max(0.0),
-                menu_layout.content_clip.height.max(0.0),
-            );
-            cr.clip();
-            for row in &menu_layout.rows {
-                let Some(entry) = menu.entries.get(row.index) else {
-                    continue;
-                };
-                let hovered = hover_row == Some(row.index);
-                let drop_hovered = drop_hover_row == Some(row.index);
-                let glow = row.active || hovered || drop_hovered;
-                let glow_alpha = if drop_hovered { drop_pulse } else { 1.0 };
-                let colour = if row.active {
-                    ui_style.accent
-                } else {
-                    ui_style.ink
-                };
-                let label_width = menu_layout.label_viewport_width;
-                let horizontal_overflow = menu_layout.max_horizontal_scroll > 0.0;
-                let (label_layout, metrics) = styled_layout(
-                    group,
-                    ui_style,
-                    &entry.label,
-                    LayoutSpec {
-                        size: BREADCRUMB_MENU_FONT_SIZE,
-                        colour,
-                        weight: TextStyleWeight::Normal,
-                        wrap_width: (!horizontal_overflow).then_some(label_width),
-                        ellipsize: !horizontal_overflow,
-                    },
-                );
-                let viewport = Rect::new(
-                    row.rect.x + BREADCRUMB_MENU_PAD_X,
-                    row.rect.y,
-                    label_width,
-                    row.rect.height,
-                );
-                let label = Rect::new(
-                    viewport.x - menu_layout.horizontal_scroll_offset,
-                    row.rect.y,
-                    label_width,
-                    row.rect.height,
-                );
-                if glow {
-                    let (x, y) = aligned_text_xy(label, &metrics, 0.0, 0.5);
-                    let padding = glow::glow_padding(HOVER_GLOW_BLUR);
-                    let clip_x = (viewport.x - padding).max(menu_layout.content_clip.x);
-                    let clip_right =
-                        (viewport.right() + padding).min(menu_layout.content_clip.right());
-                    let glow_clip = Rect::new(
-                        clip_x,
-                        menu_layout.content_clip.y,
-                        (clip_right - clip_x).max(0.0),
-                        menu_layout.content_clip.height,
-                    );
-                    let _ = cr.save();
-                    cr.rectangle(glow_clip.x, glow_clip.y, glow_clip.width, glow_clip.height);
-                    cr.clip();
-                    let draw_glow = |target: &Canvas| {
-                        draw_text_shadow(
-                            target,
-                            &label_layout,
-                            x,
-                            y,
-                            &metrics,
-                            HOVER_GLOW_COLOUR,
-                            HOVER_GLOW_BLUR,
-                        );
-                    };
-                    if glow_alpha < 1.0 {
-                        group.paint_group(glow_alpha.clamp(0.0, 1.0), draw_glow);
-                    } else {
-                        draw_glow(group);
-                    }
-                    let _ = cr.restore();
-                }
-                let _ = cr.save();
-                cr.rectangle(
-                    viewport.x,
-                    viewport.y,
-                    viewport.width.max(0.0),
-                    viewport.height.max(0.0),
-                );
-                cr.clip();
-                draw_aligned(group, label, &label_layout, &metrics, 0.0, 0.5);
-                let _ = cr.restore();
-            }
-            let _ = cr.restore();
-            if menu_layout.max_horizontal_scroll > 0.0 {
-                let state = ScrollState {
-                    offset: menu_layout.horizontal_scroll_offset,
-                    content: menu_layout.content_width,
-                    viewport: menu_layout.label_viewport_width,
-                };
-                let _ = Scrollbar::new(BREADCRUMB_H_SCROLLBAR_SPEC).paint(
-                    group,
-                    menu_layout.rect,
-                    &state,
-                );
-            }
-        },
     );
 }
 

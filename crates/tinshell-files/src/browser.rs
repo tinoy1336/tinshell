@@ -182,23 +182,10 @@ pub struct StatusRename {
     pub input: TextInput,
 }
 
-/// One sibling directory in a breadcrumb level popup.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BreadcrumbEntry {
-    pub label: String,
-    pub path: String,
-    pub current: bool,
-}
-
 /// Open sibling-directory popup for one breadcrumb separator arrow.
-#[derive(Debug, Clone, PartialEq)]
-pub struct BreadcrumbMenu {
-    pub arrow_index: usize,
-    pub parent: String,
-    pub entries: Vec<BreadcrumbEntry>,
-    pub scroll_offset: f64,
-    pub horizontal_scroll_offset: f64,
-}
+pub use tinshell_ui::path_navigator::BreadcrumbPopupMenu as BreadcrumbMenu;
+/// One sibling directory in a breadcrumb level popup.
+pub use tinshell_ui::path_navigator::BreadcrumbSiblingEntry as BreadcrumbEntry;
 
 /// Action behind one in-window confirmation popup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,11 +280,7 @@ impl FilesFlicks {
 }
 
 /// Breadcrumb popup retained while its close fade finishes.
-pub struct ClosingBreadcrumbMenu {
-    pub menu: BreadcrumbMenu,
-    pub layout: crate::render::BreadcrumbMenuLayout,
-    pub fade: PopupFade,
-}
+pub use tinshell_ui::path_navigator::ClosingBreadcrumbPopup as ClosingBreadcrumbMenu;
 
 /// Confirmation popup retained while its close fade finishes.
 pub struct ClosingConfirmation {
@@ -554,46 +537,16 @@ impl BrowserWindow {
 
     /// Open the sibling-directory popup for one breadcrumb separator arrow.
     pub fn open_breadcrumb_menu(&mut self, arrow_index: usize) {
-        let items = self.path_bar.items();
-        let Some(tinshell_ui::card::PathBarItem::Segment(segment)) = items.get(arrow_index + 1)
+        let Some(menu) =
+            tinshell_ui::path_navigator::open_breadcrumb_popup(&self.path_bar.items(), arrow_index)
         else {
             return;
         };
-        let target = segment.target.clone();
-        let parent = dirname(&target);
-        let mut entries = Vec::new();
-        if let Ok(read) = std::fs::read_dir(&parent) {
-            for entry in read.flatten() {
-                let path = entry.path();
-                if !path.is_dir() {
-                    continue;
-                }
-                let label = entry.file_name().to_string_lossy().into_owned();
-                let path = path.to_string_lossy().into_owned();
-                entries.push(BreadcrumbEntry {
-                    current: path == target,
-                    label,
-                    path,
-                });
-            }
-        }
-        entries.sort_by(|left, right| {
-            left.label
-                .to_lowercase()
-                .cmp(&right.label.to_lowercase())
-                .then_with(|| left.label.cmp(&right.label))
-        });
         self.hover_breadcrumb_menu_row = None;
         self.closing_breadcrumb_menu = None;
         self.menu_frost_cache.borrow_mut().take();
         self.breadcrumb_fade = Some(PopupFade::opening(self.now_ms));
-        self.breadcrumb_menu = Some(BreadcrumbMenu {
-            arrow_index,
-            parent,
-            entries,
-            scroll_offset: 0.0,
-            horizontal_scroll_offset: 0.0,
-        });
+        self.breadcrumb_menu = Some(menu);
     }
 
     pub fn close_breadcrumb_menu(&mut self) {
@@ -604,25 +557,19 @@ impl BrowserWindow {
             return;
         };
         if let Some(layout) = layout {
-            self.closing_breadcrumb_menu = Some(ClosingBreadcrumbMenu {
-                menu,
-                layout,
-                fade: PopupFade::closing(self.now_ms),
-            });
+            self.closing_breadcrumb_menu = Some(
+                tinshell_ui::path_navigator::closing_breadcrumb_popup(menu, layout, self.now_ms),
+            );
         }
         self.breadcrumb_fade = None;
         self.hover_breadcrumb_menu_row = None;
     }
 
     pub fn breadcrumb_menu_interactive(&self) -> bool {
-        self.breadcrumb_menu.is_some()
-            && self.breadcrumb_fade.as_ref().is_none_or(|fade| {
-                !matches!(
-                    fade.phase,
-                    tinshell_ui::popup_surface::PopupFadePhase::Closing
-                        | tinshell_ui::popup_surface::PopupFadePhase::Closed
-                )
-            })
+        tinshell_ui::path_navigator::breadcrumb_popup_interactive(
+            self.breadcrumb_menu.as_ref(),
+            self.breadcrumb_fade.as_ref(),
+        )
     }
 
     pub fn confirmation_interactive(&self) -> bool {
@@ -638,11 +585,11 @@ impl BrowserWindow {
 
     pub fn popup_deadline_ms(&self, now_ms: u64) -> Option<u64> {
         [
-            self.breadcrumb_fade
-                .and_then(|fade| fade.next_deadline_ms(now_ms)),
-            self.closing_breadcrumb_menu
-                .as_ref()
-                .and_then(|closing| closing.fade.next_deadline_ms(now_ms)),
+            tinshell_ui::path_navigator::breadcrumb_popup_deadline_ms(
+                self.breadcrumb_fade.as_ref(),
+                self.closing_breadcrumb_menu.as_ref(),
+                now_ms,
+            ),
             self.confirm_fade
                 .and_then(|fade| fade.next_deadline_ms(now_ms)),
             self.closing_confirmation
@@ -999,20 +946,13 @@ impl BrowserWindow {
         }
         self.advance_flicks(now_ms);
         self.now_ms = now_ms;
-        if let Some(fade) = self.breadcrumb_fade.as_mut() {
-            fade.tick(now_ms);
-        }
-        let mut close_breadcrumb = false;
-        if let Some(closing) = self.closing_breadcrumb_menu.as_mut() {
-            closing.fade.tick(now_ms);
-            close_breadcrumb =
-                closing.fade.phase == tinshell_ui::popup_surface::PopupFadePhase::Closed;
-        }
-        if close_breadcrumb {
-            self.closing_breadcrumb_menu = None;
-            if self.breadcrumb_menu.is_none() {
-                self.menu_frost_cache.borrow_mut().take();
-            }
+        let dismissed = tinshell_ui::path_navigator::tick_breadcrumb_popup_fade(
+            &mut self.breadcrumb_fade,
+            &mut self.closing_breadcrumb_menu,
+            now_ms,
+        );
+        if dismissed && self.breadcrumb_menu.is_none() {
+            self.menu_frost_cache.borrow_mut().take();
         }
         if let Some(fade) = self.confirm_fade.as_mut() {
             fade.tick(now_ms);
@@ -2236,9 +2176,40 @@ impl BrowserWindow {
         if self.path_bar.is_editing() {
             return self.handle_path_edit_key(key, modifiers, hub);
         }
-        if key == Key::Escape && self.breadcrumb_menu.is_some() {
-            self.close_breadcrumb_menu();
-            return BrowserKeyOutcome::Handled;
+        if self.breadcrumb_menu.is_some()
+            && let Some(layout) = crate::render::compute_layout(self).breadcrumb_menu
+        {
+            let mut hover = self.hover_breadcrumb_menu_row;
+            let outcome = if let Some(menu) = self.breadcrumb_menu.as_mut() {
+                tinshell_ui::path_navigator::route_breadcrumb_popup_key(
+                    key, modifiers, menu, &layout, &mut hover,
+                )
+            } else {
+                tinshell_ui::path_navigator::BreadcrumbPopupKeyOutcome::None
+            };
+            self.hover_breadcrumb_menu_row = hover;
+            match outcome {
+                tinshell_ui::path_navigator::BreadcrumbPopupKeyOutcome::Close => {
+                    self.close_breadcrumb_menu();
+                    return BrowserKeyOutcome::Handled;
+                }
+                tinshell_ui::path_navigator::BreadcrumbPopupKeyOutcome::Activate(index) => {
+                    let target = self
+                        .breadcrumb_menu
+                        .as_ref()
+                        .and_then(|menu| menu.entries.get(index))
+                        .map(|entry| entry.path.clone());
+                    if let Some(target) = target {
+                        self.navigate_segment(&target, hub);
+                        return BrowserKeyOutcome::Handled;
+                    }
+                }
+                tinshell_ui::path_navigator::BreadcrumbPopupKeyOutcome::None => {
+                    if matches!(key, Key::Up | Key::Down) {
+                        return BrowserKeyOutcome::Handled;
+                    }
+                }
+            }
         }
         if modifiers.ctrl && modifiers.shift && matches!(key, Key::Character('N')) {
             return BrowserKeyOutcome::NewWindow(self.path.clone());
