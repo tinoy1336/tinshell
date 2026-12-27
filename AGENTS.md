@@ -1206,7 +1206,9 @@ Portal:
   text-input/caret components, including the borderless path editor. The
   SaveFile/SaveFiles name field is the shared borderless text input; clicks in
   the long Save As name hold the observed horizontal scroll so the caret lands
-  under the clicked glyph. Quick
+  under the clicked glyph. `name_entry_text_style` is the single measured and
+  painted style for the Save As field (same `DEFAULT_FONT_SIZE`/`FONT_FAMILY`)
+  so glyph, caret, click-index and drag-selection metrics match at 1x and 2x. Quick
   access places start with the real home directory basename (for example
   `tinoy`) followed by actual directory names in lowercase, and an
   active/current place paints blue ink/glow with no rectangular fill. Portal
@@ -1267,15 +1269,16 @@ Launcher:
   for Enter. A settling conversion or lookup commits after `calc.debounceMs`
   or when async work merges as one provisional recent that the next settled
   query in the same edit chain replaces; typed intermediate states never enter
-  history. Enter on a query or recent row with no settled executable result
-  is a no-op that keeps the launcher open with entry, results, selection and
-  history unchanged; a pending recent evaluation neither starts background
-  work nor mutates the entry. Calculator, currency, unit, time and shape
-  conversion rows carry display-only `RowAction::Preview`: Enter and activation
-  leave the card, entry, results, selection and history unchanged, while
-  conversion rows still auto-save history after settle when eligible. App
-  launches, URL/path opens and bang/lookup `Copy` result rows execute and
-  hide.
+  history. Recent rows whose evaluation has no settled executable result
+  (Preview conversion, plain lookup, pending calculator) fill their query into
+  the entry and re-evaluate it on Enter instead of no-op, keeping the launcher
+  open; fresh typed non-executable rows (empty, Preview, Refuse, SetQuery)
+  remain complete Enter no-ops with entry, results, selection and history
+  unchanged. Calculator, currency, unit, time and shape conversion rows carry
+  display-only `RowAction::Preview`: Enter and activation leave the card,
+  entry, results, selection and history unchanged, while conversion rows still
+  auto-save history after settle when eligible. App launches, URL/path opens
+  and bang/lookup `Copy` result rows execute and hide.
 - Debounced python, calculator and bang preview work runs on a worker thread
   and wakes the host loop through the runtime wake handle when finished.
   Dropping a job cancels its token between requests, stale sequences are
@@ -1320,7 +1323,10 @@ Notes, files, annotate and media:
   overlapping the text edge or changing wrapping. Window movement stays with
   the compositor move binding. Pointer cursor shows the finger pointer
   (`CursorRole::Pointer`) only over checkbox and link interiors; edges that
-  place a caret or reveal raw markdown keep the text cursor. Fresh notes pick
+  place a caret or reveal raw markdown keep the text cursor. Host key repeat
+  allows Return and KP Enter while keeping Escape and Tab excluded; holding
+  Enter inserts repeated newlines with one edit per repeat event, and
+  Ctrl/Alt/Super shortcuts remain suppressed. Fresh notes pick
   unique timestamped paths
   against open and on-disk notes so repeated `notes fresh` opens new windows
   immediately alongside existing notes. Up/Down move one wrapped visual line and
@@ -1827,7 +1833,9 @@ Dock and applets:
   opens a panel with touch origin; hover enter waits 60 ms and a press cancels
   it; a touch sample never updates cursor position; an emulated leave is
   ignored. Press inside and release outside closes the panel; release never
-  opens; touch auto-close restarts on touch and selection. The pill layer
+  opens; touch auto-close restarts on touch and selection. Touch hold suspends
+  panel and disc auto-close deadlines while a finger stays down and rearms the
+  close span on release. The pill layer
   geometry follows the settled visible band so its configured size and
   committed buffer agree. The router pins the union of every overflow mode's
   full reveal envelope as the band allocation floor, so settling, mode changes
@@ -1851,14 +1859,19 @@ Dock and applets:
   through `close_menu`, and settings step 3 closes through `close_menu`;
   overflow mode steps stay open while move mode animates the panel closed. Escape or corner cancel,
   touch or tablet auto-close, leave grace and applet switching run the same
-  cubic ease-in close timeline. Live step panels fade option glyphs in with
+  cubic ease-in close timeline. Deactivating an applet while overflow is
+  revealed hides only that entry at its computed slot; restoring it reconciles
+  into distinct overflow slots with appear animation instead of stacking on or
+  beside the overflow applet, and Hide mode reconciles on un-deactivation. Live step panels fade option glyphs in with
   panel growth under a clip shaped to the rounded leading pill cap, so the
   leading option crossfades with the applet's own fading glyph while the legacy
   reference path keeps the flat reveal edge. Live panel rings retract
   and expand with panel growth even when the selected circle stays on option 0
   or the continuous target equals the dock origin; the same-glyph option 0 keeps
   its glyph opaque while the ring animates, and the legacy reference path
-  keeps the old fill. Applet option selection animates through the shared step
+  keeps the old fill. Step animation draws the moving disc and ring while the
+  applet glyph stays anchored at its resting closed slot with the normal glyph
+  fill crossfade. Applet option selection animates through the shared step
   timeline: clicks and drags settle with quad-in-out snap over
   `timing.stepSnap`, backend-driven option changes and an off scan snap-back
   glide over `timing.externalChange`, a pending external target waits for a
@@ -2033,7 +2046,9 @@ Dock and applets:
   while `ScreengrabSettings` is open; closing the menu returns it to the
   recording or default slot. Dock lockSession and power action clicks leave the
   step disc at its default slot, while the active lockSession inhibit glyph
-  stays on slot 0. LockSession Sleep selection toggles the inhibit glyph
+  stays on slot 0. Power and lockSession applets allow continuous disc dragging
+  to select options and commit the rounded target on release before gliding
+  back to slot 0. LockSession Sleep selection toggles the inhibit glyph
   optimistically and holds the desired state until a matching pushed
   `isInhibitActive` confirms it; stale polls and mismatched pushes are ignored
   while pending, a failed acquire rolls back to the confirmed state, and rapid
