@@ -648,9 +648,22 @@ impl NotesApp {
     }
 
     fn open_blank_note(&mut self, now_ms: u64) {
-        let name = store::new_note_name(store::now_ms());
-        let path = store::storage_dir(&self.env.paths, &self.config).join(&name);
-        let path_string = path.to_string_lossy().into_owned();
+        let storage = store::storage_dir(&self.env.paths, &self.config);
+        let base_ms = if now_ms == 0 {
+            store::now_ms()
+        } else {
+            now_ms as i64
+        };
+        let mut delta_seconds = 0i64;
+        let (name, path_string) = loop {
+            let name = store::new_note_name(base_ms.saturating_add(delta_seconds * 1000));
+            let path = storage.join(&name);
+            let path_string = path.to_string_lossy().into_owned();
+            if self.window_index(&path_string).is_none() && !path.exists() {
+                break (name, path_string);
+            }
+            delta_seconds += 1;
+        };
         let window = self.build_window(
             &name,
             Some(String::new()),
@@ -1790,7 +1803,22 @@ impl WindowApplication for NotesApp {
         if x >= zone.x && x < zone.right() && y >= zone.y && y < zone.bottom() {
             return tinshell_ui::CursorRole::Default;
         }
-        tinshell_ui::text_input_cursor_at(viewport, x, y)
+        if x < viewport.x || x >= viewport.right() || y < viewport.y || y >= viewport.bottom() {
+            return tinshell_ui::CursorRole::Default;
+        }
+        match crate::render::editor_hit_test(
+            editor,
+            &style,
+            width,
+            height,
+            editor.scroll_offset(),
+            x,
+            y,
+        ) {
+            Some(crate::render::NoteHit::Checkbox { .. })
+            | Some(crate::render::NoteHit::Link { .. }) => tinshell_ui::CursorRole::Grab,
+            _ => tinshell_ui::CursorRole::Text,
+        }
     }
 
     fn render_window(
@@ -2499,6 +2527,131 @@ mod tests {
             app.editor_for(&path).unwrap().scroll_offset(),
             blurred_scroll
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pointer_cursor_marks_only_clickable_checkbox_and_link_interiors() {
+        let dir = scratch("cursor-clickable");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        let storage = store::storage_dir(&app.env.paths, &app.config);
+        std::fs::create_dir_all(&storage).unwrap();
+        let text = "- [ ] task\nsee [docs](https://example.com) now";
+        std::fs::write(storage.join("cursor-click.md"), text).unwrap();
+        app.open_note_by_name("cursor-click", 0).unwrap();
+        settle_note_loads(&mut app);
+        let path = app.windows[0].path.clone();
+        let style = crate::style::NotesStyle::from_store(&app.config);
+        let (width, height) = config::window_size(&app.config);
+        let viewport = crate::render::notes_viewport(&style, width, height);
+        let mut checkbox = None;
+        let mut link = None;
+        let mut y = viewport.y;
+        while y < viewport.bottom() && (checkbox.is_none() || link.is_none()) {
+            let mut x = viewport.x;
+            while x < viewport.right() {
+                match crate::render::hit_test_point_in(&style, text, None, width, height, 0.0, x, y)
+                {
+                    Some(crate::render::NoteHit::Checkbox { .. }) if checkbox.is_none() => {
+                        checkbox = Some((x, y));
+                    }
+                    Some(crate::render::NoteHit::Link { .. }) if link.is_none() => {
+                        link = Some((x, y));
+                    }
+                    _ => {}
+                }
+                x += 2.0;
+            }
+            y += 1.0;
+        }
+        let (cx, cy) = checkbox.expect("checkbox hit point");
+        assert_eq!(
+            app.pointer_cursor(&path, cx, cy),
+            tinshell_ui::CursorRole::Grab,
+            "checkbox interior shows clickable cursor"
+        );
+        let edge_hit = crate::render::hit_test_point_in(
+            &style,
+            text,
+            None,
+            width,
+            height,
+            0.0,
+            viewport.x + 0.5,
+            cy,
+        );
+        assert!(matches!(edge_hit, Some(crate::render::NoteHit::Caret(_))));
+        assert_eq!(
+            app.pointer_cursor(&path, viewport.x + 0.5, cy),
+            tinshell_ui::CursorRole::Text,
+            "checkbox edge stays text cursor"
+        );
+        let (lx, ly) = link.expect("link hit point");
+        assert_eq!(
+            app.pointer_cursor(&path, lx, ly),
+            tinshell_ui::CursorRole::Grab,
+            "link interior shows clickable cursor"
+        );
+        let link_edge_hit = crate::render::hit_test_point_in(
+            &style,
+            text,
+            None,
+            width,
+            height,
+            0.0,
+            viewport.x + 0.5,
+            ly,
+        );
+        assert!(matches!(
+            link_edge_hit,
+            Some(crate::render::NoteHit::Caret(_))
+        ));
+        assert_eq!(
+            app.pointer_cursor(&path, viewport.x + 0.5, ly),
+            tinshell_ui::CursorRole::Text,
+            "outside link stays text cursor"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fresh_note_opens_immediately_with_unique_window_while_note_open() {
+        let dir = scratch("fresh-while-open");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        let storage = store::storage_dir(&app.env.paths, &app.config);
+        std::fs::create_dir_all(&storage).unwrap();
+        std::fs::write(storage.join("existing.md"), "existing body").unwrap();
+        app.open_note_by_name("existing", 0).unwrap();
+        settle_note_loads(&mut app);
+        let existing = app.windows[0].path.clone();
+        app.open_fresh_note(1_000);
+        assert_eq!(
+            app.windows.len(),
+            2,
+            "fresh opens immediately while another note is open"
+        );
+        assert_ne!(app.windows[1].path, existing);
+        assert!(app.window_spec_for(&app.windows[1].path).is_some());
+        settle_note_loads(&mut app);
+        app.open_fresh_note(1_000);
+        assert_eq!(app.windows.len(), 3);
+        let mut paths: Vec<String> = app
+            .windows
+            .iter()
+            .map(|window| window.path.clone())
+            .collect();
+        paths.sort();
+        paths.dedup();
+        assert_eq!(
+            paths.len(),
+            3,
+            "fresh notes get unique paths within one second"
+        );
+        let bindings = WindowApplication::window_bindings(&app);
+        let mut keys: Vec<String> = bindings.iter().map(|binding| binding.key.clone()).collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), 3, "every open window has a unique binding key");
         let _ = std::fs::remove_dir_all(dir);
     }
 
