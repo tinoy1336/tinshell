@@ -157,6 +157,7 @@ impl FrostedPopup {
 
 /// Paint a frosted menu panel with shared tokens, returning whether the blur
 /// snapshot path was used. Zero opacity skips painting.
+#[allow(clippy::too_many_arguments)]
 pub fn paint_frosted_menu(
     canvas: &Canvas,
     rect: Rect,
@@ -771,5 +772,25 @@ mod tests {
         assert_eq!(pixel(&surface, 100, 80)[3], glass_alpha);
         assert_eq!(pixel(&surface, 20, 20)[3], 255);
         assert_eq!(pixel(&surface, 250, 130)[3], 255);
+    }
+    #[test]
+    fn shared_menu_api_clips_panel_inside_surface_and_skips_zero_opacity() {
+        let surface = Rect::new(0.0, 0.0, 300.0, 200.0);
+        let anchor = Rect::new(280.0, 170.0, 32.0, 20.0);
+        let rect = place_popup_panel(anchor, surface, 120.0, 90.0, 4.0);
+        assert!(rect.right() <= surface.right() - 4.0 + 0.001);
+        assert!(rect.bottom() <= surface.bottom() - 4.0 + 0.001);
+        assert!(rect.y < anchor.y, "flips above when below overflows");
+        let style = UiStyle::builtin();
+        let mut popup = FrostedPopup::menu(
+            &style,
+            Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.5),
+        );
+        let mut painted = false;
+        let _ =
+            crate::HeadlessSurface::render(crate::RenderTarget::new(300.0, 200.0, 1.0), |canvas| {
+                painted = popup.paint(canvas, Rect::new(20.0, 20.0, 120.0, 80.0), 0.0, |_| {});
+            });
+        assert!(!painted, "zero opacity skips painting");
     }
 }

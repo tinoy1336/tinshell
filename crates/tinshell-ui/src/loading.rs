@@ -14,6 +14,15 @@ pub const GLOW_BLUR: f64 = 8.0;
 
 const PLACEHOLDER_TEXT: &str = "...";
 
+/// Call-site loading placeholder size derived from the viewport extent:
+/// `((min(width, height) * 0.14).round().clamp(24.0, 44.0))`. Notes, Media and
+/// Annotate call this instead of fixed per-app dot sizes.
+pub fn call_site_size(viewport: Rect) -> f64 {
+    (viewport.width.min(viewport.height) * 0.14)
+        .round()
+        .clamp(24.0, 44.0)
+}
+
 /// Centred three-dot geometry and active glow phase for one frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LoadingDots {
@@ -234,5 +243,11 @@ mod tests {
             .map(|(index, _)| index)
             .unwrap();
         assert_eq!(brightest, 2, "scores: {scores:?}");
+    }
+    #[test]
+    fn call_site_size_scales_with_the_viewport_and_clamps() {
+        assert_eq!(call_site_size(Rect::new(0.0, 0.0, 400.0, 300.0)), 42.0);
+        assert_eq!(call_site_size(Rect::new(0.0, 0.0, 100.0, 100.0)), 24.0);
+        assert_eq!(call_site_size(Rect::new(0.0, 0.0, 1000.0, 1000.0)), 44.0);
     }
 }

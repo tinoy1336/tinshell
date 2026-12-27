@@ -489,6 +489,17 @@ fn draw_gtk_text(
     style: &TextStyle,
     align: TextAlign,
 ) -> LayoutMetrics {
+    draw_gtk_text_glow(canvas, rect, text, style, align, false).0
+}
+
+fn draw_gtk_text_glow(
+    canvas: &Canvas,
+    rect: Rect,
+    text: &str,
+    style: &TextStyle,
+    align: TextAlign,
+    glow: bool,
+) -> (LayoutMetrics, Layout) {
     let plain = canvas.pango_layout_logical(text, style);
     let plain_metrics = canvas.layout_metrics(&plain);
     let (layout, metrics) = if text.is_empty() || plain_metrics.logical_width <= rect.width.max(0.0)
@@ -511,6 +522,17 @@ fn draw_gtk_text(
         TextAlign::Right => rect.x + rect.width - pixel_w,
     };
     let y = rect.y + ((rect.height - pixel_h) / 2.0).floor();
+    if glow {
+        glow::draw_text_glow(
+            canvas,
+            &layout,
+            x,
+            y,
+            &metrics,
+            HOVER_GLOW_COLOUR,
+            HOVER_GLOW_BLUR,
+        );
+    }
     if y.fract() == 0.0 {
         let slack = if (rect.height - 30.0).abs() < 0.01 {
             0.25
@@ -529,7 +551,7 @@ fn draw_gtk_text(
     } else {
         canvas.draw_layout(x, y, &layout);
     }
-    metrics
+    (metrics, layout)
 }
 
 fn draw_place_glyph(
@@ -590,8 +612,28 @@ pub fn draw_places_rail(
         if row.bottom() < rail.y || row.y > rail.bottom() {
             continue;
         }
-        if hovered == Some(index) {
-            canvas.fill_rounded_rect(row, CornerRadii::uniform(8.0), palette.hover);
+        let is_hovered = hovered == Some(index);
+        if is_hovered {
+            let glyph_style = style_text(
+                style,
+                palette.font_size,
+                HOVER_GLOW_COLOUR,
+                TextStyleWeight::Bold,
+            );
+            let glyph_layout = canvas.pango_layout_logical(&place.glyph, &glyph_style);
+            let glyph_metrics = canvas.layout_metrics(&glyph_layout);
+            let glyph_x = ((row.x + 11.0) - glyph_metrics.ink_x).round();
+            let (_, pixel_h) = canvas.layout_pixel_size(&glyph_layout);
+            let glyph_y = row.y + 4.0 + ((18.0 - f64::from(pixel_h)).max(0.0) / 2.0).floor();
+            glow::draw_text_glow(
+                canvas,
+                &glyph_layout,
+                glyph_x,
+                glyph_y,
+                &glyph_metrics,
+                HOVER_GLOW_COLOUR,
+                HOVER_GLOW_BLUR,
+            );
         }
         draw_place_glyph(
             canvas,
@@ -603,7 +645,14 @@ pub fn draw_places_rail(
             palette.icon,
         );
         let label = Rect::new(row.x + 32.0, row.y + 4.0, 103.0, 18.0);
-        draw_gtk_text(canvas, label, &place.label, &label_style, TextAlign::Left);
+        let _ = draw_gtk_text_glow(
+            canvas,
+            label,
+            &place.label,
+            &label_style,
+            TextAlign::Left,
+            is_hovered,
+        );
         hits.push((row, index));
     }
     let _ = cr.restore();

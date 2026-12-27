@@ -25,8 +25,10 @@ pub mod layout;
 pub mod loading;
 pub mod menu;
 pub mod path_autofill;
+pub mod path_navigator;
 pub mod popup;
 pub mod popup_surface;
+pub mod preview_divider;
 pub mod row;
 pub mod scroll;
 pub mod style;
@@ -66,15 +68,27 @@ pub use input::{
     UiInput,
 };
 pub use layout::{Column, Row};
-pub use loading::LoadingDots;
+pub use loading::{LoadingDots, call_site_size};
 pub use menu::{Menu, MenuItem};
 pub use pango;
 pub use pangocairo;
+pub use path_navigator::{
+    BreadcrumbBase, BreadcrumbSegment, PATH_BAR_HEIGHT, PATH_BAR_SCROLLBAR_SPEC, PATH_CHEVRON,
+    PATH_FONT_SIZE, PATH_INDICATOR_HEIGHT, PATH_INDICATOR_WIDTH, PATH_PAD_X, PATH_PAD_Y,
+    PathNavigatorLayout, PathNavigatorPalette, PathNavigatorState, PathScrollLayout,
+    breadcrumb_bases, breadcrumb_bases_for_path, breadcrumb_content_width, breadcrumb_hit_boxes,
+    breadcrumb_tail_rect, draw_path_navigator, layout_path_navigator,
+};
 pub use popup::{PopupPlacement, PopupSide};
 pub use popup_surface::{
     FrostedPopup, POPUP_FADE_MS, POPUP_MENU_BLUR_RADIUS, PopupFade, PopupFadePhase,
     PopupSurfaceCache, PopupSurfaceSpec, frosted_menu_spec, frosted_popup_cache_key,
     frosted_popup_spec, paint_frosted_menu, paint_frosted_popup, place_popup_panel,
+};
+pub use preview_divider::{
+    DEFAULT_PREVIEW_WIDTH, DIVIDER_HIT_WIDTH, PANED_HANDLE_STRIP, PREVIEW_MIN_WIDTH,
+    PREVIEW_SNAP_SHUT_WIDTH, PreviewDividerDrag, PreviewDividerLayout, draw_preview_divider,
+    draw_preview_divider_line, layout_preview_divider, preview_max_width,
 };
 pub use row::RowItem;
 pub use scroll::{FlickScroll, ScrollSource, ScrollState};
