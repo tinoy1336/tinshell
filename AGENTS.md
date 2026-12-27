@@ -412,11 +412,15 @@ paths, names or machine state.
   through these primitives with unchanged visuals and interactions: pressed
   controls keep the rounded selection fill and hovered controls a white glyph
   glow. Active controls paint the glyph in the selection colour with a matching
-  selection-coloured glow and no rectangular background fill; Annotate uses
-  that style for the selected tool, while Files never sets `active`. Annotate
-  reuses the same 45 px header bar, 32x34 glyph controls with 2 px gaps, 14 px
-  bold glyphs, hover glow, pressed selection fill, active blue glyph/glow and
-  disabled dimming, and the same status bar with its own segments.
+  selection-coloured glow and no rectangular background fill, and
+  `draw_header_button_flat` paints glyph-only controls that never draw the
+  pressed selection fill; Annotate uses it for every tool control so no tool
+  paints a rectangular fill in any state (selected, active, pressed, held,
+  hover or resting), while Files keeps using `draw_header_button` and keeps
+  its pressed fill. Annotate reuses the same 45 px header bar, 32x34 glyph
+  controls with 2 px gaps, 14 px bold glyphs, hover glow, active blue
+  glyph/glow, flat tool controls, disabled dimming, and the same status bar
+  with its own segments.
 - `tinshell_draw::TextSpan` and `Canvas::pango_layout_attributed_logical` build one Pango layout from a base `TextStyle` plus byte-range overrides for weight, italic, family, underline, strikethrough, size scale and colour.
 - `FocusCycle` and `UiInput::{focus_next, focus_previous}` move focus across
   focusable hit regions. `TextBuffer` owns multi-line editing with selection and
@@ -1486,9 +1490,10 @@ Notes, files, annotate and media:
   through `state.json` and reopen-last rehydrates every field.
   `annotate reopen-last` (and the app's reopen-or-blank path) pops the newest
   restorable closed entry, pruning entries whose source, image and working
-  paths are all gone, re-decodes the image (falling back to an existing working
-  target as a clean image), restores the editor's strokes, undo/redo history,
-  working path, dirty flag, tool/colour/width state, title and live size, resolves missing
+  paths are all gone, maps a placeholder then re-decodes the image on a
+  background worker (falling back to an existing working target as a clean
+  image), restores the editor's strokes, undo/redo history, working path, dirty
+  flag, tool/colour/width state, title and live size, resolves missing
   outputs to the primary output and missing unnamed workspaces to the current
   one while keeping a saved missing named workspace on its own id, registers
   the window map rule before mapping, dispatches workspace focus, and maps the
@@ -1499,14 +1504,20 @@ Notes, files, annotate and media:
   in-memory document, replacing the active editor's image and clearing strokes
   and history without binding the source path; the text popover keeps text
   paste, missing or undecodable clipboard images flash without changing the
-  document, and in-memory documents are skipped by session snapshots. Opening a
-  path from a command or cold-start argument maps the editor window immediately
-  with the shared `tinshell_ui::loading` three-dot placeholder centred in the
-  body viewport while the still image decodes off the UI thread; the host wakes
-  on the loading frame deadline, applies the decoded surface on a later tick,
-  refreshes the unique title, and surfaces decode failures as the editor error
-  without dropping the window. `open_resolved` stays synchronous for restore
-  and direct callers. Cursor mode deselects the active tool when the
+  document, and in-memory documents are skipped by session snapshots. Path
+  opens from a command or cold-start argument, clipboard image/GIF pastes,
+  dropped image paths, session restores and `reopen-last` map the editor window
+  immediately with the shared `tinshell_ui::loading` three-dot placeholder
+  centred in the body viewport while image/GIF data decodes on a background
+  worker; the host wakes on the loading frame deadline only while a load is
+  active and goes idle once all editors finish. While an editor is loading
+  every pointer, touch, key, scroll, drop, tool, popover, header and status
+  interaction is ignored, while close, configure and focus still work; the
+  decoded surface, saved history/tool/colour/width/path/dirty state and unique
+  title are applied when ready. Paste and drop failures restore the existing
+  document and flash the existing refusal wording; restore failures prune the
+  placeholder; path-open decode failures surface in the editor without
+  dropping the window. `open_resolved` stays synchronous for direct callers. Cursor mode deselects the active tool when the
   already-selected tool is clicked again or Escape is pressed with no popover
   open (Escape still closes an open popover first); with a tool selected plain
   drag draws strokes, while cursor mode plain drag on the canvas starts the
@@ -1524,14 +1535,20 @@ Notes, files, annotate and media:
   in-memory or undecodable.
   Annotate's header is built on the shared `tinshell_ui::chrome` header
   primitives, matching Files' 45 px bar, 32x34 glyph controls with 2 px gaps,
-  14 px bold glyphs, hover glow, pressed/active selection, disabled dimming and
+  14 px bold glyphs, hover glow, active blue glyph/glow, disabled dimming and
   shared hairline while keeping its own tools, colour well, undo/redo, clear,
-  copy, save-as and save actions and hit routing. Its bottom status bar uses the
-  shared chrome status component with the current file name first, followed by
-  the zoom percentage and optional `unsaved`/flash detail spans; the file-name
-  segment is hoverable with the shared glow and clicking it opens the Save-as
-  chooser. The selected tool paints its glyph in the selection blue with a
-  matching blue glow and no rectangular highlight fill. All eleven leading
+  copy, save-as and save actions and hit routing. Tool controls are flat: they
+  paint no rectangular selection or pressed fill in any state (selected,
+  active, pressed, held, hover or resting), keeping the white hover glow when
+  unselected and the selection-colour blue glyph plus blue glow when selected.
+  Its bottom status bar uses the shared chrome status component with the
+  current file name first, followed by the zoom percentage and optional
+  `unsaved`/flash detail spans; the file-name segment is hoverable with the
+  shared glow and clicking it opens the Save-as chooser. Header controls show a
+  delayed (350 ms) non-interactive tooltip naming the hovered control using the
+  Files tooltip styling (11 px text, dark rounded box, 6 px gap, clamped and
+  flipped inside the window); tooltips add no hit regions and clear on pointer
+  leave, press, key input, focus loss, tool-row scroll and close. All eleven leading
   controls fit at the 520 px card minimum width so the tool row no longer
   scrolls. GIFs opened, dropped or pasted decode all frames off the UI thread
   through `tinshell_media::animated::decode_gif` and edit the first frame
