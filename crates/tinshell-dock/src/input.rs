@@ -757,11 +757,7 @@ impl SurfaceRouter {
             };
         }
         if from_touch {
-            return self
-                .hit(row, config, x, y)
-                .map(RouteEvent::Motion)
-                .into_iter()
-                .collect();
+            return Vec::new();
         }
         let leave = self.last_leave.take().filter(|(_, _, at)| {
             !from_touch && now_ms - *at >= 0.0 && now_ms - *at <= SWEEP_GAP_MS
@@ -827,11 +823,7 @@ impl SurfaceRouter {
             };
         }
         if from_touch {
-            return self
-                .hit(row, config, x, y)
-                .map(RouteEvent::Motion)
-                .into_iter()
-                .collect();
+            return Vec::new();
         }
         let prev = self.last_pointer;
         self.last_pointer = Some((x, y));
@@ -2279,10 +2271,8 @@ mod tests {
         )));
         let motion = router.route_motion(&row, &config, x + 3.0, y, InputSource::Touch, 25.0);
         assert!(
-            motion
-                .iter()
-                .all(|event| matches!(event, RouteEvent::Motion(_))),
-            "touch motion emitted hover events: {motion:?}"
+            motion.is_empty(),
+            "touch motion emitted route events: {motion:?}"
         );
         assert!(router.hover_target.is_none());
         assert!(router.last_pointer.is_none());
