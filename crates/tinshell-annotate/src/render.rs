@@ -2,15 +2,20 @@
 
 use cairo::ImageSurface;
 use tinshell_config::ConfigStore;
-use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight};
+use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle};
 use tinshell_ui::card::{CARD_BTN_RADIUS, parse_colour};
 use tinshell_ui::chrome::{
     self as shared_header, CONTROL_CONTENT_HEIGHT, CONTROL_CONTENT_WIDTH, CONTROL_GLYPH_SIZE,
-    CONTROL_PAD_X, CONTROL_PAD_Y, HeaderButtonState, StatusBarState,
+    CONTROL_PAD_X, CONTROL_PAD_Y, HeaderButtonState,
 };
-use tinshell_ui::{HeadlessSurface, RenderTarget, TextAlign, UiError, draw_text};
+use tinshell_ui::file_picker_footer::draw_file_picker_footer;
+use tinshell_ui::popup_surface::glass_fill;
+use tinshell_ui::{
+    FrostedPopup, HeadlessSurface, POPUP_MENU_BLUR_RADIUS, RenderTarget, TextAlign, UiError,
+    UiStyle, draw_text, frosted_popup_cache_key,
+};
 
-use crate::canvas::{paint_inset_ring, paint_swatch, render_canvas_with_frame};
+use crate::canvas::{paint_circle_ring, paint_round_glow, paint_swatch, render_canvas_with_frame};
 use crate::editor::EditorWindow;
 use crate::layout::{
     CHIP_BOX, CHIP_GAP, CHIP_SWATCH, CUSTOM_BUTTON_HEIGHT, ControlKind, ControlPlacement,
@@ -18,14 +23,6 @@ use crate::layout::{
     PopoverBox, PopoverLayout, WELL_SWATCH, ids, slider_x_for_width,
 };
 use crate::style::AnnotateStyle;
-
-const LOADING_DOTS_SIZE: f64 = 18.0;
-const TOOLTIP_FONT_SIZE: f64 = 11.0;
-const TOOLTIP_PAD_X: f64 = 6.0;
-const TOOLTIP_PAD_Y: f64 = 3.0;
-const TOOLTIP_GAP: f64 = 6.0;
-const TOOLTIP_FILL: Paint = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.94);
-const TOOLTIP_BORDER: Paint = Paint::new(1.0, 1.0, 1.0, 0.14);
 
 /// Recorded header or status bar chrome keyed by its painted inputs.
 pub(crate) struct ChromeCache {
@@ -180,7 +177,8 @@ impl EditorWindow {
         let font_family = tinshell_ui::UiStyle::builtin().font_family;
         self.prepare_chrome_cache(width, height, &layout, &palette, &font_family);
         let frame_surface = self.animation_preview_surface();
-        HeadlessSurface::render(RenderTarget::new(width, height, scale), |canvas| {
+        let mut frost = self.colour_popover_frost.take();
+        let result = HeadlessSurface::render(RenderTarget::new(width, height, scale), |canvas| {
             draw_editor(
                 canvas,
                 self,
@@ -189,8 +187,11 @@ impl EditorWindow {
                 &palette,
                 &font_family,
                 frame_surface.as_ref(),
+                &mut frost,
             );
-        })
+        });
+        self.colour_popover_frost = frost;
+        result
     }
 
     /// Render the editor as deterministic PNG bytes.
@@ -211,20 +212,26 @@ impl EditorWindow {
         let font_family = tinshell_ui::UiStyle::builtin().font_family;
         self.prepare_chrome_cache(width, height, &layout, &palette, &font_family);
         let frame_surface = self.animation_preview_surface();
-        HeadlessSurface::render_png(RenderTarget::new(width, height, scale), |canvas| {
-            draw_editor(
-                canvas,
-                self,
-                &layout,
-                &popovers,
-                &palette,
-                &font_family,
-                frame_surface.as_ref(),
-            );
-        })
+        let mut frost = self.colour_popover_frost.take();
+        let result =
+            HeadlessSurface::render_png(RenderTarget::new(width, height, scale), |canvas| {
+                draw_editor(
+                    canvas,
+                    self,
+                    &layout,
+                    &popovers,
+                    &palette,
+                    &font_family,
+                    frame_surface.as_ref(),
+                    &mut frost,
+                );
+            });
+        self.colour_popover_frost = frost;
+        result
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_editor(
     canvas: &Canvas,
     editor: &EditorWindow,
@@ -233,6 +240,7 @@ fn draw_editor(
     palette: &Palette,
     font_family: &str,
     frame_surface: Option<&ImageSurface>,
+    frost: &mut Option<FrostedPopup>,
 ) {
     canvas.fill_rect(layout.surface, palette.card);
     match &editor.header_cache {
@@ -240,16 +248,13 @@ fn draw_editor(
         None => draw_header(canvas, editor, layout, palette, font_family),
     }
     if editor.loading {
-        let dots = tinshell_ui::loading::layout(
-            font_family,
-            LOADING_DOTS_SIZE,
-            layout.body,
-            editor.loading_frame,
-        );
+        let size = tinshell_ui::loading::call_site_size(layout.body);
+        let dots =
+            tinshell_ui::loading::layout(font_family, size, layout.body, editor.loading_frame);
         dots.paint(
             canvas,
             font_family,
-            LOADING_DOTS_SIZE,
+            size,
             palette.ink.with_alpha(0.45),
             palette.ink,
         );
@@ -270,21 +275,16 @@ fn draw_editor(
         Some(cache) => paint_recording(canvas, cache.recording()),
         None => draw_status(canvas, editor, layout, palette, font_family),
     }
-    draw_popovers(canvas, editor, layout, popovers, palette, font_family);
+    draw_popovers(
+        canvas,
+        editor,
+        layout,
+        popovers,
+        palette,
+        font_family,
+        frost,
+    );
     draw_tooltip(canvas, editor, layout, palette, font_family);
-}
-
-fn place_tooltip(anchor: Rect, surface: Rect, width: f64, height: f64) -> Rect {
-    let mut x = (anchor.x + (anchor.width - width) / 2.0).floor();
-    let mut y = (anchor.bottom() + TOOLTIP_GAP).round();
-    if y + height > surface.bottom() - 4.0 {
-        y = (anchor.y - TOOLTIP_GAP - height).round();
-    }
-    let max_x = (surface.right() - 4.0 - width).max(4.0);
-    let max_y = (surface.bottom() - 4.0 - height).max(4.0);
-    x = x.clamp(4.0, max_x);
-    y = y.clamp(4.0, max_y);
-    Rect::new(x, y, width, height)
 }
 
 fn tooltip_anchor_text(
@@ -301,27 +301,17 @@ fn tooltip_anchor_text(
     Some((placement.rect, placement.tip))
 }
 
-fn tooltip_style(font_family: &str, colour: Paint) -> TextStyle {
-    let mut style = TextStyle::new(TOOLTIP_FONT_SIZE, colour);
-    style.family = font_family.to_string();
-    style.weight = TextStyleWeight::Normal;
-    style
-}
-
 /// Bounds of the visible header tooltip, if any.
 pub fn header_tooltip_bounds(editor: &EditorWindow, layout: &EditorLayout) -> Option<Rect> {
     let (anchor, text) = tooltip_anchor_text(editor, layout)?;
     let font_family = tinshell_ui::UiStyle::builtin().font_family;
-    let mut bounds = None;
-    let _ = HeadlessSurface::render(RenderTarget::new(1.0, 1.0, 1.0), |canvas| {
-        let style = tooltip_style(&font_family, Paint::new(1.0, 1.0, 1.0, 1.0));
-        let pango = canvas.pango_layout_logical(text, &style);
-        let metrics = canvas.layout_metrics(&pango);
-        let width = metrics.logical_width.ceil() + 2.0 * TOOLTIP_PAD_X;
-        let height = metrics.logical_height.ceil() + 2.0 * TOOLTIP_PAD_Y;
-        bounds = Some(place_tooltip(anchor, layout.surface, width, height));
-    });
-    bounds
+    Some(tinshell_ui::tooltip::tooltip_rect(
+        &font_family,
+        anchor,
+        layout.surface,
+        text,
+        Paint::new(1.0, 1.0, 1.0, 1.0),
+    ))
 }
 
 fn draw_tooltip(
@@ -334,24 +324,14 @@ fn draw_tooltip(
     let Some((anchor, text)) = tooltip_anchor_text(editor, layout) else {
         return;
     };
-    let style = tooltip_style(font_family, palette.ink);
-    let pango = canvas.pango_layout_logical(text, &style);
-    let metrics = canvas.layout_metrics(&pango);
-    let width = metrics.logical_width.ceil() + 2.0 * TOOLTIP_PAD_X;
-    let height = metrics.logical_height.ceil() + 2.0 * TOOLTIP_PAD_Y;
-    let rect = place_tooltip(anchor, layout.surface, width, height);
-    let radii = CornerRadii::uniform(6.0);
-    canvas.fill_rounded_rect_masked(rect, radii, TOOLTIP_FILL);
-    canvas.stroke_rounded_rect(rect, radii, TOOLTIP_BORDER, 1.0);
-    let label = Rect::new(
-        rect.x + TOOLTIP_PAD_X,
-        rect.y + TOOLTIP_PAD_Y,
-        (rect.width - 2.0 * TOOLTIP_PAD_X).max(0.0),
-        (rect.height - 2.0 * TOOLTIP_PAD_Y).max(0.0),
+    let _ = tinshell_ui::tooltip::draw_tooltip(
+        canvas,
+        font_family,
+        anchor,
+        layout.surface,
+        text,
+        palette.ink,
     );
-    let x = label.x + ((label.width - metrics.logical_width.ceil()) * 0.5).floor();
-    let y = label.y + ((label.height - metrics.logical_height.ceil()) * 0.5).floor();
-    canvas.draw_layout(x, y, &pango);
 }
 
 fn paint_recording(canvas: &Canvas, recording: &cairo::RecordingSurface) {
@@ -406,19 +386,6 @@ fn draw_control(
     };
     match placement.kind {
         ControlKind::ColourWell => {
-            shared_header::draw_header_button_background(
-                canvas,
-                placement.rect,
-                palette.selection,
-                state,
-            );
-            if hovered && !pressed && !active {
-                canvas.fill_rounded_rect(
-                    placement.rect,
-                    CornerRadii::uniform(CARD_BTN_RADIUS),
-                    palette.hover,
-                );
-            }
             let content = Rect::new(
                 placement.rect.x + CONTROL_PAD_X,
                 placement.rect.y + CONTROL_PAD_Y,
@@ -431,6 +398,12 @@ fn draw_control(
                 WELL_SWATCH,
                 WELL_SWATCH,
             );
+            let focused = editor.colour_popover_open || pressed;
+            if focused {
+                paint_round_glow(canvas, swatch, palette.selection.with_alpha(0.85));
+            } else if hovered {
+                paint_round_glow(canvas, swatch, Paint::from_rgb8(255, 255, 255, 0.7));
+            }
             paint_swatch(canvas, swatch, &editor.colour);
         }
         ControlKind::Tool(_) => shared_header::draw_header_button_flat(
@@ -464,16 +437,146 @@ fn draw_status(
     font_family: &str,
 ) {
     let bar = editor.status_bar_layout(layout.width, layout.height);
-    shared_header::draw_status_bar(
+    draw_file_picker_footer(
         canvas,
         font_family,
         &bar,
         palette.ink_muted,
         palette.ink,
-        StatusBarState {
-            name_hovered: editor.hovered == Some(crate::layout::ids::STATUS_NAME),
-        },
+        editor.hovered == Some(crate::layout::ids::STATUS_NAME),
     );
+}
+
+fn colour_popover_visual(editor: &EditorWindow) -> Option<(f64, Vec<String>, bool)> {
+    if editor.colour_popover_open {
+        let opacity = editor.colour_popover_fade.opacity(editor.clock_ms);
+        let chips = editor
+            .recent_chips
+            .iter()
+            .take(crate::layout::RECENT_COLOURS_MAX)
+            .cloned()
+            .collect();
+        return (opacity > 0.0).then_some((opacity, chips, true));
+    }
+    let closing = editor.closing_colour_popover.as_ref()?;
+    let opacity = closing.fade.opacity(editor.clock_ms);
+    if opacity <= 0.0 {
+        return None;
+    }
+    let chips = closing
+        .chips
+        .iter()
+        .take(crate::layout::RECENT_COLOURS_MAX)
+        .cloned()
+        .collect();
+    Some((opacity, chips, false))
+}
+
+fn colour_popover_cache_fingerprint(editor: &EditorWindow, width: f64, height: f64) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    width.to_bits().hash(&mut hasher);
+    height.to_bits().hash(&mut hasher);
+    editor.id.hash(&mut hasher);
+    editor.colour.hash(&mut hasher);
+    editor.strokes.len().hash(&mut hasher);
+    editor
+        .image
+        .as_ref()
+        .map(|image| {
+            (
+                image.path.clone(),
+                image.width() as u32,
+                image.height() as u32,
+            )
+        })
+        .hash(&mut hasher);
+    hasher.finish()
+}
+
+fn draw_colour_popover_contents(
+    canvas: &Canvas,
+    editor: &EditorWindow,
+    palette: &Palette,
+    font_family: &str,
+    colour: PopoverBox,
+    chips: &[String],
+    interactive: bool,
+) {
+    let inner_x = colour.rect.x + POPOVER_BORDER + POPOVER_PAD;
+    let inner_y = colour.rect.y + POPOVER_BORDER + POPOVER_PAD;
+    for (index, hex) in chips.iter().enumerate() {
+        let chip = Rect::new(
+            inner_x + index as f64 * (CHIP_BOX + CHIP_GAP),
+            inner_y,
+            CHIP_BOX,
+            CHIP_BOX,
+        );
+        let id = ids::chip(index);
+        let selected = hex.eq_ignore_ascii_case(&editor.colour);
+        let hovered =
+            interactive && (editor.hovered == Some(id) || editor.pressed == Some(id)) && !selected;
+        if selected {
+            paint_round_glow(canvas, chip, palette.selection.with_alpha(0.85));
+            paint_circle_ring(canvas, chip, 2.0, palette.ink);
+        } else if hovered {
+            paint_round_glow(canvas, chip, Paint::from_rgb8(255, 255, 255, 0.7));
+            paint_circle_ring(canvas, chip, 2.0, Paint::from_rgb8(255, 255, 255, 0.85));
+        }
+        paint_swatch(
+            canvas,
+            Rect::new(chip.x + 2.0, chip.y + 2.0, CHIP_SWATCH, CHIP_SWATCH),
+            hex,
+        );
+    }
+    let custom_y = inner_y
+        + if !chips.is_empty() {
+            CHIP_BOX + POPOVER_PAD
+        } else {
+            0.0
+        };
+    let custom = Rect::new(inner_x, custom_y, POPOVER_WIDTH, CUSTOM_BUTTON_HEIGHT);
+    let custom_hovered = interactive
+        && (editor.hovered == Some(ids::CUSTOM_COLOUR)
+            || editor.pressed == Some(ids::CUSTOM_COLOUR));
+    if custom_hovered {
+        canvas.fill_rounded_rect(custom, CornerRadii::uniform(CARD_BTN_RADIUS), palette.hover);
+    }
+    let mut style = TextStyle::new(CONTROL_GLYPH_SIZE, palette.ink);
+    style.family = font_family.to_string();
+    let _ = draw_text(canvas, custom, "Custom…", &style, TextAlign::Center);
+}
+
+fn draw_colour_popover_arrow(
+    canvas: &Canvas,
+    colour: PopoverBox,
+    spec: &tinshell_ui::PopupSurfaceSpec,
+    opacity: f64,
+) {
+    let mut fill = glass_fill(spec.fill, spec.underlay);
+    fill.a *= opacity;
+    let mut border = spec.border;
+    border.a *= opacity;
+    let rect = colour.rect;
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.set_source_rgba(fill.r, fill.g, fill.b, fill.a);
+    cr.new_path();
+    if colour.arrow_below {
+        cr.move_to(colour.arrow_x - 5.0, rect.bottom() - 1.0);
+        cr.line_to(colour.arrow_x + 5.0, rect.bottom() - 1.0);
+        cr.line_to(colour.arrow_x, rect.bottom() + POPOVER_ARROW);
+    } else {
+        cr.move_to(colour.arrow_x - 5.0, rect.y + 1.0);
+        cr.line_to(colour.arrow_x + 5.0, rect.y + 1.0);
+        cr.line_to(colour.arrow_x, rect.y - POPOVER_ARROW);
+    }
+    cr.close_path();
+    let _ = cr.fill();
+    cr.set_source_rgba(border.r, border.g, border.b, border.a);
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+    let _ = cr.restore();
 }
 
 fn draw_popovers(
@@ -483,57 +586,50 @@ fn draw_popovers(
     popovers: &PopoverLayout,
     palette: &Palette,
     font_family: &str,
+    frost: &mut Option<FrostedPopup>,
 ) {
     let width = layout.width;
     let height = layout.height;
-    if let Some(colour) = popovers.colour {
-        draw_popover_box(canvas, colour, palette);
-        let inner_x = colour.rect.x + POPOVER_BORDER + POPOVER_PAD;
-        let inner_y = colour.rect.y + POPOVER_BORDER + POPOVER_PAD;
-        let count = editor
-            .recent_chips
-            .len()
-            .min(crate::layout::RECENT_COLOURS_MAX);
-        for (index, hex) in editor.recent_chips.iter().take(count).enumerate() {
-            let chip = Rect::new(
-                inner_x + index as f64 * (CHIP_BOX + CHIP_GAP),
-                inner_y,
-                CHIP_BOX,
-                CHIP_BOX,
+    if let Some(colour) = popovers.colour
+        && let Some((opacity, chips, interactive)) = colour_popover_visual(editor)
+    {
+        let ui_style = UiStyle::builtin();
+        let mut popup = frost.take().unwrap_or_else(|| {
+            FrostedPopup::new(
+                &ui_style,
+                palette.card,
+                POPOVER_RADIUS,
+                POPUP_MENU_BLUR_RADIUS,
+            )
+        });
+        popup.spec.underlay = palette.card;
+        let scale_x = canvas
+            .context()
+            .user_to_device_distance(1.0, 0.0)
+            .map(|(sx, _)| sx.abs())
+            .unwrap_or(1.0);
+        let scale_y = canvas
+            .context()
+            .user_to_device_distance(0.0, 1.0)
+            .map(|(_, sy)| sy.abs())
+            .unwrap_or(1.0);
+        let surface = Rect::new(0.0, 0.0, width, height);
+        let fingerprint = colour_popover_cache_fingerprint(editor, width, height);
+        popup.key = frosted_popup_cache_key(colour.rect, surface, scale_x, scale_y, fingerprint);
+        let spec = popup.spec;
+        popup.paint(canvas, colour.rect, opacity, |group| {
+            draw_colour_popover_contents(
+                group,
+                editor,
+                palette,
+                font_family,
+                colour,
+                &chips,
+                interactive,
             );
-            let id = ids::chip(index);
-            let selected = hex.eq_ignore_ascii_case(&editor.colour);
-            let hovered = (editor.hovered == Some(id) || editor.pressed == Some(id)) && !selected;
-            let ring = if selected {
-                Some(palette.ink)
-            } else if hovered {
-                Some(Paint::from_rgb8(255, 255, 255, 0.85))
-            } else {
-                None
-            };
-            if let Some(ring) = ring {
-                paint_inset_ring(canvas, chip, 6.0, 2.0, ring);
-            }
-            paint_swatch(
-                canvas,
-                Rect::new(chip.x + 2.0, chip.y + 2.0, CHIP_SWATCH, CHIP_SWATCH),
-                hex,
-            );
-        }
-        let custom_y = inner_y
-            + if count > 0 {
-                CHIP_BOX + POPOVER_PAD
-            } else {
-                0.0
-            };
-        let custom = Rect::new(inner_x, custom_y, POPOVER_WIDTH, CUSTOM_BUTTON_HEIGHT);
-        if editor.hovered == Some(ids::CUSTOM_COLOUR) || editor.pressed == Some(ids::CUSTOM_COLOUR)
-        {
-            canvas.fill_rounded_rect(custom, CornerRadii::uniform(CARD_BTN_RADIUS), palette.hover);
-        }
-        let mut style = TextStyle::new(CONTROL_GLYPH_SIZE, palette.ink);
-        style.family = font_family.to_string();
-        let _ = draw_text(canvas, custom, "Custom…", &style, TextAlign::Center);
+        });
+        draw_colour_popover_arrow(canvas, colour, &spec, opacity);
+        *frost = Some(popup);
     }
     if let Some(width_box) = popovers.width {
         draw_popover_box(canvas, width_box, palette);
@@ -1033,15 +1129,15 @@ mod tests {
         let mut editor = EditorWindow::new(1, &config, &mut state);
         editor.load(Some(&path));
         let bar = editor.status_bar_layout(630.0, 450.0);
-        let name = bar.name.as_ref().unwrap();
-        assert_eq!(name.text, "fixture.png");
-        assert_eq!(name.rect.x, 10.0);
-        assert_eq!(name.rect.y, 428.0);
-        assert_eq!(name.rect.height, 16.0);
+        let name = bar.name;
+        assert_eq!(bar.label, "fixture.png");
+        assert_eq!(name.x, 10.0);
+        assert_eq!(name.y, 428.0);
+        assert_eq!(name.height, 16.0);
         assert_eq!(bar.separators.len(), 1);
         assert_eq!(bar.details.len(), 1);
         assert_eq!(bar.details[0].text, "100%");
-        assert_eq!(bar.separators[0].x, name.rect.right());
+        assert_eq!(bar.separators[0].x, name.right());
         assert_eq!(bar.details[0].rect.x, bar.separators[0].right());
         let mut plain = EditorWindow::new(2, &config, &mut state);
         plain.load(Some(&path));
@@ -1075,7 +1171,9 @@ mod tests {
         };
         for frame in [0u8, 2] {
             editor.loading_frame = frame;
-            let dots = tinshell_ui::loading::layout(&font_family, 18.0, body, frame);
+            let size = tinshell_ui::loading::call_site_size(body);
+            assert!((24.0..=44.0).contains(&size));
+            let dots = tinshell_ui::loading::layout(&font_family, size, body, frame);
             let min_x = dots
                 .rects
                 .iter()
@@ -1244,6 +1342,60 @@ mod tests {
         editor.error = Some(format!("{prefix}cccccccccccccccccccccccccccccccccccc"));
         let second = editor.render_png(300.0, 360.0, 1.0, &config).unwrap();
         assert_ne!(first, second);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn colour_popover_fades_in_and_out_with_a_frosted_backdrop() {
+        let dir = scratch("popover-fade");
+        let paths = env_paths(&dir);
+        let mut config = crate::config::open(&paths);
+        let mut state = crate::state::AnnotateState::for_paths(&paths);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.clock_ms = 1_000;
+        editor.click_control(ids::COLOUR_WELL, &mut config, &mut state);
+        assert!(editor.colour_popover_open);
+        let rect = editor
+            .popover_layout(630.0, 450.0)
+            .colour
+            .expect("colour popover box")
+            .rect;
+        let sample = |surface: &ImageSurface| {
+            pixel(
+                surface,
+                (rect.x + rect.width / 2.0) as i32,
+                (rect.y + rect.height / 2.0) as i32,
+            )
+        };
+        let base = editor.render(630.0, 450.0, 1.0, &config).unwrap();
+        let base_px = sample(&base);
+        editor.advance_popups(1_000 + tinshell_ui::POPUP_FADE_MS / 2);
+        let mid = editor.render(630.0, 450.0, 1.0, &config).unwrap();
+        let mid_px = sample(&mid);
+        editor.advance_popups(1_000 + tinshell_ui::POPUP_FADE_MS + 10);
+        let full = editor.render(630.0, 450.0, 1.0, &config).unwrap();
+        let full_px = sample(&full);
+        assert_eq!(base_px, sample(&base), "opening starts fully transparent");
+        assert_ne!(mid_px, base_px, "mid fade paints the popover");
+        assert_ne!(full_px, mid_px, "full fade settles at final opacity");
+        assert!(
+            editor
+                .colour_popover_frost
+                .as_ref()
+                .is_some_and(|popup| popup.cache.is_some()),
+            "colour popover uses the shared frosted popup blur cache"
+        );
+
+        editor.click_control(ids::COLOUR_WELL, &mut config, &mut state);
+        assert!(!editor.colour_popover_open);
+        assert!(editor.closing_colour_popover.is_some());
+        let closing = editor.render(630.0, 450.0, 1.0, &config).unwrap();
+        assert_ne!(sample(&closing), base_px, "closing keeps a fading copy");
+        let deadline = editor.popup_deadline_ms(editor.clock_ms).unwrap();
+        editor.advance_popups(deadline);
+        assert!(editor.closing_colour_popover.is_none());
+        let closed = editor.render(630.0, 450.0, 1.0, &config).unwrap();
+        assert_eq!(sample(&closed), base_px);
         let _ = std::fs::remove_dir_all(dir);
     }
 

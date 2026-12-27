@@ -378,50 +378,55 @@ pub fn paint_inset_ring(
     let _ = cr.restore();
 }
 
-/// Draw a rounded swatch used by the toolbar well and colour chips.
+/// Circle radius inscribed in a square swatch box.
+pub fn swatch_radius(rect: Rect) -> f64 {
+    rect.width.min(rect.height) / 2.0
+}
+
+/// Draw a circular swatch used by the toolbar well, colour chips and palette.
 pub fn paint_swatch(canvas: &Canvas, rect: Rect, hex: &str) {
     let [r, g, b] = crate::tools::hex_to_rgb(hex);
-    let radius = 5.0_f64.min(rect.width / 3.0).min(rect.height / 3.0);
-    let cr = canvas.context();
-    let _ = cr.save();
-    cr.set_source_rgba(r, g, b, 1.0);
-    cr.new_path();
-    let w = rect.width;
-    let h = rect.height;
-    let x = rect.x;
-    let y = rect.y;
-    cr.move_to(x + radius, y);
-    cr.arc(
-        x + w - radius,
-        y + radius,
+    let radius = swatch_radius(rect);
+    canvas.fill_circle(
+        rect.x + rect.width / 2.0,
+        rect.y + rect.height / 2.0,
         radius,
-        -std::f64::consts::FRAC_PI_2,
-        0.0,
+        tinshell_draw::Paint::new(r, g, b, 1.0),
     );
-    cr.arc(
-        x + w - radius,
-        y + h - radius,
-        radius,
-        0.0,
-        std::f64::consts::FRAC_PI_2,
+}
+
+/// Circular ring flush inside a square swatch box edge.
+pub fn paint_circle_ring(
+    canvas: &Canvas,
+    rect: Rect,
+    width: f64,
+    colour: impl Into<tinshell_draw::Paint>,
+) {
+    let half = width / 2.0;
+    canvas.stroke_circle(
+        rect.x + rect.width / 2.0,
+        rect.y + rect.height / 2.0,
+        (swatch_radius(rect) - half).max(0.0),
+        colour,
+        width,
     );
-    cr.arc(
-        x + radius,
-        y + h - radius,
-        radius,
-        std::f64::consts::FRAC_PI_2,
-        std::f64::consts::PI,
+}
+
+/// Soft circular glow behind a swatch or control blob, matching the shared
+/// hover/selection glow.
+pub fn paint_round_glow(canvas: &Canvas, rect: Rect, colour: impl Into<tinshell_draw::Paint>) {
+    let radius = swatch_radius(rect);
+    canvas.fill_gsk_outset_shadow(
+        rect,
+        tinshell_draw::CornerRadii::uniform(radius),
+        &tinshell_draw::GskShadow {
+            offset_x: 0.0,
+            offset_y: 0.0,
+            spread: 0.0,
+            blur_radius: 12.0,
+            colour: colour.into(),
+        },
     );
-    cr.arc(
-        x + radius,
-        y + radius,
-        radius,
-        std::f64::consts::PI,
-        3.0 * std::f64::consts::FRAC_PI_2,
-    );
-    cr.close_path();
-    let _ = cr.fill();
-    let _ = cr.restore();
 }
 
 #[cfg(test)]
@@ -523,13 +528,39 @@ mod tests {
     }
 
     #[test]
-    fn swatch_paints_inside_rounded_corners() {
+    fn swatch_paints_a_circle_inside_the_square_box() {
         let surface = HeadlessSurface::render(RenderTarget::new(18.0, 18.0, 1.0), |canvas| {
             paint_swatch(canvas, Rect::new(0.0, 0.0, 18.0, 18.0), "#ff8000");
         })
         .unwrap();
         assert_eq!(pixel(&surface, 9, 9), (255, 128, 0, 255));
         assert_eq!(pixel(&surface, 0, 0).3, 0);
+        assert_eq!(
+            pixel(&surface, 1, 1).3,
+            0,
+            "corner stays outside the circle"
+        );
+        assert_eq!(
+            pixel(&surface, 9, 1).3,
+            255,
+            "circle reaches the edge midpoint"
+        );
+    }
+
+    #[test]
+    fn round_glow_paints_outside_the_circle_without_filling_the_centre() {
+        let surface = HeadlessSurface::render(RenderTarget::new(40.0, 40.0, 1.0), |canvas| {
+            paint_round_glow(
+                canvas,
+                Rect::new(12.0, 12.0, 16.0, 16.0),
+                Paint::from_rgb8(255, 255, 255, 0.9),
+            );
+            paint_swatch(canvas, Rect::new(12.0, 12.0, 16.0, 16.0), "#ff0000");
+        })
+        .unwrap();
+        assert_eq!(pixel(&surface, 20, 20), (255, 0, 0, 255));
+        let halo = pixel(&surface, 20, 9);
+        assert!(halo.3 > 0, "glow paints outside the circle: {halo:?}");
     }
 
     #[test]

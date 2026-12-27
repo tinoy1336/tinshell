@@ -20,6 +20,10 @@ use tinshell_app::{
 use tinshell_config::ConfigStore;
 use tinshell_log::{Logger, Sink};
 use tinshell_paths::{Deployment, Paths};
+use tinshell_services::portal::{
+    FileChooserPrompt, FileChooserPromptRequest, FileChooserPromptResult, FileFilter,
+    FileFilterRule, OpenFileRequest, SaveFileRequest, spawn_file_chooser_prompt,
+};
 use tinshell_ui::scroll::ScrollSource;
 use tinshell_ui::{Key, Modifiers};
 use tinshell_window::WindowAppId;
@@ -27,9 +31,11 @@ use tinshell_window::WindowAppId;
 use crate::clipboard::{ImageClipboard, SystemClipboard};
 use crate::commands;
 use crate::config;
-use crate::dialogs::{ColourAction, ColourDialog, SaveAsAction, SaveAsDialog};
+use crate::config::AnnotateConfig;
+use crate::dialogs::{ColourAction, ColourDialog};
 use crate::editor::{EditorAction, EditorWindow, KeyCommand, SaveResult};
 use crate::effects::{SideEffects, SystemEffects};
+use crate::export::export_path_for;
 use crate::hypr::{
     HyprSource, SystemHypr, cascade_rule_code, cascade_target, monitor_box_from_json,
     monotonic_micros,
@@ -44,6 +50,8 @@ use crate::window::resolve_target;
 const SESSION_POLL_MS: u64 = 2000;
 /// Closed-window reopen stack cap.
 const CLOSED_STACK_MAX: usize = 20;
+/// Poll cadence while a portal file prompt is open.
+const PROMPT_POLL_MS: u64 = 20;
 
 struct PendingPlacement {
     editor_id: u64,
@@ -60,6 +68,49 @@ struct ImageDragSource {
     start_y: f64,
     path: String,
     started: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptKind {
+    OpenImage,
+    SaveAs,
+}
+
+struct PendingFilePrompt {
+    editor_id: u64,
+    kind: PromptKind,
+    prompt: FileChooserPrompt,
+}
+
+/// Portal OpenFile filters for image documents.
+fn image_chooser_filters() -> Vec<FileFilter> {
+    vec![FileFilter {
+        name: "Images".to_string(),
+        rules: vec![FileFilterRule::Mime("image/*".to_string())],
+    }]
+}
+
+/// Portal SaveFile filters offering PNG and GIF output.
+fn save_chooser_filters(animated: bool) -> Vec<FileFilter> {
+    let png = FileFilter {
+        name: "PNG image".to_string(),
+        rules: vec![
+            FileFilterRule::Mime("image/png".to_string()),
+            FileFilterRule::Glob("*.png".to_string()),
+        ],
+    };
+    let gif = FileFilter {
+        name: "GIF image".to_string(),
+        rules: vec![
+            FileFilterRule::Mime("image/gif".to_string()),
+            FileFilterRule::Glob("*.gif".to_string()),
+        ],
+    };
+    if animated {
+        vec![gif, png]
+    } else {
+        vec![png, gif]
+    }
 }
 
 enum PendingLoadKind {
@@ -241,8 +292,9 @@ pub struct AnnotateApp {
     pub clipboard: Box<dyn ImageClipboard>,
     pub hypr_source: Option<Box<dyn HyprSource>>,
     pub editors: Vec<EditorWindow>,
-    pub save_dialogs: Vec<SaveAsDialog>,
     pub colour_dialogs: Vec<ColourDialog>,
+    picker_bus_address: Option<String>,
+    prompts: Vec<PendingFilePrompt>,
     loads: HashMap<u64, PendingLoad>,
     load_frame_ms: Option<u64>,
     pending: VecDeque<PendingPlacement>,
@@ -297,8 +349,9 @@ impl AnnotateApp {
             clipboard,
             hypr_source: None,
             editors: Vec::new(),
-            save_dialogs: Vec::new(),
             colour_dialogs: Vec::new(),
+            picker_bus_address: None,
+            prompts: Vec::new(),
             loads: HashMap::new(),
             load_frame_ms: None,
             pending: VecDeque::new(),
@@ -340,6 +393,11 @@ impl AnnotateApp {
         commands::register(&mut registry);
         register_config_commands(&mut registry, true);
         registry
+    }
+
+    /// Override the portal bus address for tests.
+    pub fn set_picker_bus_address(&mut self, address: Option<String>) {
+        self.picker_bus_address = address;
     }
 
     /// Attach pending window placement to the shared service loop. The hook
@@ -399,11 +457,13 @@ impl AnnotateApp {
             if let Some(deadline) = editor.tooltip_deadline_ms(self.now_ms) {
                 next = Some(next.map_or(deadline, |current: u64| current.min(deadline)));
             }
-        }
-        for dialog in &self.save_dialogs {
-            if let Some(deadline) = dialog.flick_deadline_ms(self.now_ms) {
+            if let Some(deadline) = editor.popup_deadline_ms(self.now_ms) {
                 next = Some(next.map_or(deadline, |current: u64| current.min(deadline)));
             }
+        }
+        if !self.prompts.is_empty() {
+            let deadline = self.now_ms.saturating_add(PROMPT_POLL_MS);
+            next = Some(next.map_or(deadline, |current: u64| current.min(deadline)));
         }
         if self.editors.iter().any(|editor| editor.loading) {
             let deadline = self.load_frame_ms.unwrap_or(0);
@@ -431,6 +491,7 @@ impl AnnotateApp {
             editor.loading.hash(&mut hasher);
             editor.loading_frame.hash(&mut hasher);
             editor.colour_popover_open.hash(&mut hasher);
+            editor.popup_animation_state().hash(&mut hasher);
             editor.width_popover_open.hash(&mut hasher);
             editor.width_live.hash(&mut hasher);
             editor.recent_chips.hash(&mut hasher);
@@ -466,15 +527,6 @@ impl AnnotateApp {
                 .hash(&mut hasher);
             editor.flash.hash(&mut hasher);
         }
-        for dialog in &self.save_dialogs {
-            dialog.editor_id.hash(&mut hasher);
-            dialog.directory.hash(&mut hasher);
-            dialog.name.text().hash(&mut hasher);
-            dialog.selected.hash(&mut hasher);
-            dialog.list_focus.hash(&mut hasher);
-            dialog.scroll.hash(&mut hasher);
-            dialog.error.hash(&mut hasher);
-        }
         for dialog in &self.colour_dialogs {
             dialog.editor_id.hash(&mut hasher);
             dialog.input.text().hash(&mut hasher);
@@ -501,8 +553,8 @@ impl AnnotateApp {
                 let _ = self.remove_editor_at(index);
             }
         }
-        for mut dialog in self.save_dialogs.drain(..) {
-            dialog.close();
+        for task in self.prompts.drain(..) {
+            task.prompt.cancel();
         }
         for mut dialog in self.colour_dialogs.drain(..) {
             dialog.close();
@@ -668,6 +720,177 @@ impl AnnotateApp {
         self.arm_loading_clock();
     }
 
+    /// Start one portal OpenFile prompt for an editor's footer name.
+    pub fn request_image_picker(&mut self, editor_id: u64) -> bool {
+        let Some(editor) = self.editors.iter().find(|editor| editor.id == editor_id) else {
+            return false;
+        };
+        if editor.loading {
+            return false;
+        }
+        self.spawn_prompt(
+            editor_id,
+            PromptKind::OpenImage,
+            FileChooserPromptRequest::Open(OpenFileRequest::new(
+                "",
+                "Open image",
+                image_chooser_filters(),
+            )),
+        )
+    }
+
+    /// Suggested file name for the save-as chooser.
+    pub fn save_as_suggested_name(&self, editor_id: u64) -> Option<String> {
+        let editor = self.editors.iter().find(|editor| editor.id == editor_id)?;
+        let image = editor.image.as_ref()?;
+        let animated = image.animation.is_some();
+        let suffix = AnnotateConfig::from_store(&self.config).suffix;
+        let target = editor
+            .working_path
+            .clone()
+            .unwrap_or_else(|| export_path_for(&image.path, &suffix, animated));
+        Some(
+            target
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| {
+                    if animated {
+                        "annotated.gif".to_string()
+                    } else {
+                        "annotated.png".to_string()
+                    }
+                }),
+        )
+    }
+
+    /// Start one portal SaveFile prompt for an editor's save-as action.
+    pub fn request_save_as_chooser(&mut self, editor_id: u64) -> bool {
+        let Some(editor) = self.editors.iter().find(|editor| editor.id == editor_id) else {
+            return false;
+        };
+        if editor.loading {
+            return false;
+        }
+        let Some(image) = editor.image.as_ref() else {
+            return false;
+        };
+        let Some(current_name) = self.save_as_suggested_name(editor_id) else {
+            return false;
+        };
+        let animated = image.animation.is_some();
+        let mut request = SaveFileRequest::new(
+            "",
+            "save annotation as",
+            current_name,
+            save_chooser_filters(animated),
+        );
+        let suffix = AnnotateConfig::from_store(&self.config).suffix;
+        let target = editor
+            .working_path
+            .clone()
+            .unwrap_or_else(|| export_path_for(&image.path, &suffix, animated));
+        if let Some(parent) = target
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            request = request.with_folder(parent.to_string_lossy().into_owned());
+        }
+        self.spawn_prompt(
+            editor_id,
+            PromptKind::SaveAs,
+            FileChooserPromptRequest::Save(request),
+        )
+    }
+
+    fn spawn_prompt(
+        &mut self,
+        editor_id: u64,
+        kind: PromptKind,
+        request: FileChooserPromptRequest,
+    ) -> bool {
+        if self
+            .prompts
+            .iter()
+            .any(|task| task.editor_id == editor_id && task.kind == kind)
+        {
+            return false;
+        }
+        let prompt = spawn_file_chooser_prompt(self.picker_bus_address.clone(), request, None);
+        self.prompts.push(PendingFilePrompt {
+            editor_id,
+            kind,
+            prompt,
+        });
+        true
+    }
+
+    fn cancel_prompts_for(&mut self, editor_id: u64) {
+        let mut remaining = Vec::new();
+        for task in self.prompts.drain(..) {
+            if task.editor_id == editor_id {
+                task.prompt.cancel();
+            } else {
+                remaining.push(task);
+            }
+        }
+        self.prompts = remaining;
+    }
+
+    fn drain_prompts(&mut self) {
+        if self.prompts.is_empty() {
+            return;
+        }
+        let mut remaining = Vec::new();
+        let mut results = Vec::new();
+        for task in self.prompts.drain(..) {
+            match task.prompt.poll() {
+                Some(result) => results.push((task.editor_id, task.kind, result)),
+                None => {
+                    remaining.push(PendingFilePrompt {
+                        editor_id: task.editor_id,
+                        kind: task.kind,
+                        prompt: task.prompt,
+                    });
+                }
+            }
+        }
+        self.prompts = remaining;
+        for (editor_id, kind, result) in results {
+            match (kind, result) {
+                (PromptKind::OpenImage, FileChooserPromptResult::Selected(path)) => {
+                    self.drop_image_into(editor_id, std::slice::from_ref(&path));
+                }
+                (PromptKind::SaveAs, FileChooserPromptResult::Selected(path)) => {
+                    self.finish_save_as(editor_id, PathBuf::from(path));
+                }
+                (_, FileChooserPromptResult::Cancelled) => {}
+                (_, FileChooserPromptResult::Failed(error)) => {
+                    self.logger.log(&format!("file prompt failed — {error}"));
+                }
+            }
+        }
+    }
+
+    fn finish_save_as(&mut self, editor_id: u64, path: PathBuf) {
+        let Some(index) = self
+            .editors
+            .iter()
+            .position(|editor| editor.id == editor_id)
+        else {
+            return;
+        };
+        if self.editors[index].loading {
+            return;
+        }
+        let result = self.editors[index].save_as(path, &self.config, self.effects.as_ref());
+        if !result.ok {
+            self.editors[index].set_flash("save failed");
+        } else {
+            self.assign_unique_title(index);
+            self.mark_session_dirty();
+        }
+    }
+
     /// Poll finished background image decodes and apply them to editors.
     pub fn poll_loads(&mut self) {
         let ids: Vec<u64> = self.loads.keys().copied().collect();
@@ -772,13 +995,12 @@ impl AnnotateApp {
         self.advance_loading_frames(now_ms);
         for editor in &mut self.editors {
             let (width, _) = editor.mapped_size(&self.config);
+            editor.advance_popups(now_ms);
             editor.advance_flick(now_ms, width);
             editor.advance_animation(now_ms);
             editor.update_tooltip();
         }
-        for dialog in &mut self.save_dialogs {
-            dialog.advance_flick(now_ms);
-        }
+        self.drain_prompts();
         self.placement
             .set_config(PlacementConfig::new(self.app_id(), "annotate-restore"));
         let tick = self.placement.tick(
@@ -1265,32 +1487,12 @@ impl AnnotateApp {
         if self.editors[index].loading {
             return None;
         }
+        self.editors[index].clock_ms = self.now_ms;
         let mut editor = self.editors.remove(index);
         let action = editor.click_control(control, &mut self.config, &mut self.state);
         self.editors.insert(index, editor);
         self.mark_session_dirty();
         Some(action)
-    }
-
-    /// Open the save-as chooser for one editor with an image loaded.
-    pub fn open_save_as_dialog(&mut self, editor_id: u64) -> bool {
-        let Some(editor) = self.editors.iter().find(|editor| editor.id == editor_id) else {
-            return false;
-        };
-        if editor.loading {
-            return false;
-        }
-        let Some(dialog) = SaveAsDialog::new(
-            editor,
-            &self.config,
-            self.env.paths.home.clone(),
-            self.now_ms,
-        ) else {
-            return false;
-        };
-        self.remove_save_dialog(editor_id);
-        self.save_dialogs.push(dialog);
-        true
     }
 
     /// Open the custom-colour dialog for one editor.
@@ -1307,17 +1509,6 @@ impl AnnotateApp {
         true
     }
 
-    fn remove_save_dialog(&mut self, editor_id: u64) {
-        if let Some(index) = self
-            .save_dialogs
-            .iter()
-            .position(|dialog| dialog.editor_id == editor_id)
-        {
-            let mut dialog = self.save_dialogs.remove(index);
-            dialog.close();
-        }
-    }
-
     fn remove_colour_dialog(&mut self, editor_id: u64) {
         if let Some(index) = self
             .colour_dialogs
@@ -1330,7 +1521,7 @@ impl AnnotateApp {
     }
 
     fn close_dialogs_for(&mut self, editor_id: u64) {
-        self.remove_save_dialog(editor_id);
+        self.cancel_prompts_for(editor_id);
         self.remove_colour_dialog(editor_id);
     }
 
@@ -1489,7 +1680,10 @@ impl AnnotateApp {
                 let _ = self.editors[index].copy_image(&self.env.paths, self.effects.as_ref());
             }
             EditorAction::SaveAs => {
-                self.open_save_as_dialog(editor_id);
+                self.request_save_as_chooser(editor_id);
+            }
+            EditorAction::PickFile => {
+                self.request_image_picker(editor_id);
             }
             EditorAction::PickCustomColour => {
                 self.open_colour_dialog(editor_id);
@@ -1634,93 +1828,6 @@ impl AnnotateApp {
         removed
     }
 
-    fn save_dialog_event(&mut self, editor_id: u64, event: &WindowEvent) {
-        let Some(index) = self
-            .save_dialogs
-            .iter()
-            .position(|dialog| dialog.editor_id == editor_id)
-        else {
-            return;
-        };
-        if matches!(
-            event,
-            WindowEvent::Key { pressed: true, .. }
-                | WindowEvent::Pointer {
-                    kind: PointerKind::Press(_),
-                    ..
-                }
-                | WindowEvent::Touch {
-                    phase: tinshell_app::TouchPhase::Down,
-                    ..
-                }
-        ) {
-            self.save_dialogs[index].cancel_flick();
-        }
-        let action = match event {
-            WindowEvent::Configure { width, height, .. } => {
-                self.save_dialogs[index].configure(*width, *height);
-                SaveAsAction::None
-            }
-            WindowEvent::Close(_) => SaveAsAction::Cancel,
-            WindowEvent::Key {
-                keysym,
-                utf8,
-                pressed: true,
-                modifiers,
-                ..
-            } => {
-                let mods = Modifiers {
-                    shift: modifiers.shift,
-                    ctrl: modifiers.ctrl,
-                    alt: modifiers.alt,
-                    super_key: modifiers.super_key,
-                };
-                if !mods.ctrl
-                    && !mods.alt
-                    && !mods.super_key
-                    && let Some(text) = utf8.as_deref()
-                    && text.chars().count() > 1
-                    && text.chars().all(|ch| !ch.is_control())
-                {
-                    self.save_dialogs[index].insert_text(text);
-                    SaveAsAction::None
-                } else {
-                    let key = utf8
-                        .as_deref()
-                        .and_then(|text| text.chars().next())
-                        .filter(|ch| !ch.is_control())
-                        .map(Key::Character)
-                        .or_else(|| keysym.and_then(Key::from_keysym));
-                    match key {
-                        Some(key) => self.save_dialogs[index].handle_key(key, mods, self.now_ms),
-                        None => SaveAsAction::None,
-                    }
-                }
-            }
-            WindowEvent::Pointer { kind, x, y, .. } => {
-                self.save_dialogs[index].handle_pointer(*kind, *x, *y, self.now_ms)
-            }
-            _ => SaveAsAction::None,
-        };
-        match action {
-            SaveAsAction::None => {}
-            SaveAsAction::Cancel => self.remove_save_dialog(editor_id),
-            SaveAsAction::Save(path) => {
-                self.remove_save_dialog(editor_id);
-                if let Some(index) = self.editors.iter().position(|e| e.id == editor_id) {
-                    let result =
-                        self.editors[index].save_as(path, &self.config, self.effects.as_ref());
-                    if !result.ok {
-                        self.editors[index].set_flash("save failed");
-                    } else {
-                        self.assign_unique_title(index);
-                        self.mark_session_dirty();
-                    }
-                }
-            }
-        }
-    }
-
     fn colour_dialog_event(&mut self, editor_id: u64, event: &WindowEvent) {
         let Some(index) = self
             .colour_dialogs
@@ -1859,12 +1966,6 @@ impl WindowApplication for AnnotateApp {
                 )
             })
             .collect();
-        for dialog in &self.save_dialogs {
-            bindings.push(WindowBinding::new(
-                dialog.window_key(),
-                dialog.window_spec(identity),
-            ));
-        }
         for dialog in &self.colour_dialogs {
             bindings.push(WindowBinding::new(
                 dialog.window_key(),
@@ -1876,17 +1977,6 @@ impl WindowApplication for AnnotateApp {
 
     fn pointer_cursor(&self, key: &str, x: f64, y: f64) -> tinshell_ui::CursorRole {
         let default = tinshell_ui::CursorRole::Default;
-        if let Some(id) = key
-            .strip_prefix("annotate-save-")
-            .and_then(|value| value.parse::<u64>().ok())
-        {
-            return self
-                .save_dialogs
-                .iter()
-                .find(|dialog| dialog.editor_id == id)
-                .map(|dialog| dialog.pointer_cursor(x, y))
-                .unwrap_or(default);
-        }
         if let Some(id) = key
             .strip_prefix("annotate-colour-")
             .and_then(|value| value.parse::<u64>().ok())
@@ -1928,15 +2018,6 @@ impl WindowApplication for AnnotateApp {
     }
 
     fn window_event(&mut self, key: &str, event: &WindowEvent) {
-        if key.starts_with("annotate-save-") {
-            if let Some(id) = key
-                .strip_prefix("annotate-save-")
-                .and_then(|value| value.parse::<u64>().ok())
-            {
-                self.save_dialog_event(id, event);
-            }
-            return;
-        }
         if key.starts_with("annotate-colour-") {
             if let Some(id) = key
                 .strip_prefix("annotate-colour-")
@@ -1955,6 +2036,7 @@ impl WindowApplication for AnnotateApp {
         let Some(index) = self.editors.iter().position(|editor| editor.id == id) else {
             return;
         };
+        self.editors[index].clock_ms = self.now_ms;
         if self.editors[index].loading {
             match event {
                 WindowEvent::Close(_) => {
@@ -2073,7 +2155,7 @@ impl WindowApplication for AnnotateApp {
                         let _ = editor.copy_image(&self.env.paths, self.effects.as_ref());
                     }
                     KeyCommand::SaveAs => {
-                        self.open_save_as_dialog(id);
+                        self.request_save_as_chooser(id);
                     }
                     KeyCommand::Paste => {
                         self.paste_image_into(id);
@@ -2268,19 +2350,6 @@ impl WindowApplication for AnnotateApp {
         _height: u32,
         scale: f64,
     ) -> Result<ImageSurface, String> {
-        if let Some(editor_id) = key
-            .strip_prefix("annotate-save-")
-            .and_then(|value| value.parse::<u64>().ok())
-        {
-            let dialog = self
-                .save_dialogs
-                .iter()
-                .find(|dialog| dialog.editor_id == editor_id)
-                .ok_or_else(|| format!("annotate save dialog '{key}' is not open"))?;
-            return dialog
-                .render(scale, &self.config)
-                .map_err(|error| error.to_string());
-        }
         if let Some(editor_id) = key
             .strip_prefix("annotate-colour-")
             .and_then(|value| value.parse::<u64>().ok())
@@ -3629,136 +3698,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn save_as_dialog_navigates_accepts_and_cancels_without_touching_the_derived_path() {
-        let dir = scratch("save-as-dialog");
-        let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
-        let recorded = Arc::new(Mutex::new(Recorded::default()));
-        app.effects = Box::new(FakeEffects(Arc::clone(&recorded)));
-        let images = dir.join("images");
-        let sub = images.join("sub");
-        std::fs::create_dir_all(&sub).unwrap();
-        let image = fixture(&images, "shot.png");
-        let id = app.open_resolved(&image);
-        let empty = app.open_empty();
-        assert!(!app.open_save_as_dialog(empty));
-        assert!(app.save_dialogs.is_empty());
-
-        assert!(app.open_save_as_dialog(id));
-        let key = format!("annotate-save-{id}");
-        assert!(
-            app.window_bindings()
-                .iter()
-                .any(|binding| binding.key == key)
-        );
-        let dialog = &app.save_dialogs[0];
-        assert_eq!(dialog.directory, images);
-        assert_eq!(dialog.name.text(), "shot-annotated.png");
-        let surface = app.render_window(&key, 600, 420, 1.0).unwrap();
-        assert_eq!(surface.width(), 600);
-        assert_eq!(surface.height(), 420);
-
-        let (row_x, row_y) = app.save_dialogs[0].row_point(0).unwrap();
-        dialog_click(&mut app, &key, row_x, row_y);
-        dialog_click(&mut app, &key, row_x, row_y);
-        assert_eq!(app.save_dialogs[0].directory, sub);
-        let (up_x, up_y, _save_x, _save_y, _cancel_x, _cancel_y) =
-            app.save_dialogs[0].button_points();
-        dialog_click(&mut app, &key, up_x, up_y);
-        assert_eq!(app.save_dialogs[0].directory, images);
-
-        let (name_x, name_y) = app.save_dialogs[0].name_point();
-        dialog_click(&mut app, &key, name_x, name_y);
-        app.window_event(
-            &key,
-            &WindowEvent::Key {
-                window: tinshell_app::WindowId(1),
-                keycode: 0,
-                keysym: Some(u32::from('a')),
-                utf8: Some("a".to_string()),
-                pressed: true,
-                modifiers: tinshell_app::KeyModifiers {
-                    ctrl: true,
-                    ..tinshell_app::KeyModifiers::default()
-                },
-            },
-        );
-        dialog_text(&mut app, &key, "out.png");
-        assert_eq!(app.save_dialogs[0].name.text(), "out.png");
-        let (_up_x, _up_y, save_x, save_y, _cancel_x, _cancel_y) =
-            app.save_dialogs[0].button_points();
-        dialog_click(&mut app, &key, save_x, save_y);
-        assert!(app.save_dialogs.is_empty());
-        let target = images.join("out.png");
-        assert!(target.exists());
-        assert!(!images.join("shot-annotated.png").exists());
-        assert_eq!(
-            app.editor(id).unwrap().working_path.as_deref(),
-            Some(target.as_path())
-        );
-        assert_eq!(app.editor(id).unwrap().title(), "out.png");
-        assert_eq!(
-            recorded.lock().unwrap().notified,
-            vec![target.to_string_lossy().into_owned()]
-        );
-
-        assert!(app.open_save_as_dialog(id));
-        let (_up_x, _up_y, _save_x, _save_y, cancel_x, cancel_y) =
-            app.save_dialogs[0].button_points();
-        dialog_click(&mut app, &key, cancel_x, cancel_y);
-        assert!(app.save_dialogs.is_empty());
-        assert_eq!(
-            app.editor(id).unwrap().working_path.as_deref(),
-            Some(target.as_path())
-        );
-
-        assert!(app.open_save_as_dialog(id));
-        app.window_event(
-            &key,
-            &WindowEvent::Key {
-                window: tinshell_app::WindowId(1),
-                keycode: 0,
-                keysym: Some(0xff1b),
-                utf8: None,
-                pressed: true,
-                modifiers: tinshell_app::KeyModifiers::default(),
-            },
-        );
-        assert!(app.save_dialogs.is_empty());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn save_as_dialog_wheel_steps_rows_from_raw_logical_delta() {
-        let dir = scratch("save-as-wheel");
-        let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
-        let images = dir.join("images");
-        std::fs::create_dir_all(&images).unwrap();
-        for index in 0..40 {
-            std::fs::write(images.join(format!("row-{index:02}.txt")), b"x").unwrap();
-        }
-        let image = fixture(&images, "shot.png");
-        let id = app.open_resolved(&image);
-        assert!(app.open_save_as_dialog(id));
-        let key = format!("annotate-save-{id}");
-        let wheel = |dy: f64| WindowEvent::Pointer {
-            window: tinshell_app::WindowId(1),
-            kind: PointerKind::Axis { dx: 0.0, dy },
-            source: tinshell_app::InputSource::Pointer,
-            x: 300.0,
-            y: 200.0,
-            modifiers: Default::default(),
-            serial: None,
-        };
-        app.window_event(&key, &wheel(15.0));
-        assert_eq!(app.save_dialogs[0].scroll, 1);
-        app.window_event(&key, &wheel(90.0));
-        assert_eq!(app.save_dialogs[0].scroll, 4);
-        app.window_event(&key, &wheel(-15.0));
-        assert_eq!(app.save_dialogs[0].scroll, 3);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
     fn flick_pointer(dy: f64, stop: bool, timestamp_ms: u64, x: f64, y: f64) -> WindowEvent {
         WindowEvent::Pointer {
             window: tinshell_app::WindowId(1),
@@ -3822,69 +3761,6 @@ mod tests {
     }
 
     #[test]
-    fn touchpad_flick_glides_save_as_rows_and_wheel_press_key_cancel() {
-        let dir = scratch("save-flick");
-        let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
-        let images = dir.join("images");
-        std::fs::create_dir_all(&images).unwrap();
-        for index in 0..40 {
-            std::fs::write(images.join(format!("row-{index:02}.txt")), b"x").unwrap();
-        }
-        let image = fixture(&images, "shot.png");
-        let id = app.open_resolved(&image);
-        assert!(app.open_save_as_dialog(id));
-        let key = format!("annotate-save-{id}");
-        start_flick(&mut app, &key, 100, 300.0, 200.0, 20.0);
-        let immediate = app.save_dialogs[0].scroll;
-        assert!(immediate > 0);
-        assert!(app.next_deadline_ms().is_some());
-        app.tick(149);
-        let glided = app.save_dialogs[0].scroll;
-        assert!(glided > immediate, "flick glided {glided} from {immediate}");
-        for step in 1..200 {
-            app.tick(149 + step * 16);
-        }
-        let max = app.save_dialogs[0].max_scroll();
-        assert!(app.save_dialogs[0].scroll <= max);
-
-        app.save_dialogs[0].scroll = 0;
-        app.window_event(
-            &key,
-            &pointer(PointerKind::Axis { dx: 0.0, dy: 15.0 }, 300.0, 200.0),
-        );
-        assert_eq!(app.save_dialogs[0].scroll, 1);
-
-        app.save_dialogs[0].scroll = 0;
-        start_flick(&mut app, &key, 300, 300.0, 200.0, 20.0);
-        let row = app.save_dialogs[0]
-            .row_point(app.save_dialogs[0].scroll)
-            .unwrap();
-        app.window_event(&key, &pointer(PointerKind::Press(0x110), row.0, row.1));
-        let pressed = app.save_dialogs[0].scroll;
-        app.tick(500);
-        assert_eq!(app.save_dialogs[0].scroll, pressed);
-        app.window_event(&key, &pointer(PointerKind::Release(0x110), row.0, row.1));
-
-        app.save_dialogs[0].scroll = 0;
-        start_flick(&mut app, &key, 700, 300.0, 200.0, 20.0);
-        app.window_event(
-            &key,
-            &WindowEvent::Key {
-                window: tinshell_app::WindowId(1),
-                keycode: 0,
-                keysym: Some(0xffe1),
-                utf8: None,
-                pressed: true,
-                modifiers: tinshell_app::KeyModifiers::default(),
-            },
-        );
-        let keyed = app.save_dialogs[0].scroll;
-        app.tick(900);
-        assert_eq!(app.save_dialogs[0].scroll, keyed);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
     fn colour_dialog_validates_hex_applies_pick_and_cancels() {
         let dir = scratch("colour-dialog");
         let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
@@ -3936,76 +3812,6 @@ mod tests {
         assert!(app.colour_dialogs.is_empty());
         assert_eq!(app.editor(id).unwrap().colour, "#12ab34");
         assert!(app.state.stored_colours().iter().any(|c| c == "#12ab34"));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn save_as_toolkit_layout_exposes_places_breadcrumbs_columns_and_states() {
-        let dir = scratch("save-as-layout");
-        let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
-        let images = dir.join("images");
-        let sub = images.join("sub");
-        std::fs::create_dir_all(&sub).unwrap();
-        std::fs::write(images.join("readme.txt"), b"hello").unwrap();
-        let image = fixture(&images, "shot.png");
-        let id = app.open_resolved(&image);
-        assert!(app.open_save_as_dialog(id));
-        std::fs::create_dir_all(&app.save_dialogs[0].home).unwrap();
-        let key = format!("annotate-save-{id}");
-        let base = app.render_window(&key, 600, 420, 1.0).unwrap();
-        assert_eq!((base.width(), base.height()), (600, 420));
-
-        let (place_x, place_y) = app.save_dialogs[0].place_point(0).unwrap();
-        dialog_click(&mut app, &key, place_x, place_y);
-        assert_eq!(
-            app.save_dialogs[0].directory,
-            app.save_dialogs[0].home.clone()
-        );
-        let (breadcrumb_x, breadcrumb_y) = app.save_dialogs[0]
-            .breadcrumb_point(1)
-            .unwrap_or((300.0, 67.0));
-        dialog_click(&mut app, &key, breadcrumb_x, breadcrumb_y);
-
-        assert!(app.open_save_as_dialog(id));
-        let dialog = &app.save_dialogs[0];
-        assert_eq!(dialog.directory, images);
-        let (row_x, row_y) = dialog.row_point(0).unwrap();
-        dialog_click(&mut app, &key, row_x, row_y);
-        let selected = app.render_window(&key, 600, 420, 1.0).unwrap();
-        assert!(surface_differs(&base, &selected));
-        app.window_event(
-            &key,
-            &WindowEvent::Key {
-                window: tinshell_app::WindowId(1),
-                keycode: 0,
-                keysym: Some(0xffff),
-                utf8: None,
-                pressed: true,
-                modifiers: tinshell_app::KeyModifiers::default(),
-            },
-        );
-        app.save_dialogs[0].name.set_text("missing-dir/out.png");
-        let (up_x, up_y, save_x, save_y, _cancel_x, _cancel_y) =
-            app.save_dialogs[0].button_points();
-        let _ = (up_x, up_y);
-        dialog_click(&mut app, &key, save_x, save_y);
-        assert!(app.save_dialogs.is_empty());
-
-        assert!(app.open_save_as_dialog(id));
-        app.save_dialogs[0].name.set_text("");
-        let (_up_x, _up_y, save_x, save_y, _cancel_x, _cancel_y) =
-            app.save_dialogs[0].button_points();
-        dialog_click(&mut app, &key, save_x, save_y);
-        assert_eq!(
-            app.save_dialogs[0].error.as_deref(),
-            Some("enter a file name")
-        );
-        let errored = app.render_window(&key, 600, 420, 1.0).unwrap();
-        assert!(surface_differs(&base, &errored));
-        let (_up_x, _up_y, _save_x, _save_y, cancel_x, cancel_y) =
-            app.save_dialogs[0].button_points();
-        dialog_click(&mut app, &key, cancel_x, cancel_y);
-        assert!(app.save_dialogs.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4886,33 +4692,12 @@ mod tests {
     }
 
     #[test]
-    fn annotate_dialog_clicks_place_caret_in_save_name_and_hex_entry() {
+    fn annotate_colour_dialog_clicks_place_caret_in_hex_entry() {
         use tinshell_app::PointerKind;
         let dir = scratch("dialog-click-caret");
         let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
-        let images = dir.join("images");
-        std::fs::create_dir_all(&images).unwrap();
-        let image = fixture(&images, "shot.png");
+        let image = fixture(&dir, "shot.png");
         let id = app.open_resolved(&image);
-        assert!(app.open_save_as_dialog(id));
-        let dialog = &mut app.save_dialogs[0];
-        let (_, y) = dialog.name_point();
-        let len = dialog.name.char_count();
-        for target in [0usize, 4, len] {
-            dialog.name.set_cursor(target);
-            let x = dialog.name_caret_x(target) + 0.5;
-            dialog.handle_pointer(PointerKind::Press(0x110), x, y, 0);
-            assert_eq!(dialog.name.cursor(), target);
-            dialog.handle_pointer(PointerKind::Release(0x110), x, y, 0);
-        }
-        dialog.name.set_cursor(0);
-        let start = dialog.name_caret_x(1) + 0.5;
-        let end = dialog.name_caret_x(5) + 0.5;
-        dialog.handle_pointer(PointerKind::Press(0x110), start, y, 0);
-        dialog.handle_pointer(PointerKind::Motion, end, y, 0);
-        assert_eq!(dialog.name.selection(), Some((1, 5)));
-        dialog.handle_pointer(PointerKind::Release(0x110), end, y, 0);
-
         let editor = app.editor(id).unwrap();
         let mut colour = ColourDialog::new(editor);
         let len = colour.input.char_count();
@@ -4935,28 +4720,6 @@ mod tests {
         colour.input.clear_selection();
         let plain_colour = colour.render(1.0, &app.config).unwrap();
         assert!(surface_differs(&selected_colour, &plain_colour));
-
-        let key = format!("annotate-save-{id}");
-        app.save_dialogs[0].list_focus = false;
-        app.save_dialogs[0].name.set_cursor(2);
-        app.save_dialogs[0].name.clear_selection();
-        let focused = app.render_window(&key, 600, 420, 1.0).unwrap();
-        app.save_dialogs[0].list_focus = true;
-        let unfocused = app.render_window(&key, 600, 420, 1.0).unwrap();
-        assert!(surface_differs(&focused, &unfocused));
-        app.save_dialogs[0].list_focus = false;
-        app.save_dialogs[0].name.set_selection(0, 3);
-        let selected = app.render_window(&key, 600, 420, 1.0).unwrap();
-        assert!(surface_differs(&focused, &selected));
-        let (name_x, name_y) = app.save_dialogs[0].name_point();
-        assert_eq!(
-            app.pointer_cursor(&key, name_x, name_y),
-            tinshell_ui::CursorRole::Text
-        );
-        assert_eq!(
-            app.pointer_cursor(&key, 1.0, 1.0),
-            tinshell_ui::CursorRole::Default
-        );
         let (_, _, _, _, hex_x, hex_y) = colour.button_points();
         assert_eq!(
             colour.pointer_cursor(hex_x, hex_y),
@@ -5288,7 +5051,7 @@ mod tests {
     }
 
     #[test]
-    fn status_name_hovers_and_click_opens_save_as_dialog() {
+    fn status_name_hovers_and_click_opens_portal_image_picker() {
         let dir = scratch("status-name");
         let mut app = test_app(&dir);
         let image = fixture(&dir, "shot.png");
@@ -5306,9 +5069,14 @@ mod tests {
             app.editor(id).unwrap().hovered,
             Some(crate::layout::ids::STATUS_NAME)
         );
+        assert_eq!(
+            app.pointer_cursor(&key, x, y),
+            tinshell_ui::CursorRole::Grab
+        );
         app.window_event(&key, &pointer(PointerKind::Press(0x110), x, y));
         app.window_event(&key, &pointer(PointerKind::Release(0x110), x, y));
-        assert_eq!(app.save_dialogs.len(), 1);
+        assert_eq!(app.prompts.len(), 1);
+        assert_eq!(app.prompts[0].kind, PromptKind::OpenImage);
 
         let status = app.editor(id).unwrap().layout(width, height).status;
         let blank_x = status.right() - 4.0;
@@ -5319,7 +5087,10 @@ mod tests {
         );
         app.window_event(&key, &pointer(PointerKind::Press(0x110), blank_x, y));
         app.window_event(&key, &pointer(PointerKind::Release(0x110), blank_x, y));
-        assert_eq!(app.save_dialogs.len(), 1);
+        assert_eq!(app.prompts.len(), 1);
+        for task in app.prompts.drain(..) {
+            task.prompt.cancel();
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -5338,8 +5109,15 @@ mod tests {
         assert_eq!(animation.frames.len(), 2);
         assert_eq!(animation.loop_count, Some(0));
         assert_eq!((animation.width, animation.height), (4, 4));
-        assert!(app.open_save_as_dialog(id));
-        assert_eq!(app.save_dialogs[0].name.text(), "loop-annotated.gif");
+        assert_eq!(
+            app.save_as_suggested_name(id).as_deref(),
+            Some("loop-annotated.gif")
+        );
+        assert_eq!(
+            save_chooser_filters(true)[0].name,
+            "GIF image",
+            "animated documents offer the GIF filter first"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -5367,10 +5145,9 @@ mod tests {
         assert_eq!(animation.frames.len(), 2);
         assert_eq!(animation.loop_count, Some(0));
         assert!(app.build_session().windows.is_empty());
-        assert!(app.open_save_as_dialog(id));
         assert_eq!(
-            app.save_dialogs[0].name.text(),
-            "pasted-image-annotated.gif"
+            app.save_as_suggested_name(id).as_deref(),
+            Some("pasted-image-annotated.gif")
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -5610,5 +5387,281 @@ mod tests {
             "single-frame GIFs schedule no animation deadline"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    struct PortalBus {
+        child: std::process::Child,
+        dir: PathBuf,
+        address: String,
+    }
+
+    impl Drop for PortalBus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn start_portal_bus(name: &str) -> PortalBus {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        let dir = PathBuf::from("/tmp").join(format!(
+            "ts-pella-{}-{}-{}",
+            std::process::id(),
+            name,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("bus.sock");
+        let address = format!("unix:path={}", sock.display());
+        let stderr = std::fs::File::create(dir.join("dbus.stderr")).unwrap();
+        let mut child = Command::new("dbus-daemon")
+            .args([
+                "--session",
+                "--nofork",
+                "--print-address=1",
+                "--nopidfile",
+                &format!("--address={address}"),
+            ])
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .expect("private dbus-daemon starts");
+        let stdout = child.stdout.take().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = BufReader::new(stdout).read_line(&mut line);
+            let _ = sender.send(line.trim().to_string());
+        });
+        let printed = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap_or_default();
+        assert!(printed.starts_with("unix:path="), "dbus daemon address");
+        PortalBus {
+            child,
+            dir,
+            address: printed,
+        }
+    }
+
+    #[derive(Clone)]
+    enum FakeChooserResponse {
+        Selected(String),
+        Cancelled,
+        Code(u32),
+    }
+
+    fn start_fake_portal(
+        address: String,
+        response: FakeChooserResponse,
+        seen: Arc<Mutex<Vec<(String, String)>>>,
+    ) -> std::sync::mpsc::Receiver<()> {
+        use tinshell_services::dbus::{
+            DbusValue, HEADER_DESTINATION, HEADER_MEMBER, HEADER_SENDER, Message, SessionBus,
+            TYPE_METHOD_CALL,
+        };
+        let (ready, ready_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bus = SessionBus::connect_address(&address).unwrap();
+            bus.request_name(tinshell_services::portal::PORTAL_BUS)
+                .unwrap();
+            let _ = ready.send(());
+            loop {
+                let message = match bus.read_message() {
+                    Ok(Some(message)) => message,
+                    Ok(None) => continue,
+                    Err(_) => break,
+                };
+                if message.msg_type != TYPE_METHOD_CALL {
+                    continue;
+                }
+                let member = message
+                    .header_string(HEADER_MEMBER)
+                    .unwrap_or_default()
+                    .to_string();
+                if !matches!(member.as_str(), "OpenFile" | "SaveFile") {
+                    continue;
+                }
+                let sender = message
+                    .header_string(HEADER_SENDER)
+                    .unwrap_or_default()
+                    .to_string();
+                let values = message.body_values().unwrap();
+                let mut token = String::new();
+                let mut current_name = String::new();
+                if let Some(DbusValue::Dict(entries)) = values.get(2) {
+                    for (key, value) in entries {
+                        let DbusValue::String(key) = key else {
+                            continue;
+                        };
+                        if key == "handle_token"
+                            && let DbusValue::Variant(_, inner) = value
+                            && let DbusValue::String(text) = inner.as_ref()
+                        {
+                            token = text.clone();
+                        }
+                        if key == "current_name"
+                            && let DbusValue::Variant(_, inner) = value
+                            && let DbusValue::String(text) = inner.as_ref()
+                        {
+                            current_name = text.clone();
+                        }
+                    }
+                }
+                seen.lock().unwrap().push((member.clone(), current_name));
+                let request = tinshell_services::portal::request_path(&sender, &token);
+                let reply = Message::method_return(
+                    bus.allocate_serial(),
+                    message.serial,
+                    "o",
+                    &[DbusValue::ObjectPath(request.clone())],
+                )
+                .unwrap()
+                .set_header(HEADER_DESTINATION, DbusValue::String(sender));
+                bus.write_message(&reply).unwrap();
+                let (code, results) = match &response {
+                    FakeChooserResponse::Selected(uri) => (
+                        0,
+                        DbusValue::Dict(vec![(
+                            DbusValue::String("uris".to_string()),
+                            DbusValue::Variant(
+                                "as".to_string(),
+                                Box::new(DbusValue::Array(vec![DbusValue::String(uri.clone())])),
+                            ),
+                        )]),
+                    ),
+                    FakeChooserResponse::Cancelled => (1, DbusValue::Dict(Vec::new())),
+                    FakeChooserResponse::Code(code) => (*code, DbusValue::Dict(Vec::new())),
+                };
+                let signal = Message::signal_message(
+                    bus.allocate_serial(),
+                    &request,
+                    tinshell_services::portal::REQUEST_IFACE,
+                    "Response",
+                    "ua{sv}",
+                    &[DbusValue::UInt32(code), results],
+                )
+                .unwrap();
+                bus.write_message(&signal).unwrap();
+                break;
+            }
+        });
+        ready_rx
+    }
+
+    fn wait_for_prompt(app: &mut AnnotateApp, id: u64) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut now = app.now_ms + 20;
+        while (!app.prompts.is_empty() || app.editor(id).is_some_and(|editor| editor.loading))
+            && std::time::Instant::now() < deadline
+        {
+            app.tick(now);
+            now += 20;
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.prompts.is_empty(), "portal prompt finished");
+        assert!(
+            app.editor(id).is_none_or(|editor| !editor.loading),
+            "editor load settled"
+        );
+    }
+
+    #[test]
+    fn footer_portal_picker_replaces_the_editor_image_and_cancel_keeps_it() {
+        let dir = scratch("portal-open");
+        let first = fixture(&dir, "first.png");
+        let second = fixture(&dir, "second.png");
+
+        let bus = start_portal_bus("open");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let ready = start_fake_portal(
+            bus.address.clone(),
+            FakeChooserResponse::Selected(format!("file://{}", second.display())),
+            Arc::clone(&seen),
+        );
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let mut app = test_app(&dir);
+        app.set_picker_bus_address(Some(bus.address.clone()));
+        let id = app.open_resolved(&first);
+        assert!(app.request_image_picker(id));
+        assert!(!app.request_image_picker(id), "duplicate prompt ignored");
+        wait_for_prompt(&mut app, id);
+        assert_eq!(app.editor(id).unwrap().image.as_ref().unwrap().path, second);
+        assert_eq!(seen.lock().unwrap()[0].0, "OpenFile");
+
+        let bus_cancel = start_portal_bus("open-cancel");
+        let ready = start_fake_portal(
+            bus_cancel.address.clone(),
+            FakeChooserResponse::Cancelled,
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        app.set_picker_bus_address(Some(bus_cancel.address.clone()));
+        assert!(app.request_image_picker(id));
+        wait_for_prompt(&mut app, id);
+        assert_eq!(app.editor(id).unwrap().image.as_ref().unwrap().path, second);
+
+        let bus_fail = start_portal_bus("open-fail");
+        let ready = start_fake_portal(
+            bus_fail.address.clone(),
+            FakeChooserResponse::Code(2),
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        app.set_picker_bus_address(Some(bus_fail.address.clone()));
+        assert!(app.request_image_picker(id));
+        wait_for_prompt(&mut app, id);
+        assert_eq!(app.editor(id).unwrap().image.as_ref().unwrap().path, second);
+    }
+
+    #[test]
+    fn save_as_uses_the_portal_savefile_chooser_and_its_selected_path() {
+        let dir = scratch("portal-save");
+        let source = fixture(&dir, "shot.png");
+        let exports = dir.join("exports");
+        std::fs::create_dir_all(&exports).unwrap();
+        let target = exports.join("chosen.png");
+        let bus = start_portal_bus("save");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let ready = start_fake_portal(
+            bus.address.clone(),
+            FakeChooserResponse::Selected(format!("file://{}", target.display())),
+            Arc::clone(&seen),
+        );
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let mut app = test_app(&dir);
+        app.set_picker_bus_address(Some(bus.address.clone()));
+        let id = app.open_resolved(&source);
+        assert_eq!(
+            app.save_as_suggested_name(id).as_deref(),
+            Some("shot-annotated.png")
+        );
+        assert!(app.request_save_as_chooser(id));
+        wait_for_prompt(&mut app, id);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].0, "SaveFile");
+        assert_eq!(seen[0].1, "shot-annotated.png");
+        drop(seen);
+        assert!(target.is_file());
+        assert_eq!(
+            app.editor(id).unwrap().working_path.as_deref(),
+            Some(target.as_path())
+        );
+        assert_eq!(app.editor(id).unwrap().title(), "chosen.png");
     }
 }

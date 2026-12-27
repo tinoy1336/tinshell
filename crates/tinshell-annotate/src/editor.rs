@@ -52,6 +52,7 @@ pub enum EditorAction {
     None,
     Save,
     SaveAs,
+    PickFile,
     Copy,
     PickCustomColour,
     ColourSelected(String),
@@ -240,6 +241,12 @@ fn history_from_payload(
     Some((history, redo_stack))
 }
 
+/// Colour-popover copy retained while its close fade finishes.
+pub(crate) struct ClosingColourPopover {
+    pub chips: Vec<String>,
+    pub fade: tinshell_ui::PopupFade,
+}
+
 /// One editor window.
 pub struct EditorWindow {
     pub id: u64,
@@ -267,6 +274,10 @@ pub struct EditorWindow {
     dragged_this_press: bool,
     pub text_popover: Option<TextPopover>,
     pub colour_popover_open: bool,
+    pub(crate) colour_popover_fade: tinshell_ui::PopupFade,
+    pub(crate) closing_colour_popover: Option<ClosingColourPopover>,
+    pub(crate) colour_popover_frost: Option<tinshell_ui::FrostedPopup>,
+    pub(crate) clock_ms: u64,
     pub width_popover_open: bool,
     pub width_live: i32,
     width_saved: i32,
@@ -343,6 +354,10 @@ impl EditorWindow {
             dragged_this_press: false,
             text_popover: None,
             colour_popover_open: false,
+            colour_popover_fade: tinshell_ui::PopupFade::open(),
+            closing_colour_popover: None,
+            colour_popover_frost: None,
+            clock_ms: 0,
             width_popover_open: false,
             width_live,
             width_saved: width_live,
@@ -812,7 +827,7 @@ impl EditorWindow {
         self.drag = None;
         self.dragged_this_press = false;
         self.text_popover = None;
-        self.colour_popover_open = false;
+        self.discard_colour_popover();
         self.width_popover_open = false;
         self.flick.cancel();
         self.error = None;
@@ -866,7 +881,7 @@ impl EditorWindow {
         self.drag = None;
         self.dragged_this_press = false;
         self.text_popover = None;
-        self.colour_popover_open = false;
+        self.discard_colour_popover();
         self.width_popover_open = false;
         self.flick.cancel();
         self.sync_status();
@@ -1133,20 +1148,16 @@ impl EditorWindow {
         (Some(file_name(path)), details)
     }
 
-    /// Shared status bar layout for the current editor state: file name first,
-    /// then zoom and any dirty/flash state segments.
-    pub fn status_bar_layout(&self, width: f64, height: f64) -> shared_chrome::StatusBarLayout {
-        let layout = compute_layout(width, height, self.tools_scroll);
+    /// Shared file-picker footer layout for the current editor state: file
+    /// name first, then zoom and any dirty/flash state segments.
+    pub fn status_bar_layout(
+        &self,
+        width: f64,
+        height: f64,
+    ) -> tinshell_ui::file_picker_footer::FilePickerFooterLayout {
         let font_family = tinshell_ui::UiStyle::builtin().font_family;
         let (name, details) = self.status_segments();
-        let separator_width = shared_chrome::measure_status_text_cached(
-            &font_family,
-            shared_chrome::STATUS_SEPARATOR,
-        );
-        let name = name.map(|text| {
-            let text_width = shared_chrome::measure_status_text_cached(&font_family, &text);
-            (text, text_width)
-        });
+        let label = name.unwrap_or_default();
         let detail_pairs: Vec<(String, f64)> = details
             .into_iter()
             .map(|text| {
@@ -1154,14 +1165,19 @@ impl EditorWindow {
                 (text, text_width)
             })
             .collect();
-        shared_chrome::layout_status(layout.status, name, separator_width, &detail_pairs)
+        tinshell_ui::file_picker_footer::layout_file_picker_footer(
+            width,
+            height,
+            &font_family,
+            &label,
+            &detail_pairs,
+        )
     }
 
     /// Rect of the interactive file-name segment in the status bar.
     pub fn status_name_rect(&self, width: f64, height: f64) -> Option<tinshell_draw::Rect> {
-        self.status_bar_layout(width, height)
-            .name
-            .map(|span| span.rect)
+        let layout = self.status_bar_layout(width, height);
+        (layout.name.width > 0.0).then_some(layout.name)
     }
 
     fn sync_status(&mut self) {
@@ -1283,14 +1299,81 @@ impl EditorWindow {
         compute_layout(width, height, self.tools_scroll)
     }
 
+    fn closing_colour_visible(&self) -> bool {
+        self.closing_colour_popover
+            .as_ref()
+            .is_some_and(|closing| closing.fade.is_visible(self.clock_ms))
+    }
+
+    /// Advance popup fade timelines against the app clock.
+    pub(crate) fn advance_popups(&mut self, now_ms: u64) {
+        self.clock_ms = now_ms;
+        self.colour_popover_fade.tick(now_ms);
+        if let Some(closing) = &mut self.closing_colour_popover {
+            closing.fade.tick(now_ms);
+            if closing.fade.phase == tinshell_ui::PopupFadePhase::Closed {
+                self.closing_colour_popover = None;
+            }
+        }
+    }
+
+    /// Next colour-popover fade deadline.
+    pub(crate) fn popup_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        let opening = self
+            .colour_popover_open
+            .then(|| self.colour_popover_fade.next_deadline_ms(now_ms))
+            .flatten();
+        let closing = self
+            .closing_colour_popover
+            .as_ref()
+            .and_then(|closing| closing.fade.next_deadline_ms(now_ms));
+        [opening, closing].into_iter().flatten().min()
+    }
+
+    /// Quantized popup fade state for render fingerprints.
+    pub(crate) fn popup_animation_state(&self) -> (u8, u32, u8, u32) {
+        let colour_opacity = if self.colour_popover_open {
+            (self.colour_popover_fade.opacity(self.clock_ms) * 1000.0).round() as u32
+        } else {
+            0
+        };
+        let closing = self
+            .closing_colour_popover
+            .as_ref()
+            .filter(|closing| closing.fade.is_visible(self.clock_ms));
+        let closing_opacity = closing
+            .map(|closing| (closing.fade.opacity(self.clock_ms) * 1000.0).round() as u32)
+            .unwrap_or(0);
+        (
+            if self.colour_popover_open { 1 } else { 0 },
+            colour_opacity,
+            if closing.is_some() { 1 } else { 0 },
+            closing_opacity,
+        )
+    }
+
+    /// Popover chips for the current frame: live chips or the closing copy.
+    pub(crate) fn visible_colour_chips(&self) -> &[String] {
+        if !self.colour_popover_open
+            && let Some(closing) = &self.closing_colour_popover
+            && closing.fade.is_visible(self.clock_ms)
+        {
+            return &closing.chips;
+        }
+        &self.recent_chips
+    }
+
     /// Lay out any open popovers for the current state.
     pub fn popover_layout(&self, width: f64, height: f64) -> PopoverLayout {
+        let colour_visible = self.colour_popover_open || self.closing_colour_visible();
         layout_popovers(
             width,
             height,
             self.tools_scroll,
-            self.colour_popover_open,
-            self.recent_chips.len(),
+            colour_visible,
+            self.visible_colour_chips()
+                .len()
+                .min(crate::layout::RECENT_COLOURS_MAX),
             self.width_popover_open,
             self.text_popover
                 .as_ref()
@@ -1606,6 +1689,28 @@ impl EditorWindow {
         self.colour_popover_open || self.width_popover_open || self.text_popover.is_some()
     }
 
+    fn open_colour_popover(&mut self) {
+        self.colour_popover_open = true;
+        self.closing_colour_popover = None;
+        self.colour_popover_fade = tinshell_ui::PopupFade::opening(self.clock_ms);
+    }
+
+    fn close_colour_popover(&mut self) {
+        if self.colour_popover_open {
+            self.colour_popover_open = false;
+            self.closing_colour_popover = Some(ClosingColourPopover {
+                chips: self.recent_chips.clone(),
+                fade: tinshell_ui::PopupFade::closing(self.clock_ms),
+            });
+        }
+    }
+
+    fn discard_colour_popover(&mut self) {
+        self.colour_popover_open = false;
+        self.colour_popover_fade = tinshell_ui::PopupFade::open();
+        self.closing_colour_popover = None;
+    }
+
     fn is_popover_widget(id: WidgetId) -> bool {
         id == crate::layout::ids::POPOVER_BLOCK
             || id == crate::layout::ids::CUSTOM_COLOUR
@@ -1617,7 +1722,7 @@ impl EditorWindow {
     /// Close every popover, committing a pending slider width.
     pub fn close_popovers(&mut self, config: &mut ConfigStore) {
         if self.loading {
-            self.colour_popover_open = false;
+            self.discard_colour_popover();
             self.width_popover_open = false;
             self.text_popover = None;
             return;
@@ -1626,7 +1731,7 @@ impl EditorWindow {
             self.width_popover_open = false;
             let _ = self.commit_width(config);
         }
-        self.colour_popover_open = false;
+        self.close_colour_popover();
         self.text_popover = None;
     }
 
@@ -1711,13 +1816,13 @@ impl EditorWindow {
             if let Some(colour) = self.recent_chips.get(index).cloned() {
                 self.set_colour(colour.clone());
                 state.remember_colour(config, &colour);
-                self.colour_popover_open = false;
+                self.close_colour_popover();
                 return EditorAction::ColourSelected(colour);
             }
             return EditorAction::None;
         }
         if id == ids::CUSTOM_COLOUR {
-            self.colour_popover_open = false;
+            self.close_colour_popover();
             return EditorAction::PickCustomColour;
         }
         if id == ids::WIDTH_SLIDER {
@@ -1767,13 +1872,15 @@ impl EditorWindow {
                     self.width_popover_open = false;
                     let _ = self.commit_width(config);
                 }
-                self.colour_popover_open = !self.colour_popover_open;
                 if self.colour_popover_open {
+                    self.close_colour_popover();
+                } else {
+                    self.open_colour_popover();
                     self.refresh_recent(state, config);
                 }
             }
             ids::WIDTH => {
-                self.colour_popover_open = false;
+                self.close_colour_popover();
                 self.width_popover_open = !self.width_popover_open;
                 if self.width_popover_open {
                     let value = AnnotateConfig::from_store(config)
@@ -1810,11 +1917,8 @@ impl EditorWindow {
                 return EditorAction::Save;
             }
             ids::STATUS_NAME => {
-                if self.image.is_none() {
-                    return EditorAction::None;
-                }
                 self.close_popovers(config);
-                return EditorAction::SaveAs;
+                return EditorAction::PickFile;
             }
             ids::STATUS => return EditorAction::None,
             _ => {}
@@ -1836,7 +1940,7 @@ impl EditorWindow {
         self.set_colour(colour.clone());
         state.remember_colour(config, &colour);
         self.refresh_recent(state, config);
-        self.colour_popover_open = false;
+        self.close_colour_popover();
     }
 
     pub fn is_typing(&self) -> bool {
@@ -2291,7 +2395,8 @@ impl EditorWindow {
         }
         self.torn_down = true;
         let _ = self.commit_width(config);
-        self.colour_popover_open = false;
+        self.discard_colour_popover();
+        self.colour_popover_frost = None;
         self.width_popover_open = false;
         self.text_popover = None;
         self.image = None;
@@ -3200,13 +3305,13 @@ mod tests {
         editor.clear_flash();
 
         let bar = editor.status_bar_layout(630.0, 450.0);
-        let name_span = bar.name.as_ref().unwrap();
-        assert_eq!(name_span.text, "shot.png");
+        let name_span = bar.name;
+        assert_eq!(bar.label, "shot.png");
         assert_eq!(
-            name_span.rect,
-            tinshell_draw::Rect::new(10.0, 428.0, name_span.rect.width, 16.0)
+            name_span,
+            tinshell_draw::Rect::new(10.0, 428.0, name_span.width, 16.0)
         );
-        assert_eq!(bar.separators[0].x, name_span.rect.right());
+        assert_eq!(bar.separators[0].x, name_span.right());
         assert_eq!(bar.details[0].rect.x, bar.separators[0].right());
         assert_eq!(bar.details[0].text, "100%");
 
@@ -3220,7 +3325,7 @@ mod tests {
         assert_eq!(editor.hovered, Some(ids::STATUS_NAME));
         assert_eq!(
             editor.click_control(ids::STATUS_NAME, &mut config, &mut state),
-            EditorAction::SaveAs
+            EditorAction::PickFile
         );
         assert_eq!(
             editor.click_control(ids::STATUS, &mut config, &mut state),

@@ -544,7 +544,7 @@ pub fn hit_map_with_status(
     }
     map.push(shared_header::status_bar_hit(ids::STATUS, layout.status));
     if let Some(status_name) = status_name {
-        map.push(shared_header::status_name_hit(
+        map.push(tinshell_ui::file_picker_footer::file_picker_footer_hit(
             ids::STATUS_NAME,
             status_name,
         ));
