@@ -2243,75 +2243,21 @@ fn draw_path_entry(
         1.0,
     );
     let content = path_edit_text_rect(layout);
-    let text = window.path_bar.input().text();
-    let (entry_layout, metrics) = text_layout(
+    let text_style = entry_text_style(ui_style, PATH_FONT_SIZE, window.style.ink);
+    let _ = tinshell_ui::draw_text_input(
         canvas,
-        ui_style,
-        PATH_FONT_SIZE,
-        window.style.ink,
-        TextStyleWeight::Normal,
-        text,
+        window.path_bar.input(),
+        &tinshell_ui::TextFieldPaint {
+            text_style: &text_style,
+            inner: content,
+            placeholder: None,
+            placeholder_colour: window.style.ink.with_alpha(0.55),
+            focused: true,
+            caret_visible: true,
+            caret_colour: FILES_CARET_INK,
+            selection_colour: Paint::new(53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.3),
+        },
     );
-    let prefix: String = text
-        .chars()
-        .take(window.path_bar.input().cursor())
-        .collect();
-    let (_, prefix_metrics) = text_layout(
-        canvas,
-        ui_style,
-        PATH_FONT_SIZE,
-        window.style.ink,
-        TextStyleWeight::Normal,
-        &prefix,
-    );
-    let scroll = tinshell_ui::entry_scroll_offset(
-        metrics.logical_width,
-        content.width,
-        prefix_metrics.logical_width,
-    );
-    let text_x = content.x - scroll;
-    let cr = canvas.context();
-    let _ = cr.save();
-    cr.rectangle(content.x, content.y, content.width, content.height);
-    cr.clip();
-    let y = content.y + ((content.height - metrics.logical_height.ceil()) * 0.5).floor();
-    draw_layout_at(canvas, text_x, y, &entry_layout);
-    if let Some((start, end)) = window.path_bar.input().selection()
-        && end > start
-    {
-        let bytes: Vec<usize> = text
-            .char_indices()
-            .map(|(index, _)| index)
-            .chain(std::iter::once(text.len()))
-            .collect();
-        let start_byte = bytes.get(start).copied().unwrap_or(0);
-        let end_byte = bytes.get(end).copied().unwrap_or(text.len());
-        let scale = f64::from(tinshell_ui::pango::SCALE);
-        let start_pos = entry_layout.index_to_pos(start_byte as i32);
-        let last_pos = entry_layout.index_to_pos((end_byte.saturating_sub(1)) as i32);
-        let x0 = (f64::from(start_pos.x()) / scale).round();
-        let x1 = (f64::from(last_pos.x() + last_pos.width()) / scale).round();
-        let height = metrics.logical_height.floor();
-        let selection_y = content.y + ((content.height - height) * 0.5).floor();
-        canvas.fill_rect(
-            Rect::new(text_x + x0, selection_y, (x1 - x0).max(0.0), height),
-            Paint::new(53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.3),
-        );
-    } else {
-        let byte_index = text
-            .char_indices()
-            .nth(window.path_bar.input().cursor())
-            .map(|(index, _)| index)
-            .unwrap_or(text.len());
-        let pos = entry_layout.index_to_pos(byte_index as i32);
-        let scale = f64::from(tinshell_ui::pango::SCALE);
-        let caret_x = (text_x + f64::from(pos.x()) / scale).round();
-        canvas.fill_rect(
-            Rect::new(caret_x, content.y, 1.5, content.height),
-            FILES_CARET_INK,
-        );
-    }
-    let _ = cr.restore();
 }
 
 fn draw_listing(canvas: &Canvas, window: &BrowserWindow, list: Rect, ui_style: &UiStyle) {
@@ -3305,40 +3251,6 @@ pub fn status_rename_area(layout: &BrowserLayout) -> Rect {
     )
 }
 
-fn status_rename_text_geometry(
-    canvas: &Canvas,
-    window: &BrowserWindow,
-    layout: &BrowserLayout,
-    ui_style: &UiStyle,
-) -> Option<(Rect, Layout, LayoutMetrics, f64)> {
-    let rename = window.status_rename.as_ref()?;
-    let area = status_rename_area(layout);
-    let text = rename.input.text();
-    let (entry_layout, metrics) = text_layout(
-        canvas,
-        ui_style,
-        STATUS_FONT_SIZE,
-        window.style.ink,
-        TextStyleWeight::Normal,
-        text,
-    );
-    let prefix: String = text.chars().take(rename.input.cursor()).collect();
-    let (_, prefix_metrics) = text_layout(
-        canvas,
-        ui_style,
-        STATUS_FONT_SIZE,
-        window.style.ink,
-        TextStyleWeight::Normal,
-        &prefix,
-    );
-    let scroll = tinshell_ui::entry_scroll_offset(
-        metrics.logical_width,
-        area.width,
-        prefix_metrics.logical_width,
-    );
-    Some((area, entry_layout, metrics, area.x - scroll))
-}
-
 /// Character boundary index under a pointer x in the inline rename field.
 pub fn status_rename_index_at(
     window: &BrowserWindow,
@@ -3510,51 +3422,22 @@ fn draw_status_rename(
     let Some(rename) = &window.status_rename else {
         return;
     };
-    let Some((area, entry_layout, metrics, text_x)) =
-        status_rename_text_geometry(canvas, window, layout, ui_style)
-    else {
-        return;
-    };
-    let text = rename.input.text();
-    let cr = canvas.context();
-    let _ = cr.save();
-    cr.rectangle(area.x, area.y, area.width, area.height);
-    cr.clip();
-    let y = area.y + ((area.height - metrics.logical_height.ceil()) * 0.5).floor();
-    draw_layout_at(canvas, text_x, y, &entry_layout);
-    if let Some((start, end)) = rename.input.selection()
-        && end > start
-    {
-        let bytes: Vec<usize> = text
-            .char_indices()
-            .map(|(index, _)| index)
-            .chain(std::iter::once(text.len()))
-            .collect();
-        let start_byte = bytes.get(start).copied().unwrap_or(0);
-        let end_byte = bytes.get(end).copied().unwrap_or(text.len());
-        let scale = f64::from(tinshell_ui::pango::SCALE);
-        let start_pos = entry_layout.index_to_pos(start_byte as i32);
-        let last_pos = entry_layout.index_to_pos((end_byte.saturating_sub(1)) as i32);
-        let x0 = (f64::from(start_pos.x()) / scale).round();
-        let x1 = (f64::from(last_pos.x() + last_pos.width()) / scale).round();
-        let height = metrics.logical_height.floor();
-        let selection_y = area.y + ((area.height - height) * 0.5).floor();
-        canvas.fill_rect(
-            Rect::new(text_x + x0, selection_y, (x1 - x0).max(0.0), height),
-            Paint::new(53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.3),
-        );
-    } else {
-        let byte_index = text
-            .char_indices()
-            .nth(rename.input.cursor())
-            .map(|(byte_index, _)| byte_index)
-            .unwrap_or(text.len());
-        let pos = entry_layout.index_to_pos(byte_index as i32);
-        let scale = f64::from(tinshell_ui::pango::SCALE);
-        let caret = (text_x + f64::from(pos.x()) / scale).round();
-        canvas.fill_rect(Rect::new(caret, area.y, 1.5, area.height), FILES_CARET_INK);
-    }
-    let _ = cr.restore();
+    let area = status_rename_area(layout);
+    let text_style = entry_text_style(ui_style, STATUS_FONT_SIZE, window.style.ink);
+    let _ = tinshell_ui::draw_text_input(
+        canvas,
+        &rename.input,
+        &tinshell_ui::TextFieldPaint {
+            text_style: &text_style,
+            inner: area,
+            placeholder: None,
+            placeholder_colour: window.style.ink.with_alpha(0.55),
+            focused: true,
+            caret_visible: true,
+            caret_colour: FILES_CARET_INK,
+            selection_colour: Paint::new(53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.3),
+        },
+    );
 }
 
 fn draw_drag_ghost(canvas: &Canvas, ghost: &crate::browser::DragGhostVisual, ui_style: &UiStyle) {

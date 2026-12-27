@@ -1618,7 +1618,10 @@ impl BrowserWindow {
                         .as_ref()
                         .map(|rename| rename.input.text().to_string())
                         .unwrap_or_default();
-                    if matches!(other, Key::Left | Key::Right | Key::Home | Key::End) {
+                    if matches!(
+                        other,
+                        Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End
+                    ) {
                         self.rename_autofill.reset();
                     } else {
                         self.rename_autofill.on_input(&text);
@@ -2404,7 +2407,10 @@ impl BrowserWindow {
                 );
                 if handled {
                     let text = self.path_bar.input().text().to_string();
-                    if matches!(other, Key::Left | Key::Right | Key::Home | Key::End) {
+                    if matches!(
+                        other,
+                        Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End
+                    ) {
                         self.path_autofill.reset();
                     } else {
                         self.path_autofill.on_input(&text);

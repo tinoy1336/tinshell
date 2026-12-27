@@ -7,12 +7,14 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 
 use cairo::{Format, ImageSurface};
 use tinshell_media::animated::{AnimatedPlayer, AnimationFrame, decode_animation};
+use tinshell_media::{CoverArt, load_cover_art};
 use tinshell_ui::{ScrollState, load_still};
 
 use crate::fs::{
@@ -135,6 +137,16 @@ struct PreviewLoadJob {
     receiver: Receiver<PreviewLoadMessage>,
 }
 
+type CoverKey = (String, u64, u64);
+
+#[derive(Debug, Clone)]
+struct CoverPayload {
+    width: i32,
+    height: i32,
+    stride: i32,
+    data: Vec<u8>,
+}
+
 pub const PREVIEW_GLYPH_FILE: &str = "\u{f0214}";
 pub const PREVIEW_GLYPH_IMAGE: &str = "\u{f021f}";
 pub const PREVIEW_GLYPH_VIDEO: &str = "\u{f022b}";
@@ -158,6 +170,8 @@ pub struct PreviewView {
     animation_last_tick_ms: Option<u64>,
     generation: u64,
     loading: Option<PreviewLoadJob>,
+    cover_cache: Arc<Mutex<HashMap<CoverKey, Option<CoverPayload>>>>,
+    cover_loads: Arc<AtomicU64>,
     header_info: HeaderInfoCache,
     #[cfg(test)]
     pub(crate) header_reads: u64,
@@ -213,6 +227,8 @@ impl PreviewView {
             animation_last_tick_ms: None,
             generation: 0,
             loading: None,
+            cover_cache: Arc::new(Mutex::new(HashMap::new())),
+            cover_loads: Arc::new(AtomicU64::new(0)),
             header_info: HeaderInfoCache::default(),
             #[cfg(test)]
             header_reads: 0,
@@ -236,10 +252,13 @@ impl PreviewView {
         let worker_cancel = Arc::clone(&cancel);
         let entry = entry.clone();
         let worker_identity = identity.clone();
+        let cover_cache = Arc::clone(&self.cover_cache);
+        let cover_loads = Arc::clone(&self.cover_loads);
         let spawned = thread::Builder::new()
             .name("tinshell-files-preview".to_string())
             .spawn(move || {
-                if let Some(payload) = load_preview_payload(&entry, &worker_cancel)
+                if let Some(payload) =
+                    load_preview_payload(&entry, &worker_cancel, &cover_cache, &cover_loads)
                     && !worker_cancel.load(Ordering::Relaxed)
                 {
                     let _ = sender.send(PreviewLoadMessage {
@@ -625,7 +644,75 @@ fn jpeg_header_dimensions<R: Read + Seek>(reader: &mut R) -> Option<(u32, u32)> 
     }
 }
 
-fn load_preview_payload(entry: &DirEntry, cancel: &AtomicBool) -> Option<PreviewPayload> {
+fn cover_art_payload(art: CoverArt) -> Option<CoverPayload> {
+    if art.width == 0 || art.height == 0 {
+        return None;
+    }
+    let stride = art.width.checked_mul(4)?;
+    let expected = (stride as usize).checked_mul(art.height as usize)?;
+    if art.rgba.len() < expected {
+        return None;
+    }
+    let mut data = vec![0u8; expected];
+    for index in 0..(art.width * art.height) as usize {
+        let source = index * 4;
+        let a = u32::from(art.rgba[source + 3]);
+        let premultiply = |channel: u8| ((u32::from(channel) * a + 127) / 255) as u8;
+        let (r, g, b) = (
+            premultiply(art.rgba[source]),
+            premultiply(art.rgba[source + 1]),
+            premultiply(art.rgba[source + 2]),
+        );
+        let offset = index * 4;
+        if cfg!(target_endian = "little") {
+            data[offset] = b;
+            data[offset + 1] = g;
+            data[offset + 2] = r;
+            data[offset + 3] = a as u8;
+        } else {
+            data[offset] = a as u8;
+            data[offset + 1] = r;
+            data[offset + 2] = g;
+            data[offset + 3] = b;
+        }
+    }
+    Some(CoverPayload {
+        width: art.width as i32,
+        height: art.height as i32,
+        stride: stride as i32,
+        data,
+    })
+}
+
+fn load_audio_cover_payload(
+    path: &str,
+    entry: &DirEntry,
+    cache: &Arc<Mutex<HashMap<CoverKey, Option<CoverPayload>>>>,
+    loads: &Arc<AtomicU64>,
+) -> Option<CoverPayload> {
+    let key = (entry.path.clone(), entry.size, entry.modified_ms);
+    if let Ok(cache) = cache.lock()
+        && let Some(cached) = cache.get(&key)
+    {
+        return cached.clone();
+    }
+    loads.fetch_add(1, Ordering::Relaxed);
+    let payload = load_cover_art(Path::new(path)).and_then(cover_art_payload);
+    if let Ok(mut cache) = cache.lock() {
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(key, payload.clone());
+    }
+    payload
+}
+
+fn load_preview_payload(
+    entry: &DirEntry,
+    cancel: &AtomicBool,
+    cover_cache: &Arc<Mutex<HashMap<CoverKey, Option<CoverPayload>>>>,
+    cover_loads: &Arc<AtomicU64>,
+) -> Option<PreviewPayload> {
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
@@ -727,6 +814,23 @@ fn load_preview_payload(entry: &DirEntry, cancel: &AtomicBool) -> Option<Preview
     } else {
         if cancel.load(Ordering::Relaxed) {
             return None;
+        }
+        if kind == MediaKind::Audio
+            && let Some(cover) = load_audio_cover_payload(path, entry, cover_cache, cover_loads)
+        {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            return Some(PreviewPayload {
+                content: PreviewPayloadContent::Still {
+                    width: cover.width,
+                    height: cover.height,
+                    stride: cover.stride,
+                    data: cover.data,
+                },
+                details: file_details(path, &entry.display_name, kind, None),
+                openable: true,
+            });
         }
         let is_dir = fs::metadata(path).is_ok_and(|meta| meta.is_dir());
         let (glyph, note) = if is_dir {
@@ -1690,6 +1794,115 @@ mod tests {
         assert_eq!(
             still_header_dimensions(path.to_string_lossy().as_ref()),
             Some((48, 32))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    fn syncsafe_bytes(mut value: usize) -> [u8; 4] {
+        let mut out = [0u8; 4];
+        for index in (0..4).rev() {
+            out[index] = (value & 0x7f) as u8;
+            value >>= 7;
+        }
+        out
+    }
+
+    fn id3_cover_fixture(png: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(b"APIC");
+        frame.extend_from_slice(&syncsafe_bytes(png.len() + 13));
+        frame.extend_from_slice(&[0, 0]);
+        frame.push(0);
+        frame.extend_from_slice(b"image/png\0");
+        frame.push(3);
+        frame.push(0);
+        frame.extend_from_slice(png);
+        let mut data = b"ID3\x04\x00\x00".to_vec();
+        data.extend_from_slice(&syncsafe_bytes(frame.len()));
+        data.extend_from_slice(&frame);
+        data.extend_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
+        data
+    }
+
+    #[test]
+    fn audio_preview_shows_shared_cover_art_and_caches_by_identity() {
+        let dir = scratch("audio-cover");
+        let png = tinshell_ui::HeadlessSurface::render_png(
+            tinshell_ui::RenderTarget::new(6.0, 4.0, 1.0),
+            |canvas| {
+                canvas.fill_rect(
+                    tinshell_ui::Rect::new(0.0, 0.0, 6.0, 4.0),
+                    tinshell_ui::Paint::new(0.8, 0.2, 0.1, 1.0),
+                );
+            },
+        )
+        .unwrap();
+        let audio_bytes = id3_cover_fixture(&png);
+        let audio_path = dir.join("track.mp3");
+        std::fs::write(&audio_path, &audio_bytes).unwrap();
+        let image_path = dir.join("plain.png");
+        std::fs::write(&image_path, &png).unwrap();
+        let entry = |name: &str, path: &std::path::Path, size: u64, modified_ms: u64| DirEntry {
+            name: name.to_string(),
+            display_name: name.to_string(),
+            path: path.to_string_lossy().into_owned(),
+            kind: crate::fs::EntryKind::File,
+            is_dir: false,
+            is_symlink: false,
+            is_executable: false,
+            hidden: false,
+            size,
+            modified_ms,
+        };
+        let audio = entry("track.mp3", &audio_path, audio_bytes.len() as u64, 1000);
+        let image = entry("plain.png", &image_path, png.len() as u64, 1000);
+        let mut view = PreviewView::new();
+        view.sync_layout(
+            PreviewSession { enabled: true },
+            PreviewSettings {
+                enabled: true,
+                mode: PreviewMode::Pane,
+                width: 260,
+            },
+        );
+        view.follow(Some(&audio));
+        wait_loaded(&mut view);
+        match &view.content {
+            PreviewContent::Still {
+                width,
+                height,
+                surface,
+            } => {
+                assert_eq!((*width, *height), (6, 4));
+                assert_eq!((surface.width(), surface.height()), (6, 4));
+            }
+            other => panic!("expected cover art still, got {other:?}"),
+        }
+        assert!(
+            view.openable,
+            "audio cover still still opens in the media app"
+        );
+        assert!(
+            view.details
+                .iter()
+                .any(|row| row.label == "note" && row.value == "opens in the media app")
+        );
+        assert_eq!(view.cover_loads.load(Ordering::Relaxed), 1);
+        view.follow(Some(&image));
+        wait_loaded(&mut view);
+        view.follow(Some(&audio));
+        wait_loaded(&mut view);
+        assert!(matches!(
+            view.content,
+            PreviewContent::Still {
+                width: 6,
+                height: 4,
+                ..
+            }
+        ));
+        assert_eq!(
+            view.cover_loads.load(Ordering::Relaxed),
+            1,
+            "cover art cache keyed by path/size/mtime avoids re-extraction"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
