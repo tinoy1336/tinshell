@@ -276,7 +276,7 @@ impl MediaState {
             .map(|items| {
                 items
                     .iter()
-                    .filter_map(|item| ClosedMediaWindow::from_value(item))
+                    .filter_map(ClosedMediaWindow::from_value)
                     .collect()
             })
             .unwrap_or_default()
