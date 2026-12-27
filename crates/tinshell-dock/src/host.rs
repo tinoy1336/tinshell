@@ -2290,21 +2290,17 @@ impl DockApp {
                 }
                 .round()
                 .clamp(0.0, (count - 1) as f64) as usize;
-                if matches!(other, "power" | "lockSession") {
-                    self.run_step_action(other, target, now.max(0.0) as u64);
-                } else {
-                    let pins_menu = matches!(other, "wifi" | "bluetooth" | "screengrab")
-                        && self.step_selection_pins_menu(other, target);
-                    if let Some(step) = self.models.step_live_mut(other) {
-                        step.start_snap(target, now, config.timing.step_snap.max(0.0));
-                    }
-                    if matches!(other, "wifi" | "bluetooth" | "screengrab") {
-                        if pins_menu {
-                            self.menus.option_pin = Some(other.to_string());
-                            self.live.cancel_leave(other);
-                        } else if self.menus.option_pin.as_deref() == Some(other) {
-                            self.menus.option_pin = None;
-                        }
+                let pins_menu = matches!(other, "wifi" | "bluetooth" | "screengrab")
+                    && self.step_selection_pins_menu(other, target);
+                if let Some(step) = self.models.step_live_mut(other) {
+                    step.start_snap(target, now, config.timing.step_snap.max(0.0));
+                }
+                if matches!(other, "wifi" | "bluetooth" | "screengrab") {
+                    if pins_menu {
+                        self.menus.option_pin = Some(other.to_string());
+                        self.live.cancel_leave(other);
+                    } else if self.menus.option_pin.as_deref() == Some(other) {
+                        self.menus.option_pin = None;
                     }
                 }
             }
@@ -2703,8 +2699,9 @@ impl DockApp {
             self.run_step_action(&key, step, now_ms);
         }
         self.update_menu_spinner(now_ms);
-        self.sync_screengrab_step(now_ms);
-        self.sync_lock_session_step(now_ms);
+        if self.models.pointer_drag.is_none() {
+            self.sync_screengrab_step(now_ms);
+        }
         self.prune_menu_option_pin();
         if recording_before && !self.models.screengrab.recording && self.capture_active {
             self.capture_active = false;
@@ -10327,20 +10324,26 @@ mod tests {
             origin: PanelOrigin::Pointer,
         });
         app.finish_panel_drag(x, y, 1_000.0);
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "power action fired before the generic snap commit"
+        );
+        let snap = app.typed_config.timing.step_snap;
+        let ext = app.typed_config.timing.external_change;
+        app.tick(1_000 + snap.ceil() as u64);
         assert!(calls.lock().unwrap().iter().any(|call| {
             call.as_array().is_some_and(|args| {
                 args.first().and_then(serde_json::Value::as_str) == Some("reboot")
             })
         }));
         let step = app.models.step_live("power").expect("power step");
-        assert_eq!(
-            (step.display, step.target),
-            (0.0, 0.0),
-            "power action click leaves the disc at its default slot"
-        );
-        app.tick(1_500);
+        assert_eq!(step.target, 0.0);
+        assert!((step.display - 2.0).abs() < 0.001);
+        assert!(step.is_animating());
+        app.tick(1_000 + snap.ceil() as u64 + ext.ceil() as u64 + 20);
         let step = app.models.step_live("power").expect("power step");
         assert_eq!((step.display, step.target), (0.0, 0.0));
+        assert!(!step.is_animating());
     }
 
     #[test]
@@ -10382,7 +10385,6 @@ mod tests {
         app.tick(1_300);
         assert_eq!(app.panel_hub.current(), Some("power"));
         let (x0, y0) = step_point(&app, "power", 0.0);
-        let (x1, y1) = step_point(&app, "power", 2.7);
         send_pointer(
             &mut app,
             PointerKind::Press(PRIMARY_POINTER_BUTTON),
@@ -10390,20 +10392,48 @@ mod tests {
             y0,
             1_400,
         );
-        send_pointer(&mut app, PointerKind::Motion, x1, y1, 1_410);
-        let dragged = app.models.step_live("power").expect("power step").display;
-        assert!(
-            (dragged - 2.7).abs() < 0.3,
-            "power drag did not move the disc: {dragged}"
-        );
-        assert!(calls.lock().unwrap().is_empty(), "power fired during drag");
+        let mut now = 1_410;
+        let mut last = (x0, y0);
+        let mut previous = 0.0f64;
+        for target in [0.8, 1.6, 2.4, 3.0] {
+            let (mx, my) = step_point(&app, "power", target);
+            send_pointer(&mut app, PointerKind::Motion, mx, my, now);
+            let dragged = app.models.step_live("power").expect("power step").display;
+            assert!(
+                dragged > previous + 0.5,
+                "power drag did not advance toward {target}: {dragged}"
+            );
+            assert!(
+                (dragged - target).abs() < 0.3,
+                "power drag stopped following pointer at {target}: {dragged}"
+            );
+            previous = dragged;
+            app.tick(now + 32);
+            app.tick(now + 64);
+            let held = app.models.step_live("power").expect("power step").display;
+            assert!(
+                (held - dragged).abs() < 0.001,
+                "power disc returned mid-drag: {dragged} -> {held}"
+            );
+            assert!(calls.lock().unwrap().is_empty(), "power fired during drag");
+            last = (mx, my);
+            now += 100;
+        }
         send_pointer(
             &mut app,
             PointerKind::Release(PRIMARY_POINTER_BUTTON),
-            x1,
-            y1,
-            1_420,
+            last.0,
+            last.1,
+            now,
         );
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "power action fired before release snap commit"
+        );
+        let snap = app.typed_config.timing.step_snap;
+        let ext = app.typed_config.timing.external_change;
+        let commit = now + snap.ceil() as u64;
+        app.tick(commit);
         assert!(
             calls.lock().unwrap().iter().any(|call| {
                 call.as_array().is_some_and(|args| {
@@ -10414,12 +10444,12 @@ mod tests {
         );
         let step = app.models.step_live("power").expect("power step");
         assert_eq!(step.target, 0.0, "power drag did not target resting slot");
-        assert!(step.display > 0.0 && step.is_animating());
-        let ext = app.typed_config.timing.external_change;
-        app.tick(1_420 + (ext / 2.0).ceil() as u64);
+        assert!((step.display - 3.0).abs() < 0.001);
+        assert!(step.is_animating());
+        app.tick(commit + (ext / 2.0).ceil() as u64);
         let mid = app.models.step_live("power").unwrap().display;
-        assert!(mid > 0.0 && mid < 2.7, "power return glide jumped: {mid}");
-        app.tick(1_420 + ext.ceil() as u64 + 20);
+        assert!(mid > 0.0 && mid < 3.0, "power return glide jumped: {mid}");
+        app.tick(commit + ext.ceil() as u64 + 20);
         let settled = app.models.step_live("power").unwrap();
         assert_eq!((settled.display, settled.target), (0.0, 0.0));
         assert!(!settled.is_animating());
@@ -10522,23 +10552,29 @@ mod tests {
             origin: PanelOrigin::Pointer,
         });
         app.finish_panel_drag(x, y, 1_000.0);
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "lockSession action fired before the generic snap commit"
+        );
+        let snap = app.typed_config.timing.step_snap;
+        let ext = app.typed_config.timing.external_change;
+        app.tick(1_000 + snap.ceil() as u64);
         assert_eq!(calls.lock().unwrap().as_slice(), &[true]);
         assert!(app.models.lock_session.dnd_enabled);
         let step = app
             .models
             .step_live("lockSession")
             .expect("lockSession step");
-        assert_eq!(
-            (step.display, step.target),
-            (0.0, 0.0),
-            "lockSession action click leaves the disc at its default slot"
-        );
-        app.tick(1_500);
+        assert_eq!(step.target, 0.0);
+        assert!((step.display - 1.0).abs() < 0.001);
+        assert!(step.is_animating());
+        app.tick(1_000 + snap.ceil() as u64 + ext.ceil() as u64 + 20);
         let step = app
             .models
             .step_live("lockSession")
             .expect("lockSession step");
         assert_eq!((step.display, step.target), (0.0, 0.0));
+        assert!(!step.is_animating());
     }
 
     #[test]
@@ -10579,7 +10615,6 @@ mod tests {
         app.tick(1_300);
         assert_eq!(app.panel_hub.current(), Some("lockSession"));
         let (x0, y0) = step_point(&app, "lockSession", 0.0);
-        let (x1, y1) = step_point(&app, "lockSession", 1.3);
         send_pointer(
             &mut app,
             PointerKind::Press(PRIMARY_POINTER_BUTTON),
@@ -10587,24 +10622,56 @@ mod tests {
             y0,
             1_400,
         );
-        send_pointer(&mut app, PointerKind::Motion, x1, y1, 1_410);
-        let dragged = app
-            .models
-            .step_live("lockSession")
-            .expect("lockSession step")
-            .display;
-        assert!(
-            (dragged - 1.3).abs() < 0.3,
-            "lockSession drag did not move the disc: {dragged}"
-        );
-        assert!(dnd_calls.lock().unwrap().is_empty());
+        let mut now = 1_410;
+        let mut last = (x0, y0);
+        let mut previous = 0.0f64;
+        for target in [0.3, 0.7, 1.0, 1.3] {
+            let (mx, my) = step_point(&app, "lockSession", target);
+            send_pointer(&mut app, PointerKind::Motion, mx, my, now);
+            let dragged = app
+                .models
+                .step_live("lockSession")
+                .expect("lockSession step")
+                .display;
+            assert!(
+                dragged > previous,
+                "lockSession drag did not advance toward {target}: {dragged}"
+            );
+            assert!(
+                (dragged - target).abs() < 0.2,
+                "lockSession drag stopped following pointer at {target}: {dragged}"
+            );
+            previous = dragged;
+            app.tick(now + 32);
+            app.tick(now + 64);
+            let held = app
+                .models
+                .step_live("lockSession")
+                .expect("lockSession step")
+                .display;
+            assert!(
+                (held - dragged).abs() < 0.001,
+                "lockSession disc returned mid-drag: {dragged} -> {held}"
+            );
+            assert!(dnd_calls.lock().unwrap().is_empty());
+            last = (mx, my);
+            now += 100;
+        }
         send_pointer(
             &mut app,
             PointerKind::Release(PRIMARY_POINTER_BUTTON),
-            x1,
-            y1,
-            1_420,
+            last.0,
+            last.1,
+            now,
         );
+        assert!(
+            dnd_calls.lock().unwrap().is_empty(),
+            "lockSession action fired before release snap commit"
+        );
+        let snap = app.typed_config.timing.step_snap;
+        let ext = app.typed_config.timing.external_change;
+        let commit = now + snap.ceil() as u64;
+        app.tick(commit);
         assert_eq!(dnd_calls.lock().unwrap().as_slice(), &[true]);
         assert!(app.models.lock_session.dnd_enabled);
         let step = app
@@ -10612,9 +10679,19 @@ mod tests {
             .step_live("lockSession")
             .expect("lockSession step");
         assert_eq!(step.target, 0.0);
-        assert!(step.display > 0.0 && step.is_animating());
-        let ext = app.typed_config.timing.external_change;
-        app.tick(1_420 + ext.ceil() as u64 + 20);
+        assert!((step.display - 1.0).abs() < 0.001);
+        assert!(step.is_animating());
+        app.tick(commit + (ext / 2.0).ceil() as u64);
+        let mid = app
+            .models
+            .step_live("lockSession")
+            .expect("lockSession step")
+            .display;
+        assert!(
+            mid > 0.0 && mid < 1.0,
+            "lockSession return glide jumped: {mid}"
+        );
+        app.tick(commit + ext.ceil() as u64 + 20);
         let settled = app
             .models
             .step_live("lockSession")
