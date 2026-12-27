@@ -6852,9 +6852,9 @@ mod tests {
         assert!((window.drop_pulse_alpha() - 1.0).abs() < 1e-6);
         window.tick(1_048, &hub);
         assert_eq!(window.drop_pulse_deadline_ms(), Some(1_064));
-        assert!((window.drop_pulse_phase() - 48.0 / 640.0).abs() < 1e-6);
+        assert!((window.drop_pulse_phase() - 48.0 / 1280.0).abs() < 1e-6);
         assert!((0.45..1.0).contains(&window.drop_pulse_alpha()));
-        window.tick(1_320, &hub);
+        window.tick(1_640, &hub);
         assert!((window.drop_pulse_phase() - 0.5).abs() < 1e-6);
         assert!((window.drop_pulse_alpha() - 0.45).abs() < 1e-6);
         window.clear_drop_hover();

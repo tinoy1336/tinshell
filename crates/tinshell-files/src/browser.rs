@@ -308,7 +308,7 @@ pub struct ClosingConfirmation {
 
 /// Frame cadence and period for the pulsing drag-and-drop target glow.
 pub const DROP_PULSE_FRAME_MS: u64 = 16;
-pub const DROP_PULSE_PERIOD_MS: u64 = 640;
+pub const DROP_PULSE_PERIOD_MS: u64 = 1280;
 
 /// Valid drag-and-drop target currently under the pointer in one window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
