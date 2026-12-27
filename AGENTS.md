@@ -434,7 +434,7 @@ App operations:
 
 | App | Operations |
 | --- | --- |
-| `annotate` | `ping`, `open [<image-path>]` (an empty path opens an empty editor), `save`, `close`, `config get\|set\|reload\|all`. |
+| `annotate` | `ping`, `open [<image-path>]` (an empty path opens an empty editor), `save`, `close`, `reopen-last` (reopens the newest closed editor or opens a blank editor when the stack is empty), `config get\|set\|reload\|all`. |
 | `clipboard` | `toggle`, `show`, `hide`, `focus-search`, `history [<limit>]`, `entry <id> [--reveal]`, `clear`, `delete <id>`, `pin <id>`, `unpin <id>`, `debug`, `dump-heap <absolute-path>`, `config get\|set\|reload`. |
 | `dock` | `config get\|set\|reload\|update`, `debug geo\|gc\|windows\|toplevels\|state\|redraw\|menu\|wifi\|screengrab\|overflow\|region\|focus`, `menu wifi\|bluetooth\|close\|screengrab-capture\|screengrab-settings`, `screengrab capture still\|video fullscreen\|window\|select`, `tablet get\|set`, `quit`. |
 | `files` | `ping`, `open [path]`, `new [path]`, `navigate <path>`, `up`, `back`, `forward`, `reload`, `close`, `toggle-hidden`, `mkdir <name>`, `rename <new-name>`, `trash`, `reveal <path>`, `config get\|set\|reload\|all`. |
@@ -545,8 +545,14 @@ State rules:
   colours most recent first seeded from `tools.colours`, and a validated
   `windows` `WindowSession` with per-editor `state` (`sourcePath`, `imagePath`,
   `workingPath`, `strokes`, `redoStack`, `mode`, `colour`, `lineWidth`,
-  `dirty`, `toolsScroll`, width, height, `titleBase`). Records whose source,
-  image and working paths are all gone are pruned.
+  `dirty`, `toolsScroll`, width, height, `titleBase`, plus the unified undo/redo
+  history steps). Records whose source, image and working paths are all gone
+  are pruned. A `closed` array holds the explicit-close reopen stack, newest
+  first, capped at 20 entries of `{key?, state, geometry?}` where `state` is the
+  same editor payload and `geometry` carries the shared
+  `{x, y, w, h, workspace_id?, workspace_name?, output_name?,
+  output_description?}` placement; in-memory documents with no image path are
+  never recorded.
 - `~/.local/state/tinshell/apps/notes/state.json`: `notes` array of
   `{path, ws, x, y, w, h}` with optional workspace/output identity, `cursor`,
   `selection` endpoints and `scrollOffset`; `closed` array of paths or
@@ -1424,8 +1430,21 @@ Notes, files, annotate and media:
   transient save-as and custom-colour dialogs never restore. Restore falls back
   to an existing working target as a clean image, clamps missing outputs to
   primary and missing workspaces to current, and gives unique titles and stable
-  `annotate-<n>` keys. Explicit user close removes the record; lazy unmount,
-  restart and teardown preserve it. Ctrl+V with no text popover pastes
+  `annotate-<n>` keys. Explicit user close removes the record from `windows`
+  and pushes the editor payload plus its sampled geometry/workspace/output onto
+  the top of the `closed` stack (in-memory documents skipped); lazy unmount,
+  restart and teardown preserve open records and never add to the closed stack.
+  `annotate reopen-last` (and the app's reopen-or-blank path) pops the newest
+  restorable closed entry, pruning entries whose source, image and working
+  paths are all gone, re-decodes the image (falling back to an existing working
+  target as a clean image), restores the editor's strokes, undo/redo history,
+  dirty flag, tool/colour/width state, title and live size, resolves missing
+  outputs to the primary output and missing unnamed workspaces to the current
+  one while keeping a saved missing named workspace on its own id, registers
+  the window map rule before mapping, dispatches workspace focus, and maps the
+  editor on that saved workspace. An empty closed stack falls back to a normal
+  blank editor window; `annotate open` remains the open-a-window path for a
+  chosen image or an empty editor. Ctrl+V with no text popover pastes
   clipboard image data or the first still image in a file URI list as an
   in-memory document, replacing the active editor's image and clearing strokes
   and history without binding the source path; the text popover keeps text

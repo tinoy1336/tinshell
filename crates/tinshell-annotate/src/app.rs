@@ -9,7 +9,8 @@ use cairo::ImageSurface;
 use tinshell_app::session::{
     CloseMode, HYPR_COMMAND_TIMEOUT, HyprlandBridge, PlacementConfig, PlacementContext,
     PlacementTracker, PlacementWindow, PlacementWorkspace, STATE_WRITE_DEBOUNCE_MS, SystemHyprland,
-    WindowGeometry, WindowRecord, WindowSession, path_exists, run_bounded,
+    WindowGeometry, WindowRecord, WindowSession, map_rule_code_named, path_exists,
+    resolve_placement, run_bounded, unique_restore_rule_name,
 };
 use tinshell_app::{
     AppEnv, AppError, AxisSource, CommandRegistry, ConfigApp, DragStartRequest, LazyAppSpec,
@@ -35,12 +36,14 @@ use crate::hypr::{
 };
 use crate::layout::ids;
 use crate::load::PendingImageLoad;
-use crate::state::{AnnotateState, AnnotateWindowPayload};
+use crate::state::{AnnotateClosedWindow, AnnotateState, AnnotateWindowPayload};
 use crate::tools::ToolMode;
 use crate::window::resolve_target;
 
 /// Cadence for sampling compositor window geometry while editors are open.
 const SESSION_POLL_MS: u64 = 2000;
+/// Closed-window reopen stack cap.
+const CLOSED_STACK_MAX: usize = 20;
 
 struct PendingPlacement {
     editor_id: u64,
@@ -57,6 +60,46 @@ struct ImageDragSource {
     start_y: f64,
     path: String,
     started: bool,
+}
+
+/// Focus the workspace a reopened editor was placed on.
+fn workspace_focus_dispatch(workspace: f64) -> String {
+    let number = if workspace.is_finite() && workspace.fract() == 0.0 {
+        format!("{}", workspace as i64)
+    } else {
+        format!("{workspace}")
+    };
+    format!("hl.dsp.focus({{ workspace = {number} }})")
+}
+
+/// Declare saved workspaces missing from the compositor so a reopened editor
+/// keeps its own workspace instead of clamping to the active one.
+fn with_saved_workspaces(
+    mut context: PlacementContext,
+    geometries: &[WindowGeometry],
+) -> PlacementContext {
+    for geometry in geometries {
+        let Some(id) = geometry.workspace_id.filter(|id| id.is_finite()) else {
+            continue;
+        };
+        let Some(name) = geometry
+            .workspace_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        let known = context.workspaces.iter().any(|workspace| {
+            (workspace.id - id).abs() < f64::EPSILON || workspace.name.as_deref() == Some(name)
+        });
+        if !known {
+            context.workspaces.push(PlacementWorkspace {
+                id,
+                name: Some(name.to_string()),
+            });
+        }
+    }
+    context
 }
 
 fn map_axis_source(source: AxisSource) -> ScrollSource {
@@ -403,7 +446,7 @@ impl AnnotateApp {
         let ids: Vec<u64> = self.editors.iter().map(|editor| editor.id).collect();
         for id in ids {
             if let Some(index) = self.editors.iter().position(|editor| editor.id == id) {
-                self.remove_editor_at(index);
+                let _ = self.remove_editor_at(index);
             }
         }
         for mut dialog in self.save_dialogs.drain(..) {
@@ -811,6 +854,103 @@ impl AnnotateApp {
         self.create_editor(None)
     }
 
+    /// Reopen the newest closed editor, or open a blank editor when none remain.
+    pub fn reopen_or_blank(&mut self) {
+        if !self.restored_once {
+            self.restore_once(self.now_ms);
+        }
+        if !self.reopen_last_closed() {
+            self.open_empty();
+        }
+    }
+
+    /// Pop the newest restorable closed editor, register its placement rule on
+    /// the saved workspace, map it there and focus that workspace.
+    pub fn reopen_last_closed(&mut self) -> bool {
+        self.state.reload();
+        let mut stack = self.state.closed();
+        while !stack.is_empty() {
+            let entry = stack.remove(0);
+            let _ = self.state.set_closed(&stack);
+            let Some((load_path, from_working)) = resolve_restore_image(&entry.state) else {
+                continue;
+            };
+            let mut payload = entry.state;
+            if from_working {
+                let path_text = load_path.to_string_lossy().into_owned();
+                payload.source_path = Some(path_text.clone());
+                payload.image_path = Some(path_text.clone());
+                payload.working_path = Some(path_text);
+                payload.strokes.clear();
+                payload.redo_stack.clear();
+                payload.undo_steps.clear();
+                payload.redo_steps.clear();
+                payload.dirty = false;
+            }
+            let id = self.allocate_restore_id(entry.key.as_deref().unwrap_or("annotate-0"));
+            let mut editor = EditorWindow::new(id, &self.config, &mut self.state);
+            editor.load(Some(&load_path));
+            if editor.image.is_none() {
+                continue;
+            }
+            let geometry = entry.geometry.unwrap_or_else(|| {
+                let width = payload.width.unwrap_or(630.0);
+                let height = payload.height.unwrap_or(450.0);
+                WindowGeometry::new(0.0, 0.0, width, height)
+            });
+            let width = payload.width.unwrap_or(geometry.w).max(1.0);
+            let height = payload.height.unwrap_or(geometry.h).max(1.0);
+            let base = payload
+                .title_base
+                .clone()
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| {
+                    load_path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "annotate".to_string())
+                });
+            let title = self.unique_title(&base, Some(id));
+            editor.configure(width.round() as u32, height.round() as u32);
+            editor.set_title_base(base);
+            editor.set_display_title(title.clone());
+            editor.restore_snapshot(&payload, width);
+
+            let key = format!("annotate-{id}");
+            self.placement
+                .set_config(PlacementConfig::new(self.app_id(), "annotate-restore"));
+            let mut context = self.placement_context.clone();
+            if self.workspace_context.is_none() {
+                context.populate_from_hypr(self.placement_hypr.as_mut());
+            }
+            let context = with_saved_workspaces(context, std::slice::from_ref(&geometry));
+            let resolved = resolve_placement(&geometry, &context);
+            let seq = self.placement.next_rule_seq();
+            let config = self.placement.config().clone();
+            let window =
+                PlacementWindow::new(key.clone(), title.clone(), resolved.geometry.clone());
+            let name = unique_restore_rule_name(&config.rule_prefix, seq);
+            let code = map_rule_code_named(&name, &window, &config);
+            let _ = self.placement_hypr.eval(&code);
+            if let Some(workspace) = resolved.geometry.workspace_id {
+                let _ = self
+                    .placement_hypr
+                    .dispatch(&workspace_focus_dispatch(workspace));
+            }
+            editor.present();
+            self.editors.push(editor);
+            self.placement.track_window(&key, title, None, self.now_ms);
+            let mut placed = resolved.geometry;
+            placed.w = width;
+            placed.h = height;
+            self.placement.set_geometry(key.clone(), placed);
+            self.active_key = Some(key);
+            self.mark_session_dirty();
+            return true;
+        }
+        false
+    }
+
     fn create_editor(&mut self, path: Option<PathBuf>) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -1116,11 +1256,35 @@ impl AnnotateApp {
         let Some(index) = self.editors.iter().position(|editor| editor.id == id) else {
             return self.editors.is_empty();
         };
+        let snapshot = if mode.removes_record() && !self.editors[index].is_torn_down() {
+            Some({
+                let (width, height) = self.editors[index].mapped_size(&self.config);
+                let mut payload = self.editors[index].snapshot_payload(&self.config);
+                if payload.width.is_none() {
+                    payload.width = Some(width);
+                }
+                if payload.height.is_none() {
+                    payload.height = Some(height);
+                }
+                payload
+            })
+        } else {
+            None
+        };
+        let key_before = format!("annotate-{id}");
         if mode.preserves_record() {
             self.write_session_now();
         }
-        let key = self.remove_editor_at(index);
+        let (key, removed_geometry) = self.remove_editor_at(index);
         if mode.removes_record() {
+            if let Some(payload) = snapshot {
+                let geometry = removed_geometry.unwrap_or_else(|| {
+                    let width = payload.width.unwrap_or(630.0);
+                    let height = payload.height.unwrap_or(450.0);
+                    WindowGeometry::new(0.0, 0.0, width, height)
+                });
+                self.record_closed(&key_before, payload, Some(geometry));
+            }
             self.write_session_now();
         } else if self.active_key.as_deref() == Some(&key) {
             self.active_key = self
@@ -1138,7 +1302,35 @@ impl AnnotateApp {
         }
     }
 
-    fn remove_editor_at(&mut self, index: usize) -> String {
+    /// Record a user close at the top of the reopen stack. In-memory or empty
+    /// documents have no backing image path and are skipped.
+    fn record_closed(
+        &mut self,
+        key: &str,
+        payload: AnnotateWindowPayload,
+        geometry: Option<WindowGeometry>,
+    ) {
+        if payload.source_path.is_none()
+            && payload.image_path.is_none()
+            && payload.working_path.is_none()
+        {
+            return;
+        }
+        let mut stack = self.state.closed();
+        stack.retain(|entry| entry.key.as_deref() != Some(key));
+        stack.insert(
+            0,
+            AnnotateClosedWindow {
+                key: Some(key.to_string()),
+                state: payload,
+                geometry,
+            },
+        );
+        stack.truncate(CLOSED_STACK_MAX);
+        let _ = self.state.set_closed(&stack);
+    }
+
+    fn remove_editor_at(&mut self, index: usize) -> (String, Option<WindowGeometry>) {
         let id = self.editors[index].id;
         let key = format!("annotate-{id}");
         self.close_dialogs_for(id);
@@ -1148,25 +1340,25 @@ impl AnnotateApp {
         if !self.editors.iter().any(|editor| editor.loading) {
             self.load_frame_ms = None;
         }
-        self.untrack_placement(&key);
+        let geometry = self.untrack_placement(&key);
         if self.active_key.as_deref() == Some(&key) {
             self.active_key = self
                 .editors
                 .last()
                 .map(|editor| format!("annotate-{}", editor.id));
         }
-        key
+        (key, geometry)
     }
 
-    fn untrack_placement(&mut self, key: &str) {
+    fn untrack_placement(&mut self, key: &str) -> Option<WindowGeometry> {
         if self.placement.address_for(key).is_some() {
-            let _ = self
+            return self
                 .placement
                 .untrack_window(key, self.placement_hypr.as_mut());
-            return;
         }
         let entries: std::collections::BTreeMap<String, WindowGeometry> =
             self.placement.entries().into_iter().collect();
+        let removed = entries.get(key).cloned();
         let active: Vec<(String, String, Option<WindowGeometry>)> = self
             .editors
             .iter()
@@ -1185,6 +1377,7 @@ impl AnnotateApp {
             self.placement
                 .track_window(&candidate, title, None, self.now_ms);
         }
+        removed
     }
 
     fn save_dialog_event(&mut self, editor_id: u64, event: &WindowEvent) {
@@ -3369,6 +3562,354 @@ mod tests {
             .collect();
         assert_eq!(titles.len(), 2);
         assert_ne!(titles[0], titles[1]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn explicit_close_records_closed_stack_while_unmount_and_restart_keep_open_records() {
+        let dir = scratch("closed-record");
+        let image = fixture(&dir, "shot.png");
+        let mut app = test_app(&dir);
+        let id = app.open_resolved(&image);
+        let key = format!("annotate-{id}");
+        draw_stroke(&mut app, &key, 630.0, 450.0);
+        app.tick(300);
+        assert_eq!(app.state.closed().len(), 0);
+        assert!(app.close_editor(id));
+        assert_eq!(app.state.windows().windows.len(), 0);
+        let closed = app.state.closed();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].key.as_deref(), Some("annotate-1"));
+        assert_eq!(closed[0].state.strokes.len(), 1);
+        assert!(
+            closed[0]
+                .state
+                .source_path
+                .as_deref()
+                .is_some_and(|path| path.ends_with("shot.png"))
+        );
+        assert!(
+            closed[0]
+                .geometry
+                .as_ref()
+                .is_some_and(|geometry| geometry.w == 630.0 && geometry.h == 450.0)
+        );
+        assert_eq!(app.editor_count(), 0);
+
+        // Lazy unmount preserves open records and does not add closed entries.
+        let id2 = app.open_resolved(&image);
+        let key2 = format!("annotate-{id2}");
+        draw_stroke(&mut app, &key2, 630.0, 450.0);
+        app.tick(600);
+        app.unmount_lazy();
+        assert_eq!(app.editor_count(), 0);
+        assert_eq!(app.state.windows().windows.len(), 1);
+        assert_eq!(app.state.closed().len(), 1);
+
+        let mut restored = test_app(&dir);
+        restored.mount_lazy().unwrap();
+        assert_eq!(restored.editor_count(), 1);
+        let restored_id = restored.editors[0].id;
+        assert!(restored.close_editor_with_mode(restored_id, CloseMode::Unmount));
+        assert_eq!(restored.editor_count(), 0);
+        assert_eq!(restored.state.windows().windows.len(), 1);
+        assert_eq!(restored.state.closed().len(), 1);
+
+        let restart_id = restored.open_resolved(&image);
+        restored.tick(700);
+        let open_before = restored.state.windows().windows.len();
+        let _ = restored.close_editor_with_mode(restart_id, CloseMode::Restart);
+        assert_eq!(restored.state.windows().windows.len(), open_before);
+        assert_eq!(restored.state.closed().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reopen_last_restores_image_strokes_history_dirty_and_saved_workspace() {
+        let dir = scratch("reopen-state");
+        let image = fixture(&dir, "shot.png");
+        let (mut app, log) = test_app_with_bridge(&dir);
+        app.set_workspace_context(
+            vec![
+                PlacementWorkspace {
+                    id: 1.0,
+                    name: Some("one".into()),
+                },
+                PlacementWorkspace {
+                    id: 4.0,
+                    name: Some("4".into()),
+                },
+            ],
+            Some(1.0),
+        );
+        app.output_event(&OutputEvent {
+            output: OutputInfo {
+                id: tinshell_app::OutputId(1),
+                mode_width: 1920,
+                mode_height: 1080,
+                scale: 1,
+                ..OutputInfo::default()
+            },
+            change: tinshell_app::event::OutputChange::Added,
+        });
+        let id = app.open_resolved(&image);
+        let key = format!("annotate-{id}");
+        app.placement.set_geometry(
+            key.clone(),
+            WindowGeometry {
+                x: 200.0,
+                y: 100.0,
+                w: 630.0,
+                h: 450.0,
+                workspace_id: Some(4.0),
+                workspace_name: Some("4".into()),
+                output_name: None,
+                output_description: None,
+            },
+        );
+        app.editor_mut(id)
+            .unwrap()
+            .push_stroke(crate::tools::Stroke::Arrow {
+                colour: "#fff".into(),
+                width: 2.0,
+                from: [0.0, 0.0],
+                to: [4.0, 4.0],
+            });
+        app.editor_mut(id)
+            .unwrap()
+            .push_stroke(crate::tools::Stroke::Freehand {
+                colour: "#fff".into(),
+                width: 2.0,
+                points: vec![[1.0, 1.0], [2.0, 2.0]],
+                highlighter: false,
+            });
+        app.editor_mut(id).unwrap().undo();
+        assert_eq!(app.editor(id).unwrap().strokes.len(), 1);
+        assert_eq!(app.editor(id).unwrap().redo_depth(), 1);
+        assert!(app.editor(id).unwrap().dirty);
+        assert!(app.close_editor(id));
+        assert_eq!(app.editor_count(), 0);
+        {
+            let mut captured = log.lock().unwrap();
+            captured.eval.clear();
+            captured.dispatch.clear();
+        }
+
+        app.reopen_or_blank();
+        assert_eq!(app.editor_count(), 1);
+        let restored_id = app.editors[0].id;
+        let editor = app.editor(restored_id).unwrap();
+        assert_eq!(editor.image.as_ref().unwrap().path, image);
+        assert_eq!(editor.strokes.len(), 1);
+        assert_eq!(editor.redo_depth(), 1);
+        assert!(editor.dirty);
+        assert_eq!(editor.title(), "shot.png");
+        assert!(app.state.closed().is_empty());
+        {
+            let captured = log.lock().unwrap();
+            assert_eq!(captured.eval.len(), 1);
+            assert!(
+                captured.eval[0].contains("workspace = \"4 silent\""),
+                "{}",
+                captured.eval[0]
+            );
+            assert!(
+                captured.eval[0].contains("move = { 200, 100 }"),
+                "{}",
+                captured.eval[0]
+            );
+            assert!(
+                captured.eval[0].contains("size = { 630, 450 }"),
+                "{}",
+                captured.eval[0]
+            );
+            assert_eq!(captured.dispatch, vec!["hl.dsp.focus({ workspace = 4 })"]);
+        }
+        let restored_key = format!("annotate-{restored_id}");
+        let placed = app.placement.geometry(&restored_key).unwrap();
+        assert_eq!(placed.workspace_id, Some(4.0));
+        assert_eq!((placed.x, placed.y), (200.0, 100.0));
+        app.editor_mut(restored_id).unwrap().redo();
+        assert_eq!(app.editor(restored_id).unwrap().strokes.len(), 2);
+        app.editor_mut(restored_id).unwrap().undo();
+        assert_eq!(app.editor(restored_id).unwrap().strokes.len(), 1);
+        assert_eq!(app.editor(restored_id).unwrap().redo_depth(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reopen_last_skips_missing_images_and_falls_back_to_blank_when_exhausted() {
+        let dir = scratch("reopen-missing");
+        let first = fixture(&dir, "first.png");
+        let second = fixture(&dir, "second.png");
+        let mut app = test_app(&dir);
+        let a = app.open_resolved(&first);
+        assert!(app.close_editor(a));
+        let b = app.open_resolved(&second);
+        assert!(app.close_editor(b));
+        assert_eq!(app.state.closed().len(), 2);
+        std::fs::remove_file(&second).unwrap();
+        app.reopen_or_blank();
+        assert_eq!(app.editor_count(), 1);
+        assert_eq!(
+            app.editor(app.editors[0].id)
+                .unwrap()
+                .image
+                .as_ref()
+                .unwrap()
+                .path,
+            first
+        );
+        assert!(app.state.closed().is_empty());
+
+        let rid = app.editors[0].id;
+        assert!(app.close_editor(rid));
+        std::fs::remove_file(&first).unwrap();
+        app.reopen_or_blank();
+        assert_eq!(app.editor_count(), 1);
+        assert!(app.editor(app.editors[0].id).unwrap().image.is_none());
+        assert!(app.state.closed().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reopen_clamps_missing_output_and_restores_saved_workspace() {
+        let dir = scratch("reopen-clamp");
+        let image = fixture(&dir, "shot.png");
+        let (mut app, log) = test_app_with_bridge(&dir);
+        app.set_workspace_context(
+            vec![
+                PlacementWorkspace {
+                    id: 1.0,
+                    name: Some("one".into()),
+                },
+                PlacementWorkspace {
+                    id: 5.0,
+                    name: Some("five".into()),
+                },
+            ],
+            Some(5.0),
+        );
+        app.output_event(&OutputEvent {
+            output: OutputInfo {
+                id: tinshell_app::OutputId(1),
+                mode_width: 1920,
+                mode_height: 1080,
+                scale: 1,
+                ..OutputInfo::default()
+            },
+            change: tinshell_app::event::OutputChange::Added,
+        });
+        let id = app.open_resolved(&image);
+        let key = format!("annotate-{id}");
+        app.placement.set_geometry(
+            key.clone(),
+            WindowGeometry {
+                x: 3000.0,
+                y: 1400.0,
+                w: 630.0,
+                h: 450.0,
+                workspace_id: Some(9.0),
+                workspace_name: Some("far".into()),
+                output_name: Some("MISSING".into()),
+                output_description: None,
+            },
+        );
+        assert!(app.close_editor(id));
+        {
+            let mut captured = log.lock().unwrap();
+            captured.eval.clear();
+            captured.dispatch.clear();
+        }
+        app.reopen_or_blank();
+        assert_eq!(app.editor_count(), 1);
+        {
+            let captured = log.lock().unwrap();
+            assert_eq!(captured.eval.len(), 1);
+            assert!(
+                captured.eval[0].contains("workspace = \"9 silent\""),
+                "{}",
+                captured.eval[0]
+            );
+            assert!(
+                captured.eval[0].contains("move = { 1290, 630 }"),
+                "{}",
+                captured.eval[0]
+            );
+            assert_eq!(captured.dispatch, vec!["hl.dsp.focus({ workspace = 9 })"]);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+
+        let dir2 = scratch("reopen-clamp-unnamed");
+        let image2 = fixture(&dir2, "shot.png");
+        let (mut app2, log2) = test_app_with_bridge(&dir2);
+        app2.set_workspace_context(
+            vec![
+                PlacementWorkspace {
+                    id: 1.0,
+                    name: Some("one".into()),
+                },
+                PlacementWorkspace {
+                    id: 5.0,
+                    name: Some("five".into()),
+                },
+            ],
+            Some(5.0),
+        );
+        app2.output_event(&OutputEvent {
+            output: OutputInfo {
+                id: tinshell_app::OutputId(1),
+                mode_width: 1920,
+                mode_height: 1080,
+                scale: 1,
+                ..OutputInfo::default()
+            },
+            change: tinshell_app::event::OutputChange::Added,
+        });
+        let id2 = app2.open_resolved(&image2);
+        let key2 = format!("annotate-{id2}");
+        app2.placement.set_geometry(
+            key2.clone(),
+            WindowGeometry {
+                x: 40.0,
+                y: 50.0,
+                w: 630.0,
+                h: 450.0,
+                workspace_id: Some(9.0),
+                workspace_name: None,
+                output_name: None,
+                output_description: None,
+            },
+        );
+        assert!(app2.close_editor(id2));
+        {
+            let mut captured = log2.lock().unwrap();
+            captured.eval.clear();
+            captured.dispatch.clear();
+        }
+        app2.reopen_or_blank();
+        assert_eq!(app2.editor_count(), 1);
+        {
+            let captured = log2.lock().unwrap();
+            assert_eq!(captured.eval.len(), 1);
+            assert!(
+                captured.eval[0].contains("workspace = \"5 silent\""),
+                "{}",
+                captured.eval[0]
+            );
+            assert_eq!(captured.dispatch, vec!["hl.dsp.focus({ workspace = 5 })"]);
+        }
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    #[test]
+    fn reopen_with_empty_closed_stack_opens_a_blank_editor() {
+        let dir = scratch("reopen-empty");
+        let mut app = test_app(&dir);
+        app.reopen_or_blank();
+        assert_eq!(app.editor_count(), 1);
+        assert!(app.editor(app.editors[0].id).unwrap().image.is_none());
+        assert_eq!(app.pending_placements(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -13,6 +13,7 @@ pub const COMMAND_PATHS: &[&[&str]] = &[
     &["open"],
     &["save"],
     &["close"],
+    &["reopen-last"],
     &["config", "get"],
     &["config", "set"],
     &["config", "reload"],
@@ -26,6 +27,7 @@ pub fn register(registry: &mut CommandRegistry<AnnotateApp>) {
             ["open"] => registry.register(path, open),
             ["save"] => registry.register(path, save),
             ["close"] => registry.register(path, close),
+            ["reopen-last"] => registry.register(path, reopen_last),
             ["config", "get"] | ["config", "set"] | ["config", "reload"] | ["config", "all"] => {}
             _ => registry.register_stub(path),
         }
@@ -69,6 +71,14 @@ fn save_reply(result: SaveResult) -> Reply {
 
 fn close(app: &mut AnnotateApp, _args: &[String]) -> Reply {
     app.close_editors();
+    Reply::text("ok")
+}
+
+fn reopen_last(app: &mut AnnotateApp, tokens: &[String]) -> Reply {
+    if !tokens.is_empty() {
+        return Reply::error(ErrorKind::Usage, "usage: annotate reopen-last");
+    }
+    app.reopen_or_blank();
     Reply::text("ok")
 }
 
@@ -321,6 +331,53 @@ mod tests {
             reply,
             Reply::error(ErrorKind::InvalidValue, "no editor window")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reopen_last_command_restores_closed_editor_and_blank_falls_back() {
+        let dir = scratch("reopen-command");
+        let mut app = app_at(&dir);
+        app.effects = Box::new(FakeEffects(Arc::new(Mutex::new(Recorded::default()))));
+        let registry = app.register_commands();
+        let image = fixture(&dir, "shot.png");
+        assert_eq!(
+            invoke(
+                &mut app,
+                &registry,
+                &["annotate", "open", &image.to_string_lossy()]
+            ),
+            Reply::text("ok")
+        );
+        settle_loads(&mut app);
+        assert_eq!(
+            invoke(&mut app, &registry, &["annotate", "reopen-last", "extra"]),
+            Reply::error(ErrorKind::Usage, "usage: annotate reopen-last")
+        );
+        assert_eq!(
+            invoke(&mut app, &registry, &["annotate", "close"]),
+            Reply::text("ok")
+        );
+        assert_eq!(app.editor_count(), 0);
+        assert_eq!(app.state.closed().len(), 1);
+        assert_eq!(
+            invoke(&mut app, &registry, &["annotate", "reopen-last"]),
+            Reply::text("ok")
+        );
+        assert_eq!(app.editor_count(), 1);
+        assert_eq!(app.newest().unwrap().image.as_ref().unwrap().path, image);
+        assert_eq!(
+            invoke(&mut app, &registry, &["annotate", "close"]),
+            Reply::text("ok")
+        );
+        std::fs::remove_file(&image).unwrap();
+        assert_eq!(
+            invoke(&mut app, &registry, &["annotate", "reopen-last"]),
+            Reply::text("ok")
+        );
+        assert_eq!(app.editor_count(), 1);
+        assert!(app.newest().unwrap().image.is_none());
+        assert!(app.state.closed().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

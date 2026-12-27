@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tinshell_app::session::{WindowRecord, WindowSession, path_exists};
+use tinshell_app::session::{WindowGeometry, WindowRecord, WindowSession, path_exists};
 use tinshell_config::ConfigStore;
 use tinshell_paths::Paths;
 use tinshell_state::{StateKey, StateStore};
@@ -287,6 +287,43 @@ impl AnnotateWindowPayload {
     }
 }
 
+/// One explicitly closed annotate window kept at the top of the reopen stack.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotateClosedWindow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    pub state: AnnotateWindowPayload,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<WindowGeometry>,
+}
+
+impl AnnotateClosedWindow {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(key) = &self.key
+            && !valid_string(key, 512)
+        {
+            return Err("annotate closed window key is invalid".to_string());
+        }
+        self.state.validate()?;
+        if let Some(geometry) = &self.geometry {
+            geometry.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn is_valid_value(value: &Value) -> bool {
+        serde_json::from_value::<Self>(value.clone()).is_ok_and(|entry| entry.validate().is_ok())
+    }
+}
+
+/// Validate a `closed` state value.
+pub fn valid_annotate_closed_value(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|items| items.iter().all(AnnotateClosedWindow::is_valid_value))
+}
+
 /// Validate a `windows` state value including each editor payload.
 pub fn valid_annotate_windows_value(value: &Value) -> bool {
     let Some(session) = WindowSession::from_value(value) else {
@@ -317,6 +354,7 @@ impl AnnotateState {
                     .is_some_and(|items| items.iter().all(Value::is_string))
             }),
             windows_state_key(),
+            StateKey::new("closed", valid_annotate_closed_value),
         ];
         Self {
             store: StateStore::for_app(paths, STATE_APP, "state.json", 1, keys),
@@ -385,6 +423,27 @@ impl AnnotateState {
             return true;
         }
         self.store.set("windows", value)
+    }
+
+    pub fn closed(&self) -> Vec<AnnotateClosedWindow> {
+        self.store
+            .get("closed")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| serde_json::from_value(item.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn set_closed(&mut self, closed: &[AnnotateClosedWindow]) -> bool {
+        let value = serde_json::to_value(closed).unwrap_or_else(|_| json!([]));
+        if self.store.get("closed") == Some(&value) {
+            return true;
+        }
+        self.store.set("closed", value)
     }
 
     /// True when durable state records an editor whose image still exists.
@@ -656,6 +715,43 @@ mod tests {
             active: None,
         }));
         assert!(state.restore_signal());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn closed_stack_validates_entries_geometry_and_payloads() {
+        let dir = scratch("closed-stack");
+        let paths = paths_at(&dir);
+        let image = dir.join("shot.png");
+        std::fs::write(&image, b"fixture").unwrap();
+        let payload = sample_payload(&image.to_string_lossy());
+        let entry = AnnotateClosedWindow {
+            key: Some("annotate-3".into()),
+            state: payload.clone(),
+            geometry: Some(WindowGeometry {
+                x: 10.0,
+                y: 20.0,
+                w: 630.0,
+                h: 450.0,
+                workspace_id: Some(4.0),
+                workspace_name: Some("4".into()),
+                output_name: Some("eDP-1".into()),
+                output_description: None,
+            }),
+        };
+        let mut state = AnnotateState::for_paths(&paths);
+        assert!(state.set_closed(std::slice::from_ref(&entry)));
+        assert_eq!(state.closed(), vec![entry.clone()]);
+
+        let mut bad_geometry = AnnotateClosedWindow {
+            key: Some("annotate-4".into()),
+            state: payload,
+            geometry: Some(WindowGeometry::new(0.0, 0.0, 0.0, 450.0)),
+        };
+        assert!(!state.set_closed(&[bad_geometry.clone()]));
+        bad_geometry.geometry = Some(WindowGeometry::new(0.0, 0.0, 630.0, 450.0));
+        bad_geometry.state.mode = "bogus".into();
+        assert!(!state.set_closed(&[bad_geometry]));
         let _ = std::fs::remove_dir_all(dir);
     }
 
