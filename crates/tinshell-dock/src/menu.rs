@@ -834,9 +834,11 @@ fn draw_inline_entry_row(
             let prefix: String = value.chars().take(index).collect();
             let prefix_layout = canvas.pango_layout_logical(&prefix, &value_style);
             let caret_x = value_x + canvas.layout_metrics(&prefix_layout).logical_width;
-            canvas.fill_rect(
+            tinshell_draw::caret::draw(
+                canvas,
                 Rect::new(caret_x, value_y, 1.0, metrics.logical_height),
                 paint(menu.text, menu.text.alpha.min(1.0)),
+                1.0,
             );
         }
     }
@@ -945,9 +947,11 @@ fn draw_password_entry_row(
     if focused {
         let metrics = canvas.layout_metrics(&layout);
         let caret_x = entry_left + prefix_metrics.logical_width - scroll + 1.0;
-        canvas.fill_rect(
+        tinshell_draw::caret::draw(
+            canvas,
             Rect::new(caret_x, y, 1.0, metrics.logical_height),
             Paint::new(1.0, 1.0, 1.0, 0.85),
+            1.0,
         );
     }
     let _ = cr.restore();
@@ -2816,6 +2820,40 @@ mod tests {
         assert!(
             row_diff_count(&caret_only.2, &blank_entry.2) > 0,
             "caret keeps its own colour when text is transparent"
+        );
+    }
+
+    #[test]
+    fn inline_entry_focused_caret_paints_and_selection_suppresses_it() {
+        let config = DockConfig::default();
+        let render = |focused: bool, cursor: Option<usize>, selection: Option<(usize, usize)>| {
+            let rows = vec![Row {
+                kind: RowKind::Entry {
+                    label: "Save folder".into(),
+                    label_is_emoji: false,
+                    value: "abc".into(),
+                    placeholder: None,
+                    hovered: false,
+                    focused,
+                    cursor,
+                    selection,
+                },
+                hovered: false,
+            }];
+            let surface = render_menu_surface_rotated(&config, &rows, 0.0, 2.0, 0.0).unwrap();
+            surface_rgba(&surface).2
+        };
+        let unfocused = render(false, None, None);
+        let focused = render(true, Some(1), None);
+        assert!(
+            row_diff_count(&focused, &unfocused) > 0,
+            "focused inline entry draws its caret"
+        );
+        let selected_start = render(true, Some(0), Some((0, 2)));
+        let selected_end = render(true, Some(2), Some((0, 2)));
+        assert_eq!(
+            selected_start, selected_end,
+            "selection hides the caret so cursor position does not change pixels"
         );
     }
 
