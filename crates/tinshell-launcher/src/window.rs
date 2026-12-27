@@ -1738,12 +1738,13 @@ impl LauncherWindow {
             .first()
             .is_some_and(|row| row_executes(&row.action));
         if !executable {
+            self.set_query(query, ctx);
             return Some(Activation {
-                action: RowAction::Refuse,
+                action: RowAction::SetQuery(query.to_string()),
                 hide: false,
                 selected: self.selected,
                 count: self.results.len(),
-                ran: false,
+                ran: true,
             });
         }
         self.recent_commit_snapshot = Some(RecentCommitSnapshot {
@@ -3252,7 +3253,7 @@ mod tests {
     }
 
     #[test]
-    fn recent_query_activation_keeps_conversion_noop_and_launches_app() {
+    fn recent_query_activation_fills_conversion_and_launches_app() {
         let mut fixture = Fixture::new("window-history-activation");
         std::fs::write(
             fixture.dir.join("apps/annotate.desktop"),
@@ -3272,14 +3273,15 @@ mod tests {
             .iter()
             .position(|row| row.category == RowCategory::History && row.title == "1 cup to ml")
             .unwrap();
-        let before = window.results.clone();
         window.selected = history_index;
         let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
         assert!(matches!(outcome, KeyOutcome::Handled));
         assert!(window.visible);
-        assert_eq!(window.input.text(), "1 c");
-        assert_eq!(window.selected, history_index);
-        assert_eq!(window.results, before);
+        assert_eq!(window.input.text(), "1 cup to ml");
+        assert_eq!(window.selected, 0);
+        assert_eq!(window.results.len(), 1);
+        assert_eq!(window.results[0].id, "unit:1 cup = 250 mL");
+        assert_eq!(window.results[0].action, RowAction::Preview);
         assert_eq!(window.history, history);
 
         let mut window = LauncherWindow::new();
@@ -3456,7 +3458,7 @@ mod tests {
         assert!(!window.visible);
     }
     #[test]
-    fn empty_query_recent_conversion_and_plain_lookup_are_noops() {
+    fn empty_query_recent_conversion_and_plain_lookup_fill_and_reevaluate() {
         let fixture = Fixture::new("window-empty-recents-commit");
         let history = vec!["1 cup to ml".to_string(), "plain lookup".to_string()];
         let ctx = fixture.context(&history);
@@ -3468,27 +3470,26 @@ mod tests {
             window.results[0].action,
             RowAction::CommitQuery("1 cup to ml".into())
         );
-        let before = window.results.clone();
         let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
         assert!(matches!(outcome, KeyOutcome::Handled));
         assert!(window.visible);
-        assert!(window.input.text().is_empty());
+        assert_eq!(window.input.text(), "1 cup to ml");
         assert_eq!(window.selected, 0);
-        assert_eq!(window.results, before);
+        assert_eq!(window.results.len(), 1);
+        assert_eq!(window.results[0].id, "unit:1 cup = 250 mL");
+        assert_eq!(window.results[0].action, RowAction::Preview);
         assert_eq!(window.history, history);
 
         let mut window = LauncherWindow::new();
         window.history = history.clone();
         window.show(&ctx);
         window.selected = 1;
-        let before = window.results.clone();
         let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
         assert!(matches!(outcome, KeyOutcome::Handled));
         assert!(window.visible);
-        assert!(window.input.text().is_empty());
-        assert_eq!(window.selected, 1);
-        assert_eq!(window.results, before);
-        assert_eq!(window.results[1].title, "plain lookup");
+        assert_eq!(window.input.text(), "plain lookup");
+        assert_eq!(window.selected, 0);
+        assert!(window.results.is_empty());
         assert_eq!(window.history, history);
     }
     #[test]
@@ -3566,22 +3567,11 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_pending_recent_and_non_executable_rows_is_handled_without_mutation() {
+    fn enter_on_fresh_non_executable_rows_is_handled_without_mutation() {
         let fixture = Fixture::new("window-enter-noop-states");
-        let history = vec!["50 cad to usd".to_string(), "plain lookup".to_string()];
-        let ctx = fixture.context(&history);
+        let ctx = fixture.context(&[]);
         let mut window = LauncherWindow::new();
-        window.history = history.clone();
-        window.show(&ctx);
-        let before = window.results.clone();
-        let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
-        assert!(matches!(outcome, KeyOutcome::Handled));
-        assert!(window.visible);
-        assert!(window.input.text().is_empty());
-        assert_eq!(window.selected, 0);
-        assert_eq!(window.results, before);
-        assert_eq!(window.history, history);
-
+        window.visible = true;
         window.set_query("zzzz qqqq", &ctx);
         assert!(window.results.is_empty());
         let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
@@ -3609,7 +3599,6 @@ mod tests {
             assert_eq!(window.input.text(), "zzzz qqqq");
         }
     }
-
     #[test]
     fn appearance_selection_colour_lands_in_the_render() {
         let mut fixture = Fixture::new("window-render-appearance");
