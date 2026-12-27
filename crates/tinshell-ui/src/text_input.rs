@@ -182,6 +182,60 @@ impl TextCaretPulse {
         self.origin_ms
             .and_then(|origin| tinshell_draw::caret::next_deadline(now_ms, origin))
     }
+
+    /// True while the caret timeline can still schedule another frame.
+    pub fn is_animating(&self, now_ms: u64) -> bool {
+        self.next_deadline_ms(now_ms).is_some()
+    }
+}
+
+#[cfg(test)]
+mod caret_pulse_tests {
+    use super::*;
+
+    #[test]
+    fn caret_pulse_timeline_matches_notes_blink_and_rearms_across_cycles() {
+        let mut pulse = TextCaretPulse::default();
+        assert_eq!(pulse.opacity(0), 1.0);
+        assert_eq!(pulse.next_deadline_ms(0), None);
+        pulse.touch(0);
+        for (now, expected) in [
+            (0, 1.0),
+            (899, 1.0),
+            (1050, 0.5),
+            (1200, 0.0),
+            (1650, 0.5),
+            (1800, 1.0),
+        ] {
+            assert_eq!(
+                pulse.opacity(now),
+                tinshell_draw::caret::blink_alpha(now, 0)
+            );
+            assert!((pulse.opacity(now) - expected).abs() < 1e-6, "at {now}");
+        }
+        let mut deadline = pulse.next_deadline_ms(0).unwrap();
+        let mut samples = Vec::new();
+        for _ in 0..1000 {
+            assert!(deadline <= 10_000);
+            samples.push(deadline);
+            let Some(next) = pulse.next_deadline_ms(deadline) else {
+                break;
+            };
+            deadline = next;
+        }
+        assert!(*samples.last().unwrap() <= 10_000);
+        assert!(samples.windows(2).all(|pair| pair[1] > pair[0]));
+        assert!(samples.contains(&900));
+        assert!(samples.contains(&2100));
+        assert!(pulse.is_animating(5_000));
+        assert_eq!(pulse.next_deadline_ms(10_000), None);
+        pulse.touch(4_000);
+        assert_eq!(pulse.opacity(4_000), 1.0);
+        assert_eq!(pulse.next_deadline_ms(4_000), Some(4_900));
+        pulse.clear();
+        assert_eq!(pulse.opacity(4_000), 1.0);
+        assert_eq!(pulse.next_deadline_ms(4_000), None);
+    }
 }
 
 /// Shared pointer cursor role for editable text inputs.

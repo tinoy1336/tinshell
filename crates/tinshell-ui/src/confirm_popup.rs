@@ -55,8 +55,8 @@ pub struct ConfirmPopup {
 impl ConfirmPopup {
     pub fn new(title: impl Into<String>, body: Option<String>) -> Self {
         Self {
-            title: title.into(),
-            body,
+            title: crate::footer_flash::house_message(title.into()),
+            body: body.map(crate::footer_flash::house_message),
             focus: ConfirmAction::Confirm,
             hovered: None,
             pressed: None,

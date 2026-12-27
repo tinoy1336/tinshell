@@ -28,6 +28,7 @@ pub const CELL_BORDER_LEFT: f64 = 1.0;
 pub const GRAB_RESERVE: f64 = 8.0;
 pub const PANED_HANDLE_STRIP: f64 = 9.0;
 pub const COLUMN_SEPARATOR_INK: Paint = Paint::new(1.0, 1.0, 1.0, 0.12);
+pub const COLUMN_SEPARATOR_HIT_WIDTH: f64 = 10.0;
 pub const SORT_CARET_INK: Paint = Paint::new(166.0 / 255.0, 166.0 / 255.0, 166.0 / 255.0, 1.0);
 pub const SORT_CARET_HALF_WIDTH: f64 = 4.0;
 pub const SORT_CARET_HALF_HEIGHT: f64 = 2.5;
@@ -43,6 +44,237 @@ pub enum ColumnKey {
     Name,
     Size,
     Modified,
+}
+
+/// One draggable separator between file-browser columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ColumnResizeBoundary {
+    NameSize,
+    SizeModified,
+    NameModified,
+}
+
+impl ColumnResizeBoundary {
+    pub fn hit_id(self) -> u64 {
+        match self {
+            Self::NameSize => 500,
+            Self::SizeModified => 501,
+            Self::NameModified => 502,
+        }
+    }
+
+    pub fn from_hit_id(id: u64) -> Option<Self> {
+        match id {
+            500 => Some(Self::NameSize),
+            501 => Some(Self::SizeModified),
+            502 => Some(Self::NameModified),
+            _ => None,
+        }
+    }
+}
+
+/// Explicit widths for the resizable listing columns. The name column takes
+/// whatever remains after the size and modified columns.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ColumnWidths {
+    pub size: Option<f64>,
+    pub modified: Option<f64>,
+}
+
+/// Active column-separator drag shared by Files and Portal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColumnResize {
+    boundary: ColumnResizeBoundary,
+    start_x: f64,
+    start_name: f64,
+    start_size: f64,
+    start_modified: f64,
+    min_name: f64,
+    min_size: f64,
+    min_modified: f64,
+}
+
+impl ColumnResize {
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin(
+        boundary: ColumnResizeBoundary,
+        start_x: f64,
+        name: f64,
+        size: f64,
+        modified: f64,
+        mins: (f64, f64, f64),
+    ) -> Option<Self> {
+        let valid = match boundary {
+            ColumnResizeBoundary::NameSize => size > 0.0,
+            ColumnResizeBoundary::SizeModified => size > 0.0 && modified > 0.0,
+            ColumnResizeBoundary::NameModified => size == 0.0 && modified > 0.0,
+        };
+        valid.then_some(Self {
+            boundary,
+            start_x,
+            start_name: name,
+            start_size: size,
+            start_modified: modified,
+            min_name: mins.0,
+            min_size: mins.1,
+            min_modified: mins.2,
+        })
+    }
+
+    pub fn boundary(&self) -> ColumnResizeBoundary {
+        self.boundary
+    }
+
+    /// Apply drag position `x` to `widths`, keeping both sides at their
+    /// column-title minimums.
+    pub fn update(&self, x: f64, widths: &mut ColumnWidths) -> bool {
+        let split = |left: f64, right: f64, min_left: f64, min_right: f64| {
+            let sum = left + right;
+            let lower = min_left.min(sum);
+            let upper = (sum - min_right).max(lower);
+            let new_left = (left + (x - self.start_x)).clamp(lower, upper);
+            (new_left, (sum - new_left).max(0.0))
+        };
+        match self.boundary {
+            ColumnResizeBoundary::NameSize => {
+                let (_, new_size) = split(
+                    self.start_name,
+                    self.start_size,
+                    self.min_name,
+                    self.min_size,
+                );
+                let changed = widths.size != Some(new_size);
+                widths.size = Some(new_size);
+                changed
+            }
+            ColumnResizeBoundary::SizeModified => {
+                let (new_size, new_modified) = split(
+                    self.start_size,
+                    self.start_modified,
+                    self.min_size,
+                    self.min_modified,
+                );
+                let changed =
+                    widths.size != Some(new_size) || widths.modified != Some(new_modified);
+                widths.size = Some(new_size);
+                widths.modified = Some(new_modified);
+                changed
+            }
+            ColumnResizeBoundary::NameModified => {
+                let (_, new_modified) = split(
+                    self.start_name,
+                    self.start_modified,
+                    self.min_name,
+                    self.min_modified,
+                );
+                let changed = widths.modified != Some(new_modified);
+                widths.modified = Some(new_modified);
+                changed
+            }
+        }
+    }
+}
+
+/// Minimum widths that still show each visible column's title and sort caret.
+pub fn column_min_widths(show_size: bool, show_modified: bool) -> (f64, f64, f64) {
+    let name = column_header_title_width("name") + 34.0;
+    let size = if show_size {
+        column_header_title_width("size") + 35.0
+    } else {
+        0.0
+    };
+    let modified = if show_modified {
+        column_header_title_width("modified") + 35.0
+    } else {
+        0.0
+    };
+    (name, size, modified)
+}
+
+/// Resolve listing column widths from measured defaults, minimums and saved
+/// overrides, shrinking overridden fixed columns to keep the name minimum.
+pub fn resolve_column_widths(
+    listing_width: f64,
+    defaults: (f64, f64, f64),
+    mins: (f64, f64, f64),
+    widths: ColumnWidths,
+) -> (f64, f64, f64) {
+    let (name_min, size_default, modified_default) = defaults;
+    let (_, size_floor, modified_floor) = mins;
+    let has_size = size_default > 0.0;
+    let has_modified = modified_default > 0.0;
+    let size_overridden = has_size && widths.size.is_some();
+    let modified_overridden = has_modified && widths.modified.is_some();
+    let mut size = if has_size {
+        widths
+            .size
+            .map(|width| width.max(size_floor))
+            .unwrap_or(size_default)
+    } else {
+        0.0
+    };
+    let mut modified = if has_modified {
+        widths
+            .modified
+            .map(|width| width.max(modified_floor))
+            .unwrap_or(modified_default)
+    } else {
+        0.0
+    };
+    if size_overridden || modified_overridden {
+        let available = (listing_width - name_min).max(0.0);
+        let mut excess = size + modified - available;
+        if excess > 0.0 && modified_overridden {
+            let cut = excess.min((modified - modified_floor).max(0.0));
+            modified -= cut;
+            excess -= cut;
+        }
+        if excess > 0.0 && size_overridden {
+            let cut = excess.min((size - size_floor).max(0.0));
+            size -= cut;
+        }
+    }
+    let name = (listing_width - size - modified).max(name_min);
+    (name, size, modified)
+}
+
+/// Shared pointer hit rectangle for one column separator.
+pub fn column_separator_hit_rect(header: Rect, body_height: f64, x: f64) -> Rect {
+    let top = header.y + 4.0;
+    let bottom = header.bottom() + body_height - 4.0;
+    Rect::new(
+        x - COLUMN_SEPARATOR_HIT_WIDTH / 2.0,
+        top,
+        COLUMN_SEPARATOR_HIT_WIDTH,
+        (bottom - top).max(COLUMN_HEADER_HEIGHT),
+    )
+}
+
+/// Shared separator hit regions in topmost-last order.
+pub fn column_separator_hits(
+    header: Rect,
+    body_height: f64,
+    size_x: Option<f64>,
+    modified_x: Option<f64>,
+) -> Vec<(u64, ColumnResizeBoundary, Rect)> {
+    let mut out = Vec::new();
+    let mut push = |boundary: ColumnResizeBoundary, x: f64| {
+        out.push((
+            boundary.hit_id(),
+            boundary,
+            column_separator_hit_rect(header, body_height, x),
+        ));
+    };
+    match (size_x, modified_x) {
+        (Some(size), Some(modified)) => {
+            push(ColumnResizeBoundary::NameSize, size);
+            push(ColumnResizeBoundary::SizeModified, modified);
+        }
+        (Some(size), None) => push(ColumnResizeBoundary::NameSize, size),
+        (None, Some(modified)) => push(ColumnResizeBoundary::NameModified, modified),
+        (None, None) => {}
+    }
+    out
 }
 
 /// One column header cell in the shared header painter.
@@ -753,45 +985,35 @@ pub fn draw_action_button(
     draw_gtk_text(canvas, rect, label, &label_style, TextAlign::Center);
 }
 
-/// Shared single-line text field used by chooser path and save-name entries.
+/// Shared borderless single-line text field used by Files and Portal path
+/// edits, inline file renames and Save As name entries.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_text_field(
     canvas: &Canvas,
-    style: &UiStyle,
     rect: Rect,
     input: &TextInput,
+    text_style: &TextStyle,
     placeholder: Option<&str>,
     focused: bool,
-    border: Paint,
-    ink: Paint,
-    accent: Paint,
+    caret_opacity: f64,
+    caret_colour: Paint,
     selection_colour: Paint,
-    font_size: f64,
-    radius: f64,
-) {
-    canvas.fill_gsk_border(rect, CornerRadii::uniform(radius), 1.0, border);
-    let inner = Rect::new(
-        rect.x + 9.0,
-        rect.y,
-        (rect.width - 18.0).max(0.0),
-        rect.height,
-    );
-    let text_style = style_text(style, font_size, ink, TextStyleWeight::Normal);
-    let _ = draw_text_input(
+) -> f64 {
+    draw_text_input(
         canvas,
         input,
         &TextFieldPaint {
-            text_style: &text_style,
-            inner,
+            text_style,
+            inner: rect,
             placeholder,
-            placeholder_colour: ink.with_alpha(0.55),
+            placeholder_colour: text_style.colour.with_alpha(0.55),
             focused,
             caret_visible: true,
-            caret_opacity: 1.0,
-            caret_colour: accent,
+            caret_opacity,
+            caret_colour,
             selection_colour,
         },
-    );
+    )
 }
 
 #[cfg(test)]

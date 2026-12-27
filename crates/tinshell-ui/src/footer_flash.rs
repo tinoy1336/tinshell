@@ -20,17 +20,31 @@ pub struct FooterFlash {
     deadline_ms: Option<u64>,
 }
 
+/// Normalize one house-convention status message: lowercase first letter and
+/// strip trailing sentence punctuation, leaving paths and payloads intact.
+pub fn house_message(message: String) -> String {
+    let trimmed = message.trim_end_matches(['.', '!', '?', ';']).trim_end();
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(trimmed.len());
+    out.extend(first.to_lowercase());
+    out.push_str(chars.as_str());
+    out
+}
+
 impl FooterFlash {
     /// Show a persistent error line in the footer.
     pub fn set_error(&mut self, message: impl Into<String>) {
-        self.message = Some(message.into());
+        self.message = Some(house_message(message.into()));
         self.kind = Some(FooterMessageKind::Error);
         self.deadline_ms = None;
     }
 
     /// Show a transient flash message appended to the footer status.
     pub fn set_flash(&mut self, message: impl Into<String>, now_ms: u64) {
-        self.message = Some(message.into());
+        self.message = Some(house_message(message.into()));
         self.kind = Some(FooterMessageKind::Flash);
         self.deadline_ms = Some(now_ms.saturating_add(FOOTER_FLASH_DURATION_MS));
     }
@@ -112,7 +126,7 @@ mod tests {
         flash.set_flash("Please select a file.", 100);
         assert_eq!(
             flash.format_status("3 items", 100, " · "),
-            "3 items · Please select a file."
+            "3 items · please select a file"
         );
         assert_eq!(
             flash.next_deadline_ms(100),
@@ -121,6 +135,11 @@ mod tests {
         assert!(!flash.tick(100 + FOOTER_FLASH_DURATION_MS - 1));
         assert!(flash.tick(100 + FOOTER_FLASH_DURATION_MS));
         assert_eq!(flash.format_status("3 items", 2000, " · "), "3 items");
+        flash.set_error("No such file or directory.");
+        assert_eq!(
+            flash.format_status("3 items", 2000, " · "),
+            "error: no such file or directory"
+        );
         flash.set_error("no such file");
         assert_eq!(
             flash.format_status("3 items", 2000, " · "),
