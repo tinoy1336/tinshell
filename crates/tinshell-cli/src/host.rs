@@ -2174,7 +2174,8 @@ fn mount_lazy_annotate(state: &mut HostState) -> Result<(), String> {
 }
 
 fn mount_lazy_media(state: &mut HostState) -> Result<(), String> {
-    state.mount_app("media", &[], true)
+    let restore = state.restoring_lazy;
+    state.mount_app("media", &[], restore)
 }
 
 fn unmount_lazy(state: &mut HostState, app: &str) {
@@ -4510,6 +4511,113 @@ mod tests {
                 .set_session(&session("media-1", media_payload.to_value()))
         );
         assert!(media_restore_wanted(&state));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn on_demand_media_lazy_mount_skips_restore_and_maps_an_empty_window_promptly() {
+        use tinshell_app::session::{WindowGeometry, WindowRecord, WindowSession};
+        use tinshell_media::{MediaWindowMode, MediaWindowPayload, MediaZoomPayload};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-host-media-lazy-restore-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = host_paths_at(&dir);
+        let saved = dir.join("saved.png");
+        fs::write(&saved, b"saved viewer file").unwrap();
+        let payload = MediaWindowPayload {
+            mode: MediaWindowMode::Viewer,
+            path: saved.to_string_lossy().into_owned(),
+            ring_path: None,
+            ring_index: -1,
+            playlist: Vec::new(),
+            playlist_pos: -1,
+            volume: 100.0,
+            muted: false,
+            speed: 1.0,
+            zoom: MediaZoomPayload::Fit,
+            animation_frame: None,
+            time_pos: None,
+            paused: true,
+            width: 400.0,
+            height: 300.0,
+        };
+        let saved_audio = dir.join("saved.mp3");
+        fs::write(&saved_audio, b"saved transport file").unwrap();
+        let transport_payload = MediaWindowPayload {
+            mode: MediaWindowMode::Transport,
+            path: saved_audio.to_string_lossy().into_owned(),
+            ring_path: None,
+            ring_index: -1,
+            playlist: vec![saved_audio.to_string_lossy().into_owned()],
+            playlist_pos: 0,
+            volume: 100.0,
+            muted: false,
+            speed: 1.0,
+            zoom: MediaZoomPayload::Fit,
+            animation_frame: None,
+            time_pos: Some(4.0),
+            paused: true,
+            width: 400.0,
+            height: 300.0,
+        };
+        let viewer_record = WindowRecord::new(
+            "media-7",
+            "media-7",
+            WindowGeometry::new(10.0, 20.0, 400.0, 300.0),
+        )
+        .with_state(payload.to_value());
+        let transport_record = WindowRecord::new(
+            "media-8",
+            "media-8",
+            WindowGeometry::new(60.0, 80.0, 400.0, 300.0),
+        )
+        .with_state(transport_payload.to_value());
+        assert!(MediaState::for_paths(&paths).set_session(&WindowSession {
+            windows: vec![viewer_record, transport_record],
+            active: Some("media-7".into()),
+        }));
+
+        let mut state = empty_host_state(&paths);
+        let mut lazy = LazyHost::new();
+        register_lazy_apps(&mut lazy, &[]);
+        let socket = paths.instance_socket_path("testhost");
+        let mut runtime = Runtime::new().unwrap();
+        runtime.attach_ipc(&socket).unwrap();
+
+        let started = Instant::now();
+        let reply = invoke_ipc(&mut runtime, &mut state, &mut lazy, &["media", "new"]);
+        let command_elapsed = started.elapsed();
+        assert_eq!(reply, Reply::text("ok"));
+        assert!(
+            command_elapsed < Duration::from_secs(2),
+            "media new on demand must not wait on saved restore: {command_elapsed:?}"
+        );
+        let bindings = state.services.get("media").unwrap().window_bindings();
+        assert_eq!(bindings.len(), 1, "on-demand mount replays no saved window");
+        assert_eq!(bindings[0].key, "media-1");
+        let session = MediaState::for_paths(&paths).session();
+        assert_eq!(session.windows.len(), 2);
+        assert_eq!(session.windows[0].key, "media-7");
+        assert_eq!(session.windows[1].key, "media-8");
+
+        let started = Instant::now();
+        let surface = state
+            .services
+            .get_mut("media")
+            .unwrap()
+            .render_window("media-1", 670, 380, 1.0)
+            .unwrap();
+        let render_elapsed = started.elapsed();
+        assert_eq!((surface.width(), surface.height()), (670, 380));
+        assert!(
+            render_elapsed < Duration::from_secs(2),
+            "empty media first frame must render without backend or restore waits: {render_elapsed:?}"
+        );
+        state.services.get_mut("media").unwrap().shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
 }
