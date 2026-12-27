@@ -379,6 +379,8 @@ paths, names or machine state.
   and `call_site_size(viewport)` scaling
   (`((min(width, height) * 0.14).round().clamp(24.0, 44.0))`); call sites lay
   it out centred in a viewport and paint it with their own base and glow ink.
+  `tinshell_draw::caret` owns the GTK caret pulse alpha, frame deadline and
+  opacity-aware caret paint shared by Notes and the Launcher.
   The shared confirmation popup uses
   the glass panel fill, promptd-style outset shadows and compact padding with
   content-sized wrapped text and glyph-only glowing cancel and confirm actions.
@@ -653,7 +655,8 @@ User data:
   `thumbs/<id>.png`, pinned ids in `pinned.json`.
 - `~/.local/share/notes/*.md`: default note storage directory from
   `storage.dir`, capped at `storage.maxFiles` by oldest mtime.
-  `~/Notes/` is the default export directory from `export.defaultDir`.
+  `~/notes/` is the default export directory from `export.defaultDir`, which
+  is configurable and accepts tilde or absolute paths.
 - `~/.local/share/tinshell/local-index/wordnet-3.0/`: `manifest.json` (format
   `tinshell-local-index`, version 2, entry count, file sizes and sha256, dataset
   descriptor), `keys.idx` and `rows.dat` (little-endian key and row files with
@@ -1181,16 +1184,19 @@ Launcher:
 - Query history is deduplicated and recent-query rows suppress entries echoing
   the current query. A history query that resolves to an app renders that
   app's normal row (icon, display name, launch action) and is dropped when the
-  app result is already present; non-app history rows keep the set-query
-  action. An empty query shows the five most recent lookups from the history
-  source instead of an empty card. Lookups are recorded only when an executable
-  result is committed by Enter or activation, or when the final query of a
-  non-interactive command chain is committed; typed states, debounced queries
-  and display-only settles never enter history. A non-interactive executable
-  query commits after `calc.debounceMs` or immediately when async work merges as
-  one provisional recent that the next settled query in the same edit chain
-  replaces; Enter/activation and hiding promote the current settled query
-  durably, and async work still pending on hide records nothing.
+  app result is already present; non-app history rows commit directly on Enter,
+  and Right on a selected recent row fills its query into the entry without
+  executing it. An empty query shows the five most recent lookups from the
+  history source instead of an empty card. Lookups are recorded when an
+  executable result is committed by Enter or activation; without Enter only
+  calculator, unit and currency conversions and the approved pure lookup bangs
+  (`!q`, `!def`, `!tr`, `!port`, `!epoch`, `!cron`, `!jwt`, `!rgb`, `!b64`,
+  `!b64d`, `!enc`, `!dec`, `!json`, `!sha`, `!md5`, `!uuid`, `!wc`, `!cc`)
+  auto-save, while searches, openers, actions, `!py`, apps, paths and URLs wait
+  for Enter. A settling conversion or lookup commits after `calc.debounceMs`
+  or when async work merges as one provisional recent that the next settled
+  query in the same edit chain replaces; typed intermediate states never enter
+  history, and Enter/activation promote the query durably.
 - Debounced python, calculator and bang preview work runs on a worker thread
   and wakes the host loop through the runtime wake handle when finished.
   Dropping a job cancels its token between requests, stale sequences are
@@ -1294,7 +1300,9 @@ Notes, files, annotate and media:
   bullet/number markers, blockquotes, fenced code blocks and checkboxes
   `- [ ]` / `- [x]` render styled. Exact-line image blocks stay separate and
   image parsing is suppressed inside fenced code. Backslash escapes and code
-  spans suppress inner parsing. Completed delimiters hide when the
+  spans suppress inner parsing; escaped sequences reveal their raw backslash
+  and escaped char when the caret or selection is inside or adjacent while
+  every raw position stays mapped and hit-testable. Completed delimiters hide when the
   caret/selection is outside the token; entering or overlapping reveals raw
   markers, and unmatched markers stay visibly literal while valid inner pairs
   still resolve; `**foo*` renders `*foo` with the leading star literal, `foo`
@@ -1512,7 +1520,15 @@ Notes, files, annotate and media:
   matrix, and the CPU fallback uses the same Cairo matrix and filter. Media
   windows snapshot on change and restore paused at the saved position, never
   auto-playing; restored transport uses a paused backend load with saved
-  playlist position, volume, mute and speed. Missing local paths and playlist
+  playlist position, volume, mute and speed. Fit mode uses cover scaling
+  (`(view_w / img_w).max(view_h / img_h)`) filling the viewer edge to edge with
+  centred cropping and no letterbox bars, and reopen-last snapshots the live
+  backend position on close and restores paused at that position after
+  GStreamer preroll applies the queued seek. Restored media windows map as
+  loading placeholders and defer decode, restore workers and backend init off
+  the host loop; lazy media skips saved-window restore on demand, MPRIS is
+  claimed only when the active transport has media loaded and its bus socket
+  wakes the service immediately. Missing local paths and playlist
   entries are pruned, ring indexes clamp, saved animation frame indexes restore
   when valid, and restored windows keep stable unique titles and keys.
   Explicit close removes the record; lazy unmount, restart and teardown
@@ -1530,16 +1546,25 @@ Notes, files, annotate and media:
   path restores the registry and window list; invalid paths mount nothing.
   Editor windows adopt `WindowEvent::Configure` width and height in place for
   rendering, layout, hit testing and popovers while keeping the pinned card
-  window spec stable. Save-as and custom colour dialogs are custom Cairo
-  windows. Annotate windows persist source/working image paths, strokes, redo
+  window spec stable. Save-as uses the portal SaveFile chooser and the colour
+  popover is an in-window shared frosted Cairo popup. Annotate windows persist
+  source/working image paths, strokes, redo
   stack, unified undo/redo history steps (strokes and image replacements),
   active tool, colour, line width, dirty flag, tool scroll and live size
   with geometry/output/workspace through the shared session and placement
   tracker. Restored unsaved editors keep strokes and redo intact and dirty;
-  transient save-as and custom-colour dialogs never restore. Restore falls back
+  transient save-as prompts and the colour popover never restore. Restore falls back
   to an existing working target as a clean image, clamps missing outputs to
   primary and missing workspaces to current, and gives unique titles and stable
-  `annotate-<n>` keys. Explicit user close removes the record from `windows`
+  `annotate-<n>` keys. Colour swatches, recent chips and the toolbar colour
+  well paint as circles with blue selection or white hover glow and no
+  rectangular highlight; the colour popover uses the shared frosted popup
+  surface with opening/closing fade timelines and retained closing copy. The
+  status file name uses the shared file-picker footer and opens a portal
+  OpenFile chooser to load or replace the editor image, while save-as uses the
+  portal SaveFile chooser with PNG/GIF filters instead of a custom Cairo save
+  dialog. Loading dots use the shared viewport call-site size.
+  Explicit user close removes the record from `windows`
   and pushes the editor payload plus its sampled geometry/workspace/output onto
   the top of the `closed` stack (in-memory documents skipped); lazy unmount,
   restart and teardown preserve open records and never add to the closed stack.
@@ -1812,7 +1837,11 @@ Dock and applets:
   the default glyph ink. Connected, idle and disabled states paint no throughput
   rings when throughput is zero, and idle or disabled states never paint them;
   connected rings draw blue download and violet upload overlap rings from
-  `appearance.ringColours.bluetoothRate`.
+  `appearance.ringColours.bluetoothRate`. Wi-Fi and Bluetooth rate rings ease
+  down to zero on frame deadlines when throughput returns to zero, retracting
+  over multiple frames instead of clearing on the sample frame; settled zero
+  paints nothing and arms no deadline, and zero-to-nonzero ramps start on the
+  next frame.
 - Overflow mode changes end an active reveal session. Fan-out entries fade out
   in place and queue their appear at the new layout slot after staying entries
   and the overflow icon glide, so mode switches never cross painted applets or
