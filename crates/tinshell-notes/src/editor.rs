@@ -65,6 +65,24 @@ pub trait NotePrompter {
     }
 }
 
+/// External link boundary for clickable Markdown links.
+pub trait NoteLinkOpener {
+    fn open(&mut self, target: &str) -> Result<(), String>;
+}
+
+/// Default link opener that launches `xdg-open` through the detached spawn path.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemNoteLinkOpener;
+
+impl NoteLinkOpener for SystemNoteLinkOpener {
+    fn open(&mut self, target: &str) -> Result<(), String> {
+        let Some(safe) = crate::markdown::safe_link_target(target) else {
+            return Ok(());
+        };
+        tinshell_app::spawn_detached(&["xdg-open".to_string(), safe])
+    }
+}
+
 /// Default prompter that routes through `tinshell-route` and `notify-send`.
 pub struct RoutePrompter {
     home: PathBuf,
@@ -910,7 +928,7 @@ impl NoteEditor {
     }
 
     fn update_title(&mut self) {
-        let first_line = first_line(self.buffer.text());
+        let first_line = crate::markdown::display_title(self.buffer.text());
         let base = if first_line.is_empty() {
             self.base_name.clone()
         } else {
@@ -984,6 +1002,62 @@ impl NoteEditor {
         true
     }
 
+    /// Link destination under a window-local pointer point.
+    pub fn link_at(
+        &self,
+        style: &crate::style::NotesStyle,
+        width: f64,
+        height: f64,
+        x: f64,
+        y: f64,
+    ) -> Option<String> {
+        if self.torn {
+            return None;
+        }
+        match crate::render::editor_hit_test(self, style, width, height, self.scroll_offset, x, y)?
+        {
+            crate::render::NoteHit::Link { destination, .. } => Some(destination),
+            _ => None,
+        }
+    }
+
+    /// Toggle one task-list marker with an undoable one-character raw edit.
+    pub fn toggle_checkbox_at(&mut self, toggle_char: usize, now_ms: u64) -> bool {
+        if self.torn {
+            return false;
+        }
+        let chars: Vec<char> = self.buffer.text().chars().collect();
+        let Some(current) = chars.get(toggle_char).copied() else {
+            return false;
+        };
+        let replacement = match current {
+            ' ' => "x",
+            'x' | 'X' => " ",
+            _ => return false,
+        };
+        let cursor = self.buffer.cursor();
+        if self
+            .buffer
+            .splice(toggle_char, toggle_char + 1, replacement)
+            .is_none()
+        {
+            return false;
+        }
+        let clamped = cursor.min(self.buffer.char_count());
+        self.buffer.set_cursor(clamped);
+        self.on_user_edit_with_edit(
+            now_ms,
+            Some(crate::render::NoteEdit {
+                start_char: toggle_char,
+                removed_chars: 1,
+                inserted_chars: 1,
+            }),
+        );
+        self.arm_save_timer(now_ms);
+        self.reset_blink(now_ms);
+        true
+    }
+
     /// Place the caret at a window-local pointer point. Clicking an image block
     /// selects its markdown token.
     pub fn click_caret(
@@ -1004,17 +1078,20 @@ impl NoteEditor {
         else {
             return false;
         };
-        match hit {
-            crate::render::NoteHit::Caret(index) => {
-                self.buffer.set_cursor(index);
-                self.buffer.clear_selection();
-                self.last_caret = index;
-            }
+        let index = match hit {
+            crate::render::NoteHit::Caret(index)
+            | crate::render::NoteHit::Link { caret: index, .. }
+            | crate::render::NoteHit::Checkbox { caret: index, .. } => index,
             crate::render::NoteHit::Image { start, end } => {
                 self.buffer.select_range(start, end);
                 self.last_caret = self.buffer.cursor();
+                self.focus_text();
+                return true;
             }
-        }
+        };
+        self.buffer.set_cursor(index);
+        self.buffer.clear_selection();
+        self.last_caret = index;
         self.focus_text();
         true
     }
@@ -1046,12 +1123,22 @@ impl NoteEditor {
                 && (x - last_x).abs() <= DOUBLE_CLICK_SLOP
                 && (y - last_y).abs() <= DOUBLE_CLICK_SLOP
         });
+        if let crate::render::NoteHit::Checkbox { toggle_char, .. } = hit {
+            let toggled = self.toggle_checkbox_at(toggle_char, now_ms);
+            self.last_click = None;
+            self.drag_anchor = None;
+            self.cancel_drag_scroll();
+            self.focus_text();
+            return toggled;
+        }
         if double_click {
             self.last_click = None;
             self.drag_anchor = None;
             self.cancel_drag_scroll();
             match hit {
-                crate::render::NoteHit::Caret(index) => {
+                crate::render::NoteHit::Caret(index)
+                | crate::render::NoteHit::Link { caret: index, .. }
+                | crate::render::NoteHit::Checkbox { caret: index, .. } => {
                     if let Some((start, end)) =
                         tinshell_ui::word_range_at(self.buffer.text(), index)
                     {
@@ -1075,7 +1162,9 @@ impl NoteEditor {
         self.drag_pointer = Some((x, y));
         self.drag_scroll_deadline = self.drag_scroll_due(style, width, height, now_ms);
         match hit {
-            crate::render::NoteHit::Caret(index) => {
+            crate::render::NoteHit::Caret(index)
+            | crate::render::NoteHit::Link { caret: index, .. }
+            | crate::render::NoteHit::Checkbox { caret: index, .. } => {
                 self.buffer.set_cursor(index);
                 self.buffer.clear_selection();
                 self.drag_anchor = Some(index);
@@ -1129,7 +1218,9 @@ impl NoteEditor {
             return false;
         };
         let index = match hit {
-            crate::render::NoteHit::Caret(index) => index,
+            crate::render::NoteHit::Caret(index)
+            | crate::render::NoteHit::Link { caret: index, .. }
+            | crate::render::NoteHit::Checkbox { caret: index, .. } => index,
             crate::render::NoteHit::Image { start, end } => {
                 if anchor <= start {
                     end
@@ -1290,6 +1381,9 @@ impl NoteEditor {
                 start: hit_start,
                 end: hit_end,
             } => hit_start >= start && hit_end <= end,
+            crate::render::NoteHit::Link { .. } | crate::render::NoteHit::Checkbox { .. } => {
+                return None;
+            }
         };
         if !inside {
             return None;
@@ -1323,7 +1417,9 @@ impl NoteEditor {
             return false;
         };
         let index = match hit {
-            crate::render::NoteHit::Caret(index) => index,
+            crate::render::NoteHit::Caret(index)
+            | crate::render::NoteHit::Link { caret: index, .. }
+            | crate::render::NoteHit::Checkbox { caret: index, .. } => index,
             crate::render::NoteHit::Image { end, .. } => end,
         };
         self.buffer.set_cursor(index);
@@ -1725,7 +1821,7 @@ impl NoteEditor {
 
     /// Prompt payload for save-as.
     pub fn save_as_prompt(&self, store: &ConfigStore) -> SaveAsPrompt {
-        let first = first_line(self.buffer.text());
+        let first = crate::markdown::display_title(self.buffer.text());
         let default_path = store::save_as_default_path(&self.paths, store, &first, &self.base_name);
         SaveAsPrompt {
             mode: "text".to_string(),
@@ -2735,6 +2831,82 @@ mod tests {
         )
         .unwrap();
         assert!(asset.path.exists());
+        let _ = std::fs::remove_dir_all(scratch.dir);
+    }
+
+    #[test]
+    fn markdown_title_strips_markers_and_copy_cut_keep_raw_markdown() {
+        let scratch = scratch("markdown-title-copy");
+        let mut editor = editor_at(&scratch, "md.md", "# **Hello** *world*");
+        let mods = Modifiers::default();
+        editor.handle_key(Key::End, mods, 1000);
+        editor.handle_key(Key::Character('!'), mods, 1000);
+        assert_eq!(editor.title(), "Hello world!");
+        editor.select_all_text();
+        assert_eq!(
+            editor.selected_text().as_deref(),
+            Some("# **Hello** *world*!")
+        );
+        let cut = editor.cut_selection(1100).unwrap();
+        assert_eq!(cut, "# **Hello** *world*!");
+        assert_eq!(editor.text(), "");
+        assert!(editor.undo(1200));
+        assert_eq!(editor.text(), "# **Hello** *world*!");
+        editor.select_all_text();
+        assert_eq!(
+            editor.selected_text().as_deref(),
+            Some("# **Hello** *world*!")
+        );
+        let _ = std::fs::remove_dir_all(scratch.dir);
+    }
+
+    #[test]
+    fn deleting_closing_markdown_marker_edits_raw_and_exposes_partial_syntax() {
+        let scratch = scratch("markdown-delete-marker");
+        let mut editor = editor_at(&scratch, "del.md", "**foo**");
+        editor.focus_text();
+        let style = crate::style::NotesStyle::default();
+        let hidden = editor.note_geometry(&style, 250.0, 250.0, 1000);
+        assert!(hidden.caret.is_some());
+        assert_eq!(
+            editor.layout_cache().borrow().test_line_display_text(0),
+            Some("foo".to_string())
+        );
+        editor.buffer_mut().set_cursor(7);
+        assert_eq!(
+            editor.handle_key(Key::Backspace, Modifiers::default(), 1000),
+            NoteKeyAction::Handled
+        );
+        assert_eq!(editor.text(), "**foo*");
+        let broken = editor.note_geometry(&style, 250.0, 250.0, 1100);
+        assert!(broken.caret.is_some());
+        let display_text = editor
+            .layout_cache()
+            .borrow()
+            .test_line_display_text(0)
+            .unwrap();
+        assert_eq!(display_text, "**foo*");
+        assert!(editor.undo(1200));
+        assert_eq!(editor.text(), "**foo**");
+        let _ = std::fs::remove_dir_all(scratch.dir);
+    }
+
+    #[test]
+    fn checkbox_toggle_is_an_undoable_raw_character_edit() {
+        let mut scratch = scratch("checkbox-toggle");
+        let mut editor = editor_at(&scratch, "tasks.md", "- [ ] task");
+        assert!(editor.toggle_checkbox_at(3, 1000));
+        assert_eq!(editor.text(), "- [x] task");
+        assert_eq!(editor.save_deadline(), Some(1400));
+        assert!(editor.undo(1100));
+        assert_eq!(editor.text(), "- [ ] task");
+        assert!(editor.redo(1200));
+        assert_eq!(editor.text(), "- [x] task");
+        assert!(editor.tick(1400, &mut scratch.state, &scratch.store));
+        assert_eq!(
+            std::fs::read_to_string(editor.path()).unwrap(),
+            "- [x] task"
+        );
         let _ = std::fs::remove_dir_all(scratch.dir);
     }
 }

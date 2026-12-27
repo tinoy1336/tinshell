@@ -8,6 +8,7 @@ pub mod editor;
 pub mod history;
 pub mod history_store;
 pub(crate) mod images;
+pub mod markdown;
 pub mod notes;
 pub mod render;
 pub mod session;
@@ -19,8 +20,8 @@ pub mod window;
 pub use app::{CloseMode, NotesApp, OpenWindow};
 pub use config::{defaults, open, schema};
 pub use editor::{
-    EditorOptions, HistoryInfo, NoteEditor, NoteKeyAction, NotePrompter, NullPrompter,
-    RoutePrompter, SaveAsOutcome, SaveAsPrompt,
+    EditorOptions, HistoryInfo, NoteEditor, NoteKeyAction, NoteLinkOpener, NotePrompter,
+    NullPrompter, RoutePrompter, SaveAsOutcome, SaveAsPrompt, SystemNoteLinkOpener,
 };
 pub use history::{
     HistoryOrigin, HistoryOwner, HistoryReplay, HistoryStatus, HistoryStep, MAX_LOG_BYTES,

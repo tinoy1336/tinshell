@@ -258,6 +258,36 @@ impl TextStyle {
     }
 }
 
+/// One byte-range override merged into an attributed text layout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextSpan {
+    pub start: usize,
+    pub end: usize,
+    pub weight: Option<TextStyleWeight>,
+    pub italic: bool,
+    pub family: Option<String>,
+    pub underline: bool,
+    pub strikethrough: bool,
+    pub size_scale: Option<f64>,
+    pub colour: Option<Paint>,
+}
+
+impl TextSpan {
+    pub fn new(start: usize, end: usize) -> Self {
+        Self {
+            start,
+            end,
+            weight: None,
+            italic: false,
+            family: None,
+            underline: false,
+            strikethrough: false,
+            size_scale: None,
+            colour: None,
+        }
+    }
+}
+
 /// Pango layout extents in pixels.
 ///
 /// Horizontal fields are Pango ink and logical metrics. Vertical ink fields
@@ -1318,13 +1348,23 @@ impl<'a> Canvas<'a> {
     /// text before applying the surface scale factor, so the layout metrics
     /// come from an unscaled context and only the draw is scaled.
     pub fn pango_layout_logical(&self, text: &str, style: &TextStyle) -> Layout {
+        self.pango_layout_attributed_logical(text, style, &[])
+    }
+
+    /// Build a logical Pango layout with style spans merged over the base style.
+    pub fn pango_layout_attributed_logical(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        spans: &[TextSpan],
+    ) -> Layout {
         let surface = ImageSurface::create(Format::ARgb32, 1, 1)
             .expect("one pixel image surface should be creatable");
         let cr = Context::new(&surface).expect("cairo context should be creatable");
         let context = create_context(&cr);
         let options = pango_font_options();
         pangocairo::functions::context_set_font_options(&context, Some(&options));
-        build_layout(&context, text, style)
+        build_layout_with_spans(&context, text, style, spans)
     }
 
     /// Draw a prepared Pango layout at `(x, y)`.
@@ -1836,8 +1876,24 @@ fn pango_font_options() -> cairo::FontOptions {
     options
 }
 
-/// Build a layout with `style`'s family, weight, colour and pixel size.
 fn build_layout(context: &pango::Context, text: &str, style: &TextStyle) -> Layout {
+    build_layout_with_spans(context, text, style, &[])
+}
+
+fn apply_span_attribute(attrs: &AttrList, mut attr: pango::Attribute, start: usize, end: usize) {
+    attr.set_start_index(start.min(u32::MAX as usize) as u32);
+    attr.set_end_index(end.min(u32::MAX as usize) as u32);
+    attrs.insert(attr);
+}
+
+/// Build a layout with `style`'s family, weight, colour and pixel size plus
+/// byte-range span overrides merged on top of the base attributes.
+fn build_layout_with_spans(
+    context: &pango::Context,
+    text: &str,
+    style: &TextStyle,
+    spans: &[TextSpan],
+) -> Layout {
     context.set_round_glyph_positions(false);
     let mut description = FontDescription::new();
     description.set_family(&style.family);
@@ -1862,6 +1918,54 @@ fn build_layout(context: &pango::Context, text: &str, style: &TextStyle) -> Layo
         attrs.insert(pango::AttrInt::new_letter_spacing(
             (style.letter_spacing * f64::from(pango::SCALE)).round() as i32,
         ));
+    }
+    for span in spans {
+        if span.end <= span.start || span.start >= text.len() {
+            continue;
+        }
+        let start = span.start.min(text.len());
+        let end = span.end.min(text.len());
+        if let Some(weight) = span.weight {
+            let pango_weight = match weight {
+                TextStyleWeight::Normal => Weight::Normal,
+                TextStyleWeight::SemiBold => Weight::Semibold,
+                TextStyleWeight::Bold => Weight::Bold,
+            };
+            let attr: pango::Attribute = pango::AttrInt::new_weight(pango_weight).into();
+            apply_span_attribute(&attrs, attr, start, end);
+        }
+        if span.italic {
+            let attr: pango::Attribute = pango::AttrInt::new_style(pango::Style::Italic).into();
+            apply_span_attribute(&attrs, attr, start, end);
+        }
+        if let Some(family) = &span.family {
+            let attr: pango::Attribute = pango::AttrString::new_family(family).into();
+            apply_span_attribute(&attrs, attr, start, end);
+        }
+        if span.underline {
+            let attr: pango::Attribute =
+                pango::AttrInt::new_underline(pango::Underline::Single).into();
+            apply_span_attribute(&attrs, attr, start, end);
+        }
+        if span.strikethrough {
+            let attr: pango::Attribute = pango::AttrInt::new_strikethrough(true).into();
+            apply_span_attribute(&attrs, attr, start, end);
+        }
+        if let Some(scale) = span.size_scale {
+            let size = (style.size_px * scale * f64::from(pango::SCALE)).round() as i32;
+            let attr: pango::Attribute = pango::AttrSize::new_size_absolute(size).into();
+            apply_span_attribute(&attrs, attr, start, end);
+        }
+        if let Some(colour) = span.colour {
+            let red = (colour.r.clamp(0.0, 1.0) * 65535.0).round() as u16;
+            let green = (colour.g.clamp(0.0, 1.0) * 65535.0).round() as u16;
+            let blue = (colour.b.clamp(0.0, 1.0) * 65535.0).round() as u16;
+            let alpha = (colour.a.clamp(0.0, 1.0) * 65535.0).round() as u16;
+            let fg: pango::Attribute = AttrColor::new_foreground(red, green, blue).into();
+            apply_span_attribute(&attrs, fg, start, end);
+            let fg_alpha: pango::Attribute = pango::AttrInt::new_foreground_alpha(alpha).into();
+            apply_span_attribute(&attrs, fg_alpha, start, end);
+        }
     }
     layout.set_attributes(Some(&attrs));
     if style.ellipsize {
@@ -2360,6 +2464,32 @@ mod tests {
         assert!(metrics.ink_width > 0.0);
         assert!(metrics.ink_center_offset_x().is_finite());
         assert!(canvas.draw_text(0.0, 0.0, "hello", &style).logical_width > 0.0);
+    }
+
+    #[test]
+    fn attributed_layout_merges_spans_over_base_style_and_changes_metrics() {
+        let (_surface, cr) = Canvas::new_surface(200, 40).unwrap();
+        let canvas = Canvas::new(&cr);
+        let base = TextStyle::new(12.0, Paint::from_rgb8(230, 230, 230, 1.0));
+        let plain = canvas.pango_layout_attributed_logical("hello world", &base, &[]);
+        let plain_metrics = canvas.layout_metrics(&plain);
+        let mut bold = TextSpan::new(0, 5);
+        bold.weight = Some(TextStyleWeight::Bold);
+        let mut italic = TextSpan::new(6, 11);
+        italic.italic = true;
+        italic.underline = true;
+        italic.strikethrough = true;
+        italic.family = Some("monospace".to_string());
+        italic.colour = Some(Paint::from_rgb8(138, 181, 247, 1.0));
+        let mut scaled = TextSpan::new(6, 11);
+        scaled.size_scale = Some(1.4);
+        let spanned =
+            canvas.pango_layout_attributed_logical("hello world", &base, &[bold, italic, scaled]);
+        let spanned_metrics = canvas.layout_metrics(&spanned);
+        assert!(spanned_metrics.logical_width > plain_metrics.logical_width);
+        assert!(spanned_metrics.logical_height >= plain_metrics.logical_height);
+        let clipped: Vec<TextSpan> = vec![TextSpan::new(500, 600)];
+        let _ = canvas.pango_layout_attributed_logical("hi", &base, &clipped);
     }
 
     #[test]
