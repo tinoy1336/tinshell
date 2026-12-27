@@ -8,6 +8,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use tinshell_fs::write_atomic;
@@ -89,26 +91,23 @@ impl StateStore {
 
     /// Human-readable payload for debug output.
     pub fn dump(&self) -> String {
-        let mut text =
-            serde_json::to_string_pretty(&self.payload()).unwrap_or_else(|_| "{}".to_string());
+        let payload = StatePayload {
+            version: self.version,
+            keys: &self.keys,
+            mirror: &self.mirror,
+        };
+        let mut text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
         text.push('\n');
         text
     }
 
-    fn payload(&self) -> Value {
-        let mut object = Map::new();
-        object.insert("version".to_string(), Value::from(self.version));
-        for spec in &self.keys {
-            if let Some(value) = self.mirror.get(&spec.name) {
-                object.insert(spec.name.clone(), value.clone());
-            }
-        }
-        Value::Object(object)
-    }
-
     fn write(&self) -> bool {
-        let mut text =
-            serde_json::to_string_pretty(&self.payload()).unwrap_or_else(|_| "{}".into());
+        let payload = StatePayload {
+            version: self.version,
+            keys: &self.keys,
+            mirror: &self.mirror,
+        };
+        let mut text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into());
         text.push('\n');
         write_atomic(&self.path, text.as_bytes()).is_ok()
     }
@@ -118,16 +117,38 @@ impl StateStore {
         let Ok(raw) = fs::read_to_string(&self.path) else {
             return;
         };
-        let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(&raw) else {
+        let Ok(Value::Object(mut parsed)) = serde_json::from_str::<Value>(&raw) else {
             return;
         };
         for spec in &self.keys {
-            if let Some(value) = parsed.get(&spec.name)
-                && (spec.validate)(value)
+            if let Some(value) = parsed.remove(&spec.name)
+                && (spec.validate)(&value)
             {
-                self.mirror.insert(spec.name.clone(), value.clone());
+                self.mirror.insert(spec.name.clone(), value);
             }
         }
+    }
+}
+
+struct StatePayload<'a> {
+    version: u32,
+    keys: &'a [StateKey],
+    mirror: &'a Map<String, Value>,
+}
+
+impl Serialize for StatePayload<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("version", &self.version)?;
+        for spec in self.keys {
+            if let Some(value) = self.mirror.get(&spec.name) {
+                map.serialize_entry(&spec.name, value)?;
+            }
+        }
+        map.end()
     }
 }
 
