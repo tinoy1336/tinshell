@@ -1859,10 +1859,13 @@ Dock and applets:
   through `close_menu`, and settings step 3 closes through `close_menu`;
   overflow mode steps stay open while move mode animates the panel closed. Escape or corner cancel,
   touch or tablet auto-close, leave grace and applet switching run the same
-  cubic ease-in close timeline. Deactivating an applet while overflow is
-  revealed hides only that entry at its computed slot; restoring it reconciles
-  into distinct overflow slots with appear animation instead of stacking on or
-  beside the overflow applet, and Hide mode reconciles on un-deactivation. Live step panels fade option glyphs in with
+  cubic ease-in close timeline. Deactivating a tablet-mode applet while overflow
+  is revealed defers its removal so currently visible entries keep their
+  existing slots and the pill extent stays stable until overflow collapses;
+  the existing collapse/fade/glide timeline then removes them with the rest of
+  the fan. Laptop-to-tablet still restores them through the shared reveal
+  animation into distinct overflow slots without stacking, and collapsed
+  tablet toggles still hide and show normally. Live step panels fade option glyphs in with
   panel growth under a clip shaped to the rounded leading pill cap, so the
   leading option crossfades with the applet's own fading glyph while the legacy
   reference path keeps the flat reveal edge. Live panel rings retract
@@ -2046,9 +2049,11 @@ Dock and applets:
   while `ScreengrabSettings` is open; closing the menu returns it to the
   recording or default slot. Dock lockSession and power action clicks leave the
   step disc at its default slot, while the active lockSession inhibit glyph
-  stays on slot 0. Power and lockSession applets allow continuous disc dragging
-  to select options and commit the rounded target on release before gliding
-  back to slot 0. LockSession Sleep selection toggles the inhibit glyph
+  stays on slot 0. All step applets route pointer drags through the shared
+  `StepLive::drag_to` / `start_snap` path; resting-slot sync is skipped while a
+  drag is active, so Power and lockSession discs follow the pointer without
+  mid-drag snap-back, commit the rounded selected action on release and glide
+  back to slot 0 afterward. LockSession Sleep selection toggles the inhibit glyph
   optimistically and holds the desired state until a matching pushed
   `isInhibitActive` confirms it; stale polls and mismatched pushes are ignored
   while pending, a failed acquire rolls back to the confirmed state, and rapid
