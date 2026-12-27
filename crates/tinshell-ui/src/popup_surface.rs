@@ -15,6 +15,9 @@ const POPUP_BLUR_SIZE: f64 = 4.0;
 /// Pass count matching the compositor window blur passes.
 const POPUP_BLUR_PASSES: usize = 2;
 
+/// Blur radius token shared by frosted menus and popups.
+pub const POPUP_MENU_BLUR_RADIUS: f64 = 20.0;
+
 /// Glass tokens for a frosted popup surface.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PopupSurfaceSpec {
@@ -23,6 +26,149 @@ pub struct PopupSurfaceSpec {
     pub border: Paint,
     pub radius: f64,
     pub blur: f64,
+}
+
+/// Shared frosted menu surface tokens from the card style.
+pub fn frosted_menu_spec(style: &crate::UiStyle, underlay: Paint) -> PopupSurfaceSpec {
+    PopupSurfaceSpec {
+        fill: style.panel,
+        underlay,
+        border: style.hairline,
+        radius: style.panel_radius,
+        blur: POPUP_MENU_BLUR_RADIUS,
+    }
+}
+
+/// Shared frosted popup surface tokens with explicit radius and blur.
+pub fn frosted_popup_spec(
+    style: &crate::UiStyle,
+    underlay: Paint,
+    radius: f64,
+    blur: f64,
+) -> PopupSurfaceSpec {
+    PopupSurfaceSpec {
+        fill: style.panel,
+        underlay,
+        border: style.hairline,
+        radius,
+        blur,
+    }
+}
+
+/// Clamp a popup panel below its anchor, flipping above when it would cross
+/// the bottom edge and keeping a 4 px margin inside the surface.
+pub fn place_popup_panel(anchor: Rect, surface: Rect, width: f64, height: f64, gap: f64) -> Rect {
+    let mut x = (anchor.x + (anchor.width - width) / 2.0).floor();
+    let mut y = (anchor.bottom() + gap).round();
+    if y + height > surface.bottom() - 4.0 {
+        y = (anchor.y - gap - height).round();
+    }
+    let max_x = (surface.right() - 4.0 - width).max(4.0);
+    let max_y = (surface.bottom() - 4.0 - height).max(4.0);
+    x = x.clamp(4.0, max_x);
+    y = y.clamp(4.0, max_y);
+    Rect::new(x, y, width, height)
+}
+
+/// Cache key for a frosted popup snapshot from its rect, canvas scale and
+/// caller-owned content fingerprint.
+pub fn frosted_popup_cache_key(
+    rect: Rect,
+    surface: Rect,
+    scale_x: f64,
+    scale_y: f64,
+    fingerprint: u64,
+) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    rect.x.to_bits().hash(&mut hasher);
+    rect.y.to_bits().hash(&mut hasher);
+    rect.width.to_bits().hash(&mut hasher);
+    rect.height.to_bits().hash(&mut hasher);
+    surface.width.to_bits().hash(&mut hasher);
+    surface.height.to_bits().hash(&mut hasher);
+    scale_x.to_bits().hash(&mut hasher);
+    scale_y.to_bits().hash(&mut hasher);
+    fingerprint.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Reusable frosted popup that owns its blur cache and fade opacity input.
+/// Annotate colour pickers, Files menus and popover surfaces call this one
+/// type instead of carrying a private snapshot cache.
+pub struct FrostedPopup {
+    pub spec: PopupSurfaceSpec,
+    pub cache: Option<PopupSurfaceCache>,
+    pub key: u64,
+}
+
+impl FrostedPopup {
+    /// Build a frosted menu popup using the shared panel tokens.
+    pub fn menu(style: &crate::UiStyle, underlay: Paint) -> Self {
+        Self {
+            spec: frosted_menu_spec(style, underlay),
+            cache: None,
+            key: 0,
+        }
+    }
+
+    /// Build a frosted popup with an explicit radius and blur.
+    pub fn new(style: &crate::UiStyle, underlay: Paint, radius: f64, blur: f64) -> Self {
+        Self {
+            spec: frosted_popup_spec(style, underlay, radius, blur),
+            cache: None,
+            key: 0,
+        }
+    }
+
+    /// Set the cache key from rect, canvas scale and content fingerprint.
+    pub fn with_key(
+        mut self,
+        rect: Rect,
+        surface: Rect,
+        scale: (f64, f64),
+        fingerprint: u64,
+    ) -> Self {
+        self.key = frosted_popup_cache_key(rect, surface, scale.0, scale.1, fingerprint);
+        self
+    }
+
+    /// Paint the frosted panel and its content at `opacity`; zero opacity
+    /// skips painting entirely.
+    pub fn paint(
+        &mut self,
+        canvas: &Canvas,
+        rect: Rect,
+        opacity: f64,
+        content: impl FnOnce(&Canvas),
+    ) -> bool {
+        paint_frosted_popup(
+            canvas,
+            rect,
+            &self.spec,
+            self.key,
+            &mut self.cache,
+            opacity,
+            content,
+        )
+    }
+}
+
+/// Paint a frosted menu panel with shared tokens, returning whether the blur
+/// snapshot path was used. Zero opacity skips painting.
+pub fn paint_frosted_menu(
+    canvas: &Canvas,
+    rect: Rect,
+    style: &crate::UiStyle,
+    underlay: Paint,
+    key: u64,
+    cache: &mut Option<PopupSurfaceCache>,
+    opacity: f64,
+    content: impl FnOnce(&Canvas),
+) -> bool {
+    let spec = frosted_menu_spec(style, underlay);
+    paint_frosted_popup(canvas, rect, &spec, key, cache, opacity, content)
 }
 
 /// Cached blurred backdrop snapshot for one popup surface.

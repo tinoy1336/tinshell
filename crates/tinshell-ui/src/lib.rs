@@ -12,6 +12,7 @@ pub mod card;
 pub mod chrome;
 pub mod confirm_popup;
 pub mod file_browser;
+pub mod file_picker_footer;
 pub mod geometry;
 pub mod glow;
 mod gpu_image;
@@ -33,6 +34,7 @@ pub mod text;
 pub mod text_buffer;
 pub mod text_edit_menu;
 pub mod text_input;
+pub mod tooltip;
 
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -45,6 +47,11 @@ pub use card::{
 };
 pub use chrome::{
     HeaderBarGeometry, HeaderButtonState, HeaderSlots, header_bar, layout_header as header_slots,
+};
+pub use file_picker_footer::{
+    EMPTY_FOOTER_LABEL, FilePickerFooterLayout, draw_file_picker_footer,
+    file_picker_footer_clicked, file_picker_footer_hit, file_picker_footer_label,
+    layout_file_picker_footer,
 };
 pub use geometry::{Insets, Size};
 pub use headless::{HeadlessSurface, RenderTarget, UiError};
@@ -64,6 +71,11 @@ pub use menu::{Menu, MenuItem};
 pub use pango;
 pub use pangocairo;
 pub use popup::{PopupPlacement, PopupSide};
+pub use popup_surface::{
+    FrostedPopup, POPUP_FADE_MS, POPUP_MENU_BLUR_RADIUS, PopupFade, PopupFadePhase,
+    PopupSurfaceCache, PopupSurfaceSpec, frosted_menu_spec, frosted_popup_cache_key,
+    frosted_popup_spec, paint_frosted_menu, paint_frosted_popup, place_popup_panel,
+};
 pub use row::RowItem;
 pub use scroll::{FlickScroll, ScrollSource, ScrollState};
 pub use style::{LIVE_INHERITED_FONT_SIZE, UiStyle};
@@ -83,4 +95,8 @@ pub use tinshell_draw::{
     Canvas, CornerRadii, Frost, GlyphExtents, GradientStop, GskShadow, LayoutMetrics, LineCapStyle,
     OverlapRing, Paint, Point, Rect, RingGroup, RingSpec, TextStyle, TextStyleWeight, blend_screen,
     clamp01, overlap_ring_groups, ring_angles,
+};
+pub use tooltip::{
+    TOOLTIP_BORDER, TOOLTIP_DELAY_MS, TOOLTIP_FILL, TOOLTIP_GAP, TOOLTIP_PAD_X, TOOLTIP_PAD_Y,
+    TOOLTIP_RADIUS, TooltipState, draw_tooltip, tooltip_label, tooltip_rect,
 };
