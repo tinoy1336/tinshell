@@ -412,6 +412,8 @@ impl LauncherWindow {
 
     pub fn hide(&mut self) {
         self.visible = false;
+        self.focused = false;
+        self.show_cursor = false;
         self.last_click = None;
         self.shift_held = false;
         self.ctrl_held = false;
@@ -755,6 +757,9 @@ impl LauncherWindow {
 
     /// Earliest animation deadline in monotonic milliseconds.
     pub fn next_animation_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        if !self.visible {
+            return None;
+        }
         let mut next: Option<u64> = None;
         let mut merge = |deadline: Option<u64>| {
             if let Some(deadline) = deadline {

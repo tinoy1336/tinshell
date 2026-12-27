@@ -1188,6 +1188,40 @@ mod integration_tests {
     }
 
     #[test]
+    fn hidden_launcher_arms_no_cursor_blink_deadline() {
+        let fixture = Fixture::new("hidden-deadline");
+        let (mut app, _) = fixture.app("hidden-deadline");
+        app.show();
+        app.window.focused = false;
+        app.window.show_cursor = false;
+        app.tick(0);
+        let mut now = 0;
+        while let Some(deadline) = app.next_deadline_ms() {
+            if deadline > now + 5_000 {
+                break;
+            }
+            now = deadline.max(now + 1);
+            app.tick(now);
+        }
+        assert_eq!(app.next_deadline_ms(), None);
+        app.window.focused = true;
+        app.window.show_cursor = true;
+        assert!(
+            app.next_deadline_ms().is_some(),
+            "visible cursor blink schedules a deadline"
+        );
+        app.hide();
+        app.tick(now + 16);
+        assert!(!app.window.focused);
+        assert!(!app.window.show_cursor);
+        assert_eq!(
+            app.next_deadline_ms(),
+            None,
+            "hidden launcher must not keep waking for cursor blink"
+        );
+    }
+
+    #[test]
     fn height_eases_on_content_growth_and_shrink_and_settles() {
         use tinshell_app::WindowApplication;
         use tinshell_window::{LayerSurfaceSpec, SurfaceDimension, WindowKind};

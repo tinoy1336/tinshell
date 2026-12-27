@@ -492,14 +492,19 @@ impl LauncherApp {
         self.host_now_ms = now_ms;
         self.window.tick(now_ms);
         let mut changed = self.drain_async();
-        let Some(work) = self.window.combiner.pending_work().cloned() else {
+        let Some((sequence, debounce_ms)) = self
+            .window
+            .combiner
+            .pending_work()
+            .map(|work| (work.sequence, work.debounce_ms))
+        else {
             self.async_due_ms = None;
             self.async_sequence = None;
             return changed;
         };
-        if self.async_sequence != Some(work.sequence) || self.async_due_ms.is_none() {
-            self.async_sequence = Some(work.sequence);
-            self.async_due_ms = Some(now_ms.saturating_add(work.debounce_ms));
+        if self.async_sequence != Some(sequence) || self.async_due_ms.is_none() {
+            self.async_sequence = Some(sequence);
+            self.async_due_ms = Some(now_ms.saturating_add(debounce_ms));
             return changed;
         }
         if now_ms < self.async_due_ms.unwrap_or(now_ms) {
@@ -507,7 +512,9 @@ impl LauncherApp {
         }
         self.async_due_ms = None;
         self.async_sequence = None;
-        let work = self.window.combiner.take_pending_work().unwrap_or(work);
+        let Some(work) = self.window.combiner.take_pending_work() else {
+            return changed;
+        };
         changed |= self.start_async_work(&work);
         changed
     }
