@@ -2981,13 +2981,14 @@ fn draw_listing(canvas: &Canvas, window: &BrowserWindow, list: Rect, ui_style: &
             continue;
         };
         let row = row_rect(list, index, window.scroll.offset);
-        if window.is_row_selected(index) {
-            let radii = CornerRadii::uniform(8.0);
-            canvas.fill_rounded_rect_masked(row, radii, window.style.selection);
+        let glow = if window.is_row_selected(index) {
+            Some(row_glow_colour(window, true))
         } else if window.hover_row == Some(index) {
-            canvas.fill_rounded_rect_masked(row, CornerRadii::uniform(8.0), window.style.hover);
-        }
-        draw_row_content(canvas, window, entry, row, &columns, ui_style);
+            Some(row_glow_colour(window, false))
+        } else {
+            None
+        };
+        draw_row_content(canvas, window, entry, row, &columns, ui_style, glow);
     }
     let _ = cr.restore();
     draw_column_separators(canvas, &columns);
@@ -3256,6 +3257,70 @@ fn row_name_layout(
     (name_x, name_width, layout.expect("name layout"), metrics)
 }
 
+fn row_glow_colour(window: &BrowserWindow, selected: bool) -> Paint {
+    if selected {
+        let selection = window.style.selection;
+        Paint::new(selection.r, selection.g, selection.b, 1.0)
+    } else {
+        HOVER_GLOW_COLOUR
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_row_glow(
+    canvas: &Canvas,
+    ui_style: &UiStyle,
+    window: &BrowserWindow,
+    entry: &DirEntry,
+    row: Rect,
+    name_box: Rect,
+    name_width: f64,
+    name_metrics: &LayoutMetrics,
+    size_glow: Option<(Rect, &str)>,
+    modified_glow: Option<(Rect, &str)>,
+    colour: Paint,
+) {
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.rectangle(row.x, row.y, row.width.max(0.0), row.height.max(0.0));
+    cr.clip();
+    let (glow_layout, glow_metrics) = styled_layout(
+        canvas,
+        ui_style,
+        &entry.display_name,
+        LayoutSpec {
+            size: window.style.font_size,
+            colour,
+            weight: TextStyleWeight::Normal,
+            wrap_width: Some(name_width + 0.5),
+            ellipsize: true,
+        },
+    );
+    let (x, y) = aligned_text_xy(name_box, name_metrics, 0.0, 0.5);
+    draw_text_shadow(
+        canvas,
+        &glow_layout,
+        x,
+        y,
+        &glow_metrics,
+        colour,
+        HOVER_GLOW_BLUR,
+    );
+    for (label, text) in [size_glow, modified_glow].into_iter().flatten() {
+        let (layout, metrics) = text_layout(
+            canvas,
+            ui_style,
+            window.style.meta_size,
+            colour,
+            TextStyleWeight::Normal,
+            text,
+        );
+        let (x, y) = aligned_text_xy(label, &metrics, 1.0, 0.5);
+        draw_text_shadow(canvas, &layout, x, y, &metrics, colour, HOVER_GLOW_BLUR);
+    }
+    let _ = cr.restore();
+}
+
 fn draw_row_content(
     canvas: &Canvas,
     window: &BrowserWindow,
@@ -3263,6 +3328,7 @@ fn draw_row_content(
     row: Rect,
     columns: &ColumnLayout,
     ui_style: &UiStyle,
+    row_glow: Option<Paint>,
 ) {
     let content_y = row.y + CELL_PAD_Y;
     let content_height = ROW_HEIGHT - 2.0 * CELL_PAD_Y;
@@ -3282,6 +3348,81 @@ fn draw_row_content(
     );
     let icon_ink = icon_ink_bounds(&icon_layout);
     let icon = row_icon_placement(row, icon_ink);
+    let (name_x, name_width, name_layout, name_metrics) = row_name_layout(
+        canvas,
+        ui_style,
+        window,
+        entry,
+        &icon,
+        columns.name_column.right(),
+    );
+    let name_draw_width = if name_width < natural_width(&name_metrics) {
+        name_width
+    } else {
+        natural_width(&name_metrics)
+    };
+    let name_box = Rect::new(name_x, content_y, name_draw_width, content_height);
+    let size_render = columns.size_column.and_then(|size_col| {
+        if size_text.is_empty() {
+            return None;
+        }
+        let (layout, metrics) = text_layout(
+            canvas,
+            ui_style,
+            window.style.meta_size,
+            window.style.text,
+            TextStyleWeight::Normal,
+            size_text,
+        );
+        let w = natural_width(&metrics);
+        let cell_x = row.x + (size_col.x - columns.name_column.x);
+        let label = right_aligned_meta_label(cell_x, size_col.width, content_y, content_height, w);
+        Some((size_col, cell_x, label, layout, metrics))
+    });
+    let modified_render = columns.modified_column.and_then(|modified_col| {
+        if modified_text.is_empty() {
+            return None;
+        }
+        let (layout, metrics) = text_layout(
+            canvas,
+            ui_style,
+            window.style.meta_size,
+            window.style.text,
+            TextStyleWeight::Normal,
+            modified_text,
+        );
+        let w = natural_width(&metrics);
+        let cell_x = row.x + (modified_col.x - columns.name_column.x);
+        let label =
+            right_aligned_meta_label(cell_x, modified_col.width, content_y, content_height, w);
+        Some((modified_col, cell_x, label, layout, metrics))
+    });
+    if let Some(colour) = row_glow {
+        let draw_glow = |target: &Canvas| {
+            draw_row_glow(
+                target,
+                ui_style,
+                window,
+                entry,
+                row,
+                name_box,
+                name_width,
+                &name_metrics,
+                size_render
+                    .as_ref()
+                    .map(|(_, _, label, _, _)| (*label, size_text)),
+                modified_render
+                    .as_ref()
+                    .map(|(_, _, label, _, _)| (*label, modified_text)),
+                colour,
+            );
+        };
+        if opacity < 1.0 {
+            canvas.paint_group(opacity, draw_glow);
+        } else {
+            draw_glow(canvas);
+        }
+    }
     let cr = canvas.context();
     let _ = cr.save();
     cr.rectangle(
@@ -3298,20 +3439,6 @@ fn draw_row_content(
     } else {
         draw_layout_at(canvas, icon.x, icon.y, &icon_layout);
     }
-    let (name_x, name_width, name_layout, name_metrics) = row_name_layout(
-        canvas,
-        ui_style,
-        window,
-        entry,
-        &icon,
-        columns.name_column.right(),
-    );
-    let name_draw_width = if name_width < natural_width(&name_metrics) {
-        name_width
-    } else {
-        natural_width(&name_metrics)
-    };
-    let name_box = Rect::new(name_x, content_y, name_draw_width, content_height);
     if opacity < 1.0 {
         canvas.paint_group(opacity, |group| {
             draw_aligned(group, name_box, &name_layout, &name_metrics, 0.0, 0.5);
@@ -3320,52 +3447,25 @@ fn draw_row_content(
         draw_aligned(canvas, name_box, &name_layout, &name_metrics, 0.0, 0.5);
     }
     let _ = cr.restore();
-    if let Some(size_col) = columns.size_column
-        && !size_text.is_empty()
-    {
-        let (layout, metrics) = text_layout(
-            canvas,
-            ui_style,
-            window.style.meta_size,
-            window.style.text,
-            TextStyleWeight::Normal,
-            size_text,
-        );
-        let w = natural_width(&metrics);
-        let cell_x = row.x + (size_col.x - columns.name_column.x);
-        let label = right_aligned_meta_label(cell_x, size_col.width, content_y, content_height, w);
+    if let Some((size_col, cell_x, label, layout, metrics)) = &size_render {
         let cr = canvas.context();
         let _ = cr.save();
-        cr.rectangle(cell_x, row.y, size_col.width.max(0.0), row.height.max(0.0));
+        cr.rectangle(*cell_x, row.y, size_col.width.max(0.0), row.height.max(0.0));
         cr.clip();
-        draw_aligned(canvas, label, &layout, &metrics, 1.0, 0.5);
+        draw_aligned(canvas, *label, layout, metrics, 1.0, 0.5);
         let _ = cr.restore();
     }
-    if let Some(modified_col) = columns.modified_column
-        && !modified_text.is_empty()
-    {
-        let (layout, metrics) = text_layout(
-            canvas,
-            ui_style,
-            window.style.meta_size,
-            window.style.text,
-            TextStyleWeight::Normal,
-            modified_text,
-        );
-        let w = natural_width(&metrics);
-        let cell_x = row.x + (modified_col.x - columns.name_column.x);
-        let label =
-            right_aligned_meta_label(cell_x, modified_col.width, content_y, content_height, w);
+    if let Some((modified_col, cell_x, label, layout, metrics)) = &modified_render {
         let cr = canvas.context();
         let _ = cr.save();
         cr.rectangle(
-            cell_x,
+            *cell_x,
             row.y,
             modified_col.width.max(0.0),
             row.height.max(0.0),
         );
         cr.clip();
-        draw_aligned(canvas, label, &layout, &metrics, 1.0, 0.5);
+        draw_aligned(canvas, *label, layout, metrics, 1.0, 0.5);
         let _ = cr.restore();
     }
 }
@@ -4295,6 +4395,7 @@ mod tests {
     #[test]
     fn browser_draws_card_fill_hairline_selection_and_status_tokens() {
         let mut window = sample_window(true, 620.0, 390.0);
+        let plain = render_rgba(&window, 1.0);
         window.selection = Some(1);
         let image = render_rgba(&window, 1.0);
         assert_eq!((image.0, image.1), (620, 390));
@@ -4303,8 +4404,17 @@ mod tests {
         assert!(r <= 10 && g <= 12 && b <= 17);
         let hairline = pixel(&image, 300, 44);
         assert!(hairline.3 > 128);
-        let selected = pixel(&image, 300, 75 + 46 + 20);
-        assert_ne!(selected, pixel(&image, 300, 200));
+        let layout = compute_layout(&window);
+        let row = row_rect(layout.list.unwrap(), 1, window.scroll.offset);
+        let mut changed = 0usize;
+        for y in row.y as i32..row.bottom() as i32 {
+            for x in row.x as i32..row.right() as i32 {
+                if pixel(&plain, x, y) != pixel(&image, x, y) {
+                    changed += 1;
+                }
+            }
+        }
+        assert!(changed > 20, "selected row paints glow pixels: {changed}");
         let status = pixel(&image, 12, 370);
         assert!(status.3 > 0);
     }
@@ -4626,37 +4736,171 @@ mod tests {
         );
     }
 
+    fn glow_delta_stats(
+        plain: &(i32, i32, usize, Vec<u8>),
+        lit: &(i32, i32, usize, Vec<u8>),
+        rect: Rect,
+    ) -> (usize, i64, i64, i64) {
+        let mut changed = 0usize;
+        let (mut red, mut green, mut blue) = (0i64, 0i64, 0i64);
+        for y in rect.y.floor() as i32..rect.bottom().ceil() as i32 {
+            for x in rect.x.floor() as i32..rect.right().ceil() as i32 {
+                let before = pixel(plain, x, y);
+                let after = pixel(lit, x, y);
+                let dr = i64::from(after.0) - i64::from(before.0);
+                let dg = i64::from(after.1) - i64::from(before.1);
+                let db = i64::from(after.2) - i64::from(before.2);
+                if dr.abs().max(dg.abs()).max(db.abs()) > 3 {
+                    changed += 1;
+                    red += dr;
+                    green += dg;
+                    blue += db;
+                }
+            }
+        }
+        (changed, red, green, blue)
+    }
+
     #[test]
-    fn selected_row_has_no_leading_accent_stripe() {
-        let mut normal = sample_window(false, 620.0, 390.0);
-        normal.select(Some(0));
-        let layout = compute_layout(&normal);
+    fn focused_and_hovered_rows_glow_text_columns_without_rectangular_fill() {
+        let mut plain = sample_window(false, 620.0, 390.0);
+        plain.select(None);
+        let plain_img = render_rgba(&plain, 1.0);
+        let layout = compute_layout(&plain);
         let list = layout.list.unwrap();
-        let row = row_rect(list, 0, normal.scroll.offset);
-        let normal_img = render_rgba(&normal, 1.0);
-        let mut recoloured = sample_window(false, 620.0, 390.0);
-        recoloured.select(Some(0));
-        recoloured.style.accent = Paint::from_rgb8(0, 255, 0, 1.0);
-        let recoloured_img = render_rgba(&recoloured, 1.0);
-        for y in row.y as i32..row.bottom() as i32 {
-            for x in row.x as i32..row.right() as i32 {
-                assert_eq!(
-                    pixel(&normal_img, x, y),
-                    pixel(&recoloured_img, x, y),
-                    "selected row must not paint an accent-coloured leading stripe at {x},{y}"
+        let columns = layout.columns.unwrap();
+        let index = 1;
+        let row = row_rect(list, index, plain.scroll.offset);
+        let size_column = columns.size_column.unwrap();
+        let modified_column = columns.modified_column.unwrap();
+        let column_rects = [
+            (
+                "name",
+                Rect::new(
+                    columns.name_column.x,
+                    row.y,
+                    columns.name_column.width,
+                    row.height,
+                ),
+            ),
+            (
+                "size",
+                Rect::new(size_column.x, row.y, size_column.width, row.height),
+            ),
+            (
+                "modified",
+                Rect::new(modified_column.x, row.y, modified_column.width, row.height),
+            ),
+        ];
+        let mut selected = sample_window(false, 620.0, 390.0);
+        selected.select(Some(index));
+        let selected_img = render_rgba(&selected, 1.0);
+        let mut hovered = sample_window(false, 620.0, 390.0);
+        hovered.selection = None;
+        hovered.hover_row = Some(index);
+        let hovered_img = render_rgba(&hovered, 1.0);
+
+        for (label, rect) in column_rects {
+            let (changed, red, green, blue) = glow_delta_stats(&plain_img, &selected_img, rect);
+            assert!(
+                changed > 20,
+                "{label} focused row paints glow pixels: {changed}"
+            );
+            assert!(
+                blue > green && green > red && blue > 0,
+                "{label} focused glow is blue: r={red} g={green} b={blue}"
+            );
+            let (changed, red, green, blue) = glow_delta_stats(&plain_img, &hovered_img, rect);
+            assert!(
+                changed > 20,
+                "{label} hovered row paints glow pixels: {changed}"
+            );
+            let spread = (red - green)
+                .abs()
+                .max((green - blue).abs())
+                .max((red - blue).abs());
+            let total = red.abs() + green.abs() + blue.abs();
+            assert!(
+                red > 0 && green > 0 && blue > 0 && spread * 4 <= total,
+                "{label} hover glow is white: r={red} g={green} b={blue}"
+            );
+        }
+
+        let mid_y = (row.y + row.height * 0.5) as i32;
+        for (x, y) in [
+            ((row.x + 1.0) as i32, mid_y),
+            ((row.right() - 1.0) as i32, mid_y),
+            ((row.x + 3.0) as i32, (row.y + 3.0) as i32),
+            ((row.right() - 3.0) as i32, (row.bottom() - 3.0) as i32),
+        ] {
+            let before = pixel(&plain_img, x, y);
+            for (state, image) in [("selected", &selected_img), ("hovered", &hovered_img)] {
+                let after = pixel(image, x, y);
+                let delta = (i64::from(after.0) - i64::from(before.0))
+                    .abs()
+                    .max((i64::from(after.1) - i64::from(before.1)).abs())
+                    .max((i64::from(after.2) - i64::from(before.2)).abs());
+                assert!(
+                    delta < 3,
+                    "{state} row paints no rectangular fill at ({x},{y}): {before:?} -> {after:?}"
                 );
             }
         }
-        let mut hover = sample_window(false, 620.0, 390.0);
-        hover.selection = None;
-        hover.hover_row = Some(0);
-        let hover_img = render_rgba(&hover, 1.0);
-        let probe_x = (row.x + 20.0) as i32;
-        let probe_y = (row.y + 4.0) as i32;
-        assert_ne!(
-            pixel(&normal_img, probe_x, probe_y),
-            pixel(&hover_img, probe_x, probe_y),
-            "selected and hover backgrounds remain distinguishable"
+
+        let mut both = sample_window(false, 620.0, 390.0);
+        both.select(Some(index));
+        both.hover_row = Some(index);
+        let both_img = render_rgba(&both, 1.0);
+        assert_eq!(
+            both_img.3, selected_img.3,
+            "focused selection glow wins over hover glow on the same row"
+        );
+    }
+
+    #[test]
+    fn multi_selection_rows_glow_blue_and_hovered_row_glows_white() {
+        let mut plain = sample_window(false, 620.0, 390.0);
+        plain.select(None);
+        let plain_img = render_rgba(&plain, 1.0);
+        let layout = compute_layout(&plain);
+        let list = layout.list.unwrap();
+        let columns = layout.columns.unwrap();
+        let mut multi = sample_window(false, 620.0, 390.0);
+        multi.select(Some(1));
+        multi.picked = multi.rows[0..2]
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        multi.hover_row = Some(2);
+        let multi_img = render_rgba(&multi, 1.0);
+        for index in [0usize, 1] {
+            let row = row_rect(list, index, multi.scroll.offset);
+            let rect = Rect::new(
+                columns.name_column.x,
+                row.y,
+                columns.name_column.width,
+                row.height,
+            );
+            let (changed, red, green, blue) = glow_delta_stats(&plain_img, &multi_img, rect);
+            assert!(changed > 10, "selected row {index} glows: {changed}");
+            assert!(
+                blue > green && green > red && blue > 0,
+                "selected row {index} glow is blue: r={red} g={green} b={blue}"
+            );
+        }
+        let hover_row = row_rect(list, 2, multi.scroll.offset);
+        let size = columns.size_column.unwrap();
+        let rect = Rect::new(size.x, hover_row.y, size.width, hover_row.height);
+        let (changed, red, green, blue) = glow_delta_stats(&plain_img, &multi_img, rect);
+        assert!(changed > 10, "hovered row glows: {changed}");
+        let spread = (red - green)
+            .abs()
+            .max((green - blue).abs())
+            .max((red - blue).abs());
+        let total = red.abs() + green.abs() + blue.abs();
+        assert!(
+            red > 0 && green > 0 && blue > 0 && spread * 4 <= total,
+            "hovered non-selected row glow is white: r={red} g={green} b={blue}"
         );
     }
 
@@ -8151,16 +8395,13 @@ mod tests {
                     window.policy.show_size = false;
                     window.policy.show_modified = false;
                     let blank = render_rgba(&window, 1.0);
-                    let (image_w, image_h, stride, data) = &image;
-                    let (blank_w, blank_h, blank_stride, blank_data) = &blank;
-                    assert!(image_w == blank_w && image_h == blank_h && stride == blank_stride);
+                    assert_eq!((image.0, image.1, image.2), (blank.0, blank.1, blank.2));
                     let mut max_ink = i32::MIN;
-                    for y in row.y as i32..(row.bottom() as i32).min(*image_h) {
-                        for x in modified_col.x as i32..(row.right() as i32).min(*image_w) {
-                            let offset = y as usize * *stride + x as usize * 4;
-                            let base_offset = y as usize * *blank_stride + x as usize * 4;
-                            if data[offset..offset + 4] != blank_data[base_offset..base_offset + 4]
-                            {
+                    for y in row.y as i32..(row.bottom() as i32).min(image.1) {
+                        for x in modified_col.x as i32..(row.right() as i32).min(image.0) {
+                            let after = pixel(&image, x, y);
+                            let before = pixel(&blank, x, y);
+                            if after != before && after.0 > 130 && after.1 > 130 && after.2 > 130 {
                                 max_ink = max_ink.max(x);
                             }
                         }

@@ -126,17 +126,20 @@ fn breadcrumb_popup_frostes_rendered_listing_rows_at_panel_alpha() {
     let sample_y = (menu.inner.bottom() - 2.0) as i32;
     let list = layout.list.unwrap();
 
-    window.selection = None;
-    let plain = render_browser_surface(&window, 1.0).unwrap();
-    let plain_sample = pixel(&plain, sample_x, sample_y);
-    assert_glass_tone(&plain, menu.rect, 6);
-
     let selected_index = (0..window.rows.len())
         .find(|index| {
             let rect = row_rect(list, *index, window.scroll.offset);
             rect.y < menu.inner.bottom() && rect.bottom() > menu.inner.y
         })
         .unwrap();
+    window.rows[selected_index].display_name =
+        "alpha-row-name-long-enough-to-glow-under-the-breadcrumb-menu".into();
+
+    window.selection = None;
+    let plain = render_browser_surface(&window, 1.0).unwrap();
+    let plain_sample = pixel(&plain, sample_x, sample_y);
+    assert_glass_tone(&plain, menu.rect, 6);
+
     window.selection = Some(selected_index);
     let selected = render_browser_surface(&window, 1.0).unwrap();
     let selected_sample = pixel(&selected, sample_x, sample_y);
@@ -150,13 +153,9 @@ fn breadcrumb_popup_frostes_rendered_listing_rows_at_panel_alpha() {
         selected_sample[3], base[3],
         "selected row underlay never changes glass alpha"
     );
-    assert_ne!(
-        plain_sample, selected_sample,
-        "blurred selected row bleeds through the breadcrumb glass"
-    );
     assert!(
         popup_interior_differs(&plain, &selected, menu.rect, 6),
-        "rendered listing rows must be the captured underlay"
+        "blurred selected row glow bleeds through the breadcrumb glass"
     );
 }
 
@@ -170,6 +169,8 @@ fn confirm_popup_frostes_rendered_rows_at_panel_alpha() {
     let row_index = row_under_panel(&window);
     let sample_x = (panel.right() - 6.0) as i32;
     let sample_y = (panel.y + panel.height / 2.0) as i32;
+    window.rows[row_index].display_name =
+        "alpha-row-name-long-enough-to-glow-under-the-confirm-popup-panel".into();
 
     window.selection = None;
     let plain = render_browser_surface(&window, 1.0).unwrap();
@@ -189,12 +190,8 @@ fn confirm_popup_frostes_rendered_rows_at_panel_alpha() {
         selected_sample[3], base[3],
         "selected row underlay never changes glass alpha"
     );
-    assert_ne!(
-        plain_sample, selected_sample,
-        "blurred selected row bleeds through the confirm glass"
-    );
     assert!(
         popup_interior_differs(&plain, &selected, panel, 6),
-        "rendered listing rows must be the captured underlay"
+        "blurred selected row glow bleeds through the confirm glass"
     );
 }

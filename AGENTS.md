@@ -1205,7 +1205,11 @@ Notes, files, annotate and media:
   remaining picked row, and removing the anchor or the last row updates or clears
   the anchor and primary accordingly. Dragging a row already in a multi-selection carries the whole selection;
   dragging an unselected row selects and drags only it, and a plain click on a
-  selected row collapses to that row when released without motion. Drops move
+  selected row collapses to that row when released without motion. Listing rows
+  paint no rectangular selection or hover fill: focused or selected rows glow
+  their Name, Size and Modified column text blue from the selection colour and
+  a non-selected hovered row glows its column text white, using the shared
+  glow blur and row-bounded clip so the glow stays inside the row. Drops move
   within a filesystem and fall back to copy plus delete across devices, or copy
   for the copy drop action; self and descendant targets are refused, valid
   targets are folder rows, breadcrumb segments/popups and the listing
