@@ -47,12 +47,6 @@ mod ffi {
         fn gdk_pixbuf_get_rowstride(pixbuf: *mut c_void) -> c_int;
         fn gdk_pixbuf_get_n_channels(pixbuf: *mut c_void) -> c_int;
         fn gdk_pixbuf_get_pixels(pixbuf: *mut c_void) -> *const u8;
-        fn gdk_pixbuf_scale_simple(
-            src: *mut c_void,
-            dest_width: c_int,
-            dest_height: c_int,
-            interp_type: c_int,
-        ) -> *mut c_void;
     }
 
     #[link(name = "gobject-2.0")]
@@ -112,25 +106,10 @@ mod ffi {
             if width <= 0 || height <= 0 {
                 return Err("empty gif frame".to_string());
             }
-            let longest = width.max(height) as f64;
-            let scale = (f64::from(crate::gif::FRAME_PX) / longest).min(1.0);
-            let scaled = if scale < 1.0 {
-                let target_w = ((f64::from(width) * scale).round() as i32).max(1);
-                let target_h = ((f64::from(height) * scale).round() as i32).max(1);
-                let handle = gdk_pixbuf_scale_simple(raw, target_w, target_h, 2);
-                if handle.is_null() {
-                    return Err("gif scale failed".to_string());
-                }
-                Some(handle)
-            } else {
-                None
-            };
-            let pixbuf = scaled.unwrap_or(raw);
-            let result = copy_pixbuf(pixbuf);
-            if let Some(handle) = scaled {
-                g_object_unref(handle);
-            }
-            result
+            let frame = copy_pixbuf(raw)?;
+            crate::thumbs::scale_surface(&frame, crate::gif::FRAME_PX)
+                .map(|(surface, _, _)| surface)
+                .map_err(|error| error.to_string())
         }
     }
 

@@ -13,6 +13,11 @@ use crate::store::{ClipboardEntry, ClipboardStore, ImageExt};
 /// Long-edge cap of a cached thumbnail in pixels.
 pub const THUMB_PX: i32 = 96;
 
+/// Cache version written beside cached thumbnails. A mismatch discards the
+/// derived PNGs so backfill rebuilds them from the image blobs.
+pub const THUMBNAIL_CACHE_VERSION: u32 = 2;
+const THUMBNAIL_VERSION_FILE: &str = ".version";
+
 /// Thumbnail build or decode failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThumbError {
@@ -35,8 +40,10 @@ impl std::fmt::Display for ThumbError {
 
 impl std::error::Error for ThumbError {}
 
-/// Scale a decoded image surface down to fit a square `max_px` box, keeping
-/// its aspect ratio. Images smaller than the box keep their size.
+/// Scale a decoded image surface to fit a square `max_px` box, keeping its
+/// aspect ratio. Cairo's good filter averages premultiplied pixels over each
+/// destination footprint, so large screenshots downsample without aliasing
+/// and transparent regions keep their alpha.
 pub fn scale_surface(
     source: &ImageSurface,
     max_px: i32,
@@ -50,42 +57,27 @@ pub fn scale_surface(
     let scale = f64::from(max_px) / f64::from(longest);
     let target_w = ((f64::from(width) * scale).round() as i32).max(1);
     let target_h = ((f64::from(height) * scale).round() as i32).max(1);
-    let src_stride = source.stride() as usize;
-    let surface = ImageSurface::create(Format::ARgb32, target_w, target_h)
+    let out = ImageSurface::create(Format::ARgb32, target_w, target_h)
         .map_err(|error| ThumbError::Decode(error.to_string()))?;
-    let dst_stride = surface.stride() as usize;
-    let mut dst = vec![0u8; dst_stride * target_h as usize];
-    let sx_ratio = f64::from(width) / f64::from(target_w);
-    let sy_ratio = f64::from(height) / f64::from(target_h);
-    let _ = source.with_data(|src| {
-        for ty in 0..target_h {
-            let sy = ((f64::from(ty) + 0.5) * sy_ratio - 0.5).clamp(0.0, f64::from(height - 1));
-            let y0 = sy.floor() as i32;
-            let y1 = (y0 + 1).min(height - 1);
-            let fy = sy - f64::from(y0);
-            for tx in 0..target_w {
-                let sx = ((f64::from(tx) + 0.5) * sx_ratio - 0.5).clamp(0.0, f64::from(width - 1));
-                let x0 = sx.floor() as i32;
-                let x1 = (x0 + 1).min(width - 1);
-                let fx = sx - f64::from(x0);
-                let mut channels = [0u8; 4];
-                for (channel, out) in channels.iter_mut().enumerate() {
-                    let sample = |px: i32, py: i32| -> f64 {
-                        let offset = py as usize * src_stride + px as usize * 4 + channel;
-                        f64::from(src[offset])
-                    };
-                    let top = sample(x0, y0) * (1.0 - fx) + sample(x1, y0) * fx;
-                    let bottom = sample(x0, y1) * (1.0 - fx) + sample(x1, y1) * fx;
-                    *out = (top * (1.0 - fy) + bottom * fy) as u8;
-                }
-                let dst_offset = ty as usize * dst_stride + tx as usize * 4;
-                dst[dst_offset..dst_offset + 4].copy_from_slice(&channels);
-            }
-        }
-    });
-    let out =
-        ImageSurface::create_for_data(dst, Format::ARgb32, target_w, target_h, dst_stride as i32)
+    {
+        let cr =
+            cairo::Context::new(&out).map_err(|error| ThumbError::Decode(error.to_string()))?;
+        let pattern = cairo::SurfacePattern::create(source);
+        pattern.set_extend(cairo::Extend::Pad);
+        pattern.set_filter(cairo::Filter::Good);
+        pattern.set_matrix(cairo::Matrix::new(
+            f64::from(width) / f64::from(target_w),
+            0.0,
+            0.0,
+            f64::from(height) / f64::from(target_h),
+            0.0,
+            0.0,
+        ));
+        cr.set_source(&pattern)
             .map_err(|error| ThumbError::Decode(error.to_string()))?;
+        cr.paint()
+            .map_err(|error| ThumbError::Decode(error.to_string()))?;
+    }
     out.flush();
     Ok((out, target_w, target_h))
 }
@@ -115,7 +107,22 @@ pub fn build_thumbnail(source: &Path, out: &Path) -> Result<(i32, i32), ThumbErr
         let _ = fs::remove_file(&temp);
         return Err(ThumbError::Io(error.to_string()));
     }
+    if let Some(parent) = out.parent() {
+        write_cache_marker(parent);
+    }
     Ok((width, height))
+}
+
+fn write_cache_marker(dir: &Path) {
+    let expected = format!("{THUMBNAIL_CACHE_VERSION}\n");
+    let marker = dir.join(THUMBNAIL_VERSION_FILE);
+    if fs::read_to_string(&marker).ok().as_deref() == Some(expected.as_str()) {
+        return;
+    }
+    let temp = dir.join(format!(".version.tmp-{}", std::process::id()));
+    if fs::write(&temp, expected.as_bytes()).is_ok() && fs::rename(&temp, &marker).is_err() {
+        let _ = fs::remove_file(&temp);
+    }
 }
 
 /// Thumbnail build attempts and decoded textures for one process instance.
@@ -131,7 +138,7 @@ pub struct ThumbnailStore {
 
 impl ThumbnailStore {
     pub fn new(store: ClipboardStore) -> Self {
-        Self {
+        let mut thumbs = Self {
             store,
             attempted: HashSet::new(),
             textures: HashMap::new(),
@@ -139,7 +146,35 @@ impl ThumbnailStore {
             scanned_revision: None,
             #[cfg(test)]
             stat_count: Cell::new(0),
+        };
+        thumbs.invalidate_stale_cache();
+        thumbs
+    }
+
+    /// Drop cached thumbnail PNGs from an older cache version so they are
+    /// rebuilt from the image blobs. History, pins and image blobs stay put.
+    fn invalidate_stale_cache(&mut self) {
+        let dir = self.store.thumbs_dir();
+        if !dir.is_dir() {
+            return;
         }
+        let expected = format!("{THUMBNAIL_CACHE_VERSION}\n");
+        let marker = dir.join(THUMBNAIL_VERSION_FILE);
+        if fs::read_to_string(&marker).ok().as_deref() == Some(expected.as_str()) {
+            return;
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for item in entries.flatten() {
+                let name = item.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if name.ends_with(".png") {
+                    let _ = fs::remove_file(item.path());
+                }
+            }
+        }
+        write_cache_marker(&dir);
     }
 
     pub fn has_thumb(&self, id: &str) -> bool {
@@ -332,6 +367,161 @@ mod tests {
         let first = good.texture("good");
         assert!(first.is_some());
         assert_eq!(good.texture("good").unwrap().width(), 96);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn write_stripe_fixture_png(path: &Path, width: i32, height: i32) {
+        let stride = Format::ARgb32.stride_for_width(width as u32).unwrap() as usize;
+        let mut data = vec![0u8; stride * height as usize];
+        for y in 0..height as usize {
+            let ink: u8 = if y % 2 == 0 { 0 } else { 255 };
+            for x in 0..width as usize {
+                let offset = y * stride + x * 4;
+                data[offset] = ink;
+                data[offset + 1] = ink;
+                data[offset + 2] = ink;
+                data[offset + 3] = 255;
+            }
+        }
+        let surface =
+            ImageSurface::create_for_data(data, Format::ARgb32, width, height, stride as i32)
+                .unwrap();
+        surface
+            .write_to_png(&mut File::create(path).unwrap())
+            .unwrap();
+    }
+
+    fn write_split_alpha_fixture_png(path: &Path, width: i32, height: i32) {
+        let surface = ImageSurface::create(Format::ARgb32, width, height).unwrap();
+        {
+            let cr = cairo::Context::new(&surface).unwrap();
+            cr.set_source_rgba(1.0, 0.0, 0.0, 1.0);
+            cr.rectangle(0.0, 0.0, f64::from(width) * 0.4, f64::from(height));
+            cr.fill().unwrap();
+        }
+        surface
+            .write_to_png(&mut File::create(path).unwrap())
+            .unwrap();
+    }
+
+    fn surface_pixel(surface: &ImageSurface, x: i32, y: i32) -> [u8; 4] {
+        let offset = (y * surface.stride() + x * 4) as usize;
+        let mut out = [0u8; 4];
+        let _ = surface.with_data(|data| {
+            let b = data[offset];
+            let g = data[offset + 1];
+            let r = data[offset + 2];
+            let a = data[offset + 3];
+            out = [r, g, b, a];
+        });
+        out
+    }
+
+    #[test]
+    fn large_screenshot_downscale_averages_fine_lines_without_stripes() {
+        let dir = scratch("stripes");
+        let src = dir.join("src.png");
+        let out = dir.join("thumb.png");
+        write_stripe_fixture_png(&src, 2400, 1180);
+        let (w, h) = build_thumbnail(&src, &out).unwrap();
+        assert_eq!((w, h), (96, 47));
+        let mut file = File::open(&out).unwrap();
+        let decoded = ImageSurface::create_from_png(&mut file).unwrap();
+        for y in 0..decoded.height() {
+            for x in 0..decoded.width() {
+                let [r, g, b, a] = surface_pixel(&decoded, x, y);
+                assert_eq!(a, 255, "alpha at {x},{y}");
+                assert_eq!((r, g), (b, b), "neutral ink at {x},{y}");
+                assert!(
+                    (r as i32 - 128).abs() <= 8,
+                    "aliased stripe at {x},{y}: {r}"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn transparent_source_keeps_see_through_area_and_premultiplied_edge() {
+        let dir = scratch("alpha");
+        let src = dir.join("src.png");
+        let out = dir.join("thumb.png");
+        write_split_alpha_fixture_png(&src, 400, 200);
+        let (w, h) = build_thumbnail(&src, &out).unwrap();
+        assert_eq!((w, h), (96, 48));
+        let mut file = File::open(&out).unwrap();
+        let decoded = ImageSurface::create_from_png(&mut file).unwrap();
+        let left = surface_pixel(&decoded, 8, 24);
+        assert_eq!(left, [255, 0, 0, 255]);
+        let right = surface_pixel(&decoded, 88, 24);
+        assert_eq!(right[3], 0, "transparent half stays transparent: {right:?}");
+        let mut blended = 0;
+        for x in 34..44 {
+            let [r, g, b, a] = surface_pixel(&decoded, x, 24);
+            assert!(
+                r >= g && r >= b,
+                "red stays dominant at {x}: {:?}",
+                [r, g, b, a]
+            );
+            assert!(
+                r <= a,
+                "premultiplied red exceeds alpha at {x}: {:?}",
+                [r, g, b, a]
+            );
+            if a > 0 && a < 255 {
+                blended += 1;
+            }
+        }
+        assert!(blended > 0, "edge blends alpha");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stale_cache_version_invalidates_thumbs_and_rebuilds_from_blob() {
+        let dir = scratch("cache-version");
+        let store = ClipboardStore::new(&dir);
+        let src = dir.join("src.png");
+        write_fixture_png(&src, 200, 100, Paint::from_rgb8(10, 20, 30, 1.0));
+        let bytes = fs::read(&src).unwrap();
+        assert!(store.save_image("id1", &bytes, ImageExt::Png));
+        fs::create_dir_all(store.thumbs_dir()).unwrap();
+        // Old-version cache with a stale wrong-sized thumbnail.
+        write_fixture_png(
+            &store.thumbnail_path("id1"),
+            32,
+            32,
+            Paint::from_rgb8(1, 2, 3, 1.0),
+        );
+        fs::write(store.thumbs_dir().join(".version"), "1\n").unwrap();
+        let keep = store.thumbs_dir().join("keep.txt");
+        fs::write(&keep, b"keep").unwrap();
+
+        let mut thumbs = ThumbnailStore::new(store.clone());
+        assert!(!thumbs.has_thumb("id1"), "old cache version is invalidated");
+        assert!(store.image_path("id1").is_file(), "image blob stays put");
+        assert!(keep.is_file(), "unrelated files stay put");
+        let entries = vec![ClipboardEntry::image("id1", 1, ImageExt::Png, None)];
+        assert_eq!(thumbs.missing_thumbs(&entries).len(), 1);
+        assert!(thumbs.ensure_thumb("id1", ImageExt::Png));
+        assert_eq!(thumbs.texture("id1").unwrap().width(), 96);
+        assert_eq!(thumbs.texture("id1").unwrap().height(), 48);
+
+        // A current-version cache keeps the rebuilt thumbnail.
+        let rebuilt = fs::read(store.thumbnail_path("id1")).unwrap();
+        let mut again = ThumbnailStore::new(store.clone());
+        assert!(again.has_thumb("id1"));
+        assert_eq!(fs::read(store.thumbnail_path("id1")).unwrap(), rebuilt);
+        assert!(again.texture("id1").is_some());
+
+        // A legacy cache with no version marker is invalidated and rebuilt.
+        fs::remove_file(store.thumbs_dir().join(".version")).unwrap();
+        let mut legacy = ThumbnailStore::new(store.clone());
+        assert!(
+            !legacy.has_thumb("id1"),
+            "unversioned legacy cache is invalidated"
+        );
+        assert!(legacy.ensure_thumb("id1", ImageExt::Png));
+        assert_eq!(legacy.texture("id1").unwrap().width(), 96);
         let _ = fs::remove_dir_all(dir);
     }
 

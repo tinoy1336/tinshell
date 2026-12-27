@@ -1108,8 +1108,12 @@ impl ClipboardStore {
         self.dir.join("img").join(format!("{id}.{}", ext.as_str()))
     }
 
+    pub fn thumbs_dir(&self) -> PathBuf {
+        self.dir.join("thumbs")
+    }
+
     pub fn thumbnail_path(&self, id: &str) -> PathBuf {
-        self.dir.join("thumbs").join(format!("{id}.png"))
+        self.thumbs_dir().join(format!("{id}.png"))
     }
 
     /// Parse JSONL history text. Rows with a string id and a valid mime load;
@@ -1671,7 +1675,7 @@ impl ClipboardStore {
     pub fn gc_images(&self) -> usize {
         let ids = self.history_ids();
         self.sweep_orphans(&self.dir.join("img"), &ids)
-            + self.sweep_orphans(&self.dir.join("thumbs"), &ids)
+            + self.sweep_orphans(&self.thumbs_dir(), &ids)
     }
 
     fn sweep_orphans(&self, dir: &Path, ids: &BTreeSet<String>) -> usize {

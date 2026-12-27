@@ -2664,6 +2664,62 @@ mod tests {
     }
 
     #[test]
+    fn transparent_thumbnail_area_shows_row_background_instead_of_black() {
+        let dir = scratch("render-transparent-thumb");
+        let p = paths(&dir);
+        let config_store = config::open(&p);
+        let style = ClipboardStyle::from_config(&config_store);
+        let data_store = ClipboardStore::new(dir.join("data/clipboard"));
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 400, 200).unwrap();
+        {
+            let cr = cairo::Context::new(&surface).unwrap();
+            cr.set_source_rgba(1.0, 0.0, 0.0, 1.0);
+            cr.rectangle(0.0, 0.0, 200.0, 200.0);
+            cr.fill().unwrap();
+        }
+        let mut bytes = Vec::new();
+        surface.write_to_png(&mut bytes).unwrap();
+        assert!(data_store.save_image("img", &bytes, ImageExt::Png));
+        let mut thumbs = ThumbnailStore::new(data_store.clone());
+        assert!(thumbs.ensure_thumb("img", ImageExt::Png));
+        let entries = vec![ClipboardEntry::image(
+            "img",
+            1_700_000_000_000,
+            ImageExt::Png,
+            Some("h".into()),
+        )];
+        let pinned = BTreeSet::new();
+        let mut state = render_state(&style, &entries, &pinned);
+        let layout = compute_layout(&state);
+        let thumb_rect = layout.rows[0].thumb_rect.unwrap();
+        state.thumbs = Some(&mut thumbs);
+        let png = render_picker_png(&mut state, 1.0).unwrap();
+        let rendered =
+            cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(&png)).unwrap();
+        let plain_png = {
+            let mut plain = render_state(&style, &entries, &pinned);
+            render_picker_png(&mut plain, 1.0).unwrap()
+        };
+        let plain =
+            cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(&plain_png)).unwrap();
+        let y = (thumb_rect.y + thumb_rect.height / 2.0) as i32;
+        let opaque_x = (thumb_rect.x + 10.0) as i32;
+        let clear_x = (thumb_rect.x + thumb_rect.width - 10.0) as i32;
+        let opaque = surface_pixel(&rendered, opaque_x, y);
+        assert!(
+            opaque[0] > opaque[1] && opaque[0] > opaque[2],
+            "fixture left half paints red: {opaque:?}"
+        );
+        assert_ne!(opaque, surface_pixel(&plain, opaque_x, y));
+        assert_eq!(
+            surface_pixel(&rendered, clear_x, y),
+            surface_pixel(&plain, clear_x, y),
+            "transparent thumbnail pixels leave the backdrop untouched"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn render_rejects_invalid_scale() {
         let dir = scratch("bad-scale");
         let p = paths(&dir);
