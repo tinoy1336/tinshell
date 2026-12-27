@@ -44,6 +44,9 @@ pub struct OpenWindow {
     pub frame: CardFrame,
     pub width: f64,
     pub height: f64,
+    /// True while the note is the sole tiled window in its workspace.
+    pub square_corners: bool,
+    pub(crate) rendered_square_corners: bool,
 }
 
 struct SaveAsInflight {
@@ -283,6 +286,13 @@ impl NotesApp {
             let poll = self.now.saturating_add(16);
             next = Some(next.map_or(poll, |current| current.min(poll)));
         }
+        if self
+            .windows
+            .iter()
+            .any(|window| window.square_corners != window.rendered_square_corners)
+        {
+            next = Some(next.map_or(self.now, |current| current.min(self.now)));
+        }
         next
     }
 
@@ -336,6 +346,9 @@ impl NotesApp {
                 .tick(now_ms, &mut self.state, self.hypr.as_mut(), app_id, poll_ms);
         for path in session_tick.revealed {
             self.reveal_note(&path, now_ms);
+        }
+        for window in &mut self.windows {
+            window.square_corners = self.session.is_sole_tiled(&window.path);
         }
     }
 
@@ -431,6 +444,8 @@ impl NotesApp {
             frame,
             width,
             height,
+            square_corners: false,
+            rendered_square_corners: false,
         }
     }
 
@@ -1589,13 +1604,23 @@ impl WindowApplication for NotesApp {
         height: u32,
         scale: f64,
     ) -> Result<ImageSurface, String> {
-        let Some(editor) = self.editor_for(key) else {
+        let Some(index) = self.window_index(key) else {
             return Err(format!("note window '{key}' is not open"));
         };
         let style = crate::style::NotesStyle::from_store(&self.config);
         let target = RenderTarget::new(f64::from(width.max(1)), f64::from(height.max(1)), scale);
-        crate::render::render_editor_surface(editor, &style, target, self.now)
-            .map_err(|error| error.to_string())
+        let square_corners = self.windows[index].square_corners;
+        let result = crate::render::render_editor_surface_with_corners(
+            &self.windows[index].editor,
+            &style,
+            target,
+            self.now,
+            square_corners,
+        );
+        if result.is_ok() {
+            self.windows[index].rendered_square_corners = square_corners;
+        }
+        result.map_err(|error| error.to_string())
     }
 
     fn take_drag_start(&mut self) -> Option<DragStartRequest> {
@@ -1691,6 +1716,78 @@ mod tests {
             modifiers: Default::default(),
             serial: None,
         }
+    }
+
+    #[test]
+    fn sole_tiled_note_squares_corners_and_updates_on_poll() {
+        struct SharedHypr(std::rc::Rc<std::cell::RefCell<Vec<tinshell_app::HyprClient>>>);
+        impl HyprlandBridge for SharedHypr {
+            fn eval(&mut self, _code: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clients(&mut self) -> Result<Vec<tinshell_app::HyprClient>, String> {
+                Ok(self.0.borrow().clone())
+            }
+            fn dispatch(&mut self, _lua: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir = scratch("square-corners");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        let title = app.windows[0].editor.title().to_string();
+        let class = app.app_id();
+        let own = tinshell_app::HyprClient {
+            address: "0x1".into(),
+            class,
+            title,
+            at: vec![0.0, 0.0],
+            size: vec![300.0, 250.0],
+            workspace: Some(tinshell_app::HyprWorkspace {
+                id: Some(1.0),
+                name: Some("1".into()),
+            }),
+            floating: false,
+        };
+        let clients = std::rc::Rc::new(std::cell::RefCell::new(vec![own.clone()]));
+        app.set_hyprland(Box::new(SharedHypr(std::rc::Rc::clone(&clients))));
+        let (width, height) = config::window_size(&app.config);
+        app.tick(250);
+        assert!(app.windows[0].square_corners);
+        assert!(
+            app.next_deadline()
+                .is_some_and(|deadline| deadline <= app.now)
+        );
+        let square =
+            WindowApplication::render_window(&mut app, &path, width as u32, height as u32, 1.0)
+                .unwrap();
+        assert!(app.windows[0].rendered_square_corners);
+        let corner_alpha = |surface: &ImageSurface| {
+            let mut alpha = 0;
+            let _ = surface.with_data(|data| alpha = data[3]);
+            alpha
+        };
+        assert!(corner_alpha(&square) >= 120);
+
+        let mut peer = own;
+        peer.address = "0x2".into();
+        peer.class = "other.app".into();
+        peer.title = "peer".into();
+        clients.borrow_mut().push(peer);
+        let poll = app.session.poll_deadline().unwrap();
+        app.tick(poll);
+        assert!(!app.windows[0].square_corners);
+        assert!(
+            app.next_deadline()
+                .is_some_and(|deadline| deadline <= app.now)
+        );
+        let rounded =
+            WindowApplication::render_window(&mut app, &path, width as u32, height as u32, 1.0)
+                .unwrap();
+        assert_eq!(corner_alpha(&rounded), 0);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

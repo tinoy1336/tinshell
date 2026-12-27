@@ -2599,13 +2599,28 @@ fn render_with_cache(
     width: f64,
     height: f64,
 ) -> NoteRenderGeometry {
+    render_with_cache_corners(canvas, cache, frame, style, width, height, false)
+}
+
+fn render_with_cache_corners(
+    canvas: &Canvas,
+    cache: &mut NoteLayoutCache,
+    frame: &RenderFrame<'_>,
+    style: &NotesStyle,
+    width: f64,
+    height: f64,
+    square_corners: bool,
+) -> NoteRenderGeometry {
+    let fill_card = |canvas: &Canvas, rect: Rect| {
+        if square_corners {
+            canvas.fill_rect(rect, style.card);
+        } else {
+            canvas.fill_rounded_rect(rect, CornerRadii::uniform(style.panel_radius), style.card);
+        }
+    };
     if frame.restoring {
         let geometry = hidden_restoring_geometry(frame, style, width, height);
-        canvas.fill_rounded_rect(
-            geometry.card,
-            CornerRadii::uniform(style.panel_radius),
-            style.card,
-        );
+        fill_card(canvas, geometry.card);
         return geometry;
     }
     let (_, viewport) = viewport_rects(width, height, style.padding);
@@ -2621,11 +2636,7 @@ fn render_with_cache(
             style.text_edit_menu_theme(),
         )
     });
-    canvas.fill_rounded_rect(
-        geometry.card,
-        CornerRadii::uniform(style.panel_radius),
-        style.card,
-    );
+    fill_card(canvas, geometry.card);
     if geometry.pad_opacity <= 0.0
         || geometry.viewport.width <= 0.0
         || geometry.viewport.height <= 0.0
@@ -2635,12 +2646,20 @@ fn render_with_cache(
         }
         return geometry;
     }
-    let content_radius = content_clip_radius(style);
+    let content_radius = if square_corners {
+        0.0
+    } else {
+        content_clip_radius(style)
+    };
     let mut draw_content = |group: &Canvas| {
         let context = group.context();
         let _ = context.save();
         context.new_path();
-        group.rounded_rect_path(viewport, CornerRadii::uniform(content_radius));
+        if square_corners {
+            context.rectangle(viewport.x, viewport.y, viewport.width, viewport.height);
+        } else {
+            group.rounded_rect_path(viewport, CornerRadii::uniform(content_radius));
+        }
         context.clip();
         let (model, layouts, cap) =
             cache_parts(cache, frame, style, viewport.width, viewport.height);
@@ -2723,6 +2742,22 @@ pub fn render_note(
     with_scratch_cache(|cache| render_with_cache(canvas, cache, &frame, style, width, height))
 }
 
+/// Render one note frame with square card corners when the window is the sole
+/// tiled window in its workspace.
+pub fn render_note_with_corners(
+    canvas: &Canvas,
+    style: &NotesStyle,
+    input: &NoteRenderInput,
+    width: f64,
+    height: f64,
+    square_corners: bool,
+) -> NoteRenderGeometry {
+    let frame = RenderFrame::from_input(input);
+    with_scratch_cache(|cache| {
+        render_with_cache_corners(canvas, cache, &frame, style, width, height, square_corners)
+    })
+}
+
 /// Render one note frame into a Cairo surface.
 pub fn render_note_surface(
     style: &NotesStyle,
@@ -2741,16 +2776,29 @@ pub fn render_editor_surface(
     target: RenderTarget,
     now_ms: u64,
 ) -> Result<ImageSurface, UiError> {
+    render_editor_surface_with_corners(editor, style, target, now_ms, false)
+}
+
+/// Render the current editor state with square card corners when the window is
+/// the sole tiled window in its workspace.
+pub fn render_editor_surface_with_corners(
+    editor: &NoteEditor,
+    style: &NotesStyle,
+    target: RenderTarget,
+    now_ms: u64,
+    square_corners: bool,
+) -> Result<ImageSurface, UiError> {
     let frame = RenderFrame::from_editor(editor, now_ms);
     HeadlessSurface::render(target, |canvas| {
         let mut cache = editor.layout_cache().borrow_mut();
-        render_with_cache(
+        render_with_cache_corners(
             canvas,
             &mut cache,
             &frame,
             style,
             target.width,
             target.height,
+            square_corners,
         );
     })
 }
@@ -2830,6 +2878,28 @@ mod tests {
             edit: None,
             editor: None,
         }
+    }
+
+    #[test]
+    fn square_corners_fill_the_card_corner_and_rounded_keeps_it_clear() {
+        let style = style();
+        let frame = input("");
+        let target = RenderTarget::new(250.0, 250.0, 1.0);
+        let rounded = HeadlessSurface::render(target, |canvas| {
+            render_note(canvas, &style, &frame, 250.0, 250.0);
+        })
+        .unwrap();
+        let square = HeadlessSurface::render(target, |canvas| {
+            render_note_with_corners(canvas, &style, &frame, 250.0, 250.0, true);
+        })
+        .unwrap();
+        let corner_alpha = |surface: &ImageSurface| {
+            let mut alpha = 0;
+            let _ = surface.with_data(|data| alpha = data[3]);
+            alpha
+        };
+        assert_eq!(corner_alpha(&rounded), 0);
+        assert!(corner_alpha(&square) >= 120);
     }
 
     #[test]

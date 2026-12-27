@@ -158,6 +158,12 @@ impl SessionTracker {
         self.placement.is_applied(path)
     }
 
+    /// True when the note window at `path` is the sole tiled window in its
+    /// workspace and paints square card corners.
+    pub fn is_sole_tiled(&self, path: &str) -> bool {
+        self.placement.is_sole_tiled(path)
+    }
+
     pub fn entry_for(&self, path: &str) -> Option<&OpenNoteEntry> {
         self.entries.get(path)
     }
