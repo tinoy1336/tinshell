@@ -855,8 +855,8 @@ pub fn compute_layout(state: &PickerRenderState<'_>) -> PickerLayout {
         .map(|row| approx_row_height(row.mime == crate::store::EntryMime::Image))
         .collect();
     let rows_natural: f64 = if rows.is_empty() {
-        // Match the bottom spacing a result row leaves inside the card.
-        ROW_PADDING_V
+        // Keep card padding equal above and below the search entry.
+        0.0
     } else {
         row_heights
             .iter()
@@ -2232,32 +2232,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    fn assert_symmetric_search_padding(
+        surface: &cairo::ImageSurface,
+        layout: &PickerLayout,
+        corner: i32,
+    ) {
+        let top = layout.entry_rect.y - layout.card.y;
+        let bottom = layout.card.bottom() - layout.entry_rect.bottom();
+        assert_eq!(top, CARD_PADDING);
+        assert_eq!(
+            top, bottom,
+            "search entry padding must match top and bottom"
+        );
+        assert_eq!(surface.height(), layout.card.height.round() as i32);
+        let pad = top.round() as i32;
+        // Compare straight padding spans, skipping antialiased edges and corners.
+        for y in 1..pad {
+            for x in corner..surface.width() - corner {
+                let top_pixel = surface_pixel(surface, x, y);
+                let bottom_pixel = surface_pixel(surface, x, surface.height() - 1 - y);
+                assert_eq!(
+                    top_pixel, bottom_pixel,
+                    "card padding differs at x={x}, y={y}"
+                );
+            }
+        }
+    }
+
     #[test]
-    fn empty_picker_layout_has_no_rows_and_minimal_card() {
+    fn empty_picker_layout_has_symmetric_search_padding() {
         let dir = scratch("empty");
         let p = paths(&dir);
         let store = config::open(&p);
         let style = ClipboardStyle::from_config(&store);
         let entries: Vec<ClipboardEntry> = Vec::new();
         let pinned = BTreeSet::new();
-        let state = render_state(&style, &entries, &pinned);
+        let mut state = render_state(&style, &entries, &pinned);
+        state.selected = None;
         let layout = compute_layout(&state);
         assert!(layout.rows.is_empty());
         assert_eq!(layout.card.width, 652.0);
-        assert_eq!(
-            layout.card.height,
-            ENTRY_HEIGHT + ROW_PADDING_V + 2.0 * CARD_PADDING
-        );
-        assert_eq!(layout.rows_viewport.height, ROW_PADDING_V);
-        assert_eq!(
-            layout.card.bottom() - layout.entry_rect.bottom(),
-            ROW_PADDING_V + CARD_PADDING
-        );
+        assert_eq!(layout.card.height, ENTRY_HEIGHT + 2.0 * CARD_PADDING);
+        assert_eq!(layout.rows_viewport.height, 0.0);
+        let surface = render_picker_surface(&mut state, 1.0).unwrap();
+        assert_symmetric_search_padding(&surface, &layout, style.radius.ceil() as i32);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn empty_search_results_keep_bottom_padding_and_render_card() {
+    fn empty_search_results_keep_symmetric_padding_and_render_card() {
         let dir = scratch("empty-search-padding");
         let p = paths(&dir);
         let store = config::open(&p);
@@ -2270,11 +2293,7 @@ mod tests {
         state.selected = None;
         let layout = compute_layout(&state);
         assert!(layout.rows.is_empty());
-        assert_eq!(layout.rows_viewport.height, ROW_PADDING_V);
-        assert_eq!(
-            layout.card.bottom() - layout.entry_rect.bottom(),
-            ROW_PADDING_V + CARD_PADDING
-        );
+        assert_eq!(layout.rows_viewport.height, 0.0);
 
         let surface = render_picker_surface(&mut state, 1.0).unwrap();
         assert_eq!(
@@ -2284,6 +2303,7 @@ mod tests {
                 layout.card.height.round() as i32
             )
         );
+        assert_symmetric_search_padding(&surface, &layout, style.radius.ceil() as i32);
         let cx = surface.width() / 2;
         let pad_y = layout.card.bottom().round() as i32 - 2;
         let pad_pixel = surface_pixel(&surface, cx, pad_y);
@@ -2305,6 +2325,30 @@ mod tests {
                 (layout.card.width * 2.0).round() as i32,
                 (layout.card.height * 2.0).round() as i32
             )
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn query_results_keep_list_spacing_below_search_entry() {
+        let dir = scratch("query-results-spacing");
+        let p = paths(&dir);
+        let store = config::open(&p);
+        let style = ClipboardStyle::from_config(&store);
+        let entries = entries();
+        let pinned = pinned_long();
+        let mut state = render_state(&style, &entries, &pinned);
+        state.query = "fixture";
+        state.query_cursor = state.query.len();
+        let layout = compute_layout(&state);
+        assert!(!layout.rows.is_empty());
+        assert_eq!(
+            layout.rows[0].rect.y - layout.entry_rect.bottom(),
+            ROW_MARGIN_TOP
+        );
+        assert_eq!(
+            layout.card.bottom() - layout.rows.last().unwrap().rect.bottom(),
+            CARD_PADDING
         );
         let _ = std::fs::remove_dir_all(dir);
     }
