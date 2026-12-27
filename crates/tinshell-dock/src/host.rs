@@ -2197,9 +2197,6 @@ impl DockApp {
                 self.models.workspaces.slider.drag_to(raw);
             }
             other => {
-                if matches!(other, "power" | "lockSession") {
-                    return;
-                }
                 let count = self.models.step_emojis(other, &config).len().max(2);
                 let display = crate::applet_live::step_value_from_coord(
                     &config,
@@ -2294,16 +2291,7 @@ impl DockApp {
                 .round()
                 .clamp(0.0, (count - 1) as f64) as usize;
                 if matches!(other, "power" | "lockSession") {
-                    let target = if drag.dragging { 0 } else { target };
-                    if drag.dragging {
-                        let now_ms = now.max(0.0) as u64;
-                        match other {
-                            "power" => self.sync_power_step(now_ms),
-                            _ => self.sync_lock_session_step(now_ms),
-                        }
-                    } else {
-                        self.run_step_action(other, target, now.max(0.0) as u64);
-                    }
+                    self.run_step_action(other, target, now.max(0.0) as u64);
                 } else {
                     let pins_menu = matches!(other, "wifi" | "bluetooth" | "screengrab")
                         && self.step_selection_pins_menu(other, target);
@@ -10252,6 +10240,88 @@ mod tests {
     }
 
     #[test]
+    fn power_disc_drag_selects_option_and_commits_on_release() {
+        use std::sync::{Arc, Mutex};
+        struct PowerDomain(Arc<Mutex<Vec<serde_json::Value>>>);
+        impl tinshell_applets::domains::Domain for PowerDomain {
+            fn name(&self) -> &'static str {
+                "power"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["executePowerAction", "isInhibitActive"]
+            }
+            fn call(
+                &mut self,
+                member: &str,
+                args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                if member == "executePowerAction" {
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::Value::Array(args.to_vec()));
+                }
+                Ok(serde_json::Value::Null)
+            }
+        }
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut app = volume_app("power-drag");
+        let mut backend = tinshell_applets::Backend::empty();
+        backend.register_domain(Box::new(PowerDomain(calls.clone())));
+        app.backend = backend;
+        app.set_screen_size(1440.0, 900.0);
+        app.commit_position("bottom-middle");
+        app.apply_overflow_mode(OverflowMode::Show);
+        app.sync_model_visibility();
+        app.tick(1_000);
+        pointer_enter(&mut app, "power", 1_000);
+        app.tick(1_300);
+        assert_eq!(app.panel_hub.current(), Some("power"));
+        let (x0, y0) = step_point(&app, "power", 0.0);
+        let (x1, y1) = step_point(&app, "power", 2.7);
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x0,
+            y0,
+            1_400,
+        );
+        send_pointer(&mut app, PointerKind::Motion, x1, y1, 1_410);
+        let dragged = app.models.step_live("power").expect("power step").display;
+        assert!(
+            (dragged - 2.7).abs() < 0.3,
+            "power drag did not move the disc: {dragged}"
+        );
+        assert!(calls.lock().unwrap().is_empty(), "power fired during drag");
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x1,
+            y1,
+            1_420,
+        );
+        assert!(
+            calls.lock().unwrap().iter().any(|call| {
+                call.as_array().is_some_and(|args| {
+                    args.first().and_then(serde_json::Value::as_str) == Some("shutdown")
+                })
+            }),
+            "power drag release did not commit selected action"
+        );
+        let step = app.models.step_live("power").expect("power step");
+        assert_eq!(step.target, 0.0, "power drag did not target resting slot");
+        assert!(step.display > 0.0 && step.is_animating());
+        let ext = app.typed_config.timing.external_change;
+        app.tick(1_420 + (ext / 2.0).ceil() as u64);
+        let mid = app.models.step_live("power").unwrap().display;
+        assert!(mid > 0.0 && mid < 2.7, "power return glide jumped: {mid}");
+        app.tick(1_420 + ext.ceil() as u64 + 20);
+        let settled = app.models.step_live("power").unwrap();
+        assert_eq!((settled.display, settled.target), (0.0, 0.0));
+        assert!(!settled.is_animating());
+    }
+
+    #[test]
     fn menu_open_hover_reaches_other_applets_while_pinned_panel_stays() {
         for (pinned, menu_kind, step) in [
             ("wifi", MenuKind::Wifi, 3usize),
@@ -10365,6 +10435,88 @@ mod tests {
             .step_live("lockSession")
             .expect("lockSession step");
         assert_eq!((step.display, step.target), (0.0, 0.0));
+    }
+
+    #[test]
+    fn lock_session_disc_drag_selects_option_and_commits_on_release() {
+        use std::sync::{Arc, Mutex};
+        struct NotificationsDomain(Arc<Mutex<Vec<bool>>>);
+        impl tinshell_applets::domains::Domain for NotificationsDomain {
+            fn name(&self) -> &'static str {
+                "notifications"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["isDndEnabled", "setDnd"]
+            }
+            fn call(
+                &mut self,
+                member: &str,
+                args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                if member == "setDnd" {
+                    let desired = args[0].as_bool().expect("bool setDnd argument");
+                    self.0.lock().unwrap().push(desired);
+                    return Ok(serde_json::Value::Bool(desired));
+                }
+                Ok(serde_json::Value::Bool(false))
+            }
+        }
+        let dnd_calls = Arc::new(Mutex::new(Vec::new()));
+        let mut app = volume_app("lock-drag");
+        let mut backend = tinshell_applets::Backend::empty();
+        backend.register_domain(Box::new(NotificationsDomain(dnd_calls.clone())));
+        app.backend = backend;
+        app.set_screen_size(1440.0, 900.0);
+        app.commit_position("bottom-middle");
+        app.apply_overflow_mode(OverflowMode::Show);
+        app.sync_model_visibility();
+        app.tick(1_000);
+        pointer_enter(&mut app, "lockSession", 1_000);
+        app.tick(1_300);
+        assert_eq!(app.panel_hub.current(), Some("lockSession"));
+        let (x0, y0) = step_point(&app, "lockSession", 0.0);
+        let (x1, y1) = step_point(&app, "lockSession", 1.3);
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x0,
+            y0,
+            1_400,
+        );
+        send_pointer(&mut app, PointerKind::Motion, x1, y1, 1_410);
+        let dragged = app
+            .models
+            .step_live("lockSession")
+            .expect("lockSession step")
+            .display;
+        assert!(
+            (dragged - 1.3).abs() < 0.3,
+            "lockSession drag did not move the disc: {dragged}"
+        );
+        assert!(dnd_calls.lock().unwrap().is_empty());
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x1,
+            y1,
+            1_420,
+        );
+        assert_eq!(dnd_calls.lock().unwrap().as_slice(), &[true]);
+        assert!(app.models.lock_session.dnd_enabled);
+        let step = app
+            .models
+            .step_live("lockSession")
+            .expect("lockSession step");
+        assert_eq!(step.target, 0.0);
+        assert!(step.display > 0.0 && step.is_animating());
+        let ext = app.typed_config.timing.external_change;
+        app.tick(1_420 + ext.ceil() as u64 + 20);
+        let settled = app
+            .models
+            .step_live("lockSession")
+            .expect("lockSession step");
+        assert_eq!((settled.display, settled.target), (0.0, 0.0));
+        assert!(!settled.is_animating());
     }
 
     #[test]
