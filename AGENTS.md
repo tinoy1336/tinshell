@@ -380,7 +380,8 @@ paths, names or machine state.
   (`((min(width, height) * 0.14).round().clamp(24.0, 44.0))`); call sites lay
   it out centred in a viewport and paint it with their own base and glow ink.
   `tinshell_draw::caret` owns the GTK caret pulse alpha, frame deadline and
-  opacity-aware caret paint shared by Notes and the Launcher.
+  opacity-aware caret paint shared by Notes, the Launcher and dock menu inline
+  entries.
   The shared confirmation popup uses
   the glass panel fill, promptd-style outset shadows and compact padding with
   content-sized wrapped text and glyph-only glowing cancel and confirm actions.
@@ -1149,13 +1150,17 @@ Portal:
   `tinshell_ui::tooltip`: shared 45 px rounded card header with glowing glyph
   controls and preview toggle, shared breadcrumb path navigator, shared 30 px
   centred column headers with sort caret, shared places rail with glow hover
-  and no rectangular fill, Files-style selected/hover row text glow instead of
-  rectangular selection fills, shared status-bar typography in the thin footer
-  strip with glyph-only cancel/accept actions, shared text input fields and
-  lowercase tooltips. Validation and overwrite alerts use the shared
-  `ConfirmPopup` frosted glass panel with outset shadows, fade timeline and
-  glyph-only cancel/confirm actions, never a square dark message box or text
-  button. The SaveFile/SaveFiles name field is the shared text input.
+  and no rectangular fill where the active/current place paints selection-blue
+  glyph/text with blue glow, Files-style selected/hover row text glow instead
+  of rectangular selection fills, shared status-bar typography in the thin
+  footer strip with glyph-only cancel/accept actions, shared text input fields
+  and lowercase tooltips. Validation and overwrite alerts (including the
+  `Please select a file.` modal) use the shared `ConfirmPopup` frosted glass
+  panel with outset shadows, fade timeline and glyph-only cancel/confirm
+  actions, never a square dark message box or text button. Files path edit and
+  inline rename, Portal path/save-name fields and dock menu entries paint their
+  caret through the shared text-input/caret components. The SaveFile/SaveFiles
+  name field is the shared text input.
 - Chooser pointer input routes hover, row and place selection, double-click
   accept, navigation, path edit, name focus, modal buttons, listing scroll,
   preview divider drag, filter dropdown open and option select, and the
@@ -1208,7 +1213,9 @@ Launcher:
   for Enter. A settling conversion or lookup commits after `calc.debounceMs`
   or when async work merges as one provisional recent that the next settled
   query in the same edit chain replaces; typed intermediate states never enter
-  history, and Enter/activation promote the query durably.
+  history, and Enter/activation promote the query durably. Enter on a query
+  or recent row with no executable or pending result is a no-op that keeps the
+  launcher open with entry, results and selection unchanged.
 - Debounced python, calculator and bang preview work runs on a worker thread
   and wakes the host loop through the runtime wake handle when finished.
   Dropping a job cancels its token between requests, stale sequences are
@@ -1324,7 +1331,11 @@ Notes, files, annotate and media:
   view-only; cursor/selection changes update affected line projections without
   bumping `text_revision` or rebuilding the whole model, and per-line cache
   keys include projection spans, block kind, reveal state and indent/spec.
-  Block-boundary edits invalidate the suffix model. Clicking a checkbox toggles
+  Block-boundary edits invalidate the suffix model. Checkbox markers inset 1 px
+  inside the viewport edge so the stroke is not clipped, align to the first
+  visual line of wrapped task items with continuation lines hanging under the
+  text, and incremental edits keep rounded line-top spacing matching a full
+  rebuild. Clicking a checkbox toggles
   `[ ]` to `[x]` through an undoable one-character raw edit; clicking a link
   opens it only through the app link opener for allowlisted `http`, `https`
   and `mailto` targets. Copy, Cut and drag-out keep raw markdown, display
@@ -1537,9 +1548,10 @@ Notes, files, annotate and media:
   matrix, and the CPU fallback uses the same Cairo matrix and filter. Media
   windows snapshot on change and restore paused at the saved position, never
   auto-playing; restored transport uses a paused backend load with saved
-  playlist position, volume, mute and speed. Fit mode uses cover scaling
-  (`(view_w / img_w).max(view_h / img_h)`) filling the viewer edge to edge with
-  centred cropping and no letterbox bars, and reopen-last snapshots the live
+  playlist position, volume, mute and speed. Fit mode keeps contain scaling
+  (`(view_w / img_w).min(view_h / img_h)`) so the whole artwork shows, since
+  embedded cover artwork with baked black strips would be cropped by cover
+  fill, while reopen-last snapshots the live
   backend position on close and restores paused at that position after
   GStreamer preroll applies the queued seek. Restored media windows map as
   loading placeholders and defer decode, restore workers and backend init off
@@ -1574,9 +1586,11 @@ Notes, files, annotate and media:
   to an existing working target as a clean image, clamps missing outputs to
   primary and missing workspaces to current, and gives unique titles and stable
   `annotate-<n>` keys. Colour swatches, recent chips and the toolbar colour
-  well paint as circles with blue selection or white hover glow and no
-  rectangular highlight; the colour popover uses the shared frosted popup
-  surface with opening/closing fade timelines and retained closing copy. The
+  well paint as compact circles with blue selection or white hover glow and no
+  rectangular highlight; the colour popover and sibling width/text popovers
+  use the shared frosted popup surface with opening/closing fade timelines and
+  retained closing copy with no arrow/notch, and every header glyph control
+  paints glow only with no rectangular pressed or hover fill. The
   status file name uses the shared file-picker footer and opens a portal
   OpenFile chooser to load or replace the editor image, while save-as uses the
   portal SaveFile chooser with PNG/GIF filters instead of a custom Cairo save
@@ -1829,7 +1843,10 @@ Dock and applets:
   wake flag. Periodic safety probes (volume, workspaces, MPRIS, TLP, power
   profile, Wi-Fi, Bluetooth) run on background worker threads with cached
   values, request coalescing and completion notification so host ticks do not
-  wait on subprocesses. Wi-Fi and Bluetooth mutation calls return pending
+  wait on subprocesses. `build_media_service` seeds `MediaApp::now_ms` from the
+  service runtime monotonic clock at mount and refreshes it before every IPC
+  command, so the first media window's placement poll deadline lands in the
+  future instead of firing synchronously with stale zero time. Wi-Fi and Bluetooth mutation calls return pending
   immediately and deliver final results through action-result events;
   `setBluetoothEnabled` queues each toggle on the Bluetooth worker and reports
   `bluetoothActionResult` with `action: "setEnabled"`, the requested `enabled`
