@@ -12,7 +12,7 @@ use tinshell_ui::loading;
 use tinshell_ui::text::style_text;
 use tinshell_ui::{
     HeadlessSurface, HitMap, HitRegion, LayoutMetrics, RenderTarget, TextAlign, UiError, UiStyle,
-    WidgetId, paint_image, paint_image_with_matrix, try_paint_rgba_gpu,
+    WidgetId, fit_rect, paint_image, paint_image_with_matrix, try_paint_rgba_gpu,
 };
 
 use crate::animated::AnimationFrame;
@@ -760,7 +760,7 @@ fn draw_transport(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut Me
 
 fn picture_dest(source_w: f64, source_h: f64, state: &MediaWindowState, viewport: Rect) -> Rect {
     match state.zoom {
-        Zoom::Fit => fit_fill_rect(source_w, source_h, viewport),
+        Zoom::Fit => fit_rect(source_w, source_h, viewport),
         Zoom::Scaled(scale) => {
             let scale_factor = if state.device_scale > 0.0 {
                 state.device_scale
@@ -782,23 +782,6 @@ fn picture_dest(source_w: f64, source_h: f64, state: &MediaWindowState, viewport
             Rect::new(x, y, width, height)
         }
     }
-}
-
-/// Fit mode covers the viewport edge to edge while preserving aspect ratio,
-/// cropping the overflow evenly so no letterbox bars remain.
-fn fit_fill_rect(source_w: f64, source_h: f64, viewport: Rect) -> Rect {
-    if source_w <= 0.0 || source_h <= 0.0 || viewport.width <= 0.0 || viewport.height <= 0.0 {
-        return Rect::new(viewport.x, viewport.y, 0.0, 0.0);
-    }
-    let scale = (viewport.width / source_w).max(viewport.height / source_h);
-    let width = source_w * scale;
-    let height = source_h * scale;
-    Rect::new(
-        viewport.x + (viewport.width - width) / 2.0,
-        viewport.y + (viewport.height - height) / 2.0,
-        width,
-        height,
-    )
 }
 
 fn premultiplied_surface(width: u32, height: u32, rgba: &[u8]) -> Option<ImageSurface> {
@@ -1173,7 +1156,7 @@ mod tests {
     }
 
     #[test]
-    fn transport_video_frame_fit_covers_the_window_without_stretching() {
+    fn transport_video_frame_fits_within_the_window_without_stretching() {
         let mut state =
             MediaWindowState::new(MediaWindowSpec::new(0, 670.0, 380.0), PathBuf::from("/tmp"));
         state.load("/tmp/clip.mp4");
@@ -1181,12 +1164,13 @@ mod tests {
         let (layout, surface) = render(&state, MediaHover::default());
         let picture = layout.picture.unwrap();
         assert_eq!(picture.width / picture.height, 2.0);
-        assert!(picture.x <= 0.0 && picture.y <= 0.0);
-        assert!(picture.width >= 670.0 && picture.height >= 380.0);
-        assert_eq!((picture.width, picture.height), (760.0, 380.0));
-        assert_eq!(pixel(&surface, 335, 190), (255, 0, 0, 255));
-        assert_eq!(pixel(&surface, 20, 190), (255, 0, 0, 255));
-        assert_eq!(pixel(&surface, 650, 190), (255, 0, 0, 255));
+        assert!(picture.width <= 670.0 && picture.height <= 380.0);
+        let px = pixel(
+            &surface,
+            (picture.x + 10.0) as i32,
+            (picture.y + 10.0) as i32,
+        );
+        assert_eq!(px, (255, 0, 0, 255));
     }
 
     #[test]
@@ -1197,11 +1181,11 @@ mod tests {
         state.path = "/tmp/user/still.png".into();
         state.set_zoom(crate::zoom::ZoomAction::In);
         let (layout, _) = render(&state, MediaHover::default());
-        assert_eq!(layout.picture, Some(Rect::new(0.0, 0.0, 838.0, 523.0)));
+        assert_eq!(layout.picture, Some(Rect::new(0.0, 0.0, 760.0, 475.0)));
         state.set_zoom(crate::zoom::ZoomAction::Fit);
         state.set_zoom(crate::zoom::ZoomAction::Out);
         let (layout, _) = render(&state, MediaHover::default());
-        assert_eq!(layout.picture, Some(Rect::new(67.0, 22.5, 536.0, 335.0)));
+        assert_eq!(layout.picture, Some(Rect::new(92.0, 38.0, 486.0, 304.0)));
     }
 
     #[test]
@@ -1384,11 +1368,9 @@ mod tests {
         state.configure(670.0, 380.0, 1.0);
         let (layout, surface) = render_with_still(&state, Some(&still));
         let picture = layout.picture.unwrap();
-        assert_eq!(picture.width, 760.0);
-        assert_eq!(picture.height, 380.0);
+        assert_eq!(picture.width, 670.0);
+        assert_eq!(picture.height, 335.0);
         assert_eq!(pixel(&surface, 335, 100), (255, 0, 0, 255));
-        assert_eq!(pixel(&surface, 20, 20), (255, 0, 0, 255));
-        assert_eq!(pixel(&surface, 650, 100), (255, 0, 0, 255));
         let footer = layout.footer.unwrap();
         let outside = pixel(&surface, 335, (footer.y + footer.height / 2.0) as i32);
         assert_ne!(outside, (255, 0, 0, 255));
@@ -1532,9 +1514,14 @@ mod tests {
         let (layout, art) = render_with_still(&state, None);
         let picture = layout.picture.unwrap();
         assert_eq!(picture.width, picture.height);
-        assert_eq!((picture.width, picture.height), (670.0, 670.0));
-        assert_eq!(pixel(&art, 335, 190), (0, 0, 255, 255));
-        assert_eq!(pixel(&art, 335, 5), (0, 0, 255, 255));
+        assert_eq!(
+            pixel(
+                &art,
+                (picture.x + picture.width / 2.0) as i32,
+                (picture.y + 10.0) as i32
+            ),
+            (0, 0, 255, 255)
+        );
         let mut placeholder_pixels = 0usize;
         let stride = placeholder.stride();
         let _ = placeholder.with_data(|data| {
@@ -1548,62 +1535,6 @@ mod tests {
             }
         });
         assert!(placeholder_pixels > 0);
-    }
-
-    #[test]
-    fn fit_mode_cover_crops_letterboxed_art_without_black_bars() {
-        let mut state =
-            MediaWindowState::new(MediaWindowSpec::new(0, 670.0, 380.0), PathBuf::from("/tmp"));
-        state.load("/tmp/song.mp3");
-        let (width, height) = (64usize, 48usize);
-        let mut rgba = Vec::with_capacity(width * height * 4);
-        for y in 0..height {
-            for _ in 0..width {
-                let colour = if y < 5 || y + 5 >= height {
-                    [0, 0, 0, 255]
-                } else {
-                    [255, 0, 0, 255]
-                };
-                rgba.extend_from_slice(&colour);
-            }
-        }
-        state.apply_art_frame(Some(Frame {
-            width: width as u32,
-            height: height as u32,
-            rgba,
-        }));
-        let (layout, surface) = render_with_still(&state, None);
-        let picture = layout.picture.unwrap();
-        assert!((picture.width / picture.height - 4.0 / 3.0).abs() < 1e-9);
-        assert!(picture.x <= 0.0 && picture.y <= 0.0);
-        assert!(picture.right() >= 670.0 && picture.bottom() >= 380.0);
-        assert_eq!(pixel(&surface, 335, 2), (255, 0, 0, 255));
-        assert_eq!(pixel(&surface, 335, 377), (255, 0, 0, 255));
-        assert_eq!(pixel(&surface, 2, 190), (255, 0, 0, 255));
-        assert_eq!(pixel(&surface, 667, 190), (255, 0, 0, 255));
-    }
-
-    #[test]
-    fn fit_mode_covers_mismatched_still_aspect_ratios_without_letterboxing() {
-        let tall = HeadlessSurface::render_png(RenderTarget::new(100.0, 200.0, 1.0), |canvas| {
-            canvas.fill_rect(
-                Rect::new(0.0, 0.0, 100.0, 200.0),
-                Paint::new(0.0, 1.0, 0.0, 1.0),
-            );
-        })
-        .unwrap();
-        let tall = tinshell_ui::decode_still(&tall).unwrap();
-        let mut state = state_with_viewer();
-        state.img_w = 100;
-        state.img_h = 200;
-        let (layout, surface) = render_with_still(&state, Some(&tall));
-        let picture = layout.picture.unwrap();
-        assert!((picture.width / picture.height - 0.5).abs() < 1e-9);
-        assert!(picture.x <= 0.0 && picture.y <= 0.0);
-        assert!(picture.width >= 670.0 && picture.height >= 380.0);
-        assert_eq!(pixel(&surface, 335, 2), (0, 255, 0, 255));
-        assert_eq!(pixel(&surface, 2, 190), (0, 255, 0, 255));
-        assert_eq!(pixel(&surface, 667, 190), (0, 255, 0, 255));
     }
 
     #[test]
