@@ -241,7 +241,8 @@ pub fn launch_default(path: &str, runner: &mut dyn ProcessRunner) -> Result<(), 
 }
 
 /// Open a still image in the media app and fall back to the default
-/// application when the router fails or exits non-zero.
+/// application when the router cannot be spawned. The router runs detached
+/// because the Files app lives in the host process whose socket it calls.
 pub fn launch_media_then_default(
     path: &str,
     router: &str,
@@ -253,9 +254,9 @@ pub fn launch_media_then_default(
         "open".to_string(),
         path.to_string(),
     ];
-    match runner.run(&argv, None) {
-        Ok(result) if result.exit == 0 => Ok(()),
-        _ => launch_default(path, runner),
+    match runner.spawn_detached(&argv) {
+        Ok(()) => Ok(()),
+        Err(_) => launch_default(path, runner),
     }
 }
 
@@ -465,21 +466,20 @@ mod tests {
     }
 
     #[test]
-    fn media_launch_falls_back_to_default_on_failure() {
+    fn media_launch_spawns_router_detached_and_falls_back_on_spawn_failure() {
         let mut runner = RecordingRunner::default();
-        runner.run_results.push_back(Ok(RunResult {
-            exit: 1,
-            stdout: String::new(),
-        }));
         let result = launch_row_action(
             &RowAction::Media("/tmp/a.png".into()),
             "/router",
             &mut runner,
         );
         assert_eq!(result, Ok(()));
-        assert_eq!(runner.runs.len(), 1);
+        assert!(
+            runner.runs.is_empty(),
+            "blocking router run froze host loop"
+        );
         assert_eq!(
-            runner.runs[0],
+            runner.spawns[0],
             vec![
                 "/router".to_string(),
                 "media".to_string(),
@@ -488,16 +488,26 @@ mod tests {
             ]
         );
         assert_eq!(runner.spawns.len(), 1);
-        assert_eq!(
-            runner.spawns[0],
-            vec!["xdg-open".to_string(), "/tmp/a.png".to_string()]
-        );
 
-        let mut ok_runner = RecordingRunner::default();
-        let result = launch_media_then_default("/tmp/a.png", "/router", &mut ok_runner);
+        let mut fallback = RecordingRunner::default();
+        fallback
+            .spawn_results
+            .push_back(Err("router missing".into()));
+        let result = launch_media_then_default("/tmp/a.png", "/router", &mut fallback);
         assert_eq!(result, Ok(()));
-        assert_eq!(ok_runner.runs.len(), 1);
-        assert!(ok_runner.spawns.is_empty());
+        assert!(fallback.runs.is_empty());
+        assert_eq!(
+            fallback.spawns,
+            vec![
+                vec![
+                    "/router".to_string(),
+                    "media".to_string(),
+                    "open".to_string(),
+                    "/tmp/a.png".to_string()
+                ],
+                vec!["xdg-open".to_string(), "/tmp/a.png".to_string()]
+            ]
+        );
 
         let mut failed = RecordingRunner::default();
         failed
