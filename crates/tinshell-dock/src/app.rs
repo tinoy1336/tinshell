@@ -437,6 +437,9 @@ impl DockApp {
         app.schedule_all_polls(0);
         app.seed_clock_lanes();
         app.sync_model_visibility();
+        if let Some((start, end)) = app.row.allocation_band(app.typed_config.layout.icon_size) {
+            app.router.provision_band(start, end, 0.0);
+        }
         app.update_clock_dial(0.0);
         app.refresh_live_samples();
         Ok(app)
@@ -3825,20 +3828,14 @@ mod tests {
         assert_eq!(specs[0].namespace, "tinshell-v2-dev-dock-dock-pill");
         assert_eq!(specs[1].namespace, "tinshell-v2-dev-dock-dock-menu");
         assert_eq!(specs[2].namespace, "tinshell-v2-dev-dock-dock-corner");
-        let visible = app
-            .row
-            .entries()
-            .iter()
-            .filter(|entry| !entry.hidden)
-            .count() as f64;
         let icon_size = app.typed_config.layout.icon_size;
-        let spacing = app.typed_config.layout.spacing;
-        let expected_len = (visible * icon_size + (visible - 1.0) * spacing).round() as u32;
+        let (alloc_start, alloc_end) = app.row.allocation_band(icon_size).unwrap();
+        let expected_len = (alloc_end - alloc_start).round() as u32;
         assert_eq!(specs[0].wire_size(), (expected_len, 140));
         assert_eq!(specs[0].margins.right, 0);
-        assert_eq!(specs[0].margins.left, app.router.band_start.round() as i32);
+        assert_eq!(specs[0].margins.left, alloc_start.round() as i32);
         assert_eq!(
-            f64::from(expected_len) + app.router.band_start,
+            f64::from(expected_len) + alloc_start.round(),
             app.screen_size.0 - 8.0
         );
     }

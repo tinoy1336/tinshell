@@ -310,6 +310,23 @@ impl DockRow {
         (end > start).then_some((start, end))
     }
 
+    /// Row span for the allocated pill layer: every entry at its revealed slot,
+    /// so the full overflow fan is provisioned before the first reveal.
+    pub fn allocation_band(&self, icon_size: f64) -> Option<(f64, f64)> {
+        let offsets = self.compute_offsets_for(&self.geometry, true);
+        let mut start = f64::INFINITY;
+        let mut end = f64::NEG_INFINITY;
+        for entry in &self.entries {
+            if entry.name != "overflow" && self.deactivated.contains(&entry.name) {
+                continue;
+            }
+            let slot = offsets.get(&entry.name).copied().unwrap_or(entry.slot);
+            start = start.min(slot);
+            end = end.max(slot + icon_size);
+        }
+        (end > start).then_some((start, end))
+    }
+
     pub fn is_overflow_panel_open(&self) -> bool {
         self.overflow_panel_open
     }

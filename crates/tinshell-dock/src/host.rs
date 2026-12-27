@@ -401,6 +401,10 @@ impl DockApp {
             let now = self.host_now_ms as f64;
             self.set_screen_size(width, height);
             self.router.attach(&self.row, &self.typed_config, now);
+            if let Some((start, end)) = self.row.allocation_band(self.typed_config.layout.icon_size)
+            {
+                self.router.provision_band(start, end, now);
+            }
             self.move_pointer_down = false;
             self.move_drag_origin = None;
             self.move_last_press_ms = None;
@@ -3205,6 +3209,77 @@ mod tests {
             }
             Ok(true)
         }
+    }
+
+    #[test]
+    fn first_overflow_open_after_mount_uses_the_preallocated_pill_extent() {
+        let mut app = app("first-overflow-prealloc");
+        let icon = app.typed_config.layout.icon_size;
+        let (alloc_start, alloc_end) = app.row.allocation_band(icon).unwrap();
+        let initial = app.layer_specs()[0].clone();
+        let (width, height) = initial.wire_size();
+        assert_eq!(width, (alloc_end - alloc_start).round() as u32);
+        assert_eq!(initial.margins.left, alloc_start.round() as i32);
+        assert_eq!(
+            f64::from(width) + alloc_start.round(),
+            app.screen_size.0 - app.row.geometry().margin.right
+        );
+
+        let mut bridge = WindowBridge::new(1.0);
+        let mut presenter = FramePresenter::new();
+        bridge.sync(&mut presenter, &app).unwrap();
+        let pill = bridge.window_id("pill").unwrap();
+        presenter.configure(pill, width, height);
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Configure {
+                    window: pill,
+                    width,
+                    height,
+                },
+            )
+            .unwrap();
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        assert_eq!(presenter.frames[0].1, width);
+        assert_eq!(presenter.frames[0].2, height);
+        presenter.frames.clear();
+        presenter.attempts.clear();
+        presenter.duplicate_attempts = 0;
+
+        let (x, y) = applet_point(&app, "overflow");
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Pointer {
+                    window: pill,
+                    kind: PointerKind::Press(PRIMARY_POINTER_BUTTON),
+                    source: RuntimeInputSource::Pointer,
+                    x,
+                    y,
+                    modifiers: Default::default(),
+                    serial: None,
+                },
+            )
+            .unwrap();
+        assert!(app.row.is_revealing());
+        let revealed = app.layer_specs()[0].clone();
+        assert_eq!(revealed.wire_size(), initial.wire_size());
+        assert_eq!(revealed.margins, initial.margins);
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert!(
+            presenter.take_configured().is_empty(),
+            "first reveal must not resize the preallocated pill layer"
+        );
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        let (_, frame_w, frame_h, _, right_edge) = presenter.frames[0];
+        assert_eq!((frame_w, frame_h), (width, height));
+        assert!(
+            right_edge,
+            "first reveal frame must keep the dock right edge"
+        );
     }
 
     #[test]
