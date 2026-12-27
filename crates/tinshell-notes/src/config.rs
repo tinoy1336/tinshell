@@ -91,7 +91,7 @@ mod tests {
                 },
                 "window": {"width": 250, "height": 250, "padding": 8},
                 "storage": {"dir": "~/.local/share/notes", "maxFiles": 200},
-                "export": {"defaultDir": "~/Notes"},
+                "export": {"defaultDir": "~/notes"},
                 "timing": {"saveDebounceMs": 400},
                 "session": {"enabled": true, "pollMs": 2000}
             })

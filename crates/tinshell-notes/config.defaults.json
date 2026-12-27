@@ -17,7 +17,7 @@
     "maxFiles": 200
   },
   "export": {
-    "defaultDir": "~/Notes"
+    "defaultDir": "~/notes"
   },
   "timing": {
     "saveDebounceMs": 400

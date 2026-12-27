@@ -2494,7 +2494,7 @@ mod tests {
         let prompt = editor.save_as_prompt(&scratch.store);
         assert_eq!(prompt.title, "save note as file");
         assert_eq!(prompt.body, "Write this note to a markdown file.");
-        assert!(prompt.placeholder.ends_with("home/Notes/hello.md"));
+        assert!(prompt.placeholder.ends_with("home/notes/hello.md"));
         let _ = std::fs::remove_dir_all(scratch.dir);
     }
 

@@ -43,7 +43,7 @@ pub fn storage_dir(paths: &Paths, store: &ConfigStore) -> PathBuf {
 
 /// Default export directory from `export.defaultDir`.
 pub fn export_dir(paths: &Paths, store: &ConfigStore) -> PathBuf {
-    let configured = config_string(store, "export.defaultDir", "~/Notes");
+    let configured = config_string(store, "export.defaultDir", "~/notes");
     PathBuf::from(expand_tilde(&configured, &paths.home))
 }
 
@@ -508,11 +508,47 @@ mod tests {
         let store = crate::config::open(&paths);
         assert_eq!(
             save_as_default_path(&paths, &store, "My Note", "fallback"),
-            dir.join("home/Notes/My-Note.md")
+            dir.join("home/notes/My-Note.md")
         );
         assert_eq!(
             save_as_default_path(&paths, &store, "", "fallback"),
-            dir.join("home/Notes/fallback.md")
+            dir.join("home/notes/fallback.md")
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn export_default_dir_override_writes_reloads_and_resolves() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-notes-store-{}-export-override",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = paths_at(&dir);
+        let mut store = crate::config::open(&paths);
+        assert_eq!(export_dir(&paths, &store), dir.join("home/notes"));
+        store
+            .set("export.defaultDir", serde_json::json!("~/custom-notes"))
+            .unwrap();
+        assert_eq!(export_dir(&paths, &store), dir.join("home/custom-notes"));
+        let reloaded = crate::config::open(&paths);
+        assert_eq!(
+            reloaded.get("export.defaultDir"),
+            Some(&serde_json::json!("~/custom-notes"))
+        );
+        assert_eq!(export_dir(&paths, &reloaded), dir.join("home/custom-notes"));
+        assert_eq!(
+            save_as_default_path(&paths, &reloaded, "My Note", "fallback"),
+            dir.join("home/custom-notes/My-Note.md")
+        );
+        let mut absolute = reloaded;
+        absolute
+            .set("export.defaultDir", serde_json::json!("/tmp/custom-notes"))
+            .unwrap();
+        assert_eq!(
+            export_dir(&paths, &absolute),
+            PathBuf::from("/tmp/custom-notes")
         );
         let _ = fs::remove_dir_all(dir);
     }
