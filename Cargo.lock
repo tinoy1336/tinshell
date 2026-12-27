@@ -1218,6 +1218,7 @@ name = "tinshell-applets"
 version = "0.1.0"
 dependencies = [
  "cairo-rs",
+ "libc",
  "serde",
  "serde_json",
  "thiserror",

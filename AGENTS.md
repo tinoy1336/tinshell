@@ -420,10 +420,11 @@ protocol with the same domain members:
 - `battery`: `batteryColour`, `batteryState`, `chargeThresholdStore.*`,
   `pluggedSinceStore.*`.
 - `bluetooth`: `bluetoothEnabledStore.*`, `isBluetoothEnabled`,
-  `setBluetoothEnabled`, `bluetoothStatus`, `subscribeBluetoothStatus`,
-  `adapterExists`, `listBluetoothDevices`, `adapterDiscovering`,
-  `startDiscovery`, `stopDiscovery`, `connectDevice`, `disconnectDevice`,
-  `removeDevice`, `pairDevice`, `registerAgent`, `unregisterAgent`.
+  `setBluetoothEnabled`, `bluetoothStatus`, `bluetoothRate`,
+  `subscribeBluetoothStatus`, `adapterExists`, `listBluetoothDevices`,
+  `adapterDiscovering`, `startDiscovery`, `stopDiscovery`, `connectDevice`,
+  `disconnectDevice`, `removeDevice`, `pairDevice`, `registerAgent`,
+  `unregisterAgent`.
 - `brightness`: `brightnessState`, `setScreenBrightness`.
 - `cpu`: `cpuUtilization`, `cpuTemperature`, `ramUtilization`.
 - `fs`: `readFile`, `listDir`, `readFileAsync`, `writeFileAsync`,
@@ -1404,6 +1405,12 @@ Dock and applets:
   status confirms the new state, and rolls back to the real backend state with
   the mutation error on failure; rapid repeated toggles queue as separate
   mutations and settle on the last selection.
+- Bluetooth throughput sampling reads the first controller's `HCIGETDEVINFO`
+  `byte_rx` and `byte_tx` counters on the `bluetoothRate` member. The tracker
+  treats an upper-half to lower-half counter drop as 32-bit wrap, re-seeds the
+  baseline on reset, scales rates against a 100 kbps floor and 30 s windowed
+  maximum, and returns zero rates when the ioctl is unavailable without logging.
+  Counters cover aggregate controller traffic, not only audio payload.
 - Overflow mode changes end an active reveal session. Fan-out entries fade out
   in place and queue their appear at the new layout slot after staying entries
   and the overflow icon glide, so mode switches never cross painted applets or

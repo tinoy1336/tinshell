@@ -4,10 +4,11 @@
 //! is persisted in the `bluetooth` state store and re-applied when the applet
 //! starts. Device enumeration lists the same rows in the same menu order.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+use std::os::fd::RawFd;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,6 +21,7 @@ use tinshell_services::dbus::{
 use tinshell_state::{StateKey, StateStore};
 
 use super::fs::run_bounded;
+use super::network::{DEFAULT_FLOOR, DEFAULT_WINDOW_SECONDS, NetScale, POLL_INTERVAL_MS};
 use super::{Domain, DomainEvent, unknown};
 
 pub const BLUEZ: &str = "org.bluez";
@@ -32,6 +34,9 @@ pub const AGENT_MANAGER: &str = "org.bluez.AgentManager1";
 pub const AGENT_CAPABILITY: &str = "NoInputNoOutput";
 pub const STORE_APP: &str = "bluetooth";
 pub const STORE_KEY: &str = "bluetoothEnabled";
+pub const RATE_POLL_INTERVAL_MS: u64 = POLL_INTERVAL_MS;
+pub const RATE_DEFAULT_FLOOR: f64 = DEFAULT_FLOOR;
+pub const RATE_DEFAULT_WINDOW_SECONDS: f64 = DEFAULT_WINDOW_SECONDS;
 
 pub const AGENT_XML: &str = r#"<node>
   <interface name="org.bluez.Agent1">
@@ -84,6 +89,299 @@ impl BluetoothActionResult {
             ok: false,
             error: Some(message.into()),
         }
+    }
+}
+
+/// Controller receive/transmit bit rates and their scaled ring values.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BluetoothRateState {
+    pub down: f64,
+    pub up: f64,
+    pub down_ring: f64,
+    pub up_ring: f64,
+}
+
+impl Default for BluetoothRateState {
+    fn default() -> Self {
+        Self {
+            down: 0.0,
+            up: 0.0,
+            down_ring: 0.0,
+            up_ring: 0.0,
+        }
+    }
+}
+
+/// Reads cumulative controller counters and supplies the current time.
+pub trait BluetoothRateProvider: Send {
+    fn read_counters(&mut self) -> Option<(u32, u32)>;
+    fn now_us(&mut self) -> f64;
+}
+
+const AF_BLUETOOTH: libc::c_int = 31;
+const BTPROTO_HCI: libc::c_int = 1;
+const HCIGETDEVINFO: libc::c_ulong = 0x8004_48d3;
+const HCI_MAX_SCAN_ID: u16 = 15;
+
+#[repr(C)]
+struct HciDevStats {
+    err_rx: u32,
+    err_tx: u32,
+    cmd_tx: u32,
+    evt_rx: u32,
+    acl_tx: u32,
+    acl_rx: u32,
+    sco_tx: u32,
+    sco_rx: u32,
+    byte_rx: u32,
+    byte_tx: u32,
+}
+
+#[repr(C)]
+struct HciDevInfo {
+    dev_id: u16,
+    name: [libc::c_char; 8],
+    bdaddr: [u8; 6],
+    flags: u32,
+    dev_type: u8,
+    features: [u8; 8],
+    pkt_type: u32,
+    link_policy: u32,
+    link_mode: u32,
+    acl_mtu: u16,
+    acl_pkts: u16,
+    sco_mtu: u16,
+    sco_pkts: u16,
+    stat: HciDevStats,
+}
+
+/// HCI controller counter provider backed by `HCIGETDEVINFO`.
+pub struct HciRateProvider {
+    fd: Option<RawFd>,
+    dev_id: Option<u16>,
+}
+
+impl HciRateProvider {
+    pub fn new() -> Self {
+        Self {
+            fd: None,
+            dev_id: None,
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn ensure_fd(&mut self) -> Option<RawFd> {
+        if self.fd.is_none() {
+            let fd = unsafe {
+                libc::socket(
+                    AF_BLUETOOTH,
+                    libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                    BTPROTO_HCI,
+                )
+            };
+            if fd < 0 {
+                return None;
+            }
+            self.fd = Some(fd);
+        }
+        self.fd
+    }
+
+    #[allow(unsafe_code)]
+    fn query(fd: RawFd, dev_id: u16) -> Option<(u32, u32)> {
+        let mut info: HciDevInfo = unsafe { std::mem::zeroed() };
+        info.dev_id = dev_id;
+        let result = unsafe { libc::ioctl(fd, HCIGETDEVINFO, &mut info as *mut HciDevInfo) };
+        if result == 0 {
+            Some((info.stat.byte_rx, info.stat.byte_tx))
+        } else {
+            None
+        }
+    }
+}
+
+impl Default for HciRateProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for HciRateProvider {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        if let Some(fd) = self.fd.take() {
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
+impl BluetoothRateProvider for HciRateProvider {
+    fn read_counters(&mut self) -> Option<(u32, u32)> {
+        let fd = self.ensure_fd()?;
+        if let Some(id) = self.dev_id
+            && let Some(counters) = Self::query(fd, id)
+        {
+            return Some(counters);
+        }
+        self.dev_id = None;
+        for id in 0..=HCI_MAX_SCAN_ID {
+            if let Some(counters) = Self::query(fd, id) {
+                self.dev_id = Some(id);
+                return Some(counters);
+            }
+        }
+        None
+    }
+
+    fn now_us(&mut self) -> f64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_micros() as f64)
+            .unwrap_or(0.0)
+    }
+}
+
+enum CounterDelta {
+    Delta(u64),
+    Reset,
+}
+
+fn counter_delta(prev: u32, curr: u32) -> CounterDelta {
+    if curr >= prev {
+        return CounterDelta::Delta(u64::from(curr - prev));
+    }
+    // A drop in the upper half from near 2^32 is a wrap; a lower-half drop
+    // is a controller reset and only re-seeds the baseline.
+    if prev >= 1 << 31 && curr < 1 << 31 {
+        CounterDelta::Delta((1u64 << 32) - u64::from(prev) + u64::from(curr))
+    } else {
+        CounterDelta::Reset
+    }
+}
+
+/// Stateful 32-bit counter accumulator for one Bluetooth controller.
+#[derive(Debug)]
+pub struct BluetoothRateTracker {
+    prev_rx: u32,
+    prev_tx: u32,
+    prev_time_us: f64,
+    first_poll: bool,
+    down_window: VecDeque<f64>,
+    up_window: VecDeque<f64>,
+}
+
+impl Default for BluetoothRateTracker {
+    fn default() -> Self {
+        Self {
+            prev_rx: 0,
+            prev_tx: 0,
+            prev_time_us: 0.0,
+            first_poll: true,
+            down_window: VecDeque::new(),
+            up_window: VecDeque::new(),
+        }
+    }
+}
+
+impl BluetoothRateTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn invalidate(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn tick(&mut self, rx: u32, tx: u32, now_us: f64, scale: NetScale) -> BluetoothRateState {
+        let elapsed = (now_us - self.prev_time_us) / 1_000_000.0;
+        if self.first_poll || !elapsed.is_finite() || elapsed <= 0.0 {
+            self.seed(rx, tx, now_us);
+            return BluetoothRateState::default();
+        }
+        let rx_delta = counter_delta(self.prev_rx, rx);
+        let tx_delta = counter_delta(self.prev_tx, tx);
+        let (CounterDelta::Delta(rx_bytes), CounterDelta::Delta(tx_bytes)) = (rx_delta, tx_delta)
+        else {
+            self.seed(rx, tx, now_us);
+            return self.record(0.0, 0.0, scale);
+        };
+        let down_bps = ((rx_bytes as f64 * 8.0) / elapsed).round();
+        let up_bps = ((tx_bytes as f64 * 8.0) / elapsed).round();
+        self.seed(rx, tx, now_us);
+        self.record(down_bps, up_bps, scale)
+    }
+
+    fn seed(&mut self, rx: u32, tx: u32, now_us: f64) {
+        self.prev_rx = rx;
+        self.prev_tx = tx;
+        self.prev_time_us = now_us;
+        self.first_poll = false;
+    }
+
+    fn record(&mut self, down_bps: f64, up_bps: f64, scale: NetScale) -> BluetoothRateState {
+        self.down_window.push_back(down_bps);
+        self.up_window.push_back(up_bps);
+        let max_len = scale.window_size().max(1);
+        while self.down_window.len() > max_len {
+            self.down_window.pop_front();
+        }
+        while self.up_window.len() > max_len {
+            self.up_window.pop_front();
+        }
+        let ceiling_down = window_max(&self.down_window).max(scale.floor);
+        let ceiling_up = window_max(&self.up_window).max(scale.floor);
+        let down_ring = if ceiling_down > 0.0 {
+            ((down_bps / ceiling_down) * 100.0)
+                .round()
+                .clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let up_ring = if ceiling_up > 0.0 {
+            ((up_bps / ceiling_up) * 100.0).round().clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        BluetoothRateState {
+            down: down_bps,
+            up: up_bps,
+            down_ring,
+            up_ring,
+        }
+    }
+}
+
+fn window_max(window: &VecDeque<f64>) -> f64 {
+    window.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+}
+
+struct BluetoothRateSampler {
+    provider: Box<dyn BluetoothRateProvider>,
+    tracker: BluetoothRateTracker,
+    last: BluetoothRateState,
+}
+
+impl BluetoothRateSampler {
+    fn new(provider: Box<dyn BluetoothRateProvider>) -> Self {
+        Self {
+            provider,
+            tracker: BluetoothRateTracker::new(),
+            last: BluetoothRateState::default(),
+        }
+    }
+
+    fn poll(&mut self, scale: NetScale) -> BluetoothRateState {
+        let Some((rx, tx)) = self.provider.read_counters() else {
+            self.tracker.invalidate();
+            self.last = BluetoothRateState::default();
+            return self.last;
+        };
+        let now = self.provider.now_us();
+        self.last = self.tracker.tick(rx, tx, now, scale);
+        self.last
     }
 }
 
@@ -857,6 +1155,7 @@ pub struct BluetoothDomain {
     inner: Option<BluetoothInner>,
     events: Option<super::events::DbusWatch>,
     wake: Option<super::events::WakeFlag>,
+    rate: Option<BluetoothRateSampler>,
 }
 
 #[allow(non_upper_case_globals)]
@@ -864,6 +1163,7 @@ pub const BluetoothDomain: BluetoothDomain = BluetoothDomain {
     inner: None,
     events: None,
     wake: None,
+    rate: None,
 };
 
 impl BluetoothDomain {
@@ -876,6 +1176,33 @@ impl BluetoothDomain {
             })),
             events: None,
             wake: None,
+            rate: None,
+        }
+    }
+
+    pub fn with_provider_and_rate(
+        provider: Box<dyn BluetoothProvider>,
+        rate_provider: Box<dyn BluetoothRateProvider>,
+        store_path: PathBuf,
+    ) -> Self {
+        Self {
+            inner: Some(BluetoothInner::Inline(BluetoothState {
+                provider,
+                store: store_at(store_path),
+                agent_registered: false,
+            })),
+            events: None,
+            wake: None,
+            rate: Some(BluetoothRateSampler::new(rate_provider)),
+        }
+    }
+
+    pub fn with_rate_provider(rate_provider: Box<dyn BluetoothRateProvider>) -> Self {
+        Self {
+            inner: None,
+            events: None,
+            wake: None,
+            rate: Some(BluetoothRateSampler::new(rate_provider)),
         }
     }
 
@@ -892,7 +1219,13 @@ impl BluetoothDomain {
             ))),
             events: None,
             wake: None,
+            rate: None,
         }
+    }
+
+    fn rate_mut(&mut self) -> &mut BluetoothRateSampler {
+        self.rate
+            .get_or_insert_with(|| BluetoothRateSampler::new(Box::new(HciRateProvider::new())))
     }
 
     fn inline(&mut self) -> Option<&mut BluetoothState> {
@@ -1000,6 +1333,7 @@ impl Domain for BluetoothDomain {
             "isBluetoothEnabled",
             "setBluetoothEnabled",
             "bluetoothStatus",
+            "bluetoothRate",
             "subscribeBluetoothStatus",
             "adapterExists",
             "listBluetoothDevices",
@@ -1161,6 +1495,14 @@ impl Domain for BluetoothDomain {
                 let background = self.background();
                 background.queue("status", BtJob::Status);
                 Ok(to_value(background.status.clone(), member).unwrap_or(Value::Null))
+            }
+            "bluetoothRate" => {
+                let scale = match args.first() {
+                    Some(value) if !value.is_null() => NetScale::from_value(value)?,
+                    _ => NetScale::default(),
+                };
+                let state = self.rate_mut().poll(scale);
+                to_value(state, member)
             }
             "subscribeBluetoothStatus" => Err(AppletError {
                 kind: AppletErrorKind::NoSample,
@@ -1962,5 +2304,162 @@ mod tests {
         }
         assert!(saw_connected, "bluez signal did not refresh status");
         let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    struct FakeRateProvider {
+        shared: std::sync::Arc<std::sync::Mutex<(Option<(u32, u32)>, f64)>>,
+    }
+
+    impl BluetoothRateProvider for FakeRateProvider {
+        fn read_counters(&mut self) -> Option<(u32, u32)> {
+            self.shared.lock().unwrap().0
+        }
+
+        fn now_us(&mut self) -> f64 {
+            self.shared.lock().unwrap().1
+        }
+    }
+
+    #[test]
+    fn hci_dev_info_layout_matches_linux_uapi() {
+        assert_eq!(std::mem::size_of::<HciDevStats>(), 40);
+        assert_eq!(std::mem::size_of::<HciDevInfo>(), 92);
+        assert_eq!(std::mem::offset_of!(HciDevInfo, stat), 52);
+        assert_eq!(std::mem::offset_of!(HciDevStats, byte_rx), 32);
+        assert_eq!(std::mem::offset_of!(HciDevStats, byte_tx), 36);
+    }
+
+    #[test]
+    fn rate_tracker_seeds_deltas_and_scales_against_floor() {
+        let mut tracker = BluetoothRateTracker::new();
+        let scale = NetScale::default();
+        assert_eq!(
+            tracker.tick(1000, 2000, 1_000_000.0, scale),
+            BluetoothRateState::default()
+        );
+        let state = tracker.tick(2000, 3000, 3_000_000.0, scale);
+        assert_eq!(state.down, 4000.0);
+        assert_eq!(state.up, 4000.0);
+        assert_eq!(state.down_ring, 4.0);
+        assert_eq!(state.up_ring, 4.0);
+        let zero = tracker.tick(2000, 3000, 4_000_000.0, scale);
+        assert_eq!(zero.down, 0.0);
+        assert_eq!(zero.up, 0.0);
+        assert_eq!(zero.down_ring, 0.0);
+        assert_eq!(zero.up_ring, 0.0);
+    }
+
+    #[test]
+    fn rate_tracker_handles_32_bit_wrap_and_controller_reset() {
+        let mut tracker = BluetoothRateTracker::new();
+        let scale = NetScale {
+            floor: 1000.0,
+            window_seconds: 1.5,
+        };
+        let prev = u32::MAX - 99;
+        tracker.tick(prev, prev, 0.0, scale);
+        let wrapped = tracker.tick(100, 100, 1_000_000.0, scale);
+        // Delta is 200 bytes over 1 s = 1600 bits/s on each counter.
+        assert_eq!(wrapped.down, 1600.0);
+        assert_eq!(wrapped.up, 1600.0);
+        assert_eq!(wrapped.down_ring, 100.0);
+        assert_eq!(wrapped.up_ring, 100.0);
+
+        let mut reset = BluetoothRateTracker::new();
+        reset.tick(5000, 5000, 0.0, scale);
+        let zero = reset.tick(100, 100, 1_000_000.0, scale);
+        assert_eq!(zero, BluetoothRateState::default());
+        let next = reset.tick(200, 200, 2_000_000.0, scale);
+        // Reset re-seeded at 100, so the next sample is an 800 bits/s delta.
+        assert_eq!(next.down, 800.0);
+        assert_eq!(next.down_ring, 80.0);
+    }
+
+    #[test]
+    fn rate_tracker_windowed_max_ages_and_floor_keeps_ceiling() {
+        let mut tracker = BluetoothRateTracker::new();
+        let scale = NetScale {
+            floor: 1000.0,
+            window_seconds: 3.0,
+        };
+        tracker.tick(0, 0, 0.0, scale);
+        let peak = tracker.tick(1_250_000, 0, 1_000_000.0, scale);
+        assert_eq!(peak.down, 10_000_000.0);
+        assert_eq!(peak.down_ring, 100.0);
+        let smaller = tracker.tick(1_375_000, 0, 2_000_000.0, scale);
+        assert_eq!(smaller.down, 1_000_000.0);
+        assert_eq!(smaller.down_ring, 10.0);
+        let after = tracker.tick(1_500_000, 0, 3_000_000.0, scale);
+        assert_eq!(after.down, 1_000_000.0);
+        assert_eq!(after.down_ring, 100.0);
+        tracker.invalidate();
+        tracker.tick(0, 0, 0.0, scale);
+        let floored = tracker.tick(125, 0, 1_000_000.0, scale);
+        assert_eq!(floored.down, 1000.0);
+        assert_eq!(floored.down_ring, 100.0);
+    }
+
+    #[test]
+    fn domain_rate_member_serializes_camel_case_and_clears_when_unavailable() {
+        let shared = std::sync::Arc::new(std::sync::Mutex::new((Some((1000, 2000)), 0.0)));
+        let mut domain = BluetoothDomain::with_rate_provider(Box::new(FakeRateProvider {
+            shared: std::sync::Arc::clone(&shared),
+        }));
+        let scale = json!({"floor": 1000.0, "windowSeconds": 1.5});
+        assert_eq!(
+            domain
+                .call("bluetoothRate", std::slice::from_ref(&scale))
+                .unwrap(),
+            json!({"down": 0.0, "up": 0.0, "downRing": 0.0, "upRing": 0.0})
+        );
+        {
+            let mut state = shared.lock().unwrap();
+            state.0 = Some((2000, 4000));
+            state.1 = 1_000_000.0;
+        }
+        assert_eq!(
+            domain.call("bluetoothRate", &[scale]).unwrap(),
+            json!({"down": 8000.0, "up": 16000.0, "downRing": 100.0, "upRing": 100.0})
+        );
+        {
+            let mut state = shared.lock().unwrap();
+            state.0 = None;
+            state.1 = 2_000_000.0;
+        }
+        assert_eq!(
+            domain.call("bluetoothRate", &[]).unwrap(),
+            json!({"down": 0.0, "up": 0.0, "downRing": 0.0, "upRing": 0.0})
+        );
+        {
+            let mut state = shared.lock().unwrap();
+            state.0 = Some((50, 75));
+            state.1 = 3_000_000.0;
+        }
+        // The first sample after unavailable re-seeds instead of using the
+        // old baseline.
+        assert_eq!(
+            domain.call("bluetoothRate", &[]).unwrap(),
+            json!({"down": 0.0, "up": 0.0, "downRing": 0.0, "upRing": 0.0})
+        );
+        {
+            let mut state = shared.lock().unwrap();
+            state.0 = Some((150, 275));
+            state.1 = 4_000_000.0;
+        }
+        assert_eq!(
+            domain.call("bluetoothRate", &[]).unwrap(),
+            json!({"down": 800.0, "up": 1600.0, "downRing": 1.0, "upRing": 2.0})
+        );
+        assert_eq!(
+            domain
+                .call("bluetoothRate", &[json!("bad")])
+                .unwrap_err()
+                .kind,
+            AppletErrorKind::BadArg
+        );
+        assert_eq!(
+            domain.call("nope", &[]).unwrap_err().kind,
+            AppletErrorKind::UnknownPath
+        );
     }
 }
