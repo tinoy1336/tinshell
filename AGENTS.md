@@ -314,6 +314,8 @@ paths, names or machine state.
   the Wayland host binds optional `wp_cursor_shape_manager_v1`, tracks the
   `wl_pointer` enter serial, sends `set_shape` on role changes or enter and
   resets default on leave, with a no-op fallback when the global is absent.
+  `CursorRole::Pointer` maps to `wp_cursor_shape_v1::Shape::Pointer` (the
+  finger pointer).
 - `CommandRegistry<S>` registers longest-prefix command routes with a function
   pointer per route. `Service<S>` handles `Call::Invoke`, `Ping`,
   `ListNamespaces`, `LazyStatus` and `Quit` and sends replies through IPC.
@@ -1052,9 +1054,11 @@ Clipboard:
   selection is dropped. Capture probes `wl-paste` with timeout, chooses flavour
   order GIF before PNG, and stores images and 96 px thumbnails. Thumbnails
   downsample through the Cairo good filter on premultiplied ARGB32 preserving
-  transparent areas; a `thumbs/.version` marker invalidates older thumbnails
-  and regenerates them from stored blobs on mount, and picker transparent
-  thumbnail areas show the row background. Development
+  transparent areas; a `thumbs/.version` marker (version 2) invalidates older
+  thumbnails and regenerates them from stored blobs on mount. Picker
+  `draw_thumbnail` clips the pattern paint to the fitted aspect rectangle after
+  scaling, so letterboxed rows and columns show the row backdrop instead of
+  padded edge pixels, and transparent thumbnail areas show the row background. Development
   deployments disable live capture and selection writes before any tool
   spawn. Watcher lines wake the host through the wake notifier; idle capture
   keeps a 2 s store revalidation deadline and a 1 s watcher respawn deadline.
@@ -1200,7 +1204,9 @@ Portal:
   another workspace. Files path edit and inline rename, Portal path/save-name
   fields and dock menu entries paint their caret through the shared
   text-input/caret components, including the borderless path editor. The
-  SaveFile/SaveFiles name field is the shared borderless text input. Quick
+  SaveFile/SaveFiles name field is the shared borderless text input; clicks in
+  the long Save As name hold the observed horizontal scroll so the caret lands
+  under the clicked glyph. Quick
   access places start with the real home directory basename (for example
   `tinoy`) followed by actual directory names in lowercase, and an
   active/current place paints blue ink/glow with no rectangular fill. Portal
@@ -1261,12 +1267,15 @@ Launcher:
   for Enter. A settling conversion or lookup commits after `calc.debounceMs`
   or when async work merges as one provisional recent that the next settled
   query in the same edit chain replaces; typed intermediate states never enter
-  history, and Enter/activation promote the query durably. Enter on a query
-  or recent row with no settled executable result is a no-op that keeps the
-  launcher open with entry, results, selection and history unchanged; a
-  pending recent evaluation neither starts background work nor mutates the
-  entry, while a settled executable result row or app launch executes and
-  hides.
+  history. Enter on a query or recent row with no settled executable result
+  is a no-op that keeps the launcher open with entry, results, selection and
+  history unchanged; a pending recent evaluation neither starts background
+  work nor mutates the entry. Calculator, currency, unit, time and shape
+  conversion rows carry display-only `RowAction::Preview`: Enter and activation
+  leave the card, entry, results, selection and history unchanged, while
+  conversion rows still auto-save history after settle when eligible. App
+  launches, URL/path opens and bang/lookup `Copy` result rows execute and
+  hide.
 - Debounced python, calculator and bang preview work runs on a worker thread
   and wakes the host loop through the runtime wake handle when finished.
   Dropping a job cancels its token between requests, stale sequences are
@@ -1309,9 +1318,10 @@ Notes, files, annotate and media:
   The text viewport keeps symmetric padding on all four sides and centres the
   retractable thin scrollbar strip inside the right padding gutter without
   overlapping the text edge or changing wrapping. Window movement stays with
-  the compositor move binding. Pointer cursor shows the pointer arrow only
-  over checkbox and link interiors; edges that place a caret or reveal raw
-  markdown keep the text cursor. Fresh notes pick unique timestamped paths
+  the compositor move binding. Pointer cursor shows the finger pointer
+  (`CursorRole::Pointer`) only over checkbox and link interiors; edges that
+  place a caret or reveal raw markdown keep the text cursor. Fresh notes pick
+  unique timestamped paths
   against open and on-disk notes so repeated `notes fresh` opens new windows
   immediately alongside existing notes. Up/Down move one wrapped visual line and
   preserve horizontal offset across wraps and paragraph boundaries; Down on
@@ -1880,8 +1890,10 @@ Dock and applets:
   overflow applet to the clock face immediately, rearms the clock tick deadline
   and repaints without waiting for a clock tick, reappear delay or fade timer.
   Closing an overflow panel clears the router hover target, `cursor_in_overflow`
-  and every row cursor keeper, and hover-target replacement emits leave, so
-  the temporary overflow clock display re-arms the clock reappear deadline even
+  and every row cursor keeper, and hover-target replacement emits leave. Touch
+  enter and motion never update hover targets, cursor keepers or
+  `cursor_in_overflow`, so touching overflow during its temporary caret display
+  cannot latch clock hover; the clock re-arms and returns after collapse even
   while the pointer stays over overflow.
 - Media applet progress ticks only while playing and visible: closed applets
   quantize the progress ring to 0.5% steps on a 1 s cadence, open panels keep
