@@ -353,6 +353,8 @@ mod integration_tests {
     struct Calls {
         opens: Vec<String>,
         copies: Vec<String>,
+        launches: Vec<(String, String, bool, bool)>,
+        spawns: Vec<Vec<String>>,
         inserts: Vec<(String, Option<TargetInfo>)>,
         picks: usize,
         resets: usize,
@@ -373,14 +375,21 @@ mod integration_tests {
         }
         fn launch(
             &mut self,
-            _command: &str,
-            _desktop_id: &str,
-            _float: bool,
-            _prime: bool,
+            command: &str,
+            desktop_id: &str,
+            float: bool,
+            prime: bool,
         ) -> Result<(), String> {
+            self.calls.borrow_mut().launches.push((
+                command.to_string(),
+                desktop_id.to_string(),
+                float,
+                prime,
+            ));
             Ok(())
         }
-        fn spawn(&mut self, _argv: &[String]) -> Result<(), String> {
+        fn spawn(&mut self, argv: &[String]) -> Result<(), String> {
+            self.calls.borrow_mut().spawns.push(argv.to_vec());
             Ok(())
         }
         fn create_open(&mut self, path: &str, _directory: bool) -> Result<(), String> {
@@ -448,6 +457,13 @@ mod integration_tests {
         }
 
         fn app(&self, name: &str) -> (LauncherApp, Rc<RefCell<Calls>>) {
+            self.app_with_apps(
+                name,
+                AppIndex::from_dir(std::path::Path::new("/nonexistent")),
+            )
+        }
+
+        fn app_with_apps(&self, name: &str, apps: AppIndex) -> (LauncherApp, Rc<RefCell<Calls>>) {
             let calls = Rc::new(RefCell::new(Calls::default()));
             let app_env = AppEnv {
                 identity: AppIdentity::development("launcher", "launcher"),
@@ -459,7 +475,7 @@ mod integration_tests {
                 app_env,
                 config,
                 state,
-                AppIndex::from_dir(std::path::Path::new("/nonexistent")),
+                apps,
                 parse_services("ssh 22/tcp\n"),
                 Box::new(StubExecutor {
                     calls: Rc::clone(&calls),
@@ -574,6 +590,63 @@ mod integration_tests {
         assert!(activation.ran);
         assert_eq!(calls.borrow().copies, vec!["answer"]);
         assert!(!app.window.visible);
+    }
+
+    #[test]
+    fn plain_annotate_entry_launches_and_bang_keeps_spawning_the_image() {
+        let fixture = Fixture::new("annotate-dispatch");
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let script = repo.join("scripts/ensure-annotate-open.sh");
+        let apps_dir = fixture.dir.join("apps");
+        std::fs::create_dir_all(&apps_dir).unwrap();
+        std::fs::write(
+            apps_dir.join("tinshell-annotate.desktop"),
+            format!(
+                "[Desktop Entry]\nType=Application\nName=TINSHELL Annotate\nExec={} %f\n",
+                script.display()
+            ),
+        )
+        .unwrap();
+        let image = fixture.dir.join("home/shot.png");
+        std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+        std::fs::write(&image, b"x").unwrap();
+        let (mut app, calls) = fixture.app_with_apps("annotate", AppIndex::from_dir(&apps_dir));
+
+        app.show();
+        for ch in "annotate".chars() {
+            app.handle_window_event(&key_event(0, &ch.to_string(), true));
+        }
+        app.handle_window_event(&key_event(0xff0d, "\r", true));
+        assert_eq!(
+            calls.borrow().launches,
+            vec![(
+                format!("'{}'", script.display()),
+                "tinshell-annotate.desktop".to_string(),
+                false,
+                false
+            )]
+        );
+        assert!(calls.borrow().spawns.is_empty());
+        assert!(!app.window.visible);
+
+        app.show();
+        app.set_query(&format!("!a {}", image.display()));
+        assert_eq!(
+            app.window.results[0].title,
+            format!("Annotate: {}", image.display())
+        );
+        app.handle_window_event(&key_event(0xff0d, "\r", true));
+        assert_eq!(
+            calls.borrow().spawns,
+            vec![vec![
+                fixture
+                    .dir
+                    .join("scripts/ensure-annotate-open.sh")
+                    .to_string_lossy()
+                    .into_owned(),
+                image.to_string_lossy().into_owned()
+            ]]
+        );
     }
 
     #[test]

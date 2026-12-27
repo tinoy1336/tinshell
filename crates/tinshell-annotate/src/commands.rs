@@ -35,7 +35,8 @@ pub fn register(registry: &mut CommandRegistry<AnnotateApp>) {
 fn open(app: &mut AnnotateApp, tokens: &[String]) -> Reply {
     let path = tokens.join(" ");
     if path.is_empty() {
-        return Reply::error(ErrorKind::Usage, "usage: open <image-path>");
+        app.open_empty();
+        return Reply::text("ok");
     }
     match app.open_editor(Some(&path), None) {
         Ok(_) => Reply::text("ok"),
@@ -211,14 +212,16 @@ mod tests {
     }
 
     #[test]
-    fn open_refuses_empty_missing_directory_and_non_image_paths() {
+    fn open_empty_mounts_an_editor_and_refuses_invalid_paths() {
         let dir = scratch("open-refused");
         let mut app = app_at(&dir);
         let registry = app.register_commands();
         assert_eq!(
             invoke(&mut app, &registry, &["annotate", "open"]),
-            Reply::error(ErrorKind::Usage, "usage: open <image-path>")
+            Reply::text("ok")
         );
+        assert_eq!(app.editor_count(), 1);
+        assert!(app.newest().unwrap().image.is_none());
         let missing = dir.join("missing.png");
         let reply = invoke(
             &mut app,
@@ -260,7 +263,7 @@ mod tests {
                 format!("not a still image: {}", text.display())
             )
         );
-        assert_eq!(app.editor_count(), 0);
+        assert_eq!(app.editor_count(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -339,14 +342,14 @@ mod tests {
         let bad = Request::new(
             2,
             Call::Invoke {
-                argv: vec!["annotate".into(), "open".into()],
+                argv: vec!["annotate".into(), "save".into()],
             },
         );
         let (response, _) = service.handle_request(&bad);
         assert!(matches!(
             response.reply,
             Reply::Error {
-                error: ErrorKind::Usage,
+                error: ErrorKind::InvalidValue,
                 ..
             }
         ));

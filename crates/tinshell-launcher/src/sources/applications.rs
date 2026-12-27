@@ -517,6 +517,30 @@ mod tests {
     }
 
     #[test]
+    fn annotate_desktop_entry_keeps_its_script_when_exec_has_no_file() {
+        let dir = fixture_dir();
+        fs::write(
+            dir.join("annotate.desktop"),
+            "[Desktop Entry]\nType=Application\nName=TINSHELL Annotate\nExec=/repo/scripts/ensure-annotate-open.sh %f\n",
+        )
+        .unwrap();
+        let index = AppIndex::from_dir(&dir);
+        let rows = index.search("annotate");
+        let Some(RowAction::Launch {
+            command,
+            desktop_id,
+            float: false,
+            prime: false,
+        }) = rows.first().map(|row| &row.action)
+        else {
+            panic!("annotate entry did not produce a Launch action");
+        };
+        assert_eq!(desktop_id, "annotate.desktop");
+        assert_eq!(command, "'/repo/scripts/ensure-annotate-open.sh'");
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
     fn scheme_and_mime_handlers_resolve() {
         let dir = fixture_dir();
         let index = AppIndex::from_dir(&dir);
