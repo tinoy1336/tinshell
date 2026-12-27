@@ -8,8 +8,14 @@ use tinshell_draw::{Canvas, LayoutMetrics, Paint, Rect};
 
 use crate::pango::Layout;
 
+#[derive(Default)]
+struct BlurScratch {
+    tmp: Vec<u8>,
+    div: Vec<u8>,
+}
+
 thread_local! {
-    static BLUR_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static BLUR_SCRATCH: RefCell<BlurScratch> = RefCell::new(BlurScratch::default());
     static GLYPH_GLOW_CACHE: RefCell<HashMap<GlyphGlowKey, Rc<cairo::RecordingSurface>>> =
         RefCell::new(HashMap::new());
 }
@@ -232,15 +238,23 @@ pub fn blur_argb32(
     let kernel = 2 * radius + 1;
     let stride = width * 4;
     let needed = stride * height;
-    let mut tmp = BLUR_SCRATCH.with(|scratch| {
-        let mut buffer = std::mem::take(&mut *scratch.borrow_mut());
-        if buffer.len() < needed {
-            buffer.resize(needed, 0);
-        } else {
-            buffer.truncate(needed);
-        }
-        buffer
-    });
+    let mut scratch = BLUR_SCRATCH.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    if scratch.tmp.len() < needed {
+        scratch.tmp.resize(needed, 0);
+    } else {
+        scratch.tmp.truncate(needed);
+    }
+    let div_len = 255 * kernel + 1;
+    if scratch.div.len() < div_len {
+        scratch.div.resize(div_len, 0);
+    } else {
+        scratch.div.truncate(div_len);
+    }
+    for (value, out) in scratch.div.iter_mut().enumerate() {
+        *out = (value / kernel) as u8;
+    }
+    let tmp = &mut scratch.tmp;
+    let div = &scratch.div;
     let max_x = width.saturating_sub(1) as isize;
     let max_y = height.saturating_sub(1) as isize;
     for _ in 0..iterations {
@@ -255,7 +269,7 @@ pub fn blur_argb32(
                 }
             }
             for c in 0..4 {
-                tmp[row + c] = (sums[c] / kernel) as u8;
+                tmp[row + c] = div[sums[c]];
             }
             for x in 1..width {
                 let out_x = (x as isize - radius as isize - 1).clamp(0, max_x) as usize;
@@ -266,7 +280,7 @@ pub fn blur_argb32(
                 for c in 0..4 {
                     sums[c] -= usize::from(buffer[out_index + c]);
                     sums[c] += usize::from(buffer[in_index + c]);
-                    tmp[dest + c] = (sums[c] / kernel) as u8;
+                    tmp[dest + c] = div[sums[c]];
                 }
             }
         }
@@ -280,7 +294,7 @@ pub fn blur_argb32(
                 }
             }
             for c in 0..4 {
-                buffer[x * 4 + c] = (sums[c] / kernel) as u8;
+                buffer[x * 4 + c] = div[sums[c]];
             }
             for y in 1..height {
                 let out_y = (y as isize - radius as isize - 1).clamp(0, max_y) as usize;
@@ -291,13 +305,13 @@ pub fn blur_argb32(
                 for c in 0..4 {
                     sums[c] -= usize::from(tmp[out_index + c]);
                     sums[c] += usize::from(tmp[in_index + c]);
-                    buffer[dest + c] = (sums[c] / kernel) as u8;
+                    buffer[dest + c] = div[sums[c]];
                 }
             }
         }
     }
-    BLUR_SCRATCH.with(|scratch| {
-        *scratch.borrow_mut() = tmp;
+    BLUR_SCRATCH.with(|slot| {
+        *slot.borrow_mut() = scratch;
     });
 }
 
