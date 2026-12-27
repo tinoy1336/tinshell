@@ -1599,14 +1599,18 @@ impl LauncherWindow {
 
     fn record_history(&mut self) {
         let query = self.input.text().trim().to_string();
-        if query.is_empty() || self.history.first() == Some(&query) {
+        if query.is_empty() {
             return;
         }
+        let before = self.history.clone();
+        self.history.retain(|entry| entry.trim() != query);
         self.history.insert(0, query.clone());
         if self.history.len() > crate::state::HISTORY_LIMIT {
             self.history.truncate(crate::state::HISTORY_LIMIT);
         }
-        self.pending_history.push(query);
+        if self.history != before {
+            self.pending_history.push(query);
+        }
     }
 
     /// Drain newly recorded queries for persistence.
@@ -2884,7 +2888,8 @@ mod tests {
         let fixture = Fixture::new("window-render-history");
         let mut window = LauncherWindow::new();
         window.history = vec!["firefox".into(), "1 cup to ml".into()];
-        window.results = crate::sources::history::history_rows("fire", &window.history);
+        window.results =
+            crate::sources::history::history_rows("fire", &window.history, &fixture.apps);
         window.selected = 0;
         let target = RenderTarget::new(620.0, 420.0, 1.0);
         let history_png = window.render_png(target, &fixture.config).unwrap();
@@ -2899,6 +2904,63 @@ mod tests {
         let busy = window.render_png(target, &fixture.config).unwrap();
         assert_ne!(idle, busy);
         assert_eq!(busy, window.render_png(target, &fixture.config).unwrap());
+    }
+
+    #[test]
+    fn recent_query_activation_sets_query_or_launches_the_resolved_app() {
+        let mut fixture = Fixture::new("window-history-activation");
+        std::fs::write(
+            fixture.dir.join("apps/annotate.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Annotate\nIcon=annotate\nExec=annotate\n",
+        )
+        .unwrap();
+        fixture.apps = crate::sources::applications::AppIndex::from_dir(&fixture.dir.join("apps"));
+
+        let history = vec!["1 cup to ml".to_string(), "annotate".to_string()];
+        let ctx = fixture.context(&history);
+        let mut window = LauncherWindow::new();
+        window.history = history.clone();
+        window.visible = true;
+        window.set_query("1 c", &ctx);
+        let history_index = window
+            .results
+            .iter()
+            .position(|row| row.category == RowCategory::History && row.title == "1 cup to ml")
+            .unwrap();
+        window.selected = history_index;
+        let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
+        assert!(matches!(outcome, KeyOutcome::Handled));
+        assert_eq!(window.input.text(), "1 cup to ml");
+        assert!(window.visible);
+        assert!(
+            window
+                .results
+                .iter()
+                .any(|row| row.title == "1 cup = 250 mL")
+        );
+
+        window.set_query("ann", &ctx);
+        let app_index = window
+            .results
+            .iter()
+            .position(|row| row.id == "app:annotate.desktop")
+            .unwrap();
+        assert_eq!(
+            window
+                .results
+                .iter()
+                .filter(|row| row.title == "Annotate")
+                .count(),
+            1
+        );
+        window.selected = app_index;
+        let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
+        let KeyOutcome::Activate(activation) = outcome else {
+            panic!("app recent query activation should launch the app");
+        };
+        assert!(matches!(activation.action, RowAction::Launch { .. }));
+        assert!(activation.hide);
+        assert!(!window.visible);
     }
 
     #[test]

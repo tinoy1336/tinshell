@@ -1,32 +1,52 @@
 //! Query history source.
 
+use std::collections::HashSet;
+
+use crate::sources::applications::AppIndex;
 use crate::text::fuzzy_score;
 use crate::types::{LauncherRow, LauncherSource, RowAction, RowCategory};
 
 const HISTORY_LIMIT: usize = 20;
 
-/// Rows for past queries matching the current input.
-pub fn history_rows(query: &str, history: &[String]) -> Vec<LauncherRow> {
+/// Rows for past queries matching the current input. App queries resolve to
+/// the app's normal result row so activation launches it; other queries keep
+/// their set-query action. Entries echoing the current query and duplicate
+/// entries are dropped.
+pub fn history_rows(query: &str, history: &[String], apps: &AppIndex) -> Vec<LauncherRow> {
     let q = query.trim();
     if q.is_empty() {
         return Vec::new();
     }
-    history
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| fuzzy_score(q, entry) > 0.0)
-        .take(HISTORY_LIMIT)
-        .map(|(index, entry)| {
-            LauncherRow::new(
-                format!("history:{index}:{entry}"),
-                entry.clone(),
-                RowCategory::History,
-            )
-            .description("recent query")
-            .icon("document-open-recent")
-            .action(RowAction::SetQuery(entry.clone()))
-        })
-        .collect()
+    let mut seen = HashSet::new();
+    let mut rows = Vec::new();
+    for (index, entry) in history.iter().enumerate() {
+        let trimmed = entry.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case(q)
+            || !seen.insert(trimmed.to_string())
+            || fuzzy_score(q, trimmed) <= 0.0
+        {
+            continue;
+        }
+        if let Some(row) = apps.search(trimmed).into_iter().next() {
+            rows.push(row);
+        } else {
+            rows.push(
+                LauncherRow::new(
+                    format!("history:{index}:{trimmed}"),
+                    trimmed.to_string(),
+                    RowCategory::History,
+                )
+                .description("recent query")
+                .icon("document-open-recent")
+                .action(RowAction::SetQuery(trimmed.to_string())),
+            );
+        }
+        if rows.len() == HISTORY_LIMIT {
+            break;
+        }
+    }
+    rows
 }
 
 /// History source adapter.
@@ -38,7 +58,7 @@ impl LauncherSource for HistorySource {
     }
 
     fn query(&self, query: &str, ctx: &crate::combiner::SourceContext<'_>) -> Vec<LauncherRow> {
-        history_rows(query, ctx.history)
+        history_rows(query, ctx.history, ctx.apps)
     }
 }
 
@@ -49,12 +69,47 @@ mod tests {
     #[test]
     fn history_matches_queries_and_sets_entry_text() {
         let history = vec!["firefox".to_string(), "1 cup to ml".to_string()];
-        let rows = history_rows("fire", &history);
+        let apps = AppIndex::default();
+        let rows = history_rows("fire", &history, &apps);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].title, "firefox");
         assert_eq!(rows[0].action, RowAction::SetQuery("firefox".into()));
         assert_eq!(rows[0].category, RowCategory::History);
-        assert!(history_rows("", &history).is_empty());
-        assert!(history_rows("zzz", &history).is_empty());
+        assert!(history_rows("", &history, &apps).is_empty());
+        assert!(history_rows("zzz", &history, &apps).is_empty());
+    }
+
+    #[test]
+    fn history_dedupes_entries_and_suppresses_exact_query_echo() {
+        let apps = AppIndex::default();
+        let history = vec![
+            "firefox".to_string(),
+            "other".to_string(),
+            "firefox".to_string(),
+        ];
+        let rows = history_rows("fire", &history, &apps);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "firefox");
+        assert!(history_rows("firefox", &history, &apps).is_empty());
+    }
+
+    #[test]
+    fn history_app_query_resolves_to_the_app_row() {
+        let fixture = crate::combiner::test_support::Fixture::new("history-app");
+        std::fs::write(
+            fixture.dir.join("apps/annotate.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Annotate\nComment=Annotate screenshots\nIcon=annotate\nExec=annotate\n",
+        )
+        .unwrap();
+        let apps = AppIndex::from_dir(&fixture.dir.join("apps"));
+        let history = vec!["annotate".to_string()];
+        let rows = history_rows("ann", &history, &apps);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "app:annotate.desktop");
+        assert_eq!(rows[0].title, "Annotate");
+        assert_eq!(rows[0].category, RowCategory::App);
+        assert_eq!(rows[0].icon.as_deref(), Some("annotate"));
+        assert!(matches!(rows[0].action, RowAction::Launch { .. }));
+        assert!(history_rows("annotate", &history, &apps).is_empty());
     }
 }

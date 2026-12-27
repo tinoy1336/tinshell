@@ -183,7 +183,13 @@ impl Combiner {
                 pending.apps = ctx.apps.search(trimmed);
             }
             if !is_bang {
-                pending.history = crate::sources::history::history_rows(trimmed, ctx.history);
+                let mut seen: std::collections::HashSet<String> =
+                    pending.apps.iter().map(|row| row.id.clone()).collect();
+                pending.history =
+                    crate::sources::history::history_rows(trimmed, ctx.history, ctx.apps)
+                        .into_iter()
+                        .filter(|row| seen.insert(row.id.clone()))
+                        .collect();
             }
             if config::bool_value(ctx.config, "sources.bangs", true) {
                 pending.bangs_sync = crate::sources::bangs::bang_rows(text, ctx);
@@ -669,6 +675,40 @@ mod tests {
             row.action,
             crate::types::RowAction::SetQuery("firefox".into())
         );
+    }
+
+    #[test]
+    fn history_app_row_does_not_duplicate_the_app_result() {
+        let mut fixture = Fixture::new("combiner-history-app");
+        std::fs::write(
+            fixture.dir.join("apps/annotate.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Annotate\nIcon=annotate\nExec=annotate\n",
+        )
+        .unwrap();
+        fixture.apps = crate::sources::applications::AppIndex::from_dir(&fixture.dir.join("apps"));
+        let history = vec!["annotate".to_string(), "annotate".to_string()];
+        let ctx = fixture.context(&history);
+        let mut combiner = Combiner::new();
+        let batch = combiner.query_did_change("annotate", &ctx);
+        let identical = batch
+            .results
+            .iter()
+            .filter(|row| row.id == "app:annotate.desktop")
+            .count();
+        assert_eq!(identical, 1);
+        assert!(
+            batch
+                .results
+                .iter()
+                .all(|row| row.category != RowCategory::History)
+        );
+        let partial = combiner.query_did_change("ann", &ctx);
+        let partial_rows = partial
+            .results
+            .iter()
+            .filter(|row| row.title == "Annotate")
+            .count();
+        assert_eq!(partial_rows, 1);
     }
 
     #[test]

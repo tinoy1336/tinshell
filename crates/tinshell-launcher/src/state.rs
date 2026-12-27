@@ -42,45 +42,48 @@ impl HistoryStore {
         }
     }
 
-    /// Stored queries newest first, capped at the history limit.
+    /// Stored queries newest first, deduplicated and capped at the history limit.
     pub fn queries(&self) -> Vec<String> {
-        self.store
-            .get("history")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .take(HISTORY_LIMIT)
-                    .map(ToString::to_string)
-                    .collect()
-            })
-            .unwrap_or_default()
+        let Some(items) = self.store.get("history").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut seen = std::collections::HashSet::new();
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|entry| !entry.trim().is_empty() && seen.insert(entry.trim().to_string()))
+            .take(HISTORY_LIMIT)
+            .map(|entry| entry.trim().to_string())
+            .collect()
     }
 
-    /// Replace the stored history and persist it.
+    /// Replace the stored history, deduplicated, and persist it.
     pub fn set_queries(&mut self, queries: &[String]) -> bool {
+        let mut seen = std::collections::HashSet::new();
         let values: Vec<Value> = queries
             .iter()
+            .map(|entry| entry.trim())
+            .filter(|entry| !entry.is_empty() && seen.insert((*entry).to_string()))
             .take(HISTORY_LIMIT)
-            .cloned()
-            .map(Value::String)
+            .map(|entry| Value::String(entry.to_string()))
             .collect();
         self.store.set("history", Value::Array(values))
     }
 
-    /// Insert one query at the front, skipping empty or consecutive duplicates.
+    /// Insert one query at the front, removing any earlier duplicate.
     pub fn record(&mut self, query: &str) -> bool {
         let query = query.trim();
         if query.is_empty() {
             return false;
         }
         let mut queries = self.queries();
-        if queries.first().map(String::as_str) == Some(query) {
-            return false;
-        }
+        let before = queries.clone();
+        queries.retain(|entry| entry != query);
         queries.insert(0, query.to_string());
         queries.truncate(HISTORY_LIMIT);
+        if queries == before {
+            return false;
+        }
         self.set_queries(&queries)
     }
 }
@@ -310,6 +313,12 @@ mod tests {
         assert!(store.queries().is_empty());
         assert!(store.record("firefox"));
         assert!(!store.record("firefox"));
+        assert!(store.record("1 cup to ml"));
+        assert!(store.record("firefox"));
+        assert_eq!(store.queries(), vec!["firefox", "1 cup to ml"]);
+        assert!(store.record("1 cup to ml"));
+        assert_eq!(store.queries(), vec!["1 cup to ml", "firefox"]);
+        assert!(store.record("firefox"));
         assert!(store.record("1 cup to ml"));
         let parsed: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(parsed["version"], 1);
