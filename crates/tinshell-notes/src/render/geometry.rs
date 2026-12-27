@@ -1,0 +1,1173 @@
+//! Geometry, caret/selection rects, hit testing and editor view helpers.
+
+use super::*;
+
+pub(crate) fn checkbox_rect_for_line(line: &LineMetric) -> Rect {
+    let size = CHECKBOX_SIZE;
+    let first_line_height = if line.first_line_height > 0.0 {
+        line.first_line_height
+    } else {
+        line.height
+    };
+    Rect::new(
+        line.spec.marker_x + CHECKBOX_X_INSET,
+        line.top + ((first_line_height - size) / 2.0).max(0.0),
+        size,
+        size,
+    )
+}
+
+/// Pointer hit result for a note viewport point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteHit {
+    Caret(usize),
+    Image {
+        start: usize,
+        end: usize,
+    },
+    Link {
+        destination: String,
+        caret: usize,
+    },
+    Checkbox {
+        toggle_char: usize,
+        checked: bool,
+        caret: usize,
+    },
+}
+
+/// Character-range edit used to patch the cached layout incrementally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NoteEdit {
+    pub start_char: usize,
+    pub removed_chars: usize,
+    pub inserted_chars: usize,
+}
+
+pub(crate) struct RenderFrame<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) cursor: usize,
+    pub(crate) selection: Option<(usize, usize)>,
+    pub(crate) focused: bool,
+    pub(crate) restoring: bool,
+    pub(crate) pad_opacity: f64,
+    pub(crate) scroll_offset: f64,
+    pub(crate) scrollbar: Scrollbar,
+    pub(crate) now_ms: u64,
+    pub(crate) blink_origin_ms: u64,
+    pub(crate) context_menu: Option<&'a TextEditMenuState>,
+    pub(crate) note_path: Option<&'a Path>,
+    pub(crate) revision: Option<u64>,
+    pub(crate) edit: Option<NoteEdit>,
+    pub(crate) editor: Option<&'a NoteEditor>,
+}
+
+impl<'a> RenderFrame<'a> {
+    pub(crate) fn from_input(input: &'a NoteRenderInput) -> Self {
+        Self {
+            text: &input.text,
+            cursor: input.cursor,
+            selection: input.selection,
+            focused: input.focused,
+            restoring: input.restoring,
+            pad_opacity: input.pad_opacity,
+            scroll_offset: input.scroll_offset,
+            scrollbar: {
+                let mut scrollbar = Scrollbar::new(ScrollbarSpec::notes());
+                if input.scroll_indicator_visible {
+                    scrollbar.note_activity(input.now_ms as f64);
+                }
+                scrollbar
+            },
+            now_ms: input.now_ms,
+            blink_origin_ms: input.blink_origin_ms,
+            context_menu: input.context_menu.as_ref(),
+            note_path: input.note_path.as_deref(),
+            revision: None,
+            edit: None,
+            editor: None,
+        }
+    }
+
+    pub(crate) fn from_editor(editor: &'a NoteEditor, now_ms: u64) -> Self {
+        Self {
+            text: editor.text(),
+            cursor: editor.buffer().cursor(),
+            selection: editor.buffer().selection(),
+            focused: editor.is_focused(),
+            restoring: editor.is_restoring(),
+            pad_opacity: editor.pad_opacity(now_ms),
+            scroll_offset: editor.scroll_offset(),
+            scrollbar: editor.scrollbar().clone(),
+            now_ms,
+            blink_origin_ms: editor.blink_origin_ms(),
+            context_menu: editor.context_menu(),
+            note_path: Some(Path::new(editor.path())),
+            revision: Some(editor.text_revision()),
+            edit: editor.take_layout_edit(),
+            editor: Some(editor),
+        }
+    }
+}
+
+thread_local! {
+    static SCRATCH_LAYOUT_CACHE: RefCell<NoteLayoutCache> =
+        RefCell::new(NoteLayoutCache::default());
+}
+
+pub(crate) fn with_scratch_cache<R>(draw: impl FnOnce(&mut NoteLayoutCache) -> R) -> R {
+    SCRATCH_LAYOUT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        draw(&mut cache)
+    })
+}
+
+pub(crate) fn viewport_rects(width: f64, height: f64, padding: f64) -> (Rect, Rect) {
+    let pad = padding.max(0.0);
+    let content_width = (width - 2.0 * pad).max(0.0);
+    let content_height = (height - 2.0 * pad).max(0.0);
+    let pad_rect = Rect::new(pad, pad, content_width, content_height);
+    let viewport = Rect::new(pad, pad, content_width, content_height);
+    (pad_rect, viewport)
+}
+
+/// Inner content radius stays concentric with the card radius at this padding.
+pub(crate) fn content_clip_radius(style: &NotesStyle) -> f64 {
+    (style.panel_radius - style.padding.max(0.0)).max(0.0)
+}
+
+/// Rectangular text viewport inside the card padding.
+pub(crate) fn notes_viewport(style: &NotesStyle, width: f64, height: f64) -> Rect {
+    viewport_rects(width, height, style.padding).1
+}
+
+/// Viewport handed to the shared notes scrollbar. The notes spec carries the
+/// canonical 8 px inset/margin; translating the viewport centres the thin rail
+/// in the right padding gutter so it never consumes text width.
+pub(crate) fn notes_scrollbar_viewport(style: &NotesStyle, width: f64, height: f64) -> Rect {
+    let pad = style.padding.max(0.0);
+    let gutter_left = (width - pad).max(0.0);
+    let slack = (pad - SCROLLBAR_THIN_WIDTH).max(0.0);
+    let track_x = (gutter_left + slack / 2.0)
+        .min((width - SCROLLBAR_THIN_WIDTH).max(0.0))
+        .max(0.0);
+    let min_x = pad - SCROLLBAR_RIGHT_INSET;
+    let right = track_x + SCROLLBAR_RIGHT_INSET + SCROLLBAR_THIN_WIDTH;
+    Rect::new(
+        min_x,
+        pad - SCROLLBAR_RIGHT_INSET,
+        (right - min_x).max(0.0),
+        (height - 2.0 * pad + 2.0 * SCROLLBAR_RIGHT_INSET).max(0.0),
+    )
+}
+
+pub(crate) fn notes_scrollbar_track(style: &NotesStyle, width: f64, height: f64) -> Rect {
+    let viewport = notes_scrollbar_viewport(style, width, height);
+    let mut spec = ScrollbarSpec::notes();
+    spec.visibility = ScrollbarVisibility::AlwaysVisible;
+    spec.retractible = false;
+    let bar = Scrollbar::new(spec);
+    let state = ScrollState {
+        offset: 0.0,
+        content: 1.0,
+        viewport: 1.0,
+    };
+    bar.layout(viewport, &state)
+        .map(|layout| layout.track)
+        .unwrap_or(Rect::new(
+            viewport.x,
+            viewport.y,
+            SCROLLBAR_WIDTH,
+            viewport.height,
+        ))
+}
+
+/// Right-edge strip where the thin shared scrollbar reacts to pointer hover.
+pub fn scrollbar_hit_rect(style: &NotesStyle, width: f64, height: f64) -> Rect {
+    let viewport = notes_scrollbar_viewport(style, width, height);
+    Scrollbar::new(ScrollbarSpec::notes()).hover_rect(viewport)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn selection_rects_model(
+    canvas: &Canvas,
+    layouts: &mut LayoutLru,
+    layout_cap: usize,
+    frame: &RenderFrame<'_>,
+    style: &NotesStyle,
+    wrap_width: f64,
+    model: &LayoutModel,
+    selection: (usize, usize),
+    visible: std::ops::Range<usize>,
+) -> Vec<Rect> {
+    let (start_char, end_char) = selection;
+    if start_char >= end_char {
+        return Vec::new();
+    }
+    let scale = f64::from(tinshell_ui::pango::SCALE);
+    let mut rects = Vec::new();
+    for index in visible {
+        let line = &model.lines[index];
+        if end_char <= line.start_char || start_char > line.end_char {
+            continue;
+        }
+        if let Some(image) = &line.image {
+            if start_char < line.end_char && end_char > line.start_char {
+                rects.push(Rect::new(
+                    0.0,
+                    line.top,
+                    image.rect.width.max(0.0),
+                    line.height.max(0.0),
+                ));
+            }
+            continue;
+        }
+        let local_start_char = start_char.max(line.start_char) - line.start_char;
+        let local_end_char = end_char.min(line.end_char) - line.start_char;
+        if local_end_char <= local_start_char {
+            continue;
+        }
+        let Some(display) = line.display.as_ref() else {
+            continue;
+        };
+        let seg_start_disp = raw_to_display_local(line, local_start_char);
+        let seg_end_disp = raw_to_display_local(line, local_end_char);
+        let seg_start = display_char_to_byte(&display.text, seg_start_disp) as i32;
+        let seg_end = display_char_to_byte(&display.text, seg_end_disp) as i32;
+        if seg_end <= seg_start {
+            continue;
+        }
+        let layout = ensure_layout(
+            layouts, layout_cap, canvas, frame.text, style, wrap_width, model, index,
+        );
+        for layout_line in layout.lines().iter() {
+            let line_start = layout_line.start_index();
+            let line_length = layout_line.length();
+            let line_end = line_start + line_length;
+            if line_end <= seg_start || line_start >= seg_end {
+                continue;
+            }
+            let part_start = seg_start.max(line_start);
+            let part_end = seg_end.min(line_end);
+            if part_end <= part_start {
+                continue;
+            }
+            let start_pos = layout.index_to_pos(part_start);
+            let last_pos = layout.index_to_pos(part_end - 1);
+            let x_start = line.spec.indent + f64::from(start_pos.x()) / scale;
+            let mut x_end = line.spec.indent + f64::from(last_pos.x() + last_pos.width()) / scale;
+            if seg_end > line_end {
+                x_end = x_end.max(wrap_width.max(x_start));
+            }
+            let y = line.top + f64::from(start_pos.y()) / scale;
+            let height = f64::from(start_pos.height()) / scale;
+            let width = (x_end - x_start).max(0.0);
+            if width > 0.0 && height > 0.0 {
+                rects.push(Rect::new(x_start, y, width, height));
+            }
+        }
+    }
+    rects
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn caret_rect_model(
+    canvas: &Canvas,
+    layouts: &mut LayoutLru,
+    layout_cap: usize,
+    frame: &RenderFrame<'_>,
+    style: &NotesStyle,
+    wrap_width: f64,
+    model: &LayoutModel,
+    cursor_char: usize,
+    line_height: f64,
+) -> Rect {
+    let scale = f64::from(tinshell_ui::pango::SCALE);
+    let index = model.line_for_char(cursor_char);
+    let line = &model.lines[index];
+    if let Some(image) = &line.image
+        && cursor_char >= line.start_char
+        && cursor_char <= line.end_char
+    {
+        let x = if cursor_char <= line.start_char {
+            0.0
+        } else {
+            image.rect.width.max(0.0)
+        };
+        return Rect::new(x, image.rect.y, CARET_WIDTH, line_height);
+    }
+    let local_char = cursor_char
+        .saturating_sub(line.start_char)
+        .min(line.end_char - line.start_char);
+    let display_char = raw_to_display_local(line, local_char);
+    let display = line.display.as_ref().expect("non-image line has display");
+    let local_byte = display_char_to_byte(&display.text, display_char);
+    let layout = ensure_layout(
+        layouts, layout_cap, canvas, frame.text, style, wrap_width, model, index,
+    );
+    let pos = layout.index_to_pos(local_byte as i32);
+    let x = line.spec.indent + f64::from(pos.x()) / scale;
+    let y = line.top + f64::from(pos.y()) / scale;
+    let height = f64::from(pos.height()) / scale;
+    Rect::new(x, y, CARET_WIDTH, line_height.max(height))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn metrics_with_model(
+    canvas: &Canvas,
+    layouts: &mut LayoutLru,
+    layout_cap: usize,
+    frame: &RenderFrame<'_>,
+    style: &NotesStyle,
+    wrap_width: f64,
+    viewport: Rect,
+    model: &LayoutModel,
+) -> TextMetrics {
+    let natural_line_height = model.line_height;
+    let caret_height = natural_line_height.ceil();
+    let has_selection = frame.selection.is_some_and(|(start, end)| start < end);
+    let selection = if frame.restoring || !has_selection {
+        Vec::new()
+    } else {
+        let selection = frame.selection.expect("checked has_selection");
+        let visible = model.visible_range(frame.scroll_offset, viewport.height, 2.0);
+        selection_rects_model(
+            canvas, layouts, layout_cap, frame, style, wrap_width, model, selection, visible,
+        )
+    };
+    let caret = (frame.focused && !frame.restoring && !has_selection).then(|| {
+        caret_rect_model(
+            canvas,
+            layouts,
+            layout_cap,
+            frame,
+            style,
+            wrap_width,
+            model,
+            frame.cursor,
+            caret_height,
+        )
+    });
+    TextMetrics {
+        content_height: model.content_height,
+        line_height: natural_line_height,
+        line_count: model.line_count.max(1),
+        caret,
+        selection,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn geometry_inner(
+    canvas: &Canvas,
+    model: &LayoutModel,
+    layouts: &mut LayoutLru,
+    layout_cap: usize,
+    frame: &RenderFrame<'_>,
+    style: &NotesStyle,
+    width: f64,
+    height: f64,
+) -> NoteRenderGeometry {
+    let (pad_rect, viewport) = viewport_rects(width, height, style.padding);
+    let metrics = metrics_with_model(
+        canvas,
+        layouts,
+        layout_cap,
+        frame,
+        style,
+        viewport.width,
+        viewport,
+        model,
+    );
+    let max_scroll = (metrics.content_height - viewport.height).max(0.0);
+    let scroll = frame.scroll_offset.clamp(0.0, max_scroll);
+    let card = Rect::new(0.0, 0.0, width, height);
+    let scrollbar_track = notes_scrollbar_track(style, width, height);
+    let scroll_state = ScrollState {
+        offset: scroll,
+        content: metrics.content_height,
+        viewport: viewport.height,
+    };
+    let scrollbar_visible = frame
+        .scrollbar
+        .layout(
+            notes_scrollbar_viewport(style, width, height),
+            &scroll_state,
+        )
+        .is_some();
+    let transform = |rect: Rect| {
+        Rect::new(
+            viewport.x + rect.x,
+            viewport.y - scroll + rect.y,
+            rect.width,
+            rect.height,
+        )
+    };
+    let has_selection = frame.selection.is_some_and(|(start, end)| start < end);
+    let caret_opacity = if !frame.focused || frame.restoring || has_selection {
+        0.0
+    } else {
+        tinshell_draw::caret::blink_alpha(frame.now_ms, frame.blink_origin_ms)
+    };
+    let caret =
+        (frame.focused && !frame.restoring && !has_selection && caret_opacity > 0.0).then(|| {
+            transform(metrics.caret.unwrap_or(Rect::new(
+                0.0,
+                0.0,
+                CARET_WIDTH,
+                metrics.line_height,
+            )))
+        });
+    let menu = if frame.restoring {
+        None
+    } else {
+        frame.context_menu.map(|state| {
+            TextEditMenu::layout(
+                state,
+                Rect::new(0.0, 0.0, width, height),
+                style.text_edit_menu_theme(),
+            )
+            .rect
+        })
+    };
+    let selection = if frame.restoring {
+        Vec::new()
+    } else {
+        metrics.selection.into_iter().map(transform).collect()
+    };
+    let frost = (!frame.restoring).then_some(Frost {
+        colour: style.card,
+        radius: style.blur,
+        ignore_alpha: 0.2,
+    });
+    let pad_opacity = if frame.restoring {
+        0.0
+    } else {
+        frame.pad_opacity.clamp(0.0, 1.0)
+    };
+    NoteRenderGeometry {
+        card,
+        pad: pad_rect,
+        viewport,
+        scrollbar_track,
+        scrollbar_visible,
+        content_height: metrics.content_height,
+        max_scroll,
+        scroll,
+        caret,
+        selection,
+        line_count: metrics.line_count,
+        line_height: metrics.line_height,
+        frost,
+        pad_opacity,
+        caret_opacity,
+        menu,
+    }
+}
+
+pub(crate) fn hidden_restoring_geometry(
+    frame: &RenderFrame<'_>,
+    style: &NotesStyle,
+    width: f64,
+    height: f64,
+) -> NoteRenderGeometry {
+    let (pad_rect, viewport) = viewport_rects(width, height, style.padding);
+    let card = Rect::new(0.0, 0.0, width, height);
+    let scrollbar_track = notes_scrollbar_track(style, width, height);
+    NoteRenderGeometry {
+        card,
+        pad: pad_rect,
+        viewport,
+        scrollbar_track,
+        scrollbar_visible: false,
+        content_height: viewport.height,
+        max_scroll: 0.0,
+        scroll: frame.scroll_offset.max(0.0),
+        caret: None,
+        selection: Vec::new(),
+        line_count: 1,
+        line_height: style.font_size,
+        frost: None,
+        pad_opacity: 0.0,
+        caret_opacity: 0.0,
+        menu: None,
+    }
+}
+
+pub(crate) fn geometry_with_cache(
+    cache: &mut NoteLayoutCache,
+    frame: &RenderFrame<'_>,
+    style: &NotesStyle,
+    width: f64,
+    height: f64,
+) -> NoteRenderGeometry {
+    if frame.restoring {
+        return hidden_restoring_geometry(frame, style, width, height);
+    }
+    let (_, viewport) = viewport_rects(width, height, style.padding);
+    measure_canvas(|canvas| {
+        let (model, layouts, cap) =
+            cache_parts(cache, frame, style, viewport.width, viewport.height);
+        geometry_inner(canvas, model, layouts, cap, frame, style, width, height)
+    })
+}
+
+pub(crate) fn clamp_scroll_offset_with_cache(
+    cache: &mut NoteLayoutCache,
+    frame: &RenderFrame<'_>,
+    style: &NotesStyle,
+    width: f64,
+    height: f64,
+    scroll_offset: f64,
+) -> f64 {
+    let (_, viewport) = viewport_rects(width, height, style.padding);
+    let (model, _, _) = cache_parts(cache, frame, style, viewport.width, viewport.height);
+    let max_scroll = (model.content_height - viewport.height).max(0.0);
+    scroll_offset.clamp(0.0, max_scroll)
+}
+
+pub(crate) fn reveal_caret_offset_with_cache(
+    cache: &mut NoteLayoutCache,
+    frame: &RenderFrame<'_>,
+    style: &NotesStyle,
+    width: f64,
+    height: f64,
+    scroll_offset: f64,
+) -> f64 {
+    let (_, viewport) = viewport_rects(width, height, style.padding);
+    measure_canvas(|canvas| {
+        let (model, layouts, cap) =
+            cache_parts(cache, frame, style, viewport.width, viewport.height);
+        let line_height = model.line_height;
+        let caret = caret_rect_model(
+            canvas,
+            layouts,
+            cap,
+            frame,
+            style,
+            viewport.width,
+            model,
+            frame.cursor,
+            line_height.ceil(),
+        );
+        let max_scroll = (model.content_height - viewport.height).max(0.0);
+        let mut scroll = scroll_offset.clamp(0.0, max_scroll);
+        if caret.y < scroll {
+            scroll = caret.y;
+        } else if caret.y + caret.height > scroll + viewport.height {
+            scroll = caret.y + caret.height - viewport.height;
+        }
+        scroll.clamp(0.0, max_scroll)
+    })
+}
+
+pub(crate) fn line_visual_count(line: &LineMetric) -> usize {
+    if line.image.is_some() {
+        1
+    } else {
+        line.wrapped_lines.max(1)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn visual_move_with_cache(
+    cache: &mut NoteLayoutCache,
+    frame: &RenderFrame<'_>,
+    style: &NotesStyle,
+    width: f64,
+    height: f64,
+    up: bool,
+) -> Option<usize> {
+    let (_, viewport) = viewport_rects(width, height, style.padding);
+    measure_canvas(|canvas| {
+        let (model, layouts, cap) =
+            cache_parts(cache, frame, style, viewport.width, viewport.height);
+        if model.lines.is_empty() {
+            return None;
+        }
+        let line_index = model.line_for_char(frame.cursor);
+        let line = &model.lines[line_index];
+        let (current_visual, x) = current_visual_position(
+            canvas, layouts, cap, model, frame, style, viewport, line_index,
+        );
+        let current_count = line_visual_count(line);
+        let target = if up {
+            if current_visual > 0 {
+                (line_index, current_visual - 1)
+            } else if line_index > 0 {
+                let previous = line_index - 1;
+                let last_visual = line_visual_count(&model.lines[previous]).saturating_sub(1);
+                (previous, last_visual)
+            } else {
+                return None;
+            }
+        } else if current_visual + 1 < current_count {
+            (line_index, current_visual + 1)
+        } else if line_index + 1 < model.lines.len() {
+            (line_index + 1, 0)
+        } else {
+            return Some(line.end_char);
+        };
+        visual_target_char(
+            canvas, layouts, cap, model, frame, style, viewport, target, x,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn current_visual_position(
+    canvas: &Canvas,
+    layouts: &mut LayoutLru,
+    cap: usize,
+    model: &LayoutModel,
+    frame: &RenderFrame<'_>,
+    style: &NotesStyle,
+    viewport: Rect,
+    line_index: usize,
+) -> (usize, f64) {
+    let line = &model.lines[line_index];
+    if line.image.is_some() {
+        return (0, 0.0);
+    }
+    let scale = f64::from(tinshell_ui::pango::SCALE);
+    let local_char = frame
+        .cursor
+        .saturating_sub(line.start_char)
+        .min(line.end_char - line.start_char);
+    let display_char = raw_to_display_local(line, local_char);
+    let display = line.display.as_ref().expect("non-image line has display");
+    let local_byte = display_char_to_byte(&display.text, display_char);
+    let layout = ensure_layout(
+        layouts,
+        cap,
+        canvas,
+        frame.text,
+        style,
+        viewport.width,
+        model,
+        line_index,
+    );
+    let mut visual = 0usize;
+    for (index, layout_line) in layout.lines().iter().enumerate() {
+        if layout_line.start_index().max(0) as usize <= local_byte {
+            visual = index;
+        }
+    }
+    let pos = layout.index_to_pos(local_byte as i32);
+    (visual, line.spec.indent * scale + f64::from(pos.x()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visual_target_char(
+    canvas: &Canvas,
+    layouts: &mut LayoutLru,
+    cap: usize,
+    model: &LayoutModel,
+    frame: &RenderFrame<'_>,
+    style: &NotesStyle,
+    viewport: Rect,
+    target: (usize, usize),
+    x: f64,
+) -> Option<usize> {
+    let scale = f64::from(tinshell_ui::pango::SCALE);
+    let (target_line_index, target_visual) = target;
+    let target_line = &model.lines[target_line_index];
+    if let Some(image) = &target_line.image {
+        return Some(image_start_char(target_line, image));
+    }
+    let target_display = target_line
+        .display
+        .as_ref()
+        .expect("non-image target has display");
+    let target_layout = ensure_layout(
+        layouts,
+        cap,
+        canvas,
+        frame.text,
+        style,
+        viewport.width,
+        model,
+        target_line_index,
+    );
+    let target_lines = target_layout.lines();
+    let (target_start, target_len) = if target_lines.is_empty() {
+        (0usize, 0usize)
+    } else {
+        let visual_line = target_lines
+            .get(target_visual)
+            .or_else(|| target_lines.iter().last())
+            .expect("non-empty lines");
+        (
+            visual_line.start_index().max(0) as usize,
+            visual_line.length().max(0) as usize,
+        )
+    };
+    let target_pos = target_layout.index_to_pos(target_start as i32);
+    let target_y = target_pos.y() + target_pos.height() / 2;
+    let target_x = (x - target_line.spec.indent * scale).max(0.0);
+    let (_inside, index, trailing) = target_layout.xy_to_index(target_x.round() as i32, target_y);
+    let mut display_char = display_byte_to_char(&target_display.text, index.max(0) as usize);
+    if trailing != 0 {
+        display_char = (display_char + 1).min(target_display.display_char_len());
+    }
+    let local = display_to_raw_local(target_line, display_char);
+    let target_start_char = display_to_raw_local(
+        target_line,
+        display_byte_to_char(&target_display.text, target_start),
+    );
+    let target_end_char = display_to_raw_local(
+        target_line,
+        display_byte_to_char(
+            &target_display.text,
+            target_start.saturating_add(target_len),
+        ),
+    );
+    let local_char = local.clamp(target_start_char, target_end_char.max(target_start_char));
+    let max_local = target_line.end_char.saturating_sub(target_line.start_char);
+    Some(target_line.start_char + local_char.min(max_local))
+}
+
+pub(crate) fn image_start_char(line: &LineMetric, _image: &ImageLine) -> usize {
+    line.start_char
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hit_test_with_cache(
+    cache: &mut NoteLayoutCache,
+    frame: &RenderFrame<'_>,
+    style: &NotesStyle,
+    width: f64,
+    height: f64,
+    scroll_offset: f64,
+    x: f64,
+    y: f64,
+) -> Option<NoteHit> {
+    let (_, viewport) = viewport_rects(width, height, style.padding);
+    measure_canvas(|canvas| {
+        let (model, layouts, cap) =
+            cache_parts(cache, frame, style, viewport.width, viewport.height);
+        if model.lines.is_empty() {
+            return None;
+        }
+        let max_scroll = (model.content_height - viewport.height).max(0.0);
+        let scroll = scroll_offset.clamp(0.0, max_scroll);
+        let local_x = (x - viewport.x).max(0.0);
+        let local_y = y - viewport.y + scroll;
+        let index = model
+            .lines
+            .partition_point(|line| line.top + line.height <= local_y)
+            .min(model.lines.len() - 1);
+        let line = &model.lines[index];
+        if let Some(_image) = &line.image {
+            return Some(NoteHit::Image {
+                start: line.start_char,
+                end: line.end_char,
+            });
+        }
+        let display = line.display.as_ref().expect("non-image line has display");
+        if let Some(info) = display.checkbox {
+            let rect = checkbox_rect_for_line(line);
+            if local_x >= rect.x
+                && local_x <= rect.right()
+                && local_y >= rect.y
+                && local_y <= rect.bottom()
+            {
+                return Some(NoteHit::Checkbox {
+                    toggle_char: line.start_char + info.toggle_char,
+                    checked: info.checked,
+                    caret: line.start_char,
+                });
+            }
+        }
+        let scale = f64::from(tinshell_ui::pango::SCALE);
+        let rel_y = ((local_y - line.top).max(0.0) * scale) as i32;
+        let rel_x = (((local_x - line.spec.indent).max(0.0)) * scale) as i32;
+        let layout = ensure_layout(
+            layouts,
+            cap,
+            canvas,
+            frame.text,
+            style,
+            viewport.width,
+            model,
+            index,
+        );
+        let (_inside, hit_index, trailing) = layout.xy_to_index(rel_x, rel_y);
+        let mut hit_display_char = display_byte_to_char(&display.text, hit_index.max(0) as usize);
+        if trailing != 0 {
+            hit_display_char = (hit_display_char + 1).min(display.display_char_len());
+        }
+        let hit_caret = line.start_char + display_to_raw_local(line, hit_display_char);
+        for link in &display.links {
+            let seg_start = display_char_to_byte(&display.text, link.disp_start) as i32;
+            let seg_end = display_char_to_byte(&display.text, link.disp_end) as i32;
+            if seg_end <= seg_start {
+                continue;
+            }
+            for layout_line in layout.lines().iter() {
+                let line_start = layout_line.start_index();
+                let line_end = line_start + layout_line.length();
+                if line_end <= seg_start || line_start >= seg_end {
+                    continue;
+                }
+                let part_start = seg_start.max(line_start);
+                let part_end = seg_end.min(line_end);
+                if part_end <= part_start {
+                    continue;
+                }
+                let start_pos = layout.index_to_pos(part_start);
+                let last_pos = layout.index_to_pos(part_end - 1);
+                let x_start = line.spec.indent + f64::from(start_pos.x()) / scale;
+                let x_end = line.spec.indent + f64::from(last_pos.x() + last_pos.width()) / scale;
+                let y_start = line.top + f64::from(start_pos.y()) / scale;
+                let y_end = y_start + f64::from(start_pos.height()) / scale;
+                if local_x >= x_start && local_x <= x_end && local_y >= y_start && local_y <= y_end
+                {
+                    return Some(NoteHit::Link {
+                        destination: link.destination.clone(),
+                        caret: hit_caret,
+                    });
+                }
+            }
+        }
+        Some(NoteHit::Caret(hit_caret))
+    })
+}
+
+/// Clamp a scroll offset to the current wrapped content bounds.
+pub fn clamp_scroll_offset(
+    style: &NotesStyle,
+    text: &str,
+    width: f64,
+    height: f64,
+    scroll_offset: f64,
+) -> f64 {
+    clamp_scroll_offset_in(style, text, None, width, height, scroll_offset)
+}
+
+pub(crate) fn clamp_scroll_offset_in(
+    style: &NotesStyle,
+    text: &str,
+    note_path: Option<&Path>,
+    width: f64,
+    height: f64,
+    scroll_offset: f64,
+) -> f64 {
+    let frame = RenderFrame {
+        text,
+        cursor: 0,
+        selection: None,
+        focused: false,
+        restoring: false,
+        pad_opacity: 1.0,
+        scroll_offset,
+        scrollbar: Scrollbar::new(ScrollbarSpec::notes()),
+        now_ms: 0,
+        blink_origin_ms: 0,
+        context_menu: None,
+        note_path,
+        revision: None,
+        edit: None,
+        editor: None,
+    };
+    with_scratch_cache(|cache| {
+        clamp_scroll_offset_with_cache(cache, &frame, style, width, height, scroll_offset)
+    })
+}
+
+/// Scroll offset that keeps the caret inside the viewport.
+pub fn reveal_caret_offset(
+    style: &NotesStyle,
+    text: &str,
+    cursor: usize,
+    width: f64,
+    height: f64,
+    scroll_offset: f64,
+) -> f64 {
+    reveal_caret_offset_in(style, text, None, cursor, width, height, scroll_offset)
+}
+
+pub(crate) fn reveal_caret_offset_in(
+    style: &NotesStyle,
+    text: &str,
+    note_path: Option<&Path>,
+    cursor: usize,
+    width: f64,
+    height: f64,
+    scroll_offset: f64,
+) -> f64 {
+    let frame = RenderFrame {
+        text,
+        cursor,
+        selection: None,
+        focused: true,
+        restoring: false,
+        pad_opacity: 1.0,
+        scroll_offset,
+        scrollbar: Scrollbar::new(ScrollbarSpec::notes()),
+        now_ms: 0,
+        blink_origin_ms: 0,
+        context_menu: None,
+        note_path,
+        revision: None,
+        edit: None,
+        editor: None,
+    };
+    with_scratch_cache(|cache| {
+        reveal_caret_offset_with_cache(cache, &frame, style, width, height, scroll_offset)
+    })
+}
+
+/// Move the caret one visual line up or down, preserving its horizontal
+/// offset where the target line reaches it.
+pub fn visual_caret_move(
+    style: &NotesStyle,
+    text: &str,
+    cursor: usize,
+    width: f64,
+    height: f64,
+    up: bool,
+) -> Option<usize> {
+    visual_caret_move_in(style, text, None, cursor, width, height, up)
+}
+
+pub(crate) fn visual_caret_move_in(
+    style: &NotesStyle,
+    text: &str,
+    note_path: Option<&Path>,
+    cursor: usize,
+    width: f64,
+    height: f64,
+    up: bool,
+) -> Option<usize> {
+    let frame = RenderFrame {
+        text,
+        cursor,
+        selection: None,
+        focused: true,
+        restoring: false,
+        pad_opacity: 1.0,
+        scroll_offset: 0.0,
+        scrollbar: Scrollbar::new(ScrollbarSpec::notes()),
+        now_ms: 0,
+        blink_origin_ms: 0,
+        context_menu: None,
+        note_path,
+        revision: None,
+        edit: None,
+        editor: None,
+    };
+    with_scratch_cache(|cache| visual_move_with_cache(cache, &frame, style, width, height, up))
+}
+
+/// Map one window-local pointer point to a buffer character index.
+pub fn caret_index_for_point(
+    style: &NotesStyle,
+    text: &str,
+    width: f64,
+    height: f64,
+    scroll_offset: f64,
+    x: f64,
+    y: f64,
+) -> Option<usize> {
+    let frame = RenderFrame {
+        text,
+        cursor: 0,
+        selection: None,
+        focused: false,
+        restoring: false,
+        pad_opacity: 1.0,
+        scroll_offset,
+        scrollbar: Scrollbar::new(ScrollbarSpec::notes()),
+        now_ms: 0,
+        blink_origin_ms: 0,
+        context_menu: None,
+        note_path: None,
+        revision: None,
+        edit: None,
+        editor: None,
+    };
+    with_scratch_cache(|cache| {
+        match hit_test_with_cache(cache, &frame, style, width, height, scroll_offset, x, y) {
+            Some(NoteHit::Caret(index)) => Some(index),
+            _ => None,
+        }
+    })
+}
+
+/// Hit-test a window-local pointer point, returning an image block selection
+/// or a text caret index.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hit_test_point_in(
+    style: &NotesStyle,
+    text: &str,
+    note_path: Option<&Path>,
+    width: f64,
+    height: f64,
+    scroll_offset: f64,
+    x: f64,
+    y: f64,
+) -> Option<NoteHit> {
+    let frame = RenderFrame {
+        text,
+        cursor: 0,
+        selection: None,
+        focused: false,
+        restoring: false,
+        pad_opacity: 1.0,
+        scroll_offset,
+        scrollbar: Scrollbar::new(ScrollbarSpec::notes()),
+        now_ms: 0,
+        blink_origin_ms: 0,
+        context_menu: None,
+        note_path,
+        revision: None,
+        edit: None,
+        editor: None,
+    };
+    with_scratch_cache(|cache| {
+        hit_test_with_cache(cache, &frame, style, width, height, scroll_offset, x, y)
+    })
+}
+
+/// Compute geometry and text metrics without drawing.
+pub fn note_geometry(
+    style: &NotesStyle,
+    input: &NoteRenderInput,
+    width: f64,
+    height: f64,
+) -> NoteRenderGeometry {
+    let frame = RenderFrame::from_input(input);
+    with_scratch_cache(|cache| geometry_with_cache(cache, &frame, style, width, height))
+}
+
+/// Compute note geometry through the editor's cached layout.
+pub(crate) fn editor_note_geometry(
+    editor: &NoteEditor,
+    style: &NotesStyle,
+    width: f64,
+    height: f64,
+    now_ms: u64,
+) -> NoteRenderGeometry {
+    let frame = RenderFrame::from_editor(editor, now_ms);
+    let mut cache = editor.layout_cache().borrow_mut();
+    geometry_with_cache(&mut cache, &frame, style, width, height)
+}
+
+/// Content height and viewport height for scroll clamping without caret work.
+pub(crate) fn editor_scroll_extent(
+    editor: &NoteEditor,
+    style: &NotesStyle,
+    width: f64,
+    height: f64,
+) -> (f64, f64) {
+    let frame = RenderFrame::from_editor(editor, 0);
+    let (_, viewport) = viewport_rects(width, height, style.padding);
+    let mut cache = editor.layout_cache().borrow_mut();
+    let (model, _, _) = cache_parts(&mut cache, &frame, style, viewport.width, viewport.height);
+    (model.content_height, viewport.height)
+}
+
+pub(crate) fn editor_clamp_scroll(
+    editor: &NoteEditor,
+    style: &NotesStyle,
+    width: f64,
+    height: f64,
+    scroll_offset: f64,
+) -> f64 {
+    let frame = RenderFrame::from_editor(editor, 0);
+    let mut cache = editor.layout_cache().borrow_mut();
+    clamp_scroll_offset_with_cache(&mut cache, &frame, style, width, height, scroll_offset)
+}
+
+pub(crate) fn editor_reveal_caret(
+    editor: &NoteEditor,
+    style: &NotesStyle,
+    width: f64,
+    height: f64,
+    scroll_offset: f64,
+) -> f64 {
+    let frame = RenderFrame::from_editor(editor, 0);
+    let mut cache = editor.layout_cache().borrow_mut();
+    reveal_caret_offset_with_cache(&mut cache, &frame, style, width, height, scroll_offset)
+}
+
+pub(crate) fn editor_visual_caret_move(
+    editor: &NoteEditor,
+    style: &NotesStyle,
+    width: f64,
+    height: f64,
+    up: bool,
+) -> Option<usize> {
+    let frame = RenderFrame::from_editor(editor, 0);
+    let mut cache = editor.layout_cache().borrow_mut();
+    visual_move_with_cache(&mut cache, &frame, style, width, height, up)
+}
+
+/// True unless the current revision's cached model proves no image lines.
+pub(crate) fn editor_visible_animated_paths(
+    editor: &NoteEditor,
+    style: &NotesStyle,
+    width: f64,
+    height: f64,
+) -> Option<Vec<PathBuf>> {
+    let (_, viewport) = viewport_rects(width, height, style.padding);
+    let cache = editor.layout_cache().borrow();
+    let key = cache.key.as_ref()?;
+    if key.revision != Some(editor.text_revision())
+        || key.wrap_bits != viewport.width.max(1.0).to_bits()
+        || &key.style != style
+    {
+        return None;
+    }
+    let model = cache.model.as_ref()?;
+    let max_scroll = (model.content_height - viewport.height).max(0.0);
+    let scroll = editor.scroll_offset().clamp(0.0, max_scroll);
+    let visible = model.visible_range(scroll, viewport.height, 0.0);
+    let mut paths = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in &model.lines[visible] {
+        if let Some(image) = &line.image
+            && image.animated
+            && seen.insert(image.path.as_path())
+        {
+            paths.push(image.path.clone());
+        }
+    }
+    Some(paths)
+}
+
+pub(crate) fn editor_may_have_images(editor: &NoteEditor) -> bool {
+    let cache = editor.layout_cache().borrow();
+    match cache.key.as_ref() {
+        Some(key) if key.revision == Some(editor.text_revision()) => cache
+            .model
+            .as_ref()
+            .is_some_and(|model| model.lines.iter().any(|line| line.image.is_some())),
+        _ => true,
+    }
+}
+
+pub(crate) fn editor_hit_test(
+    editor: &NoteEditor,
+    style: &NotesStyle,
+    width: f64,
+    height: f64,
+    scroll_offset: f64,
+    x: f64,
+    y: f64,
+) -> Option<NoteHit> {
+    let frame = RenderFrame::from_editor(editor, 0);
+    let mut cache = editor.layout_cache().borrow_mut();
+    hit_test_with_cache(
+        &mut cache,
+        &frame,
+        style,
+        width,
+        height,
+        scroll_offset,
+        x,
+        y,
+    )
+}

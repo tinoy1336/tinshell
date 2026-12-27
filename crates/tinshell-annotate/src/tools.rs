@@ -211,116 +211,135 @@ fn render_stroke_impl(canvas: &Canvas, stroke: &Stroke, scale: f64, context_scal
             points,
             highlighter,
             ..
-        } => {
-            if points.is_empty() {
-                let _ = cr.restore();
-                return;
-            }
-            let width = if *highlighter {
-                width * HIGHLIGHT_WIDTH_MULT
-            } else {
-                *width
-            };
-            if points.len() == 1 {
-                draw_dot(canvas, points[0][0], points[0][1], (width / 2.0).max(1.0));
-            } else {
-                cr.set_line_width(width);
-                cr.set_line_cap(LineCap::Round);
-                cr.set_line_join(LineJoin::Round);
-                cr.new_path();
-                cr.move_to(points[0][0], points[0][1]);
-                for point in &points[1..] {
-                    cr.line_to(point[0], point[1]);
-                }
-                let _ = cr.stroke();
-            }
-        }
+        } => draw_freehand(canvas, cr, *width, points, *highlighter),
         Stroke::Arrow {
             width, from, to, ..
-        } => {
-            cr.set_line_width(*width);
-            cr.set_line_cap(LineCap::Round);
-            cr.set_line_join(LineJoin::Round);
-            let len = (to[0] - from[0]).hypot(to[1] - from[1]);
-            if len < 1.0 {
-                draw_dot(canvas, to[0], to[1], (*width / 2.0).max(1.0));
-            } else {
-                cr.new_path();
-                cr.move_to(from[0], from[1]);
-                cr.line_to(to[0], to[1]);
-                let _ = cr.stroke();
-                if let Some(ends) = arrow_wings(*from, *to, *width) {
-                    for end in ends {
-                        cr.new_path();
-                        cr.move_to(to[0], to[1]);
-                        cr.line_to(end[0], end[1]);
-                        let _ = cr.stroke();
-                    }
-                }
-            }
-        }
+        } => draw_arrow(canvas, cr, *width, *from, *to),
         Stroke::Rect {
             width,
             from,
             to,
             ellipse,
             ..
-        } => {
-            cr.set_line_width(*width);
-            cr.set_line_cap(LineCap::Round);
-            cr.set_line_join(LineJoin::Round);
-            if *ellipse {
-                let rx = (to[0] - from[0]).abs() / 2.0;
-                let ry = (to[1] - from[1]).abs() / 2.0;
-                if rx >= 0.5 && ry >= 0.5 {
-                    let _ = cr.save();
-                    cr.translate((from[0] + to[0]) / 2.0, (from[1] + to[1]) / 2.0);
-                    cr.scale(rx, ry);
-                    cr.new_path();
-                    cr.arc(0.0, 0.0, 1.0, 0.0, TAU);
-                    let _ = cr.restore();
-                    let _ = cr.stroke();
-                }
-            } else {
-                cr.new_path();
-                cr.rectangle(
-                    from[0].min(to[0]),
-                    from[1].min(to[1]),
-                    (to[0] - from[0]).abs(),
-                    (to[1] - from[1]).abs(),
-                );
-                let _ = cr.stroke();
-            }
-        }
+        } => draw_rect_stroke(cr, *width, *from, *to, *ellipse),
         Stroke::Text {
             pos,
             text,
             font_size,
             ..
-        } => {
-            let ctx_scale = context_scale.unwrap_or_else(|| cr.matrix().xx());
-            let temp_surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1)
-                .expect("one pixel surface");
-            let temp_cr = cairo::Context::new(&temp_surface).expect("temporary context");
-            temp_cr.scale(ctx_scale, ctx_scale);
-            let mut options = cairo::FontOptions::new().expect("font options");
-            options.set_antialias(cairo::Antialias::Gray);
-            options.set_hint_style(cairo::HintStyle::Slight);
-            options.set_hint_metrics(cairo::HintMetrics::On);
-            temp_cr.set_font_options(&options);
-            let layout = pangocairo::functions::create_layout(&temp_cr);
-            layout.set_text(text);
-            let mut description = pango::FontDescription::new();
-            description.set_family(&tinshell_ui::UiStyle::builtin().font_family);
-            description.set_absolute_size(*font_size * f64::from(pango::SCALE));
-            layout.set_font_description(Some(&description));
-            layout.set_alignment(pango::Alignment::Left);
-            cr.set_font_options(&options);
-            cr.move_to(pos[0], pos[1]);
-            pangocairo::functions::show_layout(cr, &layout);
-        }
+        } => draw_text_stroke(cr, *pos, text, *font_size, context_scale),
     }
     let _ = cr.restore();
+}
+
+fn draw_freehand(
+    canvas: &Canvas,
+    cr: &cairo::Context,
+    width: f64,
+    points: &[[f64; 2]],
+    highlighter: bool,
+) {
+    if points.is_empty() {
+        return;
+    }
+    let width = if highlighter {
+        width * HIGHLIGHT_WIDTH_MULT
+    } else {
+        width
+    };
+    if points.len() == 1 {
+        draw_dot(canvas, points[0][0], points[0][1], (width / 2.0).max(1.0));
+        return;
+    }
+    cr.set_line_width(width);
+    cr.set_line_cap(LineCap::Round);
+    cr.set_line_join(LineJoin::Round);
+    cr.new_path();
+    cr.move_to(points[0][0], points[0][1]);
+    for point in &points[1..] {
+        cr.line_to(point[0], point[1]);
+    }
+    let _ = cr.stroke();
+}
+
+fn draw_arrow(canvas: &Canvas, cr: &cairo::Context, width: f64, from: [f64; 2], to: [f64; 2]) {
+    cr.set_line_width(width);
+    cr.set_line_cap(LineCap::Round);
+    cr.set_line_join(LineJoin::Round);
+    let len = (to[0] - from[0]).hypot(to[1] - from[1]);
+    if len < 1.0 {
+        draw_dot(canvas, to[0], to[1], (width / 2.0).max(1.0));
+        return;
+    }
+    cr.new_path();
+    cr.move_to(from[0], from[1]);
+    cr.line_to(to[0], to[1]);
+    let _ = cr.stroke();
+    if let Some(ends) = arrow_wings(from, to, width) {
+        for end in ends {
+            cr.new_path();
+            cr.move_to(to[0], to[1]);
+            cr.line_to(end[0], end[1]);
+            let _ = cr.stroke();
+        }
+    }
+}
+
+fn draw_rect_stroke(cr: &cairo::Context, width: f64, from: [f64; 2], to: [f64; 2], ellipse: bool) {
+    cr.set_line_width(width);
+    cr.set_line_cap(LineCap::Round);
+    cr.set_line_join(LineJoin::Round);
+    if ellipse {
+        let rx = (to[0] - from[0]).abs() / 2.0;
+        let ry = (to[1] - from[1]).abs() / 2.0;
+        if rx >= 0.5 && ry >= 0.5 {
+            let _ = cr.save();
+            cr.translate((from[0] + to[0]) / 2.0, (from[1] + to[1]) / 2.0);
+            cr.scale(rx, ry);
+            cr.new_path();
+            cr.arc(0.0, 0.0, 1.0, 0.0, TAU);
+            let _ = cr.restore();
+            let _ = cr.stroke();
+        }
+        return;
+    }
+    cr.new_path();
+    cr.rectangle(
+        from[0].min(to[0]),
+        from[1].min(to[1]),
+        (to[0] - from[0]).abs(),
+        (to[1] - from[1]).abs(),
+    );
+    let _ = cr.stroke();
+}
+
+fn draw_text_stroke(
+    cr: &cairo::Context,
+    pos: [f64; 2],
+    text: &str,
+    font_size: f64,
+    context_scale: Option<f64>,
+) {
+    let ctx_scale = context_scale.unwrap_or_else(|| cr.matrix().xx());
+    let temp_surface =
+        cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).expect("one pixel surface");
+    let temp_cr = cairo::Context::new(&temp_surface).expect("temporary context");
+    temp_cr.scale(ctx_scale, ctx_scale);
+    let mut options = cairo::FontOptions::new().expect("font options");
+    options.set_antialias(cairo::Antialias::Gray);
+    options.set_hint_style(cairo::HintStyle::Slight);
+    options.set_hint_metrics(cairo::HintMetrics::On);
+    temp_cr.set_font_options(&options);
+    let layout = pangocairo::functions::create_layout(&temp_cr);
+    layout.set_text(text);
+    let mut description = pango::FontDescription::new();
+    description.set_family(&tinshell_ui::UiStyle::builtin().font_family);
+    description.set_absolute_size(font_size * f64::from(pango::SCALE));
+    layout.set_font_description(Some(&description));
+    layout.set_alignment(pango::Alignment::Left);
+    cr.set_font_options(&options);
+    cr.move_to(pos[0], pos[1]);
+    pangocairo::functions::show_layout(cr, &layout);
 }
 
 fn stroke_colour(stroke: &Stroke) -> &str {

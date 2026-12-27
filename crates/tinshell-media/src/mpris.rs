@@ -361,141 +361,9 @@ fn handle_properties(
     status: &MediaStatus,
 ) -> MprisReply {
     match member {
-        "Get" => {
-            let interface = match values.first() {
-                Some(DbusValue::String(value)) => value.as_str(),
-                _ => "",
-            };
-            let name = match values.get(1) {
-                Some(DbusValue::String(value)) => value.as_str(),
-                _ => "",
-            };
-            let message = match property_for(interface, name, status) {
-                Some((signature, value)) => single_reply(
-                    serial,
-                    reply_serial,
-                    "v",
-                    DbusValue::Variant(signature.into(), Box::new(value)),
-                ),
-                None => error_reply(
-                    serial,
-                    reply_serial,
-                    "org.freedesktop.DBus.Error.UnknownProperty",
-                    &format!("No such property {name}"),
-                ),
-            };
-            MprisReply {
-                message,
-                command: None,
-                seeked_us: None,
-            }
-        }
-        "GetAll" => {
-            let interface = match values.first() {
-                Some(DbusValue::String(value)) => value.as_str(),
-                _ => "",
-            };
-            let names: &[&str] = if interface == MPRIS_ROOT_INTERFACE {
-                &[
-                    "CanQuit",
-                    "CanRaise",
-                    "Identity",
-                    "DesktopEntry",
-                    "SupportedUriSchemes",
-                    "SupportedMimeTypes",
-                    "HasTrackList",
-                ]
-            } else if interface == MPRIS_PLAYER_INTERFACE {
-                &[
-                    "PlaybackStatus",
-                    "LoopStatus",
-                    "Rate",
-                    "Shuffle",
-                    "Metadata",
-                    "Volume",
-                    "Position",
-                    "MinimumRate",
-                    "MaximumRate",
-                    "CanGoNext",
-                    "CanGoPrevious",
-                    "CanPlay",
-                    "CanPause",
-                    "CanSeek",
-                    "CanControl",
-                ]
-            } else {
-                &[]
-            };
-            let entries: Vec<(DbusValue, DbusValue)> = names
-                .iter()
-                .filter_map(|name| {
-                    let (signature, value) = property_for(interface, name, status)?;
-                    Some((
-                        DbusValue::String((*name).to_string()),
-                        DbusValue::Variant(signature.into(), Box::new(value)),
-                    ))
-                })
-                .collect();
-            MprisReply {
-                message: single_reply(serial, reply_serial, "a{sv}", DbusValue::Dict(entries)),
-                command: None,
-                seeked_us: None,
-            }
-        }
-        "Set" => {
-            let interface = match values.first() {
-                Some(DbusValue::String(value)) => value.as_str(),
-                _ => "",
-            };
-            let name = match values.get(1) {
-                Some(DbusValue::String(value)) => value.as_str(),
-                _ => "",
-            };
-            let inner = match values.get(2) {
-                Some(DbusValue::Variant(_, inner)) => inner.as_ref(),
-                _ => {
-                    return MprisReply {
-                        message: error_reply(
-                            serial,
-                            reply_serial,
-                            "org.freedesktop.DBus.Error.InvalidArgs",
-                            "property value is not a variant",
-                        ),
-                        command: None,
-                        seeked_us: None,
-                    };
-                }
-            };
-            let command = if interface == MPRIS_PLAYER_INTERFACE && name == "Rate" {
-                let rate = match inner {
-                    DbusValue::Double(value) => *value,
-                    _ => 0.0,
-                };
-                (rate > 0.0).then_some(MprisCommand::SetSpeed(rate))
-            } else if interface == MPRIS_PLAYER_INTERFACE && name == "Volume" {
-                let volume = match inner {
-                    DbusValue::Double(value) => (*value).clamp(0.0, 1.0) * 100.0,
-                    _ => 0.0,
-                };
-                Some(MprisCommand::SetVolume(volume))
-            } else {
-                return MprisReply {
-                    message: error_reply(
-                        serial,
-                        reply_serial,
-                        "org.freedesktop.DBus.Error.UnknownProperty",
-                        &format!("No such settable property {name}"),
-                    ),
-                    command: None,
-                    seeked_us: None,
-                };
-            };
-            MprisReply {
-                message: empty_reply(serial, reply_serial),
-                command,
-                seeked_us: None,
-            }
-        }
+        "Get" => handle_property_get(serial, reply_serial, values, status),
+        "GetAll" => handle_property_get_all(serial, reply_serial, values, status),
+        "Set" => handle_property_set(serial, reply_serial, values),
         _ => MprisReply {
             message: error_reply(
                 serial,
@@ -506,6 +374,149 @@ fn handle_properties(
             command: None,
             seeked_us: None,
         },
+    }
+}
+
+fn string_arg(values: &[DbusValue], index: usize) -> &str {
+    match values.get(index) {
+        Some(DbusValue::String(value)) => value.as_str(),
+        _ => "",
+    }
+}
+
+fn handle_property_get(
+    serial: u32,
+    reply_serial: u32,
+    values: &[DbusValue],
+    status: &MediaStatus,
+) -> MprisReply {
+    let interface = string_arg(values, 0);
+    let name = string_arg(values, 1);
+    let message = match property_for(interface, name, status) {
+        Some((signature, value)) => single_reply(
+            serial,
+            reply_serial,
+            "v",
+            DbusValue::Variant(signature.into(), Box::new(value)),
+        ),
+        None => error_reply(
+            serial,
+            reply_serial,
+            "org.freedesktop.DBus.Error.UnknownProperty",
+            &format!("No such property {name}"),
+        ),
+    };
+    MprisReply {
+        message,
+        command: None,
+        seeked_us: None,
+    }
+}
+
+fn interface_property_names(interface: &str) -> &'static [&'static str] {
+    if interface == MPRIS_ROOT_INTERFACE {
+        &[
+            "CanQuit",
+            "CanRaise",
+            "Identity",
+            "DesktopEntry",
+            "SupportedUriSchemes",
+            "SupportedMimeTypes",
+            "HasTrackList",
+        ]
+    } else if interface == MPRIS_PLAYER_INTERFACE {
+        &[
+            "PlaybackStatus",
+            "LoopStatus",
+            "Rate",
+            "Shuffle",
+            "Metadata",
+            "Volume",
+            "Position",
+            "MinimumRate",
+            "MaximumRate",
+            "CanGoNext",
+            "CanGoPrevious",
+            "CanPlay",
+            "CanPause",
+            "CanSeek",
+            "CanControl",
+        ]
+    } else {
+        &[]
+    }
+}
+
+fn handle_property_get_all(
+    serial: u32,
+    reply_serial: u32,
+    values: &[DbusValue],
+    status: &MediaStatus,
+) -> MprisReply {
+    let interface = string_arg(values, 0);
+    let entries: Vec<(DbusValue, DbusValue)> = interface_property_names(interface)
+        .iter()
+        .filter_map(|name| {
+            let (signature, value) = property_for(interface, name, status)?;
+            Some((
+                DbusValue::String((*name).to_string()),
+                DbusValue::Variant(signature.into(), Box::new(value)),
+            ))
+        })
+        .collect();
+    MprisReply {
+        message: single_reply(serial, reply_serial, "a{sv}", DbusValue::Dict(entries)),
+        command: None,
+        seeked_us: None,
+    }
+}
+
+fn handle_property_set(serial: u32, reply_serial: u32, values: &[DbusValue]) -> MprisReply {
+    let interface = string_arg(values, 0);
+    let name = string_arg(values, 1);
+    let inner = match values.get(2) {
+        Some(DbusValue::Variant(_, inner)) => inner.as_ref(),
+        _ => {
+            return MprisReply {
+                message: error_reply(
+                    serial,
+                    reply_serial,
+                    "org.freedesktop.DBus.Error.InvalidArgs",
+                    "property value is not a variant",
+                ),
+                command: None,
+                seeked_us: None,
+            };
+        }
+    };
+    let command = if interface == MPRIS_PLAYER_INTERFACE && name == "Rate" {
+        let rate = match inner {
+            DbusValue::Double(value) => *value,
+            _ => 0.0,
+        };
+        (rate > 0.0).then_some(MprisCommand::SetSpeed(rate))
+    } else if interface == MPRIS_PLAYER_INTERFACE && name == "Volume" {
+        let volume = match inner {
+            DbusValue::Double(value) => (*value).clamp(0.0, 1.0) * 100.0,
+            _ => 0.0,
+        };
+        Some(MprisCommand::SetVolume(volume))
+    } else {
+        return MprisReply {
+            message: error_reply(
+                serial,
+                reply_serial,
+                "org.freedesktop.DBus.Error.UnknownProperty",
+                &format!("No such settable property {name}"),
+            ),
+            command: None,
+            seeked_us: None,
+        };
+    };
+    MprisReply {
+        message: empty_reply(serial, reply_serial),
+        command,
+        seeked_us: None,
     }
 }
 

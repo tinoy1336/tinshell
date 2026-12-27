@@ -3,6 +3,11 @@
 //! cells, hidden delimiter ranges and raw/display mappings over raw text.
 
 /// Inline style flags applied to parsed characters.
+mod inline;
+
+pub use self::inline::safe_link_target;
+pub(crate) use self::inline::*;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct InlineStyle {
     pub bold: bool,
@@ -246,514 +251,6 @@ impl DisplayLine {
 }
 
 /// Validate and normalize a link destination for external opening.
-pub fn safe_link_target(destination: &str) -> Option<String> {
-    let trimmed = destination.trim();
-    if trimmed.is_empty()
-        || trimmed
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace())
-    {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let scheme_end = lower.find(':')?;
-    let scheme = &lower[..scheme_end];
-    if !matches!(scheme, "http" | "https" | "mailto") {
-        return None;
-    }
-    if lower[scheme_end + 1..].is_empty() {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn blank_cells(len: usize) -> Vec<Cell> {
-    vec![
-        Cell {
-            hide: None,
-            style: InlineStyle::default(),
-        };
-        len
-    ]
-}
-
-fn set_range_style(cells: &mut [Cell], start: usize, end: usize, style: InlineStyle) {
-    let end = end.min(cells.len());
-    for cell in cells.iter_mut().take(end).skip(start) {
-        cell.style = cell.style.union(style);
-    }
-}
-
-fn hide_range(cells: &mut [Cell], start: usize, end: usize, hide: HideKind, style: InlineStyle) {
-    let end = end.min(cells.len());
-    for cell in cells.iter_mut().take(end).skip(start) {
-        cell.hide = Some(hide);
-        cell.style = cell.style.union(style);
-    }
-}
-
-fn run_length(chars: &[char], start: usize, end: usize, target: char) -> usize {
-    let mut index = start;
-    while index < end && chars[index] == target {
-        index += 1;
-    }
-    index - start
-}
-
-fn escaped(chars: &[char], index: usize, start: usize) -> bool {
-    let mut count = 0usize;
-    let mut cursor = index;
-    while cursor > start && chars[cursor - 1] == '\\' {
-        count += 1;
-        cursor -= 1;
-    }
-    count % 2 == 1
-}
-
-fn is_escapable(ch: char) -> bool {
-    matches!(
-        ch,
-        '\\' | '`' | '*' | '_' | '~' | '[' | ']' | '(' | ')' | '#' | '>' | '-' | '+' | '!' | '.'
-    )
-}
-
-fn closing_backtick_run(chars: &[char], from: usize, end: usize, count: usize) -> Option<usize> {
-    let mut index = from;
-    while index < end {
-        if chars[index] == '`' {
-            let run = run_length(chars, index, end, '`');
-            if run == count {
-                return Some(index);
-            }
-            index += run;
-        } else {
-            index += 1;
-        }
-    }
-    None
-}
-
-fn skip_code_span(chars: &[char], index: usize, end: usize) -> usize {
-    if chars[index] != '`' {
-        return index;
-    }
-    let count = run_length(chars, index, end, '`');
-    if let Some(close) = closing_backtick_run(chars, index + count, end, count) {
-        close + count
-    } else {
-        index + count
-    }
-}
-
-fn find_emphasis_close(
-    chars: &[char],
-    from: usize,
-    end: usize,
-    delim: char,
-    needed: usize,
-) -> Option<usize> {
-    let mut index = from;
-    while index < end {
-        if chars[index] == '\\' && index + 1 < end && is_escapable(chars[index + 1]) {
-            index += 2;
-            continue;
-        }
-        if chars[index] == '`' {
-            index = skip_code_span(chars, index, end);
-            continue;
-        }
-        if chars[index] == delim && !escaped(chars, index, from) {
-            let run = run_length(chars, index, end, delim);
-            if run >= needed {
-                if delim == '_' {
-                    let after = index + run;
-                    let closes = after >= end || !chars[after].is_alphanumeric();
-                    if closes {
-                        return Some(after - needed);
-                    }
-                } else {
-                    return Some(index + run - needed);
-                }
-            }
-            index += run;
-            continue;
-        }
-        index += 1;
-    }
-    None
-}
-
-fn underscore_can_open(chars: &[char], index: usize, start: usize) -> bool {
-    index == start || !chars[index - 1].is_alphanumeric()
-}
-
-fn find_bracket_close(chars: &[char], open: usize, end: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut index = open;
-    while index < end {
-        if chars[index] == '\\' && index + 1 < end && is_escapable(chars[index + 1]) {
-            index += 2;
-            continue;
-        }
-        match chars[index] {
-            '[' => depth += 1,
-            ']' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(index);
-                }
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    None
-}
-
-fn find_paren_close(chars: &[char], open: usize, end: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut index = open;
-    while index < end {
-        if chars[index] == '\\' && index + 1 < end && is_escapable(chars[index + 1]) {
-            index += 2;
-            continue;
-        }
-        match chars[index] {
-            '(' => depth += 1,
-            ')' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(index);
-                }
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    None
-}
-
-#[allow(clippy::too_many_arguments)]
-fn token_with_hidden_markers(
-    cells: &mut [Cell],
-    tokens: &mut Vec<Token>,
-    opener_start: usize,
-    opener_end: usize,
-    content_start: usize,
-    content_end: usize,
-    close_start: usize,
-    close_end: usize,
-    style: InlineStyle,
-    link: Option<LinkData>,
-) {
-    let id = tokens.len();
-    if content_end < content_start {
-        return;
-    }
-    set_range_style(cells, opener_start, close_end, style);
-    hide_range(cells, opener_start, opener_end, HideKind::Token(id), style);
-    hide_range(cells, close_start, close_end, HideKind::Token(id), style);
-    tokens.push(Token {
-        raw_start: opener_start,
-        raw_end: close_end,
-        content_start,
-        content_end,
-        style,
-        complete: true,
-        link,
-    });
-}
-
-fn try_escape(
-    chars: &[char],
-    index: usize,
-    end: usize,
-    start: usize,
-    cells: &mut [Cell],
-    escapes: &mut Vec<(usize, usize)>,
-) -> Option<usize> {
-    if chars[index] != '\\'
-        || index + 1 >= end
-        || !is_escapable(chars[index + 1])
-        || escaped(chars, index, start)
-    {
-        return None;
-    }
-    let id = escapes.len();
-    escapes.push((index, index + 2));
-    cells[index].hide = Some(HideKind::Escape(id));
-    Some(index + 2)
-}
-
-fn try_code_span(
-    chars: &[char],
-    index: usize,
-    end: usize,
-    cells: &mut [Cell],
-    tokens: &mut Vec<Token>,
-) -> Option<usize> {
-    if chars[index] != '`' {
-        return None;
-    }
-    let run = run_length(chars, index, end, '`');
-    if let Some(close) = closing_backtick_run(chars, index + run, end, run) {
-        let style = InlineStyle::default().with_code();
-        let content_start = index + run;
-        token_with_hidden_markers(
-            cells,
-            tokens,
-            index,
-            content_start,
-            content_start,
-            close,
-            close,
-            close + run,
-            style,
-            None,
-        );
-        return Some(close + run);
-    }
-    Some(index + run)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn try_link_token(
-    chars: &[char],
-    index: usize,
-    start: usize,
-    end: usize,
-    cells: &mut [Cell],
-    tokens: &mut Vec<Token>,
-    escapes: &mut Vec<(usize, usize)>,
-) -> Option<usize> {
-    if chars[index] != '[' || escaped(chars, index, start) {
-        return None;
-    }
-    let label_close = find_bracket_close(chars, index, end)?;
-    if label_close + 1 >= end || chars[label_close + 1] != '(' {
-        return None;
-    }
-    let paren_close = find_paren_close(chars, label_close + 1, end)?;
-    let destination: String = chars[label_close + 2..paren_close].iter().collect();
-    let destination = destination.trim().to_string();
-    if destination.is_empty() {
-        return None;
-    }
-    let style = InlineStyle::default().with_link();
-    let id = tokens.len();
-    let label_start = index + 1;
-    let label_end = label_close;
-    token_with_hidden_markers(
-        cells,
-        tokens,
-        index,
-        label_start,
-        label_start,
-        label_end,
-        label_close,
-        paren_close + 1,
-        style,
-        Some(LinkData {
-            destination,
-            label_start,
-            label_end,
-        }),
-    );
-    // Hide the destination and the remaining `](` syntax.
-    hide_range(
-        cells,
-        label_close,
-        paren_close + 1,
-        HideKind::Token(id),
-        style,
-    );
-    parse_inline(chars, label_start, label_end, cells, tokens, escapes, false);
-    Some(paren_close + 1)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn try_strike_token(
-    chars: &[char],
-    index: usize,
-    end: usize,
-    cells: &mut [Cell],
-    tokens: &mut Vec<Token>,
-    escapes: &mut Vec<(usize, usize)>,
-    allow_links: bool,
-) -> Option<usize> {
-    if chars[index] != '~' || index + 1 >= end || chars[index + 1] != '~' {
-        return None;
-    }
-    if let Some(close) = find_emphasis_close(chars, index + 2, end, '~', 2) {
-        let style = InlineStyle::default().with_strike();
-        token_with_hidden_markers(
-            cells,
-            tokens,
-            index,
-            index + 2,
-            index + 2,
-            close,
-            close,
-            close + 2,
-            style,
-            None,
-        );
-        parse_inline(chars, index + 2, close, cells, tokens, escapes, allow_links);
-        return Some(close + 2);
-    }
-    let mut content_end = end;
-    if content_end > index + 3 && chars[content_end - 1] == '~' {
-        content_end -= 1;
-    }
-    let style = InlineStyle::default().with_strike();
-    set_range_style(cells, index + 2, content_end, style);
-    parse_inline(
-        chars,
-        index + 2,
-        content_end,
-        cells,
-        tokens,
-        escapes,
-        allow_links,
-    );
-    Some(end)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn try_emphasis_token(
-    chars: &[char],
-    index: usize,
-    start: usize,
-    end: usize,
-    delim: char,
-    cells: &mut [Cell],
-    tokens: &mut Vec<Token>,
-    escapes: &mut Vec<(usize, usize)>,
-    allow_links: bool,
-) -> Option<usize> {
-    if delim == '_' && !underscore_can_open(chars, index, start) {
-        return Some(index + 1);
-    }
-    let run = run_length(chars, index, end, delim);
-    if run >= 3
-        && let Some(close) = find_emphasis_close(chars, index + 3, end, delim, 3)
-    {
-        let style = InlineStyle::default().with_bold().with_italic();
-        token_with_hidden_markers(
-            cells,
-            tokens,
-            index,
-            index + 3,
-            index + 3,
-            close,
-            close,
-            close + 3,
-            style,
-            None,
-        );
-        parse_inline(chars, index + 3, close, cells, tokens, escapes, allow_links);
-        return Some(close + 3);
-    }
-    if run >= 2 {
-        if let Some(close) = find_emphasis_close(chars, index + 2, end, delim, 2)
-            && close > index + 2
-        {
-            let style = InlineStyle::default().with_bold();
-            token_with_hidden_markers(
-                cells,
-                tokens,
-                index,
-                index + 2,
-                index + 2,
-                close,
-                close,
-                close + 2,
-                style,
-                None,
-            );
-            parse_inline(chars, index + 2, close, cells, tokens, escapes, allow_links);
-            return Some(close + 2);
-        }
-        // Leave one unmatched opener literal so a remaining single
-        // delimiter can pair with a closer or apply partial styling.
-        return Some(index + 1);
-    }
-    if let Some(close) = find_emphasis_close(chars, index + 1, end, delim, 1)
-        && close > index + 1
-    {
-        let style = InlineStyle::default().with_italic();
-        token_with_hidden_markers(
-            cells,
-            tokens,
-            index,
-            index + 1,
-            index + 1,
-            close,
-            close,
-            close + 1,
-            style,
-            None,
-        );
-        parse_inline(chars, index + 1, close, cells, tokens, escapes, allow_links);
-        return Some(close + 1);
-    }
-    // Unmatched single marker stays visible with partial styling.
-    let style = InlineStyle::default().with_italic();
-    set_range_style(cells, index + 1, end, style);
-    parse_inline(chars, index + 1, end, cells, tokens, escapes, allow_links);
-    Some(end)
-}
-
-fn parse_inline(
-    chars: &[char],
-    start: usize,
-    end: usize,
-    cells: &mut [Cell],
-    tokens: &mut Vec<Token>,
-    escapes: &mut Vec<(usize, usize)>,
-    allow_links: bool,
-) {
-    let mut index = start;
-    while index < end {
-        if let Some(next) = try_escape(chars, index, end, start, cells, escapes) {
-            index = next;
-            continue;
-        }
-        if let Some(next) = try_code_span(chars, index, end, cells, tokens) {
-            index = next;
-            continue;
-        }
-        if allow_links
-            && let Some(next) = try_link_token(chars, index, start, end, cells, tokens, escapes)
-        {
-            index = next;
-            continue;
-        }
-        if let Some(next) = try_strike_token(chars, index, end, cells, tokens, escapes, allow_links)
-        {
-            index = next;
-            continue;
-        }
-        if (chars[index] == '*' || chars[index] == '_')
-            && let Some(next) = try_emphasis_token(
-                chars,
-                index,
-                start,
-                end,
-                chars[index],
-                cells,
-                tokens,
-                escapes,
-                allow_links,
-            )
-        {
-            index = next;
-            continue;
-        }
-        index += 1;
-    }
-}
-
 fn simple_plain_line(raw_line: &str) -> bool {
     let mut first_non_space = None;
     for ch in raw_line.chars() {
@@ -929,57 +426,27 @@ fn parse_list_line(
     None
 }
 
-impl ParsedLine {
-    /// Parse one raw logical line with its incoming fenced-code context.
-    pub fn parse(raw_line: &str, ctx: BlockContext) -> Self {
-        let trimmed_start = raw_line.trim_start();
-        let len = raw_line.chars().count();
-        let mut tokens = Vec::new();
-        let mut escapes = Vec::new();
-        let mut checkbox = None;
-        let mut context_after = ctx;
+fn parse_block_prefix(
+    raw_line: &str,
+    trimmed_start: &str,
+    len: usize,
+    ctx: BlockContext,
+) -> Option<ParsedLine> {
+    let tokens = Vec::new();
+    let escapes = Vec::new();
+    let checkbox = None;
+    let mut context_after = ctx;
 
-        if ctx.in_code {
-            if trimmed_start.starts_with("```") {
-                let mut cells = blank_cells(len);
-                for cell in &mut cells {
-                    cell.hide = Some(HideKind::BlockMarker);
-                }
-                context_after.in_code = false;
-                return Self {
-                    raw_char_len: len,
-                    block: BlockKind::CodeFence(FenceKind::Close),
-                    content_start: len,
-                    has_block_marker: true,
-                    cells,
-                    tokens,
-                    escapes,
-                    checkbox,
-                    context_after,
-                };
-            }
-            return Self {
-                raw_char_len: len,
-                block: BlockKind::CodeBlockLine,
-                content_start: 0,
-                has_block_marker: false,
-                cells: Vec::new(),
-                tokens,
-                escapes,
-                checkbox,
-                context_after: BlockContext { in_code: true },
-            };
-        }
-
+    if ctx.in_code {
         if trimmed_start.starts_with("```") {
             let mut cells = blank_cells(len);
             for cell in &mut cells {
                 cell.hide = Some(HideKind::BlockMarker);
             }
-            context_after.in_code = true;
-            return Self {
+            context_after.in_code = false;
+            return Some(ParsedLine {
                 raw_char_len: len,
-                block: BlockKind::CodeFence(FenceKind::Open),
+                block: BlockKind::CodeFence(FenceKind::Close),
                 content_start: len,
                 has_block_marker: true,
                 cells,
@@ -987,111 +454,160 @@ impl ParsedLine {
                 escapes,
                 checkbox,
                 context_after,
-            };
+            });
         }
-
-        if crate::images::parse_image_line(raw_line).is_some() {
-            return Self {
-                raw_char_len: len,
-                block: BlockKind::Image,
-                content_start: 0,
-                has_block_marker: false,
-                cells: Vec::new(),
-                tokens,
-                escapes,
-                checkbox,
-                context_after,
-            };
-        }
-
-        if simple_plain_line(raw_line) {
-            return Self {
-                raw_char_len: len,
-                block: BlockKind::Paragraph,
-                content_start: 0,
-                has_block_marker: false,
-                cells: Vec::new(),
-                tokens,
-                escapes,
-                checkbox,
-                context_after,
-            };
-        }
-
-        let chars: Vec<char> = raw_line.chars().collect();
-        let mut cells = blank_cells(len);
-        let leading_spaces = chars.iter().take_while(|ch| **ch == ' ').count();
-        if let Some((block, content_start)) = parse_quote_line(
-            &chars,
-            leading_spaces,
-            &mut cells,
-            &mut tokens,
-            &mut escapes,
-        ) {
-            return Self {
-                raw_char_len: len,
-                block,
-                content_start,
-                has_block_marker: true,
-                cells,
-                tokens,
-                escapes,
-                checkbox,
-                context_after,
-            };
-        }
-        if let Some((block, content_start)) = parse_heading_line(
-            &chars,
-            leading_spaces,
-            &mut cells,
-            &mut tokens,
-            &mut escapes,
-        ) {
-            return Self {
-                raw_char_len: len,
-                block,
-                content_start,
-                has_block_marker: true,
-                cells,
-                tokens,
-                escapes,
-                checkbox,
-                context_after,
-            };
-        }
-        if let Some((block, content_start, list_checkbox)) = parse_list_line(
-            &chars,
-            leading_spaces,
-            &mut cells,
-            &mut tokens,
-            &mut escapes,
-        ) {
-            checkbox = list_checkbox;
-            return Self {
-                raw_char_len: len,
-                block,
-                content_start,
-                has_block_marker: true,
-                cells,
-                tokens,
-                escapes,
-                checkbox,
-                context_after,
-            };
-        }
-
-        parse_inline(&chars, 0, len, &mut cells, &mut tokens, &mut escapes, true);
-        Self {
+        return Some(ParsedLine {
             raw_char_len: len,
-            block: BlockKind::Paragraph,
+            block: BlockKind::CodeBlockLine,
             content_start: 0,
             has_block_marker: false,
+            cells: Vec::new(),
+            tokens,
+            escapes,
+            checkbox,
+            context_after: BlockContext { in_code: true },
+        });
+    }
+
+    if trimmed_start.starts_with("```") {
+        let mut cells = blank_cells(len);
+        for cell in &mut cells {
+            cell.hide = Some(HideKind::BlockMarker);
+        }
+        context_after.in_code = true;
+        return Some(ParsedLine {
+            raw_char_len: len,
+            block: BlockKind::CodeFence(FenceKind::Open),
+            content_start: len,
+            has_block_marker: true,
             cells,
             tokens,
             escapes,
             checkbox,
             context_after,
+        });
+    }
+
+    if crate::images::parse_image_line(raw_line).is_some() {
+        return Some(ParsedLine {
+            raw_char_len: len,
+            block: BlockKind::Image,
+            content_start: 0,
+            has_block_marker: false,
+            cells: Vec::new(),
+            tokens,
+            escapes,
+            checkbox,
+            context_after,
+        });
+    }
+
+    if simple_plain_line(raw_line) {
+        return Some(ParsedLine {
+            raw_char_len: len,
+            block: BlockKind::Paragraph,
+            content_start: 0,
+            has_block_marker: false,
+            cells: Vec::new(),
+            tokens,
+            escapes,
+            checkbox,
+            context_after,
+        });
+    }
+
+    None
+}
+
+fn parse_structured_line(raw_line: &str, len: usize, context_after: BlockContext) -> ParsedLine {
+    let mut tokens = Vec::new();
+    let mut escapes = Vec::new();
+    let mut checkbox = None;
+    let chars: Vec<char> = raw_line.chars().collect();
+    let mut cells = blank_cells(len);
+    let leading_spaces = chars.iter().take_while(|ch| **ch == ' ').count();
+    if let Some((block, content_start)) = parse_quote_line(
+        &chars,
+        leading_spaces,
+        &mut cells,
+        &mut tokens,
+        &mut escapes,
+    ) {
+        return ParsedLine {
+            raw_char_len: len,
+            block,
+            content_start,
+            has_block_marker: true,
+            cells,
+            tokens,
+            escapes,
+            checkbox,
+            context_after,
+        };
+    }
+    if let Some((block, content_start)) = parse_heading_line(
+        &chars,
+        leading_spaces,
+        &mut cells,
+        &mut tokens,
+        &mut escapes,
+    ) {
+        return ParsedLine {
+            raw_char_len: len,
+            block,
+            content_start,
+            has_block_marker: true,
+            cells,
+            tokens,
+            escapes,
+            checkbox,
+            context_after,
+        };
+    }
+    if let Some((block, content_start, list_checkbox)) = parse_list_line(
+        &chars,
+        leading_spaces,
+        &mut cells,
+        &mut tokens,
+        &mut escapes,
+    ) {
+        checkbox = list_checkbox;
+        return ParsedLine {
+            raw_char_len: len,
+            block,
+            content_start,
+            has_block_marker: true,
+            cells,
+            tokens,
+            escapes,
+            checkbox,
+            context_after,
+        };
+    }
+
+    parse_inline(&chars, 0, len, &mut cells, &mut tokens, &mut escapes, true);
+    ParsedLine {
+        raw_char_len: len,
+        block: BlockKind::Paragraph,
+        content_start: 0,
+        has_block_marker: false,
+        cells,
+        tokens,
+        escapes,
+        checkbox,
+        context_after,
+    }
+}
+
+impl ParsedLine {
+    /// Parse one raw logical line with its incoming fenced-code context.
+    pub fn parse(raw_line: &str, ctx: BlockContext) -> Self {
+        let trimmed_start = raw_line.trim_start();
+        let len = raw_line.chars().count();
+        if let Some(block) = parse_block_prefix(raw_line, trimmed_start, len, ctx) {
+            return block;
         }
+        parse_structured_line(raw_line, len, ctx)
     }
 
     /// Derive view-only reveal flags for a cursor and selection.

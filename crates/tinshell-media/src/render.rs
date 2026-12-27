@@ -8,6 +8,7 @@ use tinshell_ui::file_picker_footer::{
     EMPTY_FOOTER_LABEL, FilePickerFooterLayout, draw_file_picker_footer, file_picker_footer_hit,
     layout_file_picker_footer,
 };
+use tinshell_ui::glow::draw_text_shadow;
 use tinshell_ui::loading;
 use tinshell_ui::text::style_text;
 use tinshell_ui::{
@@ -126,7 +127,6 @@ const HOVER_GLOW_BLUR: f64 = 10.0;
 /// Hover text-shadow colour from `.media-name:hover label`.
 const HOVER_GLOW_COLOUR: Paint = Paint::new(1.0, 1.0, 1.0, 0.9);
 /// Gsk Gaussian blur constant for text shadows.
-const GAUSSIAN_SCALE: f64 = 1.879_971_205_973_250_4;
 const OUTLINE_ALPHA: f64 = 17.0 / 255.0;
 /// Outset window shadows as `(offset_y, blur, spread, alpha)`.
 const WINDOW_SHADOWS: [(f64, f64, f64, f64); 4] = [
@@ -233,106 +233,6 @@ pub fn footer_label_text(state: &MediaWindowState) -> Option<String> {
         return Some(EMPTY_FOOTER_LABEL.to_string());
     }
     (state.mode == MediaWindowMode::Viewer && !state.path.is_empty()).then(|| state.name_label())
-}
-
-/// Gsk draws text shadows as a blurred logical-resolution glyph node.
-fn draw_text_shadow(
-    canvas: &Canvas,
-    layout: &tinshell_ui::pango::Layout,
-    x: f64,
-    y: f64,
-    metrics: &LayoutMetrics,
-    shadow: Paint,
-    blur: f64,
-) {
-    if shadow.a <= 0.0 {
-        return;
-    }
-    let cr = canvas.context();
-    let radius = blur as i32;
-    let clip_radius = (0.5 * blur * GAUSSIAN_SCALE * 1.5 + 0.5).floor();
-    let child_x = x + metrics.ink_x;
-    let child_y = y + metrics.ink_y;
-    let child_w = metrics.ink_width;
-    let child_h = metrics.ink_height;
-    let origin_x = child_x - clip_radius;
-    let origin_y = child_y - clip_radius;
-    let bounds_w = child_w + clip_radius * 2.0;
-    let bounds_h = child_h + clip_radius * 2.0;
-    let width = bounds_w.ceil().max(1.0) as i32;
-    let height = bounds_h.ceil().max(1.0) as i32;
-    let mut surface = match ImageSurface::create(Format::ARgb32, width, height) {
-        Ok(surface) => surface,
-        Err(_) => return,
-    };
-    surface.set_device_offset(-origin_x, -origin_y);
-    {
-        let Ok(mask_cr) = cairo::Context::new(&surface) else {
-            return;
-        };
-        mask_cr.translate(x, y);
-        tinshell_ui::pangocairo::functions::show_layout(&mask_cr, layout);
-    }
-    surface.flush();
-    if radius > 1 {
-        let width_px = width as usize;
-        let height_px = height as usize;
-        let blur_radius = ((0.5 * radius as f64).ceil().max(1.0)) as usize;
-        if let Ok(mut data) = surface.data() {
-            blur_argb32(&mut data, width_px, height_px, blur_radius, 3);
-        }
-        surface.mark_dirty();
-    }
-    let _ = cr.save();
-    let _ = cr.set_source_surface(&surface, 0.0, 0.0);
-    cr.new_path();
-    cr.rectangle(origin_x, origin_y, bounds_w, bounds_h);
-    let _ = cr.fill();
-    let _ = cr.restore();
-}
-
-fn blur_argb32(buffer: &mut [u8], width: usize, height: usize, radius: usize, iterations: usize) {
-    if width == 0 || height == 0 {
-        return;
-    }
-    let kernel = 2 * radius + 1;
-    let stride = width * 4;
-    let mut tmp = vec![0u8; stride * height];
-    for _ in 0..iterations {
-        for y in 0..height {
-            let row = y * stride;
-            for x in 0..width {
-                let mut sum = [0usize; 4];
-                for i in 0..kernel {
-                    let sx = (x + i).saturating_sub(radius).min(width - 1);
-                    let offset = row + sx * 4;
-                    for c in 0..4 {
-                        sum[c] += usize::from(buffer[offset + c]);
-                    }
-                }
-                let dest = row + x * 4;
-                for c in 0..4 {
-                    tmp[dest + c] = (sum[c] / kernel) as u8;
-                }
-            }
-        }
-        for x in 0..width {
-            for y in 0..height {
-                let mut sum = [0usize; 4];
-                for i in 0..kernel {
-                    let sy = (y + i).saturating_sub(radius).min(height - 1);
-                    let offset = sy * stride + x * 4;
-                    for c in 0..4 {
-                        sum[c] += usize::from(tmp[offset + c]);
-                    }
-                }
-                let dest = y * stride + x * 4;
-                for c in 0..4 {
-                    buffer[dest + c] = (sum[c] / kernel) as u8;
-                }
-            }
-        }
-    }
 }
 
 /// Deterministic PNG entry point for rendered media window frames.
@@ -633,6 +533,34 @@ fn media_footer_layout(
 
 fn draw_transport(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut MediaLayout) {
     let state = input.state;
+    draw_transport_picture(canvas, input, layout);
+    if !state.controls.visible || state.controls.opacity <= 0.0 {
+        return;
+    }
+    let Some(controls) = layout.controls else {
+        return;
+    };
+    let opacity = state.controls.opacity.clamp(0.0, 1.0);
+    let draw_controls = |canvas: &Canvas| {
+        canvas.fill_rect(controls, input.style.card);
+        let muted = input.style.text.with_alpha(0.5);
+        let body = style_text(input.ui, input.ui.body_size, muted, TextStyleWeight::Normal);
+        if let Some(seek_rect) = layout.seek {
+            draw_seek_controls(canvas, state, seek_rect);
+        }
+        if let Some(zoom_rect) = layout.zoom {
+            draw_zoom_controls(canvas, input, state, controls, zoom_rect, muted, &body);
+        }
+    };
+    if opacity >= 1.0 {
+        draw_controls(canvas);
+    } else {
+        canvas.paint_group(opacity, draw_controls);
+    }
+}
+
+fn draw_transport_picture(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut MediaLayout) {
+    let state = input.state;
     let surface_rect = layout.surface;
     let frame = state.video_frame.as_ref().or(state.art_frame.as_ref());
     if let Some(frame) = frame {
@@ -667,95 +595,88 @@ fn draw_transport(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut Me
         let y = (surface_rect.height - height) / 2.0;
         canvas.draw_layout(x, y, &layout);
     }
+}
 
-    if !state.controls.visible || state.controls.opacity <= 0.0 {
-        return;
-    }
-    let Some(controls) = layout.controls else {
-        return;
-    };
-    let opacity = state.controls.opacity.clamp(0.0, 1.0);
-    let draw_controls = |canvas: &Canvas| {
-        canvas.fill_rect(controls, input.style.card);
-        let muted = input.style.text.with_alpha(0.5);
-        let emphasis = input.ui.ink_emphasis;
-        let body = style_text(input.ui, input.ui.body_size, muted, TextStyleWeight::Normal);
-        if let Some(seek_rect) = layout.seek {
-            // GtkScale content box sits inside 12px padding.
-            let left = seek_rect.x + 12.0;
-            let right = seek_rect.x + seek_rect.width - 12.0;
-            let seek_w = right - left;
-            let trough_y = seek_rect.y + 18.0;
-            let trough = Rect::new(left, trough_y, seek_w, 3.0);
-            canvas.fill_rounded_rect(
-                trough,
-                CornerRadii::uniform(1.5),
-                Paint::new(0.0, 0.0, 0.0, 0.12),
-            );
-            let fraction = if state.scrubbing {
-                (state.scrub_fraction / 100.0).clamp(0.0, 1.0)
-            } else {
-                (state.slider_fraction() / 100.0).clamp(0.0, 1.0)
-            };
-            let highlight_w = seek_w * fraction;
-            if highlight_w > 0.0 {
-                let highlight = Rect::new(left, trough_y, highlight_w, 3.0);
-                canvas.fill_rounded_rect(
-                    highlight,
-                    CornerRadii::uniform(1.5),
-                    Paint::new(0.0, 0.0, 0.0, 0.25),
-                );
-            }
-            let knob_x = left + seek_w * fraction;
-            let knob_y = seek_rect.y + 19.0;
-            let knob_r = 8.0;
-            canvas.fill_gsk_outset_shadow(
-                Rect::new(knob_x - knob_r, knob_y - knob_r, knob_r * 2.0, knob_r * 2.0),
-                CornerRadii::uniform(knob_r),
-                &GskShadow {
-                    offset_x: 0.0,
-                    offset_y: 1.0,
-                    spread: 0.0,
-                    blur_radius: 3.0,
-                    colour: Paint::new(0.0, 0.0, 0.0, 0.4),
-                },
-            );
-            canvas.fill_circle(knob_x, knob_y, knob_r, Paint::new(1.0, 1.0, 1.0, 1.0));
-        }
-        if let Some(zoom_rect) = layout.zoom {
-            let time_text = state.time_label();
-            let time_w = logical_metrics(canvas, &time_text, &body)
-                .logical_width
-                .ceil()
-                + 2.0;
-            let time_x = zoom_rect.x - 2.0 - time_w;
-            let time_rect = Rect::new(time_x, controls.y, time_w, controls.height);
-            let inner = Rect::new(
-                time_rect.x,
-                time_rect.y,
-                (time_rect.width - 2.0).max(0.0),
-                time_rect.height,
-            );
-            draw_logical_text(canvas, inner, &time_text, &body, TextAlign::Left);
-
-            let colour = if input.hover.zoom { emphasis } else { muted };
-            let style = style_text(input.ui, input.ui.body_size, colour, TextStyleWeight::Bold);
-            let inner = Rect::new(
-                zoom_rect.x + 6.0,
-                zoom_rect.y,
-                (zoom_rect.width - 12.0).max(0.0),
-                zoom_rect.height,
-            );
-            let label = state.zoom_label();
-            let glow = input.hover.zoom.then_some(HOVER_GLOW_COLOUR);
-            draw_logical_text_with_glow(canvas, inner, &label, &style, TextAlign::Center, glow);
-        }
-    };
-    if opacity >= 1.0 {
-        draw_controls(canvas);
+fn draw_seek_controls(canvas: &Canvas, state: &MediaWindowState, seek_rect: Rect) {
+    // GtkScale content box sits inside 12px padding.
+    let left = seek_rect.x + 12.0;
+    let right = seek_rect.x + seek_rect.width - 12.0;
+    let seek_w = right - left;
+    let trough_y = seek_rect.y + 18.0;
+    let trough = Rect::new(left, trough_y, seek_w, 3.0);
+    canvas.fill_rounded_rect(
+        trough,
+        CornerRadii::uniform(1.5),
+        Paint::new(0.0, 0.0, 0.0, 0.12),
+    );
+    let fraction = if state.scrubbing {
+        (state.scrub_fraction / 100.0).clamp(0.0, 1.0)
     } else {
-        canvas.paint_group(opacity, draw_controls);
+        (state.slider_fraction() / 100.0).clamp(0.0, 1.0)
+    };
+    let highlight_w = seek_w * fraction;
+    if highlight_w > 0.0 {
+        let highlight = Rect::new(left, trough_y, highlight_w, 3.0);
+        canvas.fill_rounded_rect(
+            highlight,
+            CornerRadii::uniform(1.5),
+            Paint::new(0.0, 0.0, 0.0, 0.25),
+        );
     }
+    let knob_x = left + seek_w * fraction;
+    let knob_y = seek_rect.y + 19.0;
+    let knob_r = 8.0;
+    canvas.fill_gsk_outset_shadow(
+        Rect::new(knob_x - knob_r, knob_y - knob_r, knob_r * 2.0, knob_r * 2.0),
+        CornerRadii::uniform(knob_r),
+        &GskShadow {
+            offset_x: 0.0,
+            offset_y: 1.0,
+            spread: 0.0,
+            blur_radius: 3.0,
+            colour: Paint::new(0.0, 0.0, 0.0, 0.4),
+        },
+    );
+    canvas.fill_circle(knob_x, knob_y, knob_r, Paint::new(1.0, 1.0, 1.0, 1.0));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_zoom_controls(
+    canvas: &Canvas,
+    input: &MediaRenderInput<'_>,
+    state: &MediaWindowState,
+    controls: Rect,
+    zoom_rect: Rect,
+    muted: Paint,
+    body: &TextStyle,
+) {
+    let emphasis = input.ui.ink_emphasis;
+    let time_text = state.time_label();
+    let time_w = logical_metrics(canvas, &time_text, body)
+        .logical_width
+        .ceil()
+        + 2.0;
+    let time_x = zoom_rect.x - 2.0 - time_w;
+    let time_rect = Rect::new(time_x, controls.y, time_w, controls.height);
+    let inner = Rect::new(
+        time_rect.x,
+        time_rect.y,
+        (time_rect.width - 2.0).max(0.0),
+        time_rect.height,
+    );
+    draw_logical_text(canvas, inner, &time_text, body, TextAlign::Left);
+
+    let colour = if input.hover.zoom { emphasis } else { muted };
+    let style = style_text(input.ui, input.ui.body_size, colour, TextStyleWeight::Bold);
+    let inner = Rect::new(
+        zoom_rect.x + 6.0,
+        zoom_rect.y,
+        (zoom_rect.width - 12.0).max(0.0),
+        zoom_rect.height,
+    );
+    let label = state.zoom_label();
+    let glow = input.hover.zoom.then_some(HOVER_GLOW_COLOUR);
+    draw_logical_text_with_glow(canvas, inner, &label, &style, TextAlign::Center, glow);
 }
 
 fn picture_dest(source_w: f64, source_h: f64, state: &MediaWindowState, viewport: Rect) -> Rect {
