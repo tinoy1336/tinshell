@@ -1,5 +1,6 @@
 //! One annotation editor window's state, interactions, edits and persistence.
 
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -276,6 +277,7 @@ pub struct EditorWindow {
     configured_width: Option<f64>,
     configured_height: Option<f64>,
     torn_down: bool,
+    session_revision: u64,
     pub(crate) canvas_overlay: Option<crate::canvas::StrokeOverlayCache>,
     pub(crate) header_cache: Option<crate::render::ChromeCache>,
     pub(crate) status_cache: Option<crate::render::ChromeCache>,
@@ -345,6 +347,7 @@ impl EditorWindow {
             configured_width: None,
             configured_height: None,
             torn_down: false,
+            session_revision: 0,
             canvas_overlay: None,
             header_cache: None,
             status_cache: None,
@@ -380,6 +383,41 @@ impl EditorWindow {
         }
         #[cfg(not(test))]
         let _ = rebuilt;
+    }
+
+    fn touch_session(&mut self) {
+        self.session_revision = self.session_revision.wrapping_add(1);
+    }
+
+    /// True when this editor produces a persisted window-session record.
+    pub(crate) fn has_session_paths(&self) -> bool {
+        !self.in_memory
+            && (self.image.is_some() || self.source_path.is_some() || self.working_path.is_some())
+    }
+
+    /// Hash every field that contributes to the persisted window record.
+    pub(crate) fn hash_session_fields(&self, hasher: &mut impl Hasher, width: f64, height: f64) {
+        self.id.hash(hasher);
+        self.session_revision.hash(hasher);
+        self.title().hash(hasher);
+        self.title_base.hash(hasher);
+        (self.mode as u8).hash(hasher);
+        self.colour.hash(hasher);
+        self.width_live.hash(hasher);
+        self.dirty.hash(hasher);
+        self.tools_scroll.to_bits().hash(hasher);
+        self.in_memory.hash(hasher);
+        self.source_path.hash(hasher);
+        self.working_path.hash(hasher);
+        self.image
+            .as_ref()
+            .map(|image| image.path.as_path())
+            .hash(hasher);
+        self.strokes.len().hash(hasher);
+        self.history.len().hash(hasher);
+        self.redo_stack.len().hash(hasher);
+        width.to_bits().hash(hasher);
+        height.to_bits().hash(hasher);
     }
 
     /// Adopt a compositor configure extent for live rendering and hit testing.
@@ -420,10 +458,12 @@ impl EditorWindow {
 
     pub fn set_title_base(&mut self, base: impl Into<String>) {
         self.title_base = base.into();
+        self.touch_session();
     }
 
     pub fn set_display_title(&mut self, title: impl Into<String>) {
         self.frame.set_title(title);
+        self.touch_session();
     }
 
     /// Snapshot the editor's persisted fields for the window session.
@@ -526,6 +566,7 @@ impl EditorWindow {
             self.title_base = base.clone();
         }
         self.dirty = payload.dirty || (!self.strokes.is_empty() && self.working_path.is_none());
+        self.touch_session();
         self.sync_status();
     }
 
@@ -560,6 +601,7 @@ impl EditorWindow {
 
     /// Load a new source image, or clear the editor with `None`.
     pub fn load(&mut self, path: Option<&Path>) {
+        self.touch_session();
         self.error = None;
         self.in_memory = false;
         self.loading = false;
@@ -615,12 +657,14 @@ impl EditorWindow {
         self.loading_frame = 0;
         self.reset_history();
         self.dirty = false;
+        self.touch_session();
         self.sync_status();
     }
 
     /// Begin lazy loading for `path`; the window maps with the shared loading
     /// placeholder until the worker result is applied.
     pub fn begin_loading(&mut self, path: &Path) {
+        self.touch_session();
         self.error = None;
         self.in_memory = false;
         self.working_path = None;
@@ -642,6 +686,7 @@ impl EditorWindow {
         match result {
             Ok((surface, animation)) => self.adopt_image(path, surface, animation),
             Err(error) => {
+                self.touch_session();
                 self.loading = false;
                 self.loading_frame = 0;
                 self.error = Some(format!("cannot load image: {error}"));
@@ -739,6 +784,7 @@ impl EditorWindow {
             before: Box::new(before),
             after: Box::new(after),
         });
+        self.touch_session();
         Ok(())
     }
 
@@ -770,6 +816,7 @@ impl EditorWindow {
         self.in_memory = true;
         self.reset_history();
         self.dirty = false;
+        self.touch_session();
         self.sync_status();
     }
 
@@ -777,11 +824,13 @@ impl EditorWindow {
         self.strokes.clear();
         self.history.clear();
         self.redo_stack.clear();
+        self.touch_session();
     }
 
     fn mark_drawn(&mut self) {
         self.redo_stack.clear();
         self.dirty = true;
+        self.touch_session();
         self.sync_status();
     }
 
@@ -809,6 +858,7 @@ impl EditorWindow {
         self.error = None;
         self.loading = false;
         self.loading_frame = 0;
+        self.touch_session();
         self.sync_status();
     }
 
@@ -931,6 +981,7 @@ impl EditorWindow {
 
     pub fn set_mode(&mut self, mode: ToolMode) {
         self.mode = mode;
+        self.touch_session();
     }
 
     /// Clicking the active tool again deselects it into cursor mode.
@@ -940,10 +991,12 @@ impl EditorWindow {
         } else {
             mode
         };
+        self.touch_session();
     }
 
     pub fn set_colour(&mut self, colour: impl Into<String>) {
         self.colour = colour.into();
+        self.touch_session();
     }
 
     pub fn refresh_recent(&mut self, state: &mut AnnotateState, config: &ConfigStore) {
@@ -972,6 +1025,7 @@ impl EditorWindow {
                 });
             }
         }
+        self.touch_session();
         self.sync_status();
     }
 
@@ -995,6 +1049,7 @@ impl EditorWindow {
                 });
             }
         }
+        self.touch_session();
         self.sync_status();
     }
 
@@ -1004,6 +1059,7 @@ impl EditorWindow {
         }
         self.reset_history();
         self.dirty = false;
+        self.touch_session();
         self.sync_status();
     }
 
@@ -1293,6 +1349,7 @@ impl EditorWindow {
             return;
         }
         self.width_live = value;
+        self.touch_session();
         config.set_live("tools.lineWidth", json!(value));
     }
 
@@ -1479,6 +1536,7 @@ impl EditorWindow {
         self.history.push(HistoryEntry::Stroke(stroke.clone()));
         self.strokes.push(stroke);
         self.mark_drawn();
+        self.touch_session();
     }
 
     /// Start a canvas drag gesture.
@@ -1580,6 +1638,7 @@ impl EditorWindow {
             }
             Stroke::Text { .. } => {}
         }
+        self.touch_session();
     }
 
     pub fn drag_end(&mut self) {

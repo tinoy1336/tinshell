@@ -187,11 +187,13 @@ fn unique_title_from(used: &[String], base: &str) -> String {
     format!("{base} (2)")
 }
 
-fn session_hash(session: &WindowSession) -> u64 {
-    let serialized = serde_json::to_string(&session.to_value()).unwrap_or_default();
-    let mut hasher = DefaultHasher::new();
-    serialized.hash(&mut hasher);
-    hasher.finish()
+fn hash_geometry(hasher: &mut impl Hasher, geometry: &WindowGeometry) {
+    geometry.x.to_bits().hash(hasher);
+    geometry.y.to_bits().hash(hasher);
+    geometry.workspace_id.map(f64::to_bits).hash(hasher);
+    geometry.workspace_name.hash(hasher);
+    geometry.output_name.hash(hasher);
+    geometry.output_description.hash(hasher);
 }
 
 /// One annotate instance: config, colour history, editors and side effects.
@@ -221,11 +223,14 @@ pub struct AnnotateApp {
     session_dirty: bool,
     session_write_at: Option<u64>,
     last_session_hash: Option<u64>,
+    last_written_signature: Option<u64>,
     active_key: Option<String>,
     restored_once: bool,
     pending_drag_start: Option<DragStartRequest>,
     image_drag: Option<ImageDragSource>,
     canvas_drag_press: bool,
+    #[cfg(test)]
+    pub(crate) session_builds: std::cell::Cell<u64>,
 }
 
 impl AnnotateApp {
@@ -274,11 +279,14 @@ impl AnnotateApp {
             session_dirty: false,
             session_write_at: None,
             last_session_hash: None,
+            last_written_signature: None,
             active_key: None,
             restored_once: false,
             pending_drag_start: None,
             image_drag: None,
             canvas_drag_press: false,
+            #[cfg(test)]
+            session_builds: std::cell::Cell::new(0),
         };
         if !args.is_empty() {
             let action = args[0].as_str();
@@ -513,14 +521,44 @@ impl AnnotateApp {
     }
 
     fn write_session_now(&mut self) {
+        let signature = self.session_signature();
         let session = self.build_session();
-        self.last_session_hash = Some(session_hash(&session));
+        self.last_session_hash = Some(signature);
+        self.last_written_signature = Some(signature);
         let _ = self.state.set_windows(&session);
         self.session_dirty = false;
         self.session_write_at = None;
     }
 
+    /// Cheap signature of every field that contributes to the persisted
+    /// session, without cloning strokes or serializing payloads.
+    fn session_signature(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        let mut count = 0usize;
+        for editor in &self.editors {
+            if editor.is_torn_down() || !editor.has_session_paths() {
+                continue;
+            }
+            count += 1;
+            let key = format!("annotate-{}", editor.id);
+            let (width, height) = editor.mapped_size(&self.config);
+            editor.hash_session_fields(&mut hasher, width, height);
+            match self.placement.geometry(&key) {
+                Some(geometry) => {
+                    1u8.hash(&mut hasher);
+                    hash_geometry(&mut hasher, geometry);
+                }
+                None => 0u8.hash(&mut hasher),
+            }
+        }
+        count.hash(&mut hasher);
+        self.active_key.hash(&mut hasher);
+        hasher.finish()
+    }
+
     fn build_session(&self) -> WindowSession {
+        #[cfg(test)]
+        self.session_builds.set(self.session_builds.get() + 1);
         let mut windows = Vec::new();
         for editor in &self.editors {
             if editor.is_torn_down() {
@@ -620,17 +658,21 @@ impl AnnotateApp {
         if tick.dirty {
             self.mark_session_dirty();
         }
-        let session = self.build_session();
-        let hash = session_hash(&session);
-        if self.last_session_hash != Some(hash) {
+        let signature = self.session_signature();
+        if self.last_session_hash != Some(signature) {
             let first = self.last_session_hash.is_none();
-            self.last_session_hash = Some(hash);
+            self.last_session_hash = Some(signature);
             if !first && !self.session_dirty {
                 self.mark_session_dirty();
             }
         }
         if self.session_dirty && self.session_write_at.is_some_and(|at| at <= now_ms) {
-            self.write_session_now();
+            if self.last_written_signature == Some(signature) {
+                self.session_dirty = false;
+                self.session_write_at = None;
+            } else {
+                self.write_session_now();
+            }
         }
     }
 
@@ -719,7 +761,9 @@ impl AnnotateApp {
             if pruned {
                 let empty = WindowSession::default();
                 let _ = self.state.set_windows(&empty);
-                self.last_session_hash = Some(session_hash(&empty));
+                let signature = self.session_signature();
+                self.last_session_hash = Some(signature);
+                self.last_written_signature = Some(signature);
             }
             return;
         }
@@ -2025,6 +2069,7 @@ impl ConfigApp for AnnotateApp {
 mod tests {
     use super::*;
     use crate::clipboard::{FakeImageClipboard, PastedImage};
+    use crate::tools::Stroke;
     use std::cell::RefCell;
     use std::sync::{Arc, Mutex};
 
@@ -2770,6 +2815,50 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn unchanged_hover_events_skip_session_snapshot_builds_and_rewrites() {
+        let dir = scratch("session-skip");
+        let image = fixture(&dir, "shot.png");
+        let mut app = test_app(&dir);
+        let id = app.open_resolved(&image);
+        let key = format!("annotate-{id}");
+        app.tick(300);
+        assert_eq!(app.state.windows().windows.len(), 1);
+        let builds = app.session_builds.get();
+        let persisted = app.state.windows();
+
+        app.window_event(&key, &pointer(PointerKind::Motion, 300.0, 200.0));
+        assert!(app.session_dirty, "hovering marks the session debounce");
+        app.tick(1000);
+        assert_eq!(
+            app.session_builds.get(),
+            builds,
+            "unchanged session state is not snapshotted or serialized"
+        );
+        assert!(!app.session_dirty);
+        assert_eq!(app.state.windows(), persisted);
+
+        app.editor_mut(id).unwrap().push_stroke(Stroke::Arrow {
+            colour: "#ffffff".into(),
+            width: 2.0,
+            from: [1.0, 1.0],
+            to: [4.0, 4.0],
+        });
+        app.tick(1100);
+        assert_eq!(
+            app.session_builds.get(),
+            builds,
+            "signature detection does not snapshot the session"
+        );
+        assert!(app.session_dirty);
+        app.tick(1300);
+        assert_eq!(app.session_builds.get(), builds + 1);
+        let session = app.state.windows();
+        let payload = AnnotateWindowPayload::from_record(&session.windows[0]).unwrap();
+        assert_eq!(payload.strokes.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
