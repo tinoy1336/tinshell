@@ -358,6 +358,9 @@ impl AnnotateApp {
             if let Some(deadline) = editor.flick_deadline_ms(self.now_ms) {
                 next = Some(next.map_or(deadline, |current: u64| current.min(deadline)));
             }
+            if let Some(deadline) = editor.animation_deadline_ms(self.now_ms) {
+                next = Some(next.map_or(deadline, |current: u64| current.min(deadline)));
+            }
         }
         for dialog in &self.save_dialogs {
             if let Some(deadline) = dialog.flick_deadline_ms(self.now_ms) {
@@ -379,6 +382,8 @@ impl AnnotateApp {
             editor.id.hash(&mut hasher);
             editor.is_presented().hash(&mut hasher);
             editor.is_torn_down().hash(&mut hasher);
+            editor.window_focused().hash(&mut hasher);
+            editor.animation_frame_index().hash(&mut hasher);
             editor.strokes.len().hash(&mut hasher);
             editor.redo_depth().hash(&mut hasher);
             editor.colour.hash(&mut hasher);
@@ -643,6 +648,7 @@ impl AnnotateApp {
         for editor in &mut self.editors {
             let (width, _) = editor.mapped_size(&self.config);
             editor.advance_flick(now_ms, width);
+            editor.advance_animation(now_ms);
         }
         for dialog in &mut self.save_dialogs {
             dialog.advance_flick(now_ms);
@@ -1764,10 +1770,17 @@ impl WindowApplication for AnnotateApp {
             WindowEvent::Close(_) => {
                 self.close_editor(id);
             }
-            WindowEvent::Focus { focused: true, .. } => {
-                self.active_key = Some(format!("annotate-{id}"));
+            WindowEvent::Focus { focused, .. } => {
+                if *focused {
+                    self.active_key = Some(format!("annotate-{id}"));
+                    for (other, editor) in self.editors.iter_mut().enumerate() {
+                        if other != index {
+                            editor.set_window_focused(false, self.now_ms);
+                        }
+                    }
+                }
+                self.editors[index].set_window_focused(*focused, self.now_ms);
             }
-            WindowEvent::Focus { .. } => {}
             WindowEvent::Key {
                 keysym,
                 utf8,
@@ -3827,6 +3840,105 @@ mod tests {
     }
 
     #[test]
+    fn reopen_last_restores_full_edit_history_through_state_file() {
+        let dir = scratch("reopen-full-history");
+        let image = fixture(&dir, "shot.png");
+        let mut app = test_app(&dir);
+        let id = app.open_resolved(&image);
+        let key = format!("annotate-{id}");
+        draw_stroke(&mut app, &key, 630.0, 450.0);
+        draw_stroke(&mut app, &key, 630.0, 450.0);
+        app.editor_mut(id).unwrap().undo();
+        assert_eq!(app.editor(id).unwrap().strokes.len(), 1);
+        assert_eq!(app.editor(id).unwrap().redo_depth(), 1);
+        assert!(app.editor(id).unwrap().can_undo());
+        assert!(app.editor(id).unwrap().dirty);
+        app.editor_mut(id)
+            .unwrap()
+            .set_mode(crate::tools::ToolMode::Arrow);
+        app.editor_mut(id).unwrap().set_colour("#123456");
+        let mut config = app.config.clone();
+        app.editor_mut(id).unwrap().set_width_live(19, &mut config);
+        assert!(app.close_editor(id));
+        let closed = app.state.closed();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].state.strokes.len(), 1);
+        assert_eq!(closed[0].state.redo_stack.len(), 1);
+        assert_eq!(closed[0].state.undo_steps.len(), 1);
+        assert_eq!(closed[0].state.redo_steps.len(), 1);
+        assert!(closed[0].state.dirty);
+
+        let mut fresh = test_app(&dir);
+        fresh.reopen_or_blank();
+        assert_eq!(fresh.editor_count(), 1);
+        let restored = fresh.newest().unwrap();
+        assert_eq!(restored.strokes.len(), 1);
+        assert_eq!(restored.redo_depth(), 1);
+        assert!(restored.can_undo());
+        assert!(restored.can_redo());
+        assert!(restored.dirty);
+        assert_eq!(restored.mode, crate::tools::ToolMode::Arrow);
+        assert_eq!(restored.colour, "#123456");
+        assert_eq!(restored.width_live, 19);
+        assert_eq!(restored.image.as_ref().unwrap().path, image);
+        let restored_id = restored.id;
+        fresh.editor_mut(restored_id).unwrap().undo();
+        assert_eq!(fresh.editor(restored_id).unwrap().strokes.len(), 0);
+        assert_eq!(fresh.editor(restored_id).unwrap().redo_depth(), 2);
+        fresh.editor_mut(restored_id).unwrap().redo();
+        assert_eq!(fresh.editor(restored_id).unwrap().strokes.len(), 1);
+        fresh.editor_mut(restored_id).unwrap().redo();
+        assert_eq!(fresh.editor(restored_id).unwrap().strokes.len(), 2);
+        for index in 0..2 {
+            match &fresh.editor(restored_id).unwrap().strokes[index] {
+                crate::tools::Stroke::Freehand { points, .. } => {
+                    assert_eq!(points.len(), 2, "stroke {index} keeps its dragged points");
+                }
+                other => panic!("expected freehand stroke, got {other:?}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reopen_last_preserves_working_path_and_dirty_unsaved_edits() {
+        let dir = scratch("reopen-working-dirty");
+        let image = fixture(&dir, "shot.png");
+        let mut app = test_app(&dir);
+        let id = app.open_resolved(&image);
+        let key = format!("annotate-{id}");
+        draw_stroke(&mut app, &key, 630.0, 450.0);
+        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        let saved = app
+            .save_newest(&FakeEffects(Arc::clone(&recorded)))
+            .unwrap();
+        assert!(saved.ok);
+        let working = app.editor(id).unwrap().working_path.clone().unwrap();
+        assert!(working.exists());
+        assert!(!app.editor(id).unwrap().dirty);
+        draw_stroke(&mut app, &key, 630.0, 450.0);
+        assert!(app.editor(id).unwrap().dirty);
+        assert!(app.close_editor(id));
+        let closed = app.state.closed();
+        assert_eq!(closed.len(), 1);
+        assert!(closed[0].state.dirty);
+        assert_eq!(
+            closed[0].state.working_path.as_deref(),
+            Some(working.to_string_lossy().as_ref())
+        );
+
+        let mut fresh = test_app(&dir);
+        fresh.reopen_or_blank();
+        let restored = fresh.newest().unwrap();
+        assert_eq!(restored.working_path.as_deref(), Some(working.as_path()));
+        assert!(restored.dirty);
+        assert_eq!(restored.strokes.len(), 2);
+        assert!(restored.can_undo());
+        assert_eq!(restored.redo_depth(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn reopen_last_skips_missing_images_and_falls_back_to_blank_when_exhausted() {
         let dir = scratch("reopen-missing");
         let first = fixture(&dir, "first.png");
@@ -4727,6 +4839,196 @@ mod tests {
         let editor = app.editor(id).unwrap();
         assert_eq!(editor.flash.as_deref(), Some("animation refused"));
         assert_eq!(editor.image.as_ref().unwrap().path, png);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gif_preview_advances_on_deadlines_and_pauses_unfocused_hidden_or_static() {
+        let dir = scratch("gif-preview");
+        let gif = fixture_gif(&dir, "loop.gif");
+        let mut app = test_app(&dir);
+        let id = app.open_resolved(&gif);
+        let key = format!("annotate-{id}");
+        app.editor_mut(id)
+            .unwrap()
+            .push_stroke(crate::tools::Stroke::Rect {
+                colour: "#00ff00".into(),
+                width: 0.5,
+                from: [0.0, 0.0],
+                to: [4.0, 4.0],
+                ellipse: false,
+            });
+        assert!(!app.editor(id).unwrap().animation_active());
+        app.window_event(
+            &key,
+            &WindowEvent::Focus {
+                window: tinshell_app::WindowId(1),
+                focused: true,
+            },
+        );
+        assert!(
+            !app.editor(id).unwrap().animation_active(),
+            "hidden/unmapped window does not animate"
+        );
+        assert_eq!(app.editor(id).unwrap().animation_deadline_ms(0), None);
+        app.tick(10);
+        assert_eq!(app.editor(id).unwrap().animation_frame_index(), 0);
+
+        let hypr = FakeHypr {
+            monitors: Some(monitor_json()),
+            eval_error: None,
+            codes: RefCell::new(Vec::new()),
+        };
+        app.place_pending(&hypr);
+        assert!(app.editor(id).unwrap().animation_active());
+        app.tick(10);
+        assert_eq!(app.editor(id).unwrap().animation_deadline_ms(10), Some(110));
+        let body = app.editor(id).unwrap().layout(630.0, 450.0).body;
+        let colour_counts = |surface: &ImageSurface| -> (usize, usize, usize) {
+            let stride = surface.stride() as usize;
+            let mut counts = (0usize, 0usize, 0usize);
+            let _ = surface.with_data(|data| {
+                for y in body.y as usize..body.bottom() as usize {
+                    for x in body.x as usize..body.right() as usize {
+                        let offset = y * stride + x * 4;
+                        let (b, g, r, a) = (
+                            data[offset],
+                            data[offset + 1],
+                            data[offset + 2],
+                            data[offset + 3],
+                        );
+                        if a < 200 {
+                            continue;
+                        }
+                        if r > 200 && g < 80 && b < 80 {
+                            counts.0 += 1;
+                        } else if b > 200 && r < 80 && g < 80 {
+                            counts.1 += 1;
+                        } else if g > 200 && r < 80 && b < 80 {
+                            counts.2 += 1;
+                        }
+                    }
+                }
+            });
+            counts
+        };
+        let first = app.render_window(&key, 630, 450, 1.0).unwrap();
+        let first_colours = colour_counts(&first);
+        assert!(first_colours.0 > 0, "first frame is red");
+        assert_eq!(first_colours.1, 0, "first frame has no blue yet");
+        assert!(
+            first_colours.2 > 0,
+            "strokes composite over the first frame"
+        );
+
+        app.tick(50);
+        assert_eq!(app.editor(id).unwrap().animation_frame_index(), 0);
+        app.tick(110);
+        assert_eq!(app.editor(id).unwrap().animation_frame_index(), 1);
+        assert_eq!(
+            app.editor(id).unwrap().animation_deadline_ms(110),
+            Some(310)
+        );
+        let second = app.render_window(&key, 630, 450, 1.0).unwrap();
+        let second_colours = colour_counts(&second);
+        assert!(second_colours.1 > 0, "second frame is blue");
+        assert_eq!(second_colours.0, 0, "red frame is replaced");
+        assert!(
+            second_colours.2 > 0,
+            "strokes composite over the second frame"
+        );
+
+        app.tick(310);
+        assert_eq!(app.editor(id).unwrap().animation_frame_index(), 0);
+        app.window_event(
+            &key,
+            &WindowEvent::Focus {
+                window: tinshell_app::WindowId(1),
+                focused: false,
+            },
+        );
+        assert!(!app.editor(id).unwrap().animation_active());
+        assert_eq!(app.editor(id).unwrap().animation_deadline_ms(310), None);
+        app.tick(1000);
+        assert_eq!(
+            app.editor(id).unwrap().animation_frame_index(),
+            0,
+            "unfocused window pauses on its current frame"
+        );
+        app.window_event(
+            &key,
+            &WindowEvent::Focus {
+                window: tinshell_app::WindowId(1),
+                focused: true,
+            },
+        );
+        assert_eq!(
+            app.editor(id).unwrap().animation_deadline_ms(1000),
+            Some(1100)
+        );
+        app.tick(1100);
+        assert_eq!(app.editor(id).unwrap().animation_frame_index(), 1);
+
+        let image = fixture(&dir, "shot.png");
+        let mut static_app = test_app(&dir);
+        let static_id = static_app.open_resolved(&image);
+        let static_key = format!("annotate-{static_id}");
+        let hypr = FakeHypr {
+            monitors: Some(monitor_json()),
+            eval_error: None,
+            codes: RefCell::new(Vec::new()),
+        };
+        static_app.place_pending(&hypr);
+        static_app.window_event(
+            &static_key,
+            &WindowEvent::Focus {
+                window: tinshell_app::WindowId(1),
+                focused: true,
+            },
+        );
+        static_app.tick(10);
+        assert!(!static_app.editor(static_id).unwrap().animation_active());
+        assert_eq!(
+            static_app
+                .editor(static_id)
+                .unwrap()
+                .animation_deadline_ms(10),
+            None,
+            "static images schedule no animation deadline"
+        );
+
+        let single_gif = dir.join("single.gif");
+        std::fs::write(
+            &single_gif,
+            gif_bytes_with(4, 4, &[([255, 0, 0, 255], 100)]),
+        )
+        .unwrap();
+        let mut single_app = test_app(&dir);
+        let single_id = single_app.open_resolved(&single_gif);
+        let single_key = format!("annotate-{single_id}");
+        let hypr = FakeHypr {
+            monitors: Some(monitor_json()),
+            eval_error: None,
+            codes: RefCell::new(Vec::new()),
+        };
+        single_app.place_pending(&hypr);
+        single_app.window_event(
+            &single_key,
+            &WindowEvent::Focus {
+                window: tinshell_app::WindowId(1),
+                focused: true,
+            },
+        );
+        single_app.tick(10);
+        assert!(!single_app.editor(single_id).unwrap().animation_active());
+        assert_eq!(
+            single_app
+                .editor(single_id)
+                .unwrap()
+                .animation_deadline_ms(10),
+            None,
+            "single-frame GIFs schedule no animation deadline"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

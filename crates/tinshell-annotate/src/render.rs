@@ -10,7 +10,7 @@ use tinshell_ui::chrome::{
 };
 use tinshell_ui::{HeadlessSurface, RenderTarget, TextAlign, UiError, draw_text};
 
-use crate::canvas::{paint_inset_ring, paint_swatch, render_canvas_with_overlay};
+use crate::canvas::{paint_inset_ring, paint_swatch, render_canvas_with_frame};
 use crate::editor::EditorWindow;
 use crate::layout::{
     CHIP_BOX, CHIP_GAP, CHIP_SWATCH, CUSTOM_BUTTON_HEIGHT, ControlKind, ControlPlacement,
@@ -173,8 +173,17 @@ impl EditorWindow {
         let palette = Palette::from_store(config);
         let font_family = tinshell_ui::UiStyle::builtin().font_family;
         self.prepare_chrome_cache(width, height, &layout, &palette, &font_family);
+        let frame_surface = self.animation_preview_surface();
         HeadlessSurface::render(RenderTarget::new(width, height, scale), |canvas| {
-            draw_editor(canvas, self, &layout, &popovers, &palette, &font_family);
+            draw_editor(
+                canvas,
+                self,
+                &layout,
+                &popovers,
+                &palette,
+                &font_family,
+                frame_surface.as_ref(),
+            );
         })
     }
 
@@ -195,8 +204,17 @@ impl EditorWindow {
         let palette = Palette::from_store(config);
         let font_family = tinshell_ui::UiStyle::builtin().font_family;
         self.prepare_chrome_cache(width, height, &layout, &palette, &font_family);
+        let frame_surface = self.animation_preview_surface();
         HeadlessSurface::render_png(RenderTarget::new(width, height, scale), |canvas| {
-            draw_editor(canvas, self, &layout, &popovers, &palette, &font_family);
+            draw_editor(
+                canvas,
+                self,
+                &layout,
+                &popovers,
+                &palette,
+                &font_family,
+                frame_surface.as_ref(),
+            );
         })
     }
 }
@@ -208,6 +226,7 @@ fn draw_editor(
     popovers: &PopoverLayout,
     palette: &Palette,
     font_family: &str,
+    frame_surface: Option<&ImageSurface>,
 ) {
     canvas.fill_rect(layout.surface, palette.card);
     match &editor.header_cache {
@@ -229,10 +248,11 @@ fn draw_editor(
             palette.ink,
         );
     } else {
-        render_canvas_with_overlay(
+        render_canvas_with_frame(
             canvas,
             layout.body,
             editor.image.as_ref(),
+            frame_surface,
             &editor.strokes,
             editor
                 .canvas_overlay

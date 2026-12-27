@@ -247,6 +247,19 @@ pub fn render_canvas_with_overlay(
     strokes: &[Stroke],
     overlay: Option<&cairo::RecordingSurface>,
 ) -> f64 {
+    render_canvas_with_frame(canvas, viewport, image, None, strokes, overlay)
+}
+
+/// Draw the displayed animation frame (or the still image when `frame_surface`
+/// is absent) and replay a prepared stroke overlay recording.
+pub fn render_canvas_with_frame(
+    canvas: &Canvas,
+    viewport: Rect,
+    image: Option<&LoadedImage>,
+    frame_surface: Option<&ImageSurface>,
+    strokes: &[Stroke],
+    overlay: Option<&cairo::RecordingSurface>,
+) -> f64 {
     let Some(image) = image else {
         return 1.0;
     };
@@ -268,7 +281,7 @@ pub fn render_canvas_with_overlay(
     let _ = cr.save();
     cr.rectangle(viewport.x, viewport.y, viewport.width, viewport.height);
     cr.clip();
-    paint_fitted_image(cr, &image.surface, dest);
+    paint_fitted_image(cr, frame_surface.unwrap_or(&image.surface), dest);
     let fresh;
     let recording = match overlay {
         Some(recording) => recording,

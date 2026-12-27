@@ -399,10 +399,14 @@ paths, names or machine state.
   spans, `measure_status_text`/`measure_status_text_cached`, `status_name_at`,
   `StatusBarState`, `draw_status_bar`/`draw_status_fallback_line` and
   `status_bar_hit`/`status_name_hit`. Files renders its header and status bar
-  through these primitives with unchanged visuals and interactions; Annotate
+  through these primitives with unchanged visuals and interactions: pressed
+  controls keep the rounded selection fill and hovered controls a white glyph
+  glow. Active controls paint the glyph in the selection colour with a matching
+  selection-coloured glow and no rectangular background fill; Annotate uses
+  that style for the selected tool, while Files never sets `active`. Annotate
   reuses the same 45 px header bar, 32x34 glyph controls with 2 px gaps, 14 px
-  bold glyphs, hover glow, pressed/active selection and disabled dimming, and
-  the same status bar with its own segments.
+  bold glyphs, hover glow, pressed selection fill, active blue glyph/glow and
+  disabled dimming, and the same status bar with its own segments.
 - `tinshell_draw::TextSpan` and `Canvas::pango_layout_attributed_logical` build one Pango layout from a base `TextStyle` plus byte-range overrides for weight, italic, family, underline, strikethrough, size scale and colour.
 - `FocusCycle` and `UiInput::{focus_next, focus_previous}` move focus across
   focusable hit regions. `TextBuffer` owns multi-line editing with selection and
@@ -1447,11 +1451,16 @@ Notes, files, annotate and media:
   and pushes the editor payload plus its sampled geometry/workspace/output onto
   the top of the `closed` stack (in-memory documents skipped); lazy unmount,
   restart and teardown preserve open records and never add to the closed stack.
+  Explicit close snapshots the full editor payload: exact undo and redo history
+  steps (strokes and image replacements, with freehand drag updates kept in
+  sync with their history stroke), strokes, working/source/image paths, dirty
+  flag, tool/colour/width state and tool scroll; the payload round-trips
+  through `state.json` and reopen-last rehydrates every field.
   `annotate reopen-last` (and the app's reopen-or-blank path) pops the newest
   restorable closed entry, pruning entries whose source, image and working
   paths are all gone, re-decodes the image (falling back to an existing working
   target as a clean image), restores the editor's strokes, undo/redo history,
-  dirty flag, tool/colour/width state, title and live size, resolves missing
+  working path, dirty flag, tool/colour/width state, title and live size, resolves missing
   outputs to the primary output and missing unnamed workspaces to the current
   one while keeping a saved missing named workspace on its own id, registers
   the window map rule before mapping, dispatches workspace focus, and maps the
@@ -1493,11 +1502,18 @@ Notes, files, annotate and media:
   shared chrome status component with the current file name first, followed by
   the zoom percentage and optional `unsaved`/flash detail spans; the file-name
   segment is hoverable with the shared glow and clicking it opens the Save-as
-  chooser. All eleven leading controls fit at the 520 px card minimum width so
-  the tool row no longer scrolls. GIFs opened, dropped or pasted decode all
-  frames off the UI thread through `tinshell_media::animated::decode_gif` and
-  edit the first frame statically; one shared stroke layer is composited onto
-  every frame on export. Saving a GIF source derives `<stem><suffix>.gif` by
+  chooser. The selected tool paints its glyph in the selection blue with a
+  matching blue glow and no rectangular highlight fill. All eleven leading
+  controls fit at the 520 px card minimum width so the tool row no longer
+  scrolls. GIFs opened, dropped or pasted decode all frames off the UI thread
+  through `tinshell_media::animated::decode_gif` and edit the first frame
+  statically for save/export; the canvas preview animates decoded frames on
+  annotate window frame deadlines with their clamped delays while the window is
+  presented and focused, compositing the shared strokes over the displayed
+  frame under the fit transform, and pauses on unfocus or hidden/destroyed
+  windows. Static images and single-frame GIFs schedule no animation deadline,
+  and non-first preview frames premultiply lazily into one cached surface until
+  the frame changes. Saving a GIF source derives `<stem><suffix>.gif` by
   default, Save-as honours `.gif` and `.png` (PNG bytes are never written under
   a `.gif` name), and Ctrl+C writes an animated GIF copied as `image/gif`
   while stills stay PNG. `DecodedAnimation.loop_count` carries `None` when

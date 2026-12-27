@@ -14,7 +14,7 @@ use tinshell_ui::scroll::{FlickScroll, ScrollSource};
 use tinshell_ui::{Key, Modifiers, TextInput, WidgetId};
 use tinshell_window::{WindowAppId, WindowIdentity, WindowSpec};
 
-use crate::animation::{Animation, decode_document_file, encode_gif};
+use crate::animation::{Animation, decode_document_file, encode_gif, surface_from_straight_rgba};
 use crate::canvas::{LoadedImage, fit_transform, window_to_image};
 use crate::config::AnnotateConfig;
 use crate::effects::SideEffects;
@@ -278,6 +278,10 @@ pub struct EditorWindow {
     configured_height: Option<f64>,
     torn_down: bool,
     session_revision: u64,
+    window_focused: bool,
+    animation_frame: usize,
+    animation_deadline: Option<u64>,
+    animation_surface: Option<(usize, ImageSurface)>,
     pub(crate) canvas_overlay: Option<crate::canvas::StrokeOverlayCache>,
     pub(crate) header_cache: Option<crate::render::ChromeCache>,
     pub(crate) status_cache: Option<crate::render::ChromeCache>,
@@ -348,6 +352,10 @@ impl EditorWindow {
             configured_height: None,
             torn_down: false,
             session_revision: 0,
+            window_focused: false,
+            animation_frame: 0,
+            animation_deadline: None,
+            animation_surface: None,
             canvas_overlay: None,
             header_cache: None,
             status_cache: None,
@@ -387,6 +395,140 @@ impl EditorWindow {
 
     fn touch_session(&mut self) {
         self.session_revision = self.session_revision.wrapping_add(1);
+    }
+
+    fn reset_animation(&mut self) {
+        self.animation_frame = 0;
+        self.animation_deadline = None;
+        self.animation_surface = None;
+    }
+
+    fn animation_running(&self) -> bool {
+        self.window_focused
+            && self.is_presented()
+            && !self.is_torn_down()
+            && !self.loading
+            && self
+                .image
+                .as_ref()
+                .and_then(|image| image.animation.as_ref())
+                .is_some_and(|animation| animation.frames.len() > 1)
+    }
+
+    /// Current displayed GIF frame index.
+    pub fn animation_frame_index(&self) -> usize {
+        self.animation_frame
+    }
+
+    pub fn window_focused(&self) -> bool {
+        self.window_focused
+    }
+
+    pub fn animation_active(&self) -> bool {
+        self.animation_running()
+    }
+
+    /// Next animation frame deadline, or `now_ms` to arm an active animation.
+    pub(crate) fn animation_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        if !self.animation_running() {
+            return None;
+        }
+        Some(self.animation_deadline.unwrap_or(now_ms))
+    }
+
+    /// Pause or resume GIF playback with window focus.
+    pub(crate) fn set_window_focused(&mut self, focused: bool, now_ms: u64) {
+        self.window_focused = focused;
+        if focused {
+            self.advance_animation(now_ms);
+        } else {
+            self.animation_deadline = None;
+        }
+    }
+
+    /// Advance displayed GIF frames against the window frame deadline.
+    pub(crate) fn advance_animation(&mut self, now_ms: u64) {
+        if !self.animation_running() {
+            self.animation_deadline = None;
+            return;
+        }
+        let (frame_count, frames) = {
+            let Some(animation) = self
+                .image
+                .as_ref()
+                .and_then(|image| image.animation.as_ref())
+            else {
+                self.animation_deadline = None;
+                return;
+            };
+            (
+                animation.frames.len(),
+                std::sync::Arc::clone(&animation.frames),
+            )
+        };
+        if frame_count <= 1 {
+            self.animation_deadline = None;
+            return;
+        }
+        if self.animation_frame >= frame_count {
+            self.animation_frame = 0;
+            self.animation_surface = None;
+        }
+        let delay = |index: usize| {
+            frames[index]
+                .delay_ms
+                .max(tinshell_media::animated::MIN_DELAY_MS)
+        };
+        let Some(mut deadline) = self.animation_deadline else {
+            self.animation_deadline = Some(now_ms.saturating_add(delay(self.animation_frame)));
+            return;
+        };
+        if now_ms < deadline {
+            return;
+        }
+        let mut steps = 0usize;
+        let mut changed = false;
+        while now_ms >= deadline && steps < frame_count {
+            self.animation_frame = (self.animation_frame + 1) % frame_count;
+            changed = true;
+            deadline = deadline.saturating_add(delay(self.animation_frame));
+            steps += 1;
+        }
+        if now_ms >= deadline {
+            deadline = now_ms.saturating_add(delay(self.animation_frame));
+        }
+        if changed {
+            self.animation_surface = None;
+        }
+        self.animation_deadline = Some(deadline);
+    }
+
+    /// Premultiplied surface for the current non-first GIF frame, cached by
+    /// frame index until the displayed frame changes.
+    pub(crate) fn animation_preview_surface(&mut self) -> Option<ImageSurface> {
+        let (width, height, frames) = {
+            let animation = self.image.as_ref()?.animation.as_ref()?;
+            if self.animation_frame == 0 || animation.frames.len() <= 1 {
+                return None;
+            }
+            (
+                animation.width,
+                animation.height,
+                std::sync::Arc::clone(&animation.frames),
+            )
+        };
+        if self
+            .animation_surface
+            .as_ref()
+            .is_none_or(|(index, _)| *index != self.animation_frame)
+        {
+            let frame = frames.get(self.animation_frame)?;
+            let surface = surface_from_straight_rgba(width, height, &frame.rgba).ok()?;
+            self.animation_surface = Some((self.animation_frame, surface));
+        }
+        self.animation_surface
+            .as_ref()
+            .map(|(_, surface)| surface.clone())
     }
 
     /// True when this editor produces a persisted window-session record.
@@ -482,24 +624,12 @@ impl EditorWindow {
                     .map(|path| path.to_string_lossy().into_owned()),
             )
         };
-        let has_image_step = |entries: &[HistoryEntry]| {
-            entries
-                .iter()
-                .any(|entry| matches!(entry, HistoryEntry::Image { .. }))
-        };
-        let undo_steps = if has_image_step(&self.history) {
-            self.history.iter().map(history_entry_to_payload).collect()
-        } else {
-            Vec::new()
-        };
-        let redo_steps = if has_image_step(&self.redo_stack) {
-            self.redo_stack
-                .iter()
-                .map(history_entry_to_payload)
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let undo_steps = self.history.iter().map(history_entry_to_payload).collect();
+        let redo_steps = self
+            .redo_stack
+            .iter()
+            .map(history_entry_to_payload)
+            .collect();
         let redo_stack = self
             .redo_stack
             .iter()
@@ -566,6 +696,7 @@ impl EditorWindow {
             self.title_base = base.clone();
         }
         self.dirty = payload.dirty || (!self.strokes.is_empty() && self.working_path.is_none());
+        self.reset_animation();
         self.touch_session();
         self.sync_status();
     }
@@ -602,6 +733,7 @@ impl EditorWindow {
     /// Load a new source image, or clear the editor with `None`.
     pub fn load(&mut self, path: Option<&Path>) {
         self.touch_session();
+        self.reset_animation();
         self.error = None;
         self.in_memory = false;
         self.loading = false;
@@ -657,6 +789,7 @@ impl EditorWindow {
         self.loading_frame = 0;
         self.reset_history();
         self.dirty = false;
+        self.reset_animation();
         self.touch_session();
         self.sync_status();
     }
@@ -665,6 +798,7 @@ impl EditorWindow {
     /// placeholder until the worker result is applied.
     pub fn begin_loading(&mut self, path: &Path) {
         self.touch_session();
+        self.reset_animation();
         self.error = None;
         self.in_memory = false;
         self.working_path = None;
@@ -694,6 +828,7 @@ impl EditorWindow {
                 self.source_path = None;
                 self.reset_history();
                 self.dirty = false;
+                self.reset_animation();
                 self.sync_status();
             }
         }
@@ -816,6 +951,7 @@ impl EditorWindow {
         self.in_memory = true;
         self.reset_history();
         self.dirty = false;
+        self.reset_animation();
         self.touch_session();
         self.sync_status();
     }
@@ -847,6 +983,7 @@ impl EditorWindow {
     }
 
     fn restore_document_snapshot(&mut self, snapshot: &DocumentSnapshot) {
+        self.reset_animation();
         self.image = snapshot.image.clone();
         self.strokes = snapshot.strokes.clone();
         self.working_path = snapshot.working_path.clone();
@@ -1638,6 +1775,11 @@ impl EditorWindow {
             }
             Stroke::Text { .. } => {}
         }
+        if let Some(live) = self.strokes.last().cloned()
+            && let Some(HistoryEntry::Stroke(snapshot)) = self.history.last_mut()
+        {
+            *snapshot = live;
+        }
         self.touch_session();
     }
 
@@ -1940,6 +2082,7 @@ impl EditorWindow {
         self.text_popover = None;
         self.image = None;
         self.source_path = None;
+        self.reset_animation();
         self.canvas_overlay = None;
         self.header_cache = None;
         self.status_cache = None;
