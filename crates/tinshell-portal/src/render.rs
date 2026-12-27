@@ -22,8 +22,7 @@ use tinshell_ui::glow::{self, HOVER_GLOW_BLUR, HOVER_GLOW_COLOUR};
 use tinshell_ui::image::{fit_rect, paint_image};
 use tinshell_ui::path_navigator::{
     self, BreadcrumbPopupLayout, BreadcrumbPopupState, BreadcrumbSegment, PathNavigatorLayout,
-    PathNavigatorPalette, PathNavigatorState, breadcrumb_hit_boxes, draw_breadcrumb_popup,
-    layout_breadcrumb_popup,
+    PathNavigatorPalette, PathNavigatorState, draw_breadcrumb_popup, layout_breadcrumb_popup,
 };
 use tinshell_ui::popup_surface::{PopupFadePhase, frosted_popup_cache_key};
 use tinshell_ui::preview_divider;
@@ -2043,19 +2042,6 @@ pub fn modal_button_boxes(layout: &ChooserLayout, modal: &Modal) -> (Rect, Optio
     (geometry.primary, geometry.secondary)
 }
 
-/// Breadcrumb hit boxes in the same order and geometry as the shared path
-/// navigator. Each box carries the path its click navigates to; separator
-/// chevrons carry an empty target.
-pub fn breadcrumb_boxes(_window: &ChooserWindow, layout: &ChooserLayout) -> Vec<(Rect, String)> {
-    breadcrumb_hit_boxes(&layout.path_nav)
-        .into_iter()
-        .filter_map(|(rect, index)| {
-            let segment = layout.path_nav.segments.get(index)?;
-            Some((rect, segment.target.to_string()))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::field_reassign_with_default)]
@@ -2068,6 +2054,7 @@ mod tests {
     use tinshell_paths::{MapEnv, Paths};
     use tinshell_ui::HeadlessSurface;
     use tinshell_ui::file_browser::{place_row_rect, places_content_height, places_max_scroll};
+    use tinshell_ui::path_navigator::breadcrumb_hit_boxes;
     use tinshell_ui::preview_divider::{PANED_HANDLE_STRIP, PREVIEW_MIN_WIDTH};
 
     fn fixture(name: &str) -> (Paths, std::path::PathBuf, std::path::PathBuf) {
@@ -2889,14 +2876,17 @@ mod tests {
         );
         window.display_path = None;
         let layout = ChooserLayout::compute(&window);
-        let boxes = breadcrumb_boxes(&window, &layout);
+        let boxes = breadcrumb_hit_boxes(&layout.path_nav);
         assert!(!boxes.is_empty());
         for (rect, _) in &boxes {
             assert!(rect.x >= layout.path_area.x - 0.01);
             assert!(rect.right() <= layout.path_area.right() + 0.01);
         }
-        let (last, target) = boxes.last().unwrap();
-        assert_eq!(target, &deep_text);
+        let (last, last_index) = boxes.last().unwrap();
+        assert_eq!(
+            layout.path_nav.segments[*last_index].target.as_ref(),
+            deep_text.as_str()
+        );
         assert!((last.right() - layout.path_area.right()).abs() < 0.01);
         let deep_px = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
 
@@ -3153,13 +3143,14 @@ mod tests {
         assert!(layout.path_nav.path_scroll.left_indicator.is_some());
         let last = layout.path_nav.segments.last().unwrap();
         assert!((last.rect.right() - layout.path_area.right()).abs() < 0.01);
-        let boxes = breadcrumb_boxes(&window, &layout);
+        let boxes = breadcrumb_hit_boxes(&layout.path_nav);
         assert!(!boxes.is_empty());
-        let (rect, target) = boxes
+        let (rect, index) = boxes
             .iter()
-            .find(|(_, target)| !target.is_empty())
-            .cloned()
+            .find(|(_, index)| !layout.path_nav.segments[*index].target.is_empty())
+            .copied()
             .unwrap();
+        let target = layout.path_nav.segments[index].target.to_string();
         let mut pointer = PortalPointerState::default();
         let motion = WindowEvent::Pointer {
             window: WindowId(0),
@@ -3417,6 +3408,69 @@ mod tests {
             std::fs::create_dir_all(root.join(sibling)).unwrap();
         }
         (root, work)
+    }
+
+    #[test]
+    fn portal_breadcrumb_separator_hover_glows_white_without_rectangular_fill() {
+        let (paths, dir, _home) = fixture("separator-hover");
+        let (root, work) = popup_fixture("separator-hover");
+        let work_text = work.to_string_lossy().into_owned();
+        let mut options = ChooserOptions::default();
+        options.current_folder = Some(work_text.clone());
+        let mut window = ChooserWindow::new(
+            ChooserMode::OpenFile,
+            options,
+            PortalSettings::defaults(),
+            &paths,
+        );
+        window.settings.window.default_width = 1200.0;
+        let (arrow_index, arrow_rect) = popup_arrow_index(&window, &work_text);
+        let layout = ChooserLayout::compute(&window);
+        let center_x = arrow_rect.x + arrow_rect.width / 2.0;
+        let center_y = arrow_rect.y + arrow_rect.height / 2.0;
+        assert_eq!(
+            hit_test(&window, false, center_x, center_y),
+            ChooserHit::CrumbArrow(arrow_index)
+        );
+        let base = render_pixels(&window, &ChooserHover::default(), 1200.0, 440.0);
+        let mut pointer = PortalPointerState::default();
+        assert!(handle_pointer(
+            &mut window,
+            &mut pointer,
+            &pointer_motion(center_x, center_y)
+        ));
+        assert_eq!(window.hover_segment, Some(arrow_index));
+        let hovered = render_pixels(&window, &ChooserHover::default(), 1200.0, 440.0);
+        let area = layout.path_area;
+        let mut sums = (0i64, 0i64, 0i64);
+        for y in area.y as usize..area.bottom() as usize {
+            for x in area.x as usize..area.right() as usize {
+                let before = pixel(&base, x, y);
+                let after = pixel(&hovered, x, y);
+                sums.0 += (i64::from(after.0) - i64::from(before.0)).max(0);
+                sums.1 += (i64::from(after.1) - i64::from(before.1)).max(0);
+                sums.2 += (i64::from(after.2) - i64::from(before.2)).max(0);
+            }
+        }
+        let total = sums.0 + sums.1 + sums.2;
+        assert!(total > 0, "separator hover paints glow");
+        let max = sums.0.max(sums.1).max(sums.2);
+        let min = sums.0.min(sums.1).min(sums.2);
+        assert!(max - min <= max / 4, "separator glow is neutral white");
+        let corner = ((arrow_rect.x + 1.0) as usize, (arrow_rect.y + 1.0) as usize);
+        assert_eq!(
+            pixel(&hovered, corner.0, corner.1),
+            pixel(&base, corner.0, corner.1),
+            "separator hover paints no rectangular fill"
+        );
+        assert!(handle_pointer(
+            &mut window,
+            &mut pointer,
+            &pointer_motion(2.0, 400.0)
+        ));
+        assert_eq!(window.hover_segment, None);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

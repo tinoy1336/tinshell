@@ -1909,6 +1909,102 @@ mod tests {
     }
 
     #[test]
+    fn pointer_clicks_keep_long_save_name_caret_under_the_pointer() {
+        use crate::pointer::{PortalPointerState, handle_pointer};
+        use crate::render::{ChooserLayout, name_entry_caret_x, name_entry_inner_rect};
+        use tinshell_app::{InputSource, PointerKind, WindowEvent};
+        let dir = temp_dir("click-caret-scroll");
+        let paths = paths_for(&dir);
+        std::fs::create_dir_all(paths.home.clone()).unwrap();
+        let mut options = ChooserOptions::default();
+        options.current_folder = Some(paths.home.to_string_lossy().into_owned());
+        options.current_name =
+            Some("a-very-long-save-as-filename-that-scrolls-past-the-entry-width.png".to_string());
+        let mut window = ChooserWindow::new(
+            ChooserMode::SaveFile,
+            options,
+            PortalSettings::defaults(),
+            &paths,
+        );
+        let mut state = PortalPointerState::default();
+        let pointer = |kind: PointerKind, x: f64, y: f64| WindowEvent::Pointer {
+            window: tinshell_app::WindowId(1),
+            kind,
+            source: InputSource::Pointer,
+            x,
+            y,
+            modifiers: Default::default(),
+            serial: None,
+        };
+        let layout = ChooserLayout::compute(&window);
+        let inner = name_entry_inner_rect(layout.name_entry.unwrap());
+        let y = inner.y + inner.height / 2.0;
+        let len = window.name_input.char_count();
+        let boundaries: Vec<f64> = (0..=len)
+            .map(|index| name_entry_caret_x(&window, &layout, index).unwrap())
+            .collect();
+        let visible: Vec<usize> = (0..=len)
+            .filter(|index| {
+                let x = boundaries[*index];
+                x >= inner.x && x <= inner.right() - 1.0
+            })
+            .collect();
+        assert!(visible.len() > 8, "long save name scrolls to its tail");
+        for &target in &visible {
+            let boundary = boundaries[target];
+            let x = if target == len {
+                (boundary - 0.5).max(inner.x + 0.5)
+            } else {
+                boundary + 0.5
+            };
+            handle_pointer(
+                &mut window,
+                &mut state,
+                &pointer(PointerKind::Press(0x110), x, y),
+            );
+            assert_eq!(window.name_input.cursor(), target, "click at {x}");
+            assert!(window.name_input.selection().is_none());
+            let caret = name_entry_caret_x(
+                &window,
+                &ChooserLayout::compute(&window),
+                window.name_input.cursor(),
+            )
+            .unwrap();
+            assert!(
+                (caret - boundary).abs() <= 0.6,
+                "click {x} target {target} moved caret from {boundary} to {caret}"
+            );
+            handle_pointer(
+                &mut window,
+                &mut state,
+                &pointer(PointerKind::Release(0x110), x, y),
+            );
+        }
+        let start = boundaries[visible[2]] + 0.5;
+        let end = boundaries[visible[6]] + 0.5;
+        handle_pointer(
+            &mut window,
+            &mut state,
+            &pointer(PointerKind::Press(0x110), start, y),
+        );
+        handle_pointer(
+            &mut window,
+            &mut state,
+            &pointer(PointerKind::Motion, end, y),
+        );
+        assert_eq!(
+            window.name_input.selection(),
+            Some((visible[2], visible[6]))
+        );
+        handle_pointer(
+            &mut window,
+            &mut state,
+            &pointer(PointerKind::Release(0x110), end, y),
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn pointer_clicks_place_caret_in_path_edit_and_save_name() {
         use crate::pointer::{PortalPointerState, handle_pointer};
         use crate::render::{

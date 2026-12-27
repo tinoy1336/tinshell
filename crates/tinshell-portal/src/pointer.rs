@@ -9,8 +9,8 @@ use tinshell_ui::file_browser::{
     column_separator_hits, place_row_rect, places_max_scroll,
 };
 use tinshell_ui::path_navigator::{
-    breadcrumb_hit_boxes, breadcrumb_popup_contains, breadcrumb_popup_row_at,
-    breadcrumb_popup_scrollbar_hit, drag_breadcrumb_popup_scrollbar, scroll_breadcrumb_popup,
+    breadcrumb_popup_contains, breadcrumb_popup_row_at, breadcrumb_popup_scrollbar_hit,
+    breadcrumb_segment_at, drag_breadcrumb_popup_scrollbar, scroll_breadcrumb_popup,
 };
 use tinshell_ui::preview_divider::{DIVIDER_HIT_WIDTH, PreviewDividerDrag};
 use tinshell_ui::scroll::ScrollSource;
@@ -19,10 +19,9 @@ use tinshell_ui::{CursorRole, Modifiers};
 use crate::fs::SortKey;
 use crate::render::{
     ChooserHover, ChooserLayout, TOOLTIP_ACCEPT, TOOLTIP_BACK, TOOLTIP_CANCEL, TOOLTIP_FORWARD,
-    TOOLTIP_HIDDEN, TOOLTIP_PREVIEW, TOOLTIP_RELOAD, TOOLTIP_UP, breadcrumb_boxes,
-    modal_button_boxes, name_entry_drag_to_x, name_entry_press_at_x, path_edit_drag_to_x,
-    path_edit_press_at_x, preview_max_width, preview_open_box, tooltip_place_id,
-    tooltip_segment_id,
+    TOOLTIP_HIDDEN, TOOLTIP_PREVIEW, TOOLTIP_RELOAD, TOOLTIP_UP, modal_button_boxes,
+    name_entry_drag_to_x, name_entry_press_at_x, path_edit_drag_to_x, path_edit_press_at_x,
+    preview_max_width, preview_open_box, tooltip_place_id, tooltip_segment_id,
 };
 use crate::window::ChooserWindow;
 
@@ -111,15 +110,13 @@ pub fn hit_test(window: &ChooserWindow, _filter_open: bool, x: f64, y: f64) -> C
             return ChooserHit::PathEntry;
         }
     } else if inside(layout.path_area, x, y) {
-        for (rect, index) in breadcrumb_hit_boxes(&layout.path_nav) {
-            if inside(rect, x, y)
-                && let Some(segment) = layout.path_nav.segments.get(index)
-            {
-                if segment.target.is_empty() {
-                    return ChooserHit::CrumbArrow(index);
-                }
-                return ChooserHit::Crumb(segment.target.to_string());
+        if let Some(index) = breadcrumb_segment_at(&layout.path_nav, x, y)
+            && let Some(segment) = layout.path_nav.segments.get(index)
+        {
+            if segment.is_separator() {
+                return ChooserHit::CrumbArrow(index);
             }
+            return ChooserHit::Crumb(segment.target.to_string());
         }
         return ChooserHit::PathBar;
     }
@@ -251,38 +248,18 @@ fn tooltip_target(
         ChooserHit::Cancel => Some(TOOLTIP_CANCEL),
         ChooserHit::Accept => Some(TOOLTIP_ACCEPT),
         ChooserHit::Place(index) => Some(tooltip_place_id(*index)),
-        _ if !window.path_editing
-            && inside(layout.path_area, x, y)
-            && breadcrumb_boxes(window, layout)
-                .into_iter()
-                .find(|(rect, target)| !target.is_empty() && inside(*rect, x, y))
-                .is_some() =>
-        {
-            layout
-                .path_nav
-                .segments
-                .iter()
-                .enumerate()
-                .find_map(|(i, seg)| {
-                    inside(seg.rect.intersection_or_zero(layout.path_area), x, y)
-                        .then(|| tooltip_segment_id(i))
+        _ if !window.path_editing && inside(layout.path_area, x, y) => {
+            breadcrumb_segment_at(&layout.path_nav, x, y)
+                .filter(|index| {
+                    layout
+                        .path_nav
+                        .segments
+                        .get(*index)
+                        .is_some_and(|segment| !segment.target.is_empty())
                 })
+                .map(tooltip_segment_id)
         }
         _ => None,
-    }
-}
-
-trait RectIntersect {
-    fn intersection_or_zero(self, other: Rect) -> Rect;
-}
-
-impl RectIntersect for Rect {
-    fn intersection_or_zero(self, other: Rect) -> Rect {
-        let x = self.x.max(other.x);
-        let y = self.y.max(other.y);
-        let right = self.right().min(other.right());
-        let bottom = self.bottom().min(other.bottom());
-        Rect::new(x, y, (right - x).max(0.0), (bottom - y).max(0.0))
     }
 }
 
@@ -307,15 +284,7 @@ fn update_hover(
     state.hover = hover_for(&hit);
     window.hover_breadcrumb_row = None;
     window.hover_segment = if !window.path_editing && inside(layout.path_area, x, y) {
-        breadcrumb_boxes(window, &layout)
-            .into_iter()
-            .find(|(rect, target)| !target.is_empty() && inside(*rect, x, y))
-            .and_then(|(rect, _)| {
-                layout.path_nav.segments.iter().position(|segment| {
-                    inside(segment.rect.intersection_or_zero(layout.path_area), x, y)
-                        && inside(rect, x, y)
-                })
-            })
+        breadcrumb_segment_at(&layout.path_nav, x, y)
     } else {
         None
     };
