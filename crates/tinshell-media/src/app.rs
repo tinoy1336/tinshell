@@ -271,6 +271,8 @@ pub struct MediaApp {
     unload_requested: bool,
     frame_counter: u64,
     pub state: MediaState,
+    render_style: MediaStyle,
+    ui_style: UiStyle,
     pub placement: PlacementTracker,
     hypr: Box<dyn HyprlandBridge>,
     context: PlacementContext,
@@ -296,6 +298,8 @@ impl MediaApp {
         let app_id = env.identity.app_id(WindowAppId::Media);
         let state = MediaState::for_paths(&env.paths);
         let placement = PlacementTracker::new(PlacementConfig::new(app_id, "media-restore"));
+        let render_style = MediaStyle::from_store(&config);
+        let ui_style = UiStyle::builtin();
         let mut app = Self {
             env,
             config,
@@ -324,6 +328,8 @@ impl MediaApp {
             unload_requested: false,
             frame_counter: 0,
             state,
+            render_style,
+            ui_style,
             placement,
             hypr: Box::new(SystemHyprland::default()),
             context: PlacementContext::default(),
@@ -1380,22 +1386,25 @@ impl MediaApp {
             .ok_or_else(|| format!("media window '{id}' is not open"))?;
         let still_path = {
             let state = &self.windows[index].state;
-            (state.mode == MediaWindowMode::Viewer && !state.empty && !state.path.is_empty())
-                .then(|| state.path.clone())
+            (state.mode == MediaWindowMode::Viewer
+                && !state.empty
+                && !state.path.is_empty()
+                && state.animation.is_none())
+            .then(|| state.path.clone())
         };
         let still = match still_path {
             Some(path) => self.cached_still(&path).ok(),
             None => None,
         };
-        let style = MediaStyle::from_store(&self.config);
-        let ui = UiStyle::builtin();
+        let style = &self.render_style;
+        let ui = &self.ui_style;
         let width_f = f64::from(width.max(1));
         let height_f = f64::from(height.max(1));
         let state = &self.windows[index].state;
         let input = MediaRenderInput {
             state,
-            style: &style,
-            ui: &ui,
+            style,
+            ui,
             still: still.as_deref(),
             hover: MediaHover {
                 name: state.hover_name,
@@ -1419,6 +1428,7 @@ impl MediaApp {
 
     /// Refresh config-derived footer and seek state on every open window.
     pub fn refresh_view(&mut self) {
+        self.render_style = MediaStyle::from_store(&self.config);
         self.poll_interval_ms = PipelineConfig::from_store(&self.config).poll_interval_ms;
         self.next_poll_ms = self.now_ms + self.poll_interval_ms;
         self.frame_counter = self.frame_counter.wrapping_add(1);
@@ -1427,12 +1437,10 @@ impl MediaApp {
 
     fn layout_for(&self, id: usize) -> Option<MediaLayout> {
         let window = self.window(id)?;
-        let style = MediaStyle::from_store(&self.config);
-        let ui = UiStyle::builtin();
         Some(media_layout_for_state(
             &window.state,
-            &style,
-            &ui,
+            &self.render_style,
+            &self.ui_style,
             window.state.view_w,
             window.state.view_h,
         ))
@@ -1469,9 +1477,13 @@ impl MediaApp {
             .window(id)
             .filter(|window| window.state.editing)
             .map(|window| {
-                let style = MediaStyle::from_store(&self.config);
-                let ui = UiStyle::builtin();
-                crate::render::media_edit_cursor_at_x(&window.state, &style, &ui, &layout, x)
+                crate::render::media_edit_cursor_at_x(
+                    &window.state,
+                    &self.render_style,
+                    &self.ui_style,
+                    &layout,
+                    x,
+                )
             });
         match kind {
             PointerKind::Motion | PointerKind::Enter => {
@@ -1898,8 +1910,7 @@ impl MediaApp {
         let Some((serial, path)) = request else {
             return;
         };
-        let style = MediaStyle::from_store(&self.config);
-        match crate::render::render_drag_icon(&style) {
+        match crate::render::render_drag_icon(&self.render_style) {
             Ok(icon) => {
                 self.pending_drag_start = Some(DragStartRequest {
                     serial,
@@ -3043,6 +3054,25 @@ mod tests {
             "controls fade did not change the render fingerprint"
         );
         assert!(service.state.next_deadline_ms().is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn animated_viewer_render_skips_static_still_decode_cache() {
+        let dir = scratch("animated-viewer-cache");
+        let path = dir.join("loop.gif");
+        std::fs::write(&path, crate::animated::tests::two_frame_gif()).unwrap();
+        let path_s = path.to_string_lossy().into_owned();
+        let mut state = app(&dir);
+        state.open_path(Some(&path_s)).unwrap();
+        let id = state.active_window_id().unwrap();
+        assert!(state.window_state(id).unwrap().animation.is_some());
+        assert_eq!(state.window_state(id).unwrap().img_w, 2);
+        assert_eq!(state.window_state(id).unwrap().img_h, 1);
+        assert!(state.still_cache.get(&path_s).is_none());
+        let key = format!("media-{id}");
+        let _ = state.render_window(&key, 670, 380, 1.0).unwrap();
+        assert!(state.still_cache.get(&path_s).is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

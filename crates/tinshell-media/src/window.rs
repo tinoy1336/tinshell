@@ -386,6 +386,7 @@ impl MediaWindowState {
         self.mode = mode;
         if switched {
             self.stop_animation();
+            self.animation = None;
         }
         switched
     }
@@ -402,10 +403,6 @@ impl MediaWindowState {
         self.video_frame = None;
         self.art_frame = None;
         self.frame_cache.borrow_mut().clear();
-        if let Ok(surface) = tinshell_ui::load_still(Path::new(target)) {
-            self.img_w = surface.width().max(0) as u32;
-            self.img_h = surface.height().max(0) as u32;
-        }
         if media_kind(target) == MediaKind::AnimatedImage {
             let max_px = if matches!(self.zoom, Zoom::Scaled(scale) if scale == 1.0) {
                 u32::MAX
@@ -414,9 +411,18 @@ impl MediaWindowState {
                     .map_or(u32::MAX, |(width, height)| width.max(height))
             };
             if let Ok(mut player) = AnimatedPlayer::open(Path::new(target), max_px) {
+                let (width, height) = player.source_size();
                 player.start();
                 self.animation = Some(player);
+                self.img_w = width;
+                self.img_h = height;
+                self.controls.hide_deadline_ms = None;
+                return;
             }
+        }
+        if let Ok(surface) = tinshell_ui::load_still(Path::new(target)) {
+            self.img_w = surface.width().max(0) as u32;
+            self.img_h = surface.height().max(0) as u32;
         }
         self.controls.hide_deadline_ms = None;
     }
@@ -1187,7 +1193,7 @@ impl MediaWindowState {
 
     /// Earliest timer that changes this window's rendered frame.
     pub fn next_tick_deadline_ms(&self, now_ms: f64) -> Option<u64> {
-        if let Some(animation) = &self.animation {
+        if let Some(animation) = self.animation.as_ref().filter(|player| player.is_running()) {
             return Some(now_ms.max(0.0) as u64 + animation.delay_ms().max(1));
         }
         if self.controls.visible {
@@ -1556,8 +1562,26 @@ mod tests {
         state.advance_animation(100);
         assert_eq!(state.animation_frames(), 2);
         state.stop_animation();
+        assert_eq!(state.next_tick_deadline_ms(0.0), None);
         state.advance_animation(1000);
         assert_eq!(state.animation_frames(), 2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn switching_animated_viewer_to_transport_clears_animation_deadline() {
+        let dir = scratch("animated-transport");
+        let gif = dir.join("loop.gif");
+        let song = dir.join("tone.mp3");
+        fs::write(&gif, crate::animated::tests::two_frame_gif()).unwrap();
+        fs::write(&song, b"x").unwrap();
+        let mut state = MediaWindowState::new(MediaWindowSpec::new(0, 670.0, 380.0), dir.clone());
+        state.load(&gif.to_string_lossy());
+        assert!(state.next_tick_deadline_ms(0.0).is_some());
+        state.load(&song.to_string_lossy());
+        assert_eq!(state.mode, MediaWindowMode::Transport);
+        assert!(state.animation.is_none());
+        assert_eq!(state.next_tick_deadline_ms(0.0), None);
         let _ = fs::remove_dir_all(dir);
     }
 

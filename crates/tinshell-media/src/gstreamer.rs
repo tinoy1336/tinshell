@@ -753,6 +753,7 @@ mod sys {
         volume: f64,
         muted: bool,
         pending: Vec<BackendEvent>,
+        preroll_needed: bool,
         shutdown: bool,
     }
 
@@ -768,6 +769,7 @@ mod sys {
                 volume: 1.0,
                 muted: false,
                 pending: Vec::new(),
+                preroll_needed: true,
                 shutdown: false,
             })
         }
@@ -807,6 +809,7 @@ mod sys {
             self.pipeline = None;
             self.pending.clear();
             self.reported_playing = false;
+            self.preroll_needed = true;
             self.playing = playing;
             let pipeline = create_pipeline(&self.options, uri, self.volume, self.muted, playing)?;
             self.pipeline = Some(pipeline);
@@ -814,23 +817,33 @@ mod sys {
             Ok(())
         }
 
-        fn pull_video_frames(&self, events: &mut Vec<BackendEvent>) {
+        fn pull_video_frames(&mut self, events: &mut Vec<BackendEvent>) {
             let Some(sink) = self.pipeline.as_ref().and_then(|pipeline| pipeline.appsink) else {
                 return;
             };
+            let sink_ptr: *mut GstAppSink = sink.as_ptr().cast();
+            let mut latest: *mut GstSample = ptr::null_mut();
             for _ in 0..4 {
-                let mut sample = unsafe { gst_app_sink_try_pull_sample(sink.as_ptr().cast(), 0) };
-                if sample.is_null() {
-                    sample = unsafe { gst_app_sink_try_pull_preroll(sink.as_ptr().cast(), 0) };
-                }
+                let sample = unsafe { gst_app_sink_try_pull_sample(sink_ptr, 0) };
                 if sample.is_null() {
                     break;
                 }
-                let frame = sample_frame(sample);
-                unsafe { gst_sample_unref(sample) };
-                if let Some(frame) = frame {
-                    events.push(BackendEvent::VideoFrame(frame));
+                if !latest.is_null() {
+                    unsafe { gst_sample_unref(latest) };
                 }
+                latest = sample;
+            }
+            if latest.is_null() && self.preroll_needed {
+                latest = unsafe { gst_app_sink_try_pull_preroll(sink_ptr, 0) };
+            }
+            if latest.is_null() {
+                return;
+            }
+            let frame = sample_frame(latest);
+            unsafe { gst_sample_unref(latest) };
+            if let Some(frame) = frame {
+                self.preroll_needed = false;
+                events.push(BackendEvent::VideoFrame(frame));
             }
         }
 
@@ -900,6 +913,7 @@ mod sys {
             self.pipeline = None;
             self.playing = false;
             self.reported_playing = false;
+            self.preroll_needed = true;
             self.uri = None;
         }
 
@@ -913,6 +927,7 @@ mod sys {
                 1.0
             };
             let position = i64::try_from(position_ns).unwrap_or(i64::MAX);
+            self.preroll_needed = true;
             let ok = unsafe {
                 gst_element_seek(
                     pipeline.element.as_ptr(),
@@ -1373,6 +1388,21 @@ mod sys {
                 !events
                     .iter()
                     .any(|event| matches!(event, BackendEvent::Error(_)))
+            );
+
+            backend.set_playing(false);
+            let _ = wait_for(&mut backend, Duration::from_secs(2), |events| {
+                events
+                    .iter()
+                    .any(|event| matches!(event, BackendEvent::StateChanged { playing: false }))
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            let repeated = backend.poll();
+            assert!(
+                !repeated
+                    .iter()
+                    .any(|event| matches!(event, BackendEvent::VideoFrame(_))),
+                "paused video poll emitted another frame"
             );
             backend.stop();
             let _ = fs::remove_dir_all(dir);

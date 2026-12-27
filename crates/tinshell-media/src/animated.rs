@@ -513,6 +513,8 @@ pub struct AnimatedPlayer {
     id: u64,
     state: AnimatedPlayerState,
     frames: Vec<AnimationFrame>,
+    source_width: u32,
+    source_height: u32,
     current: usize,
     elapsed_ms: u64,
     pending_delay_ms: u64,
@@ -523,6 +525,8 @@ impl AnimatedPlayer {
     pub fn open(path: &std::path::Path, max_px: u32) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|error| error.to_string())?;
         let decoded = decode_animation(&bytes)?;
+        let source_width = decoded.width;
+        let source_height = decoded.height;
         let state = AnimatedPlayerState::new(max_px);
         let frames = decoded
             .frames
@@ -545,6 +549,8 @@ impl AnimatedPlayer {
             id: next_player_id(),
             state,
             frames,
+            source_width,
+            source_height,
             current: 0,
             elapsed_ms: 0,
             pending_delay_ms: MIN_DELAY_MS,
@@ -556,11 +562,15 @@ impl AnimatedPlayer {
         if frames.is_empty() {
             return Err("animation has no frames".to_string());
         }
+        let source_width = frames.iter().map(|frame| frame.width).max().unwrap_or(0);
+        let source_height = frames.iter().map(|frame| frame.height).max().unwrap_or(0);
         let state = AnimatedPlayerState::new(max_px);
         Ok(Self {
             id: next_player_id(),
             state,
             frames,
+            source_width,
+            source_height,
             current: 0,
             elapsed_ms: 0,
             pending_delay_ms: MIN_DELAY_MS,
@@ -570,6 +580,11 @@ impl AnimatedPlayer {
     /// Stable identity for per-player frame caches.
     pub fn identity(&self) -> u64 {
         self.id
+    }
+
+    /// Original canvas size before the frame-size cap.
+    pub fn source_size(&self) -> (u32, u32) {
+        (self.source_width, self.source_height)
     }
 
     /// Start the clock and paint the first frame immediately.
@@ -646,13 +661,17 @@ fn scale_rgba(frame: &AnimationFrame, width: u32, height: u32) -> Vec<u8> {
         return Vec::new();
     }
     let mut out = vec![0u8; (width * height * 4) as usize];
+    let source_stride = frame.width as usize * 4;
+    let dest_stride = width as usize * 4;
+    let x_map: Vec<usize> = (0..width)
+        .map(|x| ((u64::from(x) * u64::from(frame.width)) / u64::from(width)) as usize * 4)
+        .collect();
     for y in 0..height {
-        for x in 0..width {
-            let sx = ((u64::from(x) * u64::from(frame.width)) / u64::from(width)) as u32;
-            let sy = ((u64::from(y) * u64::from(frame.height)) / u64::from(height)) as u32;
-            let source = frame.pixel(sx, sy);
-            let offset = ((y * width + x) * 4) as usize;
-            out[offset..offset + 4].copy_from_slice(&source);
+        let sy = ((u64::from(y) * u64::from(frame.height)) / u64::from(height)) as usize;
+        let source_row = &frame.rgba[sy * source_stride..(sy + 1) * source_stride];
+        let dest_row = &mut out[y as usize * dest_stride..(y as usize + 1) * dest_stride];
+        for (x, sx) in x_map.iter().enumerate() {
+            dest_row[x * 4..x * 4 + 4].copy_from_slice(&source_row[*sx..*sx + 4]);
         }
     }
     out
@@ -839,6 +858,8 @@ pub(crate) mod tests {
         let player = AnimatedPlayer::open(&path, 1).unwrap();
         assert_eq!(player.current().width, 1);
         assert_eq!(player.current().height, 1);
+        assert_eq!(player.current().pixel(0, 0), [255, 0, 0, 255]);
+        assert_eq!(player.source_size(), (2, 1));
         let _ = fs::remove_dir_all(dir);
     }
 }
