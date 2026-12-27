@@ -4,6 +4,7 @@
 use cairo::{Format, ImageSurface};
 use tinshell_draw::{Canvas, CornerRadii, GskShadow, Paint, Rect, TextStyle, TextStyleWeight};
 use tinshell_ui::chrome::{draw_status_fallback_line, status_bar_rect};
+use tinshell_ui::loading;
 use tinshell_ui::text::style_text;
 use tinshell_ui::{
     HeadlessSurface, HitMap, HitRegion, LayoutMetrics, RenderTarget, TextAlign, UiError, UiStyle,
@@ -116,6 +117,8 @@ pub fn media_hit_map(layout: &MediaLayout) -> HitMap {
 
 /// Window corner radius from the GTK CSD theme.
 pub const WINDOW_RADIUS: f64 = 12.0;
+/// Centred loading dots size in logical pixels.
+const LOADING_DOTS_SIZE: f64 = 18.0;
 /// Filename editor font size from the media stylesheet.
 const EDIT_FONT_SIZE: f64 = 12.0;
 /// Gtk.Entry selection fill from the Adwaita theme: accent at 0.3 alpha.
@@ -473,7 +476,21 @@ pub fn draw_media_window(canvas: &Canvas, input: &MediaRenderInput<'_>) -> Media
     canvas.fill_rect(surface, input.style.card);
 
     let state = input.state;
-    if let Some(label) = empty_footer_label(state) {
+    if state.loading {
+        let dots = loading::layout(
+            &input.ui.font_family,
+            LOADING_DOTS_SIZE,
+            surface,
+            state.loading_frame,
+        );
+        dots.paint(
+            canvas,
+            &input.ui.font_family,
+            LOADING_DOTS_SIZE,
+            input.style.text.with_alpha(0.45),
+            input.style.text,
+        );
+    } else if let Some(label) = empty_footer_label(state) {
         if let Some(footer) = layout.footer {
             let muted = input.style.text.with_alpha(0.5);
             draw_status_fallback_line(canvas, &input.ui.font_family, footer, label, muted);
@@ -503,6 +520,9 @@ pub fn compute_media_layout(canvas: &Canvas, input: &MediaRenderInput<'_>) -> Me
         surface,
         ..MediaLayout::default()
     };
+    if state.loading {
+        return layout;
+    }
     if state.empty {
         layout.footer = Some(status_bar_rect(input.width, input.height));
         return layout;
@@ -1042,6 +1062,47 @@ mod tests {
             .count();
         assert!(painted > 0, "empty footer must paint the no media label");
         assert_eq!(empty_footer_label(&state), Some("no media"));
+    }
+
+    #[test]
+    fn loading_window_paints_centred_dots_without_footer_or_hits() {
+        let mut state =
+            MediaWindowState::new(MediaWindowSpec::new(0, 670.0, 380.0), PathBuf::from("/tmp"));
+        state.begin_loading();
+        state.loading_frame = 2;
+        let (layout, surface) = render(&state, MediaHover::default());
+        assert_eq!(layout.footer, None);
+        assert_eq!(layout.controls, None);
+        assert_eq!(layout.name, None);
+        assert_eq!(layout.zoom, None);
+        assert_eq!(layout.seek, None);
+        assert_eq!(layout.picture, None);
+        assert!(media_hit_map(&layout).regions().is_empty());
+        let card = pixel(&surface, 300, 300);
+        let dots = loading::layout(
+            &UiStyle::builtin().font_family,
+            LOADING_DOTS_SIZE,
+            layout.surface,
+            2,
+        );
+        let mut painted = 0usize;
+        for rect in dots.rects {
+            for y in rect.y.floor() as i32..=rect.bottom().ceil() as i32 {
+                for x in rect.x.floor() as i32..=rect.right().ceil() as i32 {
+                    if x >= 0 && y >= 0 && pixel(&surface, x, y) != card {
+                        painted += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            painted > 0,
+            "loading placeholder must paint its centred dots"
+        );
+        let centre_x = dots.bounds.x + dots.bounds.width / 2.0;
+        let centre_y = dots.bounds.y + dots.bounds.height / 2.0;
+        assert!((centre_x - 335.0).abs() <= 1.5);
+        assert!((centre_y - 190.0).abs() <= 1.5);
     }
 
     #[test]

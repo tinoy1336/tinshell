@@ -237,6 +237,8 @@ pub struct MediaWindowState {
     pub spec: MediaWindowSpec,
     pub mode: MediaWindowMode,
     pub empty: bool,
+    pub loading: bool,
+    pub loading_frame: u8,
     pub path: String,
     pub ring: Vec<String>,
     pub ring_path: Option<String>,
@@ -286,6 +288,8 @@ impl MediaWindowState {
             spec,
             mode: MediaWindowMode::Transport,
             empty: true,
+            loading: false,
+            loading_frame: 0,
             path: String::new(),
             ring: Vec::new(),
             ring_path: None,
@@ -371,14 +375,99 @@ impl MediaWindowState {
     }
 
     pub fn footer_visible(&self) -> bool {
-        self.mode == MediaWindowMode::Viewer && !self.empty
+        !self.loading && self.mode == MediaWindowMode::Viewer && !self.empty
     }
 
     pub fn placeholder_visible(&self) -> bool {
-        !self.empty
+        !self.loading
+            && !self.empty
             && self.mode == MediaWindowMode::Transport
             && self.video_frame.is_none()
             && self.art_frame.is_none()
+    }
+
+    /// Enter the uninteractible placeholder phase while content is prepared.
+    pub fn begin_loading(&mut self) {
+        self.loading = true;
+        self.loading_frame = 0;
+        self.editing = false;
+        self.scrubbing = false;
+        self.scrub_fraction = 0.0;
+        self.hover_name = false;
+        self.hover_zoom = false;
+        self.controls.hide_deadline_ms = None;
+    }
+
+    pub fn end_loading(&mut self) {
+        self.loading = false;
+        self.loading_frame = 0;
+    }
+
+    pub fn advance_loading_frame(&mut self) {
+        if self.loading {
+            self.loading_frame = (self.loading_frame + 1) % tinshell_ui::loading::FRAME_COUNT;
+        }
+    }
+
+    /// Apply a background-prepared viewer still or animation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_prepared_viewer(
+        &mut self,
+        path: &str,
+        ring: Vec<String>,
+        ring_path: Option<String>,
+        ring_index: isize,
+        animation: Option<AnimatedPlayer>,
+        img_w: u32,
+        img_h: u32,
+    ) {
+        self.loading = false;
+        self.loading_frame = 0;
+        self.ring = ring;
+        self.ring_path = ring_path;
+        self.ring_index = ring_index;
+        self.empty = false;
+        self.enter_mode(MediaWindowMode::Viewer);
+        self.path = path.to_string();
+        self.zoom = Zoom::Fit;
+        self.stop_animation();
+        self.animation = None;
+        self.img_w = 0;
+        self.img_h = 0;
+        self.video_frame = None;
+        self.art_frame = None;
+        self.frame_cache.borrow_mut().clear();
+        if let Some(mut player) = animation {
+            let (width, height) = player.source_size();
+            player.start();
+            self.animation = Some(player);
+            self.img_w = width;
+            self.img_h = height;
+        } else {
+            self.img_w = img_w;
+            self.img_h = img_h;
+        }
+        self.controls.hide_deadline_ms = None;
+    }
+
+    /// Apply a background-prepared transport target before opening its pipeline.
+    pub fn apply_prepared_transport(&mut self, target: &str) {
+        self.loading = false;
+        self.loading_frame = 0;
+        self.ring.clear();
+        self.ring_path = None;
+        self.ring_index = -1;
+        self.empty = false;
+        self.enter_mode(MediaWindowMode::Transport);
+        self.stop_animation();
+        self.animation = None;
+        self.path = target.to_string();
+        self.zoom = Zoom::Fit;
+        self.video_frame = None;
+        self.art_frame = None;
+        self.frame_cache.borrow_mut().clear();
+        self.time_pos = Some(0.0);
+        self.duration = None;
     }
 
     pub fn enter_mode(&mut self, mode: MediaWindowMode) -> bool {
@@ -495,7 +584,7 @@ impl MediaWindowState {
 
     /// Step through the folder ring; no-op without a ring.
     pub fn step(&mut self, delta: isize) {
-        if self.mode != MediaWindowMode::Viewer || self.ring.is_empty() {
+        if self.loading || self.mode != MediaWindowMode::Viewer || self.ring.is_empty() {
             return;
         }
         let len = self.ring.len() as isize;
@@ -529,7 +618,7 @@ impl MediaWindowState {
     /// Apply a zoom action. A step out of fit starts from the scale fit
     /// computed, never from 100%.
     pub fn set_zoom(&mut self, action: ZoomAction) {
-        if self.empty {
+        if self.empty || self.loading {
             return;
         }
         self.zoom = match action {
@@ -650,7 +739,7 @@ impl MediaWindowState {
 
     /// Wheel or touchpad scroll over the window steps the zoom.
     pub fn apply_scroll(&mut self, dy: f64, touchpad_unit: bool) -> bool {
-        if self.empty {
+        if self.empty || self.loading {
             return false;
         }
         let step = if touchpad_unit {
@@ -688,6 +777,9 @@ impl MediaWindowState {
     /// keys work in either mode while a media is loaded, and Space toggles
     /// transport only in transport mode.
     pub fn handle_key(&mut self, key: Key, modifiers: Modifiers) -> KeyOutcome {
+        if self.loading {
+            return KeyOutcome::Unhandled;
+        }
         if key == Key::Right {
             if self.mode != MediaWindowMode::Viewer {
                 return KeyOutcome::Unhandled;
@@ -721,7 +813,7 @@ impl MediaWindowState {
 
     /// Show the transport controls and restart the auto-hide timer.
     pub fn show_controls(&mut self, now_ms: f64, auto_hide_ms: f64) {
-        if self.empty {
+        if self.empty || self.loading {
             return;
         }
         self.controls.hide_deadline_ms = None;
@@ -920,7 +1012,7 @@ impl MediaWindowState {
     }
 
     pub fn begin_edit(&mut self) -> bool {
-        if self.torn || self.path.is_empty() {
+        if self.torn || self.loading || self.path.is_empty() {
             return false;
         }
         self.editing = true;

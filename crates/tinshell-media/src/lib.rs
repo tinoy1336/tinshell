@@ -9,6 +9,7 @@ pub mod classify;
 pub mod commands;
 pub mod config;
 pub mod gstreamer;
+pub mod media_load;
 pub mod mpris;
 pub mod path;
 pub mod picker;

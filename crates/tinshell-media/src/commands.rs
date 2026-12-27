@@ -84,6 +84,9 @@ fn no_media() -> Reply {
 }
 
 fn require_transport(app: &MediaApp) -> Option<Reply> {
+    if app.active_window_loading() {
+        return Some(Reply::error(ErrorKind::Busy, "media loading"));
+    }
     if app.active_transport_id().is_none() {
         return Some(no_media());
     }
@@ -93,7 +96,7 @@ fn require_transport(app: &MediaApp) -> Option<Reply> {
 fn open(app: &mut MediaApp, args: &[String]) -> Reply {
     let joined = args.join(" ");
     let path = (!joined.is_empty()).then_some(joined.as_str());
-    match app.open_path(path) {
+    match app.open_path_deferred(path) {
         Ok(()) => Reply::text("ok"),
         Err(reason) => Reply::error(ErrorKind::InvalidValue, reason),
     }
@@ -102,7 +105,7 @@ fn open(app: &mut MediaApp, args: &[String]) -> Reply {
 fn new_window(app: &mut MediaApp, args: &[String]) -> Reply {
     let joined = args.join(" ");
     let path = (!joined.is_empty()).then_some(joined.as_str());
-    match app.new_surface(path) {
+    match app.new_surface_deferred(path) {
         Ok(()) => Reply::text("ok"),
         Err(reason) => Reply::error(ErrorKind::InvalidValue, reason),
     }
@@ -124,13 +127,10 @@ fn ring(app: &mut MediaApp, args: &[String]) -> Reply {
     if target.is_empty() {
         return Reply::error(ErrorKind::Usage, "usage: ring <path|dir>");
     }
-    if !app.ring_path(&target) {
-        return Reply::error(
-            ErrorKind::InvalidValue,
-            format!("no still images at {target}"),
-        );
+    match app.ring_path_deferred(&target) {
+        Ok(()) => Reply::text("ok"),
+        Err(reason) => Reply::error(ErrorKind::InvalidValue, reason),
     }
-    Reply::text("ok")
 }
 
 fn close(app: &mut MediaApp, _args: &[String]) -> Reply {
@@ -719,10 +719,31 @@ mod tests {
         std::fs::write(path, bytes).unwrap();
     }
 
+    fn settle_media_loads(state: &mut MediaApp) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while state.has_pending_loads() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "media load did not settle"
+            );
+            let next = state.now_ms.max(0.0) as u64 + 20;
+            state.tick(next as f64);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        state.tick(state.now_ms + 20.0);
+    }
+
     fn invoke(app: &mut MediaApp, argv: &[&str]) -> Reply {
         let registry = app.register_commands();
         let argv: Vec<String> = argv.iter().map(|part| (*part).to_string()).collect();
-        registry.invoke(app, &argv)
+        let reply = registry.invoke(app, &argv);
+        if matches!(
+            argv.get(1).map(String::as_str),
+            Some("open" | "new" | "ring")
+        ) {
+            settle_media_loads(app);
+        }
+        reply
     }
 
     #[test]
@@ -1403,16 +1424,53 @@ mod tests {
     }
 
     #[test]
+    fn deferred_open_blocks_transport_commands_until_ready() {
+        let dir = scratch("cmd-deferred");
+        let a = audio(&dir, "a.mp3");
+        let mut state = app_with(&dir);
+        let registry = state.register_commands();
+        let open_args = vec!["media".to_string(), "open".to_string(), a.clone()];
+        assert_eq!(registry.invoke(&mut state, &open_args), Reply::text("ok"));
+        assert!(state.active_window_loading());
+        for argv in [
+            vec!["media".to_string(), "toggle".to_string()],
+            vec!["media".to_string(), "seek".to_string(), "+1".to_string()],
+            vec!["media".to_string(), "volume".to_string(), "50".to_string()],
+        ] {
+            assert!(matches!(
+                registry.invoke(&mut state, &argv),
+                Reply::Error {
+                    error: ErrorKind::Busy,
+                    ..
+                }
+            ));
+        }
+        settle_media_loads(&mut state);
+        assert_eq!(
+            registry.invoke(&mut state, &["media".into(), "toggle".into()]),
+            Reply::text("ok")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn startup_arguments_open_or_create_without_double_loading() {
         let dir = scratch("startup");
         let a = audio(&dir, "a.mp3");
-        let state = MediaApp::mount_with_factory(
+        let mut state = MediaApp::mount_with_factory(
             env(&dir),
             &["open".into(), a.clone()],
             Box::new(|| Box::new(UnavailableBackend)),
         )
         .unwrap();
         assert_eq!(state.window_count(), 1);
+        assert!(
+            state
+                .window_state(state.active_window_id().unwrap())
+                .unwrap()
+                .loading
+        );
+        settle_media_loads(&mut state);
         assert_eq!(
             state
                 .window_state(state.active_window_id().unwrap())
@@ -1420,13 +1478,21 @@ mod tests {
                 .path,
             a
         );
-        let state = MediaApp::mount_with_factory(
+        let mut state = MediaApp::mount_with_factory(
             env(&dir),
             &["new".into(), a.clone()],
             Box::new(|| Box::new(UnavailableBackend)),
         )
         .unwrap();
         assert_eq!(state.window_count(), 1);
+        settle_media_loads(&mut state);
+        assert_eq!(
+            state
+                .window_state(state.active_window_id().unwrap())
+                .unwrap()
+                .path,
+            a
+        );
         assert!(matches!(
             MediaApp::mount(env(&dir), &["bogus".into()]),
             Err(tinshell_app::AppError::Config(_))

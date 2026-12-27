@@ -33,6 +33,7 @@ use crate::classify::media_kind;
 use crate::commands;
 use crate::config;
 use crate::gstreamer::default_backend;
+use crate::media_load::{PendingMediaLoad, PreparedMedia};
 use crate::mpris::{MprisCommand, MprisServer};
 use crate::picker;
 use crate::pipeline::{
@@ -169,6 +170,7 @@ pub struct MediaWindow {
     pub state: MediaWindowState,
     pub pipeline: Pipeline,
     events: Rc<RefCell<Vec<MediaEvent>>>,
+    still_surface: Option<(String, Rc<ImageSurface>)>,
 }
 
 struct PickerTask {
@@ -349,6 +351,8 @@ pub struct MediaApp {
     pub now_ms: f64,
     last_tick_ms: f64,
     preloads: VecDeque<(usize, String, f64)>,
+    loads: Vec<PendingMediaLoad>,
+    load_frame_ms: Option<u64>,
     pickers: Vec<PickerTask>,
     picker_bus_address: Option<String>,
     pending_drag_start: Option<DragStartRequest>,
@@ -369,17 +373,27 @@ pub struct MediaApp {
     outputs: Vec<OutputInfo>,
     state_deadline_ms: Option<u64>,
     restored: bool,
+    warm_backend_on_worker: bool,
 }
 
 impl MediaApp {
     pub fn mount(env: AppEnv, args: &[String]) -> Result<Self, AppError> {
-        Self::mount_with_factory(env, args, Box::new(default_backend))
+        Self::mount_with_options(env, args, Box::new(default_backend), true)
     }
 
     pub fn mount_with_factory(
         env: AppEnv,
         args: &[String],
         factory: BackendFactory,
+    ) -> Result<Self, AppError> {
+        Self::mount_with_options(env, args, factory, false)
+    }
+
+    fn mount_with_options(
+        env: AppEnv,
+        args: &[String],
+        factory: BackendFactory,
+        warm_backend_on_worker: bool,
     ) -> Result<Self, AppError> {
         let mut config = config::open(&env.paths);
         config::prune_removed_keys(&mut config);
@@ -408,6 +422,8 @@ impl MediaApp {
             now_ms: 0.0,
             last_tick_ms: 0.0,
             preloads: VecDeque::new(),
+            loads: Vec::new(),
+            load_frame_ms: None,
             pickers: Vec::new(),
             picker_bus_address: None,
             pending_drag_start: None,
@@ -428,6 +444,7 @@ impl MediaApp {
             outputs: Vec::new(),
             state_deadline_ms: None,
             restored: false,
+            warm_backend_on_worker,
         };
         if let Some(action) = args.first() {
             match action.as_str() {
@@ -438,9 +455,9 @@ impl MediaApp {
                         None
                     };
                     let result = if action == "new" {
-                        app.new_surface(path.as_deref())
+                        app.new_surface_deferred(path.as_deref())
                     } else {
-                        app.open_path(path.as_deref())
+                        app.open_path_deferred(path.as_deref())
                     };
                     let _ = result;
                 }
@@ -909,6 +926,7 @@ impl MediaApp {
             state,
             pipeline,
             events,
+            still_surface: None,
         };
         let id = window.id;
         self.windows.push(window);
@@ -939,7 +957,7 @@ impl MediaApp {
 
     /// Next animation, control fade or position-poll deadline.
     pub fn next_deadline_ms(&self) -> Option<u64> {
-        if self.windows.is_empty() && self.state_deadline_ms.is_none() {
+        if self.windows.is_empty() && self.state_deadline_ms.is_none() && self.loads.is_empty() {
             return None;
         }
         let mut next = Some(self.next_poll_ms.max(0.0) as u64);
@@ -957,6 +975,7 @@ impl MediaApp {
         }
         for deadline in [
             self.state_deadline_ms,
+            self.load_frame_ms,
             self.placement.poll_deadline(),
             self.placement.write_deadline(),
             self.placement.failsafe_deadline(),
@@ -984,6 +1003,8 @@ impl MediaApp {
             };
             mode.hash(&mut hasher);
             state.empty.hash(&mut hasher);
+            state.loading.hash(&mut hasher);
+            state.loading_frame.hash(&mut hasher);
             state.path.hash(&mut hasher);
             state.ring.len().hash(&mut hasher);
             state.ring_index.hash(&mut hasher);
@@ -1034,6 +1055,8 @@ impl MediaApp {
             task.cancel
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        self.loads.clear();
+        self.load_frame_ms = None;
         self.windows.clear();
         self.active = ActiveMedia::new();
         self.preloads.clear();
@@ -1253,6 +1276,7 @@ impl MediaApp {
             state,
             pipeline,
             events,
+            still_surface: None,
         });
         let title = self.windows[index].state.spec.title();
         let geometry = {
@@ -1298,10 +1322,13 @@ impl MediaApp {
     }
 
     fn load_into(&mut self, id: usize, path: &str) {
+        self.loads.retain(|load| load.window_id != id);
         let transport = !crate::classify::is_still_image(path);
         let now = self.now_ms;
         let auto_hide = self.auto_hide_ms();
         if let Some(window) = self.window_mut(id) {
+            window.state.end_loading();
+            window.still_surface = None;
             window.state.load(path);
             if transport {
                 window.pipeline.open(path);
@@ -1318,10 +1345,197 @@ impl MediaApp {
         self.mark_state_changed();
     }
 
+    /// Open a path through the deferred background loader used by commands
+    /// and cold-start arguments.
+    pub fn open_path_deferred(&mut self, path: Option<&str>) -> Result<(), String> {
+        let resolved = match path {
+            Some(target) => match resolve_target(target, &self.env.paths.home) {
+                Target::Resolved(path) => Some(path),
+                Target::Refused(reason) => return Err(reason),
+            },
+            None => None,
+        };
+        if let Some(index) = self.active_index() {
+            let id = self.windows[index].id;
+            self.focus_id(id);
+            if let Some(path) = resolved {
+                self.begin_media_load(id, path, false)?;
+            }
+            return Ok(());
+        }
+        let id = self.create_window(None, None);
+        if let Some(path) = resolved {
+            self.begin_media_load(id, path, false)?;
+        }
+        Ok(())
+    }
+
+    /// Create one window and start its deferred background load.
+    pub fn new_surface_deferred(&mut self, path: Option<&str>) -> Result<(), String> {
+        let resolved = match path {
+            Some(target) => match resolve_target(target, &self.env.paths.home) {
+                Target::Resolved(path) => Some(path),
+                Target::Refused(reason) => return Err(reason),
+            },
+            None => None,
+        };
+        let id = self.create_window(None, None);
+        if let Some(path) = resolved {
+            self.begin_media_load(id, path, false)?;
+        }
+        Ok(())
+    }
+
+    fn begin_media_load(
+        &mut self,
+        id: usize,
+        target: String,
+        ring_request: bool,
+    ) -> Result<(), String> {
+        self.loads.retain(|load| load.window_id != id);
+        let Some(window) = self.window_mut(id) else {
+            return Err("media window is not open".to_string());
+        };
+        window.state.begin_loading();
+        window.state.prompted = true;
+        window.still_surface = None;
+        let gif_cap = self
+            .window(id)
+            .and_then(|window| window.state.still_cap())
+            .map_or(u32::MAX, |(width, height)| width.max(height));
+        let now_u64 = self.now_ms.max(0.0) as u64;
+        match PendingMediaLoad::spawn(
+            id,
+            target,
+            ring_request,
+            gif_cap,
+            self.warm_backend_on_worker,
+            self.env.paths.home.clone(),
+        ) {
+            Ok(load) => {
+                self.loads.push(load);
+                self.load_frame_ms = Some(now_u64.saturating_add(tinshell_ui::loading::FRAME_MS));
+                self.refresh_active();
+                self.mark_state_changed();
+                self.pump();
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(window) = self.window_mut(id) {
+                    window.state.end_loading();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn poll_media_loads(&mut self) {
+        if self.loads.is_empty() {
+            return;
+        }
+        let mut remaining = Vec::new();
+        let mut completed = Vec::new();
+        for load in self.loads.drain(..) {
+            match load.poll() {
+                Some(result) => completed.push((load.window_id, result)),
+                None => remaining.push(load),
+            }
+        }
+        self.loads = remaining;
+        for (id, result) in completed {
+            match result {
+                Ok(prepared) => self.apply_prepared_media(id, prepared),
+                Err(_) => self.fail_media_load(id),
+            }
+        }
+        if self.loads.is_empty() && !self.windows.iter().any(|window| window.state.loading) {
+            self.load_frame_ms = None;
+        }
+    }
+
+    fn advance_loading_frames(&mut self, now_ms: u64) {
+        if self.windows.iter().all(|window| !window.state.loading) && self.loads.is_empty() {
+            self.load_frame_ms = None;
+            return;
+        }
+        if self.load_frame_ms.is_none_or(|deadline| now_ms >= deadline) {
+            for window in &mut self.windows {
+                window.state.advance_loading_frame();
+            }
+            self.load_frame_ms = Some(now_ms.saturating_add(tinshell_ui::loading::FRAME_MS));
+        }
+    }
+
+    fn apply_prepared_media(&mut self, id: usize, prepared: PreparedMedia) {
+        let PreparedMedia {
+            path,
+            mode,
+            ring,
+            ring_path,
+            ring_index,
+            still,
+            animation,
+            img_w,
+            img_h,
+        } = prepared;
+        let prepared_surface = if mode == MediaWindowMode::Viewer {
+            match still {
+                Some(still) => still.into_surface().ok().map(|surface| {
+                    let surface = Rc::new(surface);
+                    self.still_cache.insert(path.clone(), Rc::clone(&surface));
+                    (path.clone(), surface)
+                }),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let now = self.now_ms;
+        let auto_hide = self.auto_hide_ms();
+        if let Some(window) = self.window_mut(id) {
+            if mode == MediaWindowMode::Viewer {
+                window.state.apply_prepared_viewer(
+                    &path, ring, ring_path, ring_index, animation, img_w, img_h,
+                );
+                window.pipeline.clear_playlist();
+                window.state.time_pos = None;
+                window.state.duration = None;
+                window.still_surface = prepared_surface;
+            } else {
+                window.state.apply_prepared_transport(&path);
+                window.pipeline.open(&path);
+                window.state.show_controls(now, auto_hide);
+                window.still_surface = None;
+            }
+        }
+        self.refresh_preload_schedule(id);
+        self.refresh_active();
+        self.pump();
+        self.mark_state_changed();
+    }
+
+    fn fail_media_load(&mut self, id: usize) {
+        if let Some(window) = self.window_mut(id) {
+            window.state.end_loading();
+        }
+        self.refresh_active();
+        self.mark_state_changed();
+    }
+
+    pub fn active_window_loading(&self) -> bool {
+        self.active_index()
+            .is_some_and(|index| self.windows[index].state.loading)
+    }
+
+    /// True while any window or background loader is preparing media.
+    pub fn has_pending_loads(&self) -> bool {
+        !self.loads.is_empty() || self.windows.iter().any(|window| window.state.loading)
+    }
+
     /// Current file backing a window, if it is a local path rather than a stream URL.
     fn current_media_path(&self, id: usize) -> Option<String> {
         let window = self.window(id)?;
-        if window.state.empty {
+        if window.state.empty || window.state.loading {
             return None;
         }
         let path = if window.state.mode == MediaWindowMode::Transport {
@@ -1357,18 +1571,20 @@ impl MediaApp {
             .filter(|id| self.index_of(*id).is_some())
             .or_else(|| self.active_index().map(|index| self.windows[index].id));
         if let Some(id) = window_id {
+            if self.window(id).is_some_and(|window| window.state.loading) {
+                return true;
+            }
             self.cancel_picker(id);
             if let Some(window) = self.window_mut(id) {
                 let _ = window.state.end_edit(false);
                 window.state.scrubbing = false;
             }
             self.focus_id(id);
-            self.load_into(id, &path);
-        } else {
-            let id = self.create_window(Some(path), None);
-            self.focus_id(id);
+            return self.begin_media_load(id, path, false).is_ok();
         }
-        true
+        let id = self.create_window(None, None);
+        self.focus_id(id);
+        self.begin_media_load(id, path, false).is_ok()
     }
 
     pub fn new_surface(&mut self, path: Option<&str>) -> Result<(), String> {
@@ -1409,19 +1625,36 @@ impl MediaApp {
         true
     }
 
+    pub fn ring_path_deferred(&mut self, target: &str) -> Result<(), String> {
+        if ring_for(target).is_none() {
+            return Err(format!("no still images at {target}"));
+        }
+        let id = if let Some(index) = self.active_index() {
+            let id = self.windows[index].id;
+            self.focus_id(id);
+            id
+        } else {
+            self.create_window(None, None)
+        };
+        self.begin_media_load(id, target.to_string(), true)
+    }
+
     pub fn append_to_active(&mut self, target: &str) -> Result<(), String> {
         let path = match resolve_target(target, &self.env.paths.home) {
             Target::Resolved(path) => path,
             Target::Refused(reason) => return Err(reason),
         };
+        if self.active_window_loading() {
+            return Ok(());
+        }
         if let Some(index) = self.active_transport_index() {
             self.windows[index].pipeline.append(&path);
             self.pump();
             self.mark_state_changed();
             return Ok(());
         }
-        self.create_window(Some(path), None);
-        Ok(())
+        let id = self.create_window(None, None);
+        self.begin_media_load(id, path, false)
     }
 
     pub fn close_active(&mut self) -> bool {
@@ -1460,6 +1693,7 @@ impl MediaApp {
             fill_output_identity(&mut geometry, &context);
             self.record_closed_window(payload, geometry);
         }
+        self.loads.retain(|load| load.window_id != id);
         let mut window = self.windows.remove(index);
         window.state.torn = true;
         window.state.stop_animation();
@@ -1507,14 +1741,22 @@ impl MediaApp {
             let state = &self.windows[index].state;
             (state.mode == MediaWindowMode::Viewer
                 && !state.empty
+                && !state.loading
                 && !state.path.is_empty()
                 && state.animation.is_none())
             .then(|| state.path.clone())
         };
         let square_corners = self.placement.is_sole_tiled(&media_window_key(id));
-        let still = match still_path {
-            Some(path) => self.cached_still(&path).ok(),
-            None => None,
+        let prepared_still = still_path.as_ref().and_then(|path| {
+            self.windows[index]
+                .still_surface
+                .as_ref()
+                .filter(|(cached, _)| cached == path)
+                .map(|(_, surface)| Rc::clone(surface))
+        });
+        let still = match prepared_still {
+            Some(surface) => Some(surface),
+            None => still_path.and_then(|path| self.cached_still(&path).ok()),
         };
         let style = &self.render_style;
         let ui = &self.ui_style;
@@ -1573,7 +1815,7 @@ impl MediaApp {
         };
         let outcome = window.state.end_edit(commit);
         if let EditOutcome::Load(path) = &outcome {
-            self.load_into(id, path);
+            let _ = self.begin_media_load(id, path.clone(), false);
         }
         outcome
     }
@@ -1587,6 +1829,9 @@ impl MediaApp {
         serial: Option<u32>,
         allow_drag: bool,
     ) -> bool {
+        if self.window(id).is_some_and(|window| window.state.loading) {
+            return true;
+        }
         let Some(layout) = self.layout_for(id) else {
             return false;
         };
@@ -1765,6 +2010,9 @@ impl MediaApp {
         let Some(index) = self.active_index() else {
             return false;
         };
+        if self.windows[index].state.loading {
+            return false;
+        }
         self.windows[index].state.set_zoom(action);
         self.pump();
         self.mark_state_changed();
@@ -1803,7 +2051,7 @@ impl MediaApp {
         for index in 0..self.windows.len() {
             let events: Vec<MediaEvent> =
                 self.windows[index].events.borrow_mut().drain(..).collect();
-            if events.is_empty() {
+            if events.is_empty() || self.windows[index].state.loading {
                 continue;
             }
             let id = self.windows[index].id;
@@ -1885,11 +2133,15 @@ impl MediaApp {
         let elapsed = (now_ms - self.last_tick_ms).max(0.0);
         self.last_tick_ms = now_ms;
         self.now_ms = now_ms;
+        self.poll_media_loads();
         self.drain_pickers();
         for window in &mut self.windows {
             window.state.tick_controls(now_ms);
-            window.state.advance_animation(elapsed.round() as u64);
+            if !window.state.loading {
+                window.state.advance_animation(elapsed.round() as u64);
+            }
         }
+        self.advance_loading_frames(now_ms.max(0.0) as u64);
         while let Some((_, target)) = self.take_preload_due(now_ms) {
             let _ = self.cached_still(&target);
         }
@@ -1971,7 +2223,7 @@ impl MediaApp {
         self.pickers = remaining;
         for (id, path) in picked {
             if self.window(id).is_some_and(|window| !window.state.torn) {
-                self.load_into(id, &path);
+                let _ = self.begin_media_load(id, path, false);
             }
         }
     }
@@ -2049,6 +2301,9 @@ impl MediaApp {
     }
 
     fn handle_media_touch(&mut self, id: usize, phase: TouchPhase, x: f64, y: f64) -> bool {
+        if self.window(id).is_some_and(|window| window.state.loading) {
+            return true;
+        }
         match phase {
             TouchPhase::Down => {
                 self.handle_media_pointer(id, PointerKind::Press(0x110), x, y, None, false)
@@ -2117,6 +2372,9 @@ impl MediaApp {
     }
 
     pub fn apply_mpris_command(&mut self, command: MprisCommand) {
+        if self.active_window_loading() {
+            return;
+        }
         match command {
             MprisCommand::Play => self.transport_play(),
             MprisCommand::Pause => self.transport_pause(),
@@ -2141,13 +2399,11 @@ impl MediaApp {
                 }
             }
             MprisCommand::OpenUri(uri) => {
-                if self.active_transport_index().is_some() {
-                    if let Some(index) = self.active_transport_index() {
-                        self.windows[index].pipeline.open(&uri);
-                    }
-                    self.pump();
+                if let Some(index) = self.active_transport_index() {
+                    let id = self.windows[index].id;
+                    let _ = self.begin_media_load(id, uri, false);
                 } else {
-                    let _ = self.open_path(Some(&uri));
+                    let _ = self.open_path_deferred(Some(&uri));
                 }
             }
             MprisCommand::SetSpeed(rate) => {
@@ -2168,6 +2424,9 @@ impl MediaApp {
     }
 
     pub fn transport_toggle(&mut self) {
+        if self.active_window_loading() {
+            return;
+        }
         if let Some(index) = self.active_transport_index() {
             self.windows[index].pipeline.toggle();
             self.pump();
@@ -2176,6 +2435,9 @@ impl MediaApp {
     }
 
     pub fn transport_play(&mut self) {
+        if self.active_window_loading() {
+            return;
+        }
         if let Some(index) = self.active_transport_index() {
             self.windows[index].pipeline.play();
             self.pump();
@@ -2184,6 +2446,9 @@ impl MediaApp {
     }
 
     pub fn transport_pause(&mut self) {
+        if self.active_window_loading() {
+            return;
+        }
         if let Some(index) = self.active_transport_index() {
             self.windows[index].pipeline.pause();
             self.pump();
@@ -2192,6 +2457,9 @@ impl MediaApp {
     }
 
     pub fn transport_next(&mut self) {
+        if self.active_window_loading() {
+            return;
+        }
         if let Some(index) = self.active_transport_index() {
             self.windows[index].pipeline.next();
             self.pump();
@@ -2200,6 +2468,9 @@ impl MediaApp {
     }
 
     pub fn transport_prev(&mut self) {
+        if self.active_window_loading() {
+            return;
+        }
         if let Some(index) = self.active_transport_index() {
             self.windows[index].pipeline.prev();
             self.pump();
@@ -2208,6 +2479,9 @@ impl MediaApp {
     }
 
     pub fn active_pipeline_mut(&mut self) -> Option<&mut Pipeline> {
+        if self.active_window_loading() {
+            return None;
+        }
         let index = self.active_transport_index()?;
         Some(&mut self.windows[index].pipeline)
     }
@@ -2223,6 +2497,9 @@ impl MediaApp {
     }
 
     pub fn step_active_viewer(&mut self, delta: isize) {
+        if self.active_window_loading() {
+            return;
+        }
         if let Some(index) = self.active_viewer_index() {
             let id = self.windows[index].id;
             self.windows[index].state.step(delta);
@@ -2237,6 +2514,9 @@ impl MediaApp {
         let Some(index) = self.active_index() else {
             return false;
         };
+        if self.windows[index].state.loading {
+            return false;
+        }
         match self.windows[index].state.handle_key(key, modifiers) {
             KeyOutcome::Unhandled => false,
             KeyOutcome::Consumed => {
@@ -2257,7 +2537,9 @@ impl MediaApp {
     pub fn handle_motion(&mut self) {
         let auto_hide = self.auto_hide_ms();
         let now = self.now_ms;
-        if let Some(index) = self.active_index() {
+        if let Some(index) = self.active_index()
+            && !self.windows[index].state.loading
+        {
             self.windows[index].state.on_motion(now, auto_hide);
         }
     }
@@ -2279,9 +2561,12 @@ impl MediaApp {
             return EditOutcome::Unchanged;
         };
         let id = self.windows[index].id;
+        if self.windows[index].state.loading {
+            return EditOutcome::Unchanged;
+        }
         let outcome = self.windows[index].state.end_edit(commit);
         if let EditOutcome::Load(path) = &outcome {
-            self.load_into(id, path);
+            let _ = self.begin_media_load(id, path.clone(), false);
         }
         outcome
     }
@@ -2367,6 +2652,9 @@ impl WindowApplication for MediaApp {
         else {
             return tinshell_ui::CursorRole::Default;
         };
+        if self.window(id).is_some_and(|window| window.state.loading) {
+            return tinshell_ui::CursorRole::Default;
+        }
         let Some(layout) = self.layout_for(id) else {
             return tinshell_ui::CursorRole::Default;
         };
@@ -2416,6 +2704,9 @@ impl WindowApplication for MediaApp {
                 modifiers,
                 ..
             } => {
+                if self.window(id).is_some_and(|window| window.state.loading) {
+                    return;
+                }
                 let key = utf8
                     .as_deref()
                     .and_then(|text| text.chars().next())
@@ -2672,6 +2963,19 @@ mod tests {
         app
     }
 
+    fn settle_media_loads(state: &mut MediaApp) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while state.has_pending_loads() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "media load did not settle"
+            );
+            let next = state.now_ms.max(0.0) as u64 + 20;
+            state.tick(next as f64);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     fn png_bytes() -> Vec<u8> {
         tinshell_ui::HeadlessSurface::render_png(
             tinshell_ui::RenderTarget::new(4.0, 2.0, 1.0),
@@ -2811,6 +3115,7 @@ mod tests {
         state.apply_mpris_command(MprisCommand::Next);
         assert_eq!(state.active_status().unwrap().playlist.len(), 1);
         state.apply_mpris_command(MprisCommand::OpenUri(format!("file://{b}")));
+        settle_media_loads(&mut state);
         assert_eq!(state.active_status().unwrap().title, "b");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2895,6 +3200,7 @@ mod tests {
         let edited = other.to_string_lossy().into_owned();
         state.window_state_mut(id).unwrap().edit_input(&edited);
         assert_eq!(state.finish_edit(true), EditOutcome::Load(edited.clone()));
+        settle_media_loads(&mut state);
         assert_eq!(state.window_state(id).unwrap().path, edited);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -4270,6 +4576,7 @@ mod tests {
         assert!(state.window_state_mut(transport_id).unwrap().begin_edit());
 
         state.window_event(&transport_key, &window_drop(vec![b.clone()]));
+        settle_media_loads(&mut state);
 
         assert_eq!(state.window_count(), 2);
         let replaced = state.window_state(transport_id).unwrap();
@@ -4295,6 +4602,7 @@ mod tests {
         let id = state.active_window_id().unwrap();
         let key = format!("media-{id}");
         state.window_event(&key, &window_drop(vec![image.clone()]));
+        settle_media_loads(&mut state);
 
         let replaced = state.window_state(id).unwrap();
         assert_eq!(replaced.path, image);
@@ -4341,6 +4649,7 @@ mod tests {
         assert_eq!(state.window_count(), 0);
 
         state.window_event("media-1", &window_drop(vec![track.clone()]));
+        settle_media_loads(&mut state);
 
         assert_eq!(state.window_count(), 1);
         let id = state.active_window_id().unwrap();
@@ -4400,6 +4709,118 @@ mod tests {
             &window_pointer_serial(PointerKind::Motion, x + 16.0, y + 16.0, 43),
         );
         assert!(state.take_drag_start().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deferred_transport_load_shows_placeholder_blocks_interaction_and_becomes_ready() {
+        let dir = scratch("deferred-transport");
+        let a = audio(&dir, "a.mp3");
+        let b = audio(&dir, "b.mp3");
+        let mut state = app(&dir);
+        state.new_surface_deferred(Some(&a)).unwrap();
+        let id = state.active_window_id().unwrap();
+        let key = format!("media-{id}");
+        assert!(state.window_state(id).unwrap().loading);
+        assert!(state.window_state(id).unwrap().empty);
+        let layout = state.layout_for(id).unwrap();
+        assert_eq!(layout.footer, None);
+        assert!(media_hit_map(&layout).regions().is_empty());
+        let surface = state.render_window(&key, 670, 380, 1.0).unwrap();
+        assert_eq!((surface.width(), surface.height()), (670, 380));
+
+        state.window_event(
+            &key,
+            &window_pointer(PointerKind::Press(0x110), 100.0, 100.0),
+        );
+        state.window_event(&key, &window_pointer(PointerKind::Motion, 120.0, 120.0));
+        state.window_event(&key, &window_drop(vec![b.clone()]));
+        assert!(!state.handle_key(Key::Character(' '), Modifiers::default()));
+        assert!(!state.handle_scroll(10.0, false));
+        assert!(!state.set_active_zoom(crate::zoom::ZoomAction::In));
+        assert_eq!(
+            state.pointer_cursor(&key, 100.0, 100.0),
+            tinshell_ui::CursorRole::Default
+        );
+        state.apply_mpris_command(MprisCommand::Play);
+        assert!(state.window_state(id).unwrap().loading);
+        assert!(state.window_state(id).unwrap().path.is_empty());
+        assert!(!state.window_state(id).unwrap().controls.visible);
+
+        settle_media_loads(&mut state);
+        let state_now = state.window_state(id).unwrap();
+        assert!(!state_now.loading);
+        assert_eq!(state_now.path, a);
+        assert_eq!(state_now.mode, MediaWindowMode::Transport);
+        assert_eq!(state.active_status().unwrap().title, "a");
+        let before = state.active_status().unwrap().pause;
+        assert!(state.handle_key(Key::Character(' '), Modifiers::default()));
+        assert_ne!(state.active_status().unwrap().pause, before);
+
+        state.window_event(&key, &window_drop(vec![b.clone()]));
+        assert!(state.window_state(id).unwrap().loading);
+        settle_media_loads(&mut state);
+        assert_eq!(state.window_state(id).unwrap().path, b);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deferred_load_failure_clears_placeholder_and_keeps_previous_content() {
+        let dir = scratch("deferred-fail");
+        let image = photo(&dir);
+        let broken = dir.join("broken.png");
+        std::fs::write(&broken, b"not an image").unwrap();
+        let broken = broken.to_string_lossy().into_owned();
+        let mut state = app(&dir);
+        state.new_surface_deferred(Some(&broken)).unwrap();
+        let id = state.active_window_id().unwrap();
+        assert!(state.window_state(id).unwrap().loading);
+        settle_media_loads(&mut state);
+        assert!(!state.window_state(id).unwrap().loading);
+        assert!(state.window_state(id).unwrap().empty);
+        let layout = state.layout_for(id).unwrap();
+        assert_eq!(
+            layout.footer,
+            Some(tinshell_ui::chrome::status_bar_rect(670.0, 380.0))
+        );
+
+        state.open_path(Some(&image)).unwrap();
+        assert_eq!(state.window_state(id).unwrap().path, image);
+        assert_eq!(
+            state.window_state(id).unwrap().mode,
+            MediaWindowMode::Viewer
+        );
+        state.open_path_deferred(Some(&broken)).unwrap();
+        assert!(state.window_state(id).unwrap().loading);
+        settle_media_loads(&mut state);
+        assert!(!state.window_state(id).unwrap().loading);
+        assert_eq!(state.window_state(id).unwrap().path, image);
+        assert_eq!(
+            state.window_state(id).unwrap().mode,
+            MediaWindowMode::Viewer
+        );
+        assert!(state.handle_key(Key::Character('+'), Modifiers::default()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deferred_animated_gif_load_becomes_ready_with_animation() {
+        let dir = scratch("deferred-gif");
+        let gif = dir.join("loop.gif");
+        std::fs::write(&gif, crate::animated::tests::two_frame_gif()).unwrap();
+        let gif_s = gif.to_string_lossy().into_owned();
+        let mut state = app(&dir);
+        state.new_surface_deferred(Some(&gif_s)).unwrap();
+        settle_media_loads(&mut state);
+        let id = state.active_window_id().unwrap();
+        let state_now = state.window_state(id).unwrap();
+        assert!(!state_now.loading);
+        assert!(!state_now.empty);
+        assert_eq!(state_now.mode, MediaWindowMode::Viewer);
+        assert!(state_now.animation.is_some());
+        assert!(state_now.img_w > 0 && state_now.img_h > 0);
+        assert_eq!(state.layout_for(id).unwrap().footer.unwrap().height, 24.0);
+        assert!(state_now.animation_frames() > 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
