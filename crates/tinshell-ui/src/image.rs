@@ -192,7 +192,8 @@ pub fn load_still_capped(
     scale_to_fit(&surface, max_width, max_height)
 }
 
-fn premultiply_channel(channel: u8, alpha: u8) -> u8 {
+/// Premultiply one 8-bit colour channel by an alpha value.
+pub fn premultiply_channel(channel: u8, alpha: u8) -> u8 {
     ((u32::from(channel) * u32::from(alpha) + 127) / 255) as u8
 }
 

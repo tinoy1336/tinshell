@@ -6,10 +6,11 @@ use std::collections::HashMap;
 
 use tinshell_draw::{Canvas, CornerRadii, LayoutMetrics, Paint, Rect, TextStyle, TextStyleWeight};
 
-use crate::glow::{self, HOVER_GLOW_BLUR, HOVER_GLOW_COLOUR};
+use crate::glow::HOVER_GLOW_COLOUR;
 use crate::headless::{HeadlessSurface, RenderTarget};
 use crate::hit::{HitRegion, WidgetId};
 use crate::pango::Layout;
+use crate::text::{draw_aligned, draw_aligned_with_glow, draw_aligned_with_glow_colour};
 
 /// Header side padding in logical pixels.
 pub const HEADER_PAD_SIDE: f64 = 6.0;
@@ -351,85 +352,6 @@ fn draw_header_button_impl(
             draw_header_glyph(group, font_family, rect, glyph, dim, false);
         });
     }
-}
-
-fn aligned_text_xy(rect: Rect, metrics: &LayoutMetrics, xalign: f64, yalign: f64) -> (f64, f64) {
-    let pixel_width = metrics.logical_width.ceil();
-    let pixel_height = metrics.logical_height.ceil();
-    (
-        rect.x + ((rect.width - pixel_width) * xalign).floor(),
-        rect.y + ((rect.height - pixel_height) * yalign).floor(),
-    )
-}
-
-fn draw_layout_hclip(canvas: &Canvas, x: f64, y: f64, layout: &Layout) {
-    let metrics = canvas.layout_metrics(layout);
-    let left = (x + metrics.ink_x).floor();
-    let right = (x + metrics.ink_x + metrics.ink_width).ceil();
-    let cr = canvas.context();
-    let _ = cr.save();
-    cr.rectangle(left, -10000.0, (right - left).max(0.0), 20000.0);
-    cr.clip();
-    canvas.draw_layout(x, y, layout);
-    let _ = cr.restore();
-}
-
-fn draw_aligned(
-    canvas: &Canvas,
-    rect: Rect,
-    layout: &Layout,
-    metrics: &LayoutMetrics,
-    xalign: f64,
-    yalign: f64,
-) {
-    draw_aligned_with_glow(canvas, rect, layout, metrics, xalign, yalign, None);
-}
-
-fn draw_aligned_with_glow(
-    canvas: &Canvas,
-    rect: Rect,
-    layout: &Layout,
-    metrics: &LayoutMetrics,
-    xalign: f64,
-    yalign: f64,
-    glow: Option<(&Layout, &LayoutMetrics)>,
-) {
-    draw_aligned_with_glow_colour(
-        canvas,
-        rect,
-        layout,
-        metrics,
-        xalign,
-        yalign,
-        glow,
-        HOVER_GLOW_COLOUR,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_aligned_with_glow_colour(
-    canvas: &Canvas,
-    rect: Rect,
-    layout: &Layout,
-    metrics: &LayoutMetrics,
-    xalign: f64,
-    yalign: f64,
-    glow: Option<(&Layout, &LayoutMetrics)>,
-    glow_colour: Paint,
-) {
-    let (x, y) = aligned_text_xy(rect, metrics, xalign, yalign);
-    if let Some((glow_layout, glow_metrics)) = glow {
-        glow::draw_text_glow(
-            canvas,
-            glow_layout,
-            x,
-            y,
-            glow_metrics,
-            glow_colour,
-            HOVER_GLOW_BLUR,
-        );
-    }
-    draw_layout_hclip(canvas, x, y, layout);
 }
 
 /// Status bar height in logical pixels.

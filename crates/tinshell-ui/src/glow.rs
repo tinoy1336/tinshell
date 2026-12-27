@@ -76,6 +76,62 @@ pub fn text_glow_bounds(x: f64, y: f64, metrics: &LayoutMetrics, blur: f64) -> R
     )
 }
 
+/// Draw a Gsk-style blurred logical-resolution text shadow.
+pub fn draw_text_shadow(
+    canvas: &Canvas,
+    layout: &Layout,
+    x: f64,
+    y: f64,
+    metrics: &LayoutMetrics,
+    shadow: Paint,
+    blur: f64,
+) {
+    if shadow.a <= 0.0 {
+        return;
+    }
+    let cr = canvas.context();
+    let radius = blur as i32;
+    let clip_radius = glow_extent(blur);
+    let child_x = x + metrics.ink_x;
+    let child_y = y + metrics.ink_y;
+    let child_w = metrics.ink_width;
+    let child_h = metrics.ink_height;
+    let origin_x = child_x - clip_radius;
+    let origin_y = child_y - clip_radius;
+    let bounds_w = child_w + clip_radius * 2.0;
+    let bounds_h = child_h + clip_radius * 2.0;
+    let width = bounds_w.ceil().max(1.0) as i32;
+    let height = bounds_h.ceil().max(1.0) as i32;
+    let mut surface = match cairo::ImageSurface::create(cairo::Format::ARgb32, width, height) {
+        Ok(surface) => surface,
+        Err(_) => return,
+    };
+    surface.set_device_offset(-origin_x, -origin_y);
+    {
+        let Ok(mask_cr) = cairo::Context::new(&surface) else {
+            return;
+        };
+        mask_cr.translate(x, y);
+        crate::pangocairo::functions::show_layout(&mask_cr, layout);
+    }
+    surface.flush();
+    if radius > 1 {
+        let width_px = width as usize;
+        let height_px = height as usize;
+        let blur_radius = ((0.5 * radius as f64).ceil().max(1.0)) as usize;
+        if let Ok(mut data) = surface.data() {
+            blur_argb32(&mut data, width_px, height_px, blur_radius, 3);
+        }
+        surface.mark_dirty();
+    }
+    let _ = cr.save();
+    let _ = cr.set_source_surface(&surface, 0.0, 0.0);
+    cr.new_path();
+    cr.rectangle(origin_x, origin_y, bounds_w, bounds_h);
+    let _ = cr.fill();
+    let _ = cr.restore();
+}
+
 /// Draw a blurred text shadow and return the bounds it paints into.
 pub fn draw_text_glow(
     canvas: &Canvas,

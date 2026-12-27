@@ -368,14 +368,11 @@ fn measure_text(
     weight: TextStyleWeight,
     wrap_width: Option<f64>,
 ) -> LayoutMetrics {
-    let (surface, cr) = Canvas::new_surface(1, 1).expect("one pixel surface");
-    let canvas = Canvas::new(&cr);
-    let style = text_style(size, TITLE_INK, weight, wrap_width);
-    let layout = canvas.pango_layout_logical(text, &style);
-    let metrics = canvas.layout_metrics(&layout);
-    drop(cr);
-    drop(surface);
-    metrics
+    crate::text::measure_canvas(|canvas| {
+        let style = text_style(size, TITLE_INK, weight, wrap_width);
+        let layout = canvas.pango_layout_logical(text, &style);
+        canvas.layout_metrics(&layout)
+    })
 }
 
 fn text_layout(

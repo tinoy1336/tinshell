@@ -4,6 +4,7 @@ use tinshell_draw::{Canvas, LayoutMetrics, Paint, Rect, TextStyle, TextStyleWeig
 
 use crate::glow::{self, HOVER_GLOW_COLOUR};
 use crate::pango::Layout;
+use crate::text::{draw_layout_hclip, measure_canvas};
 
 /// Milliseconds each glow phase stays active.
 pub const FRAME_MS: u64 = 140;
@@ -40,15 +41,6 @@ pub fn glow_dot_index(frame: u8) -> usize {
         2 => 2,
         _ => 1,
     }
-}
-
-fn measure_canvas<T>(draw: impl FnOnce(&Canvas) -> T) -> T {
-    let (surface, cr) = Canvas::new_surface(1, 1).expect("one pixel surface");
-    let canvas = Canvas::new(&cr);
-    let out = draw(&canvas);
-    drop(cr);
-    drop(surface);
-    out
 }
 
 fn text_style(family: &str, size: f64, colour: Paint) -> TextStyle {
@@ -107,18 +99,6 @@ pub fn layout(font_family: &str, size: f64, viewport: Rect, frame: u8) -> Loadin
         rects,
         glow_dot: glow_dot_index(frame),
     }
-}
-
-fn draw_layout_hclip(canvas: &Canvas, x: f64, y: f64, layout: &Layout) {
-    let metrics = canvas.layout_metrics(layout);
-    let left = (x + metrics.ink_x).floor();
-    let right = (x + metrics.ink_x + metrics.ink_width).ceil();
-    let cr = canvas.context();
-    let _ = cr.save();
-    cr.rectangle(left, -10000.0, (right - left).max(0.0), 20000.0);
-    cr.clip();
-    canvas.draw_layout(x, y, layout);
-    let _ = cr.restore();
 }
 
 impl LoadingDots {

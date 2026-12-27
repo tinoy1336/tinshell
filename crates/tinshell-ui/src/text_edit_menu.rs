@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use tinshell_draw::{Canvas, CornerRadii, Paint, Point, Rect, TextStyle};
 
 use crate::input::PointerButton;
-use crate::text::{TextAlign, draw_text, measure_text};
+use crate::text::{TextAlign, draw_text, measure_canvas, measure_text};
 
 /// A menu entry that edits editable text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -174,15 +174,6 @@ const ARROW_HALF: f64 = 6.0;
 const ARROW_HEIGHT: f64 = 6.0;
 const ANCHOR_GAP: f64 = 4.0;
 const SEPARATOR_HEIGHT: f64 = 1.0;
-
-fn measure_canvas<R>(draw: impl FnOnce(&Canvas) -> R) -> R {
-    let (surface, cr) = Canvas::new_surface(1, 1).expect("measurement surface");
-    let canvas = Canvas::new(&cr);
-    let output = draw(&canvas);
-    drop(cr);
-    drop(surface);
-    output
-}
 
 fn label_style(theme: &TextEditMenuTheme, colour: Paint) -> TextStyle {
     let mut style = TextStyle::new(theme.font_size, colour);

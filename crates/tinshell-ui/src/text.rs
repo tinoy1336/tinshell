@@ -2,6 +2,8 @@
 
 use tinshell_draw::{Canvas, LayoutMetrics, Paint, Rect, TextStyle, TextStyleWeight};
 
+use crate::glow::{self, HOVER_GLOW_BLUR, HOVER_GLOW_COLOUR};
+use crate::pango::Layout;
 use crate::style::UiStyle;
 
 /// Horizontal alignment inside a rectangle.
@@ -24,6 +26,106 @@ pub fn style_text(style: &UiStyle, size: f64, colour: Paint, weight: TextStyleWe
 pub fn measure_text(canvas: &Canvas, text: &str, style: &TextStyle) -> LayoutMetrics {
     let layout = canvas.pango_layout(text, style);
     canvas.layout_metrics(&layout)
+}
+
+/// Run a draw closure against a one-pixel measurement canvas.
+pub fn measure_canvas<R>(draw: impl FnOnce(&Canvas) -> R) -> R {
+    let (surface, cr) = Canvas::new_surface(1, 1).expect("one pixel surface");
+    let canvas = Canvas::new(&cr);
+    let out = draw(&canvas);
+    drop(cr);
+    drop(surface);
+    out
+}
+
+/// Place measured text inside `rect` using fractional alignment factors.
+pub fn aligned_text_xy(
+    rect: Rect,
+    metrics: &LayoutMetrics,
+    xalign: f64,
+    yalign: f64,
+) -> (f64, f64) {
+    let pixel_width = metrics.logical_width.ceil();
+    let pixel_height = metrics.logical_height.ceil();
+    (
+        rect.x + ((rect.width - pixel_width) * xalign).floor(),
+        rect.y + ((rect.height - pixel_height) * yalign).floor(),
+    )
+}
+
+/// Draw a layout clipped horizontally to its ink extent and unbounded
+/// vertically so glyph ascenders and descenders are never cut.
+pub fn draw_layout_hclip(canvas: &Canvas, x: f64, y: f64, layout: &Layout) {
+    let metrics = canvas.layout_metrics(layout);
+    let left = (x + metrics.ink_x).floor();
+    let right = (x + metrics.ink_x + metrics.ink_width).ceil();
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.rectangle(left, -10000.0, (right - left).max(0.0), 20000.0);
+    cr.clip();
+    canvas.draw_layout(x, y, layout);
+    let _ = cr.restore();
+}
+
+/// Draw an aligned layout without glow.
+pub fn draw_aligned(
+    canvas: &Canvas,
+    rect: Rect,
+    layout: &Layout,
+    metrics: &LayoutMetrics,
+    xalign: f64,
+    yalign: f64,
+) {
+    draw_aligned_with_glow(canvas, rect, layout, metrics, xalign, yalign, None);
+}
+
+/// Draw an aligned layout with an optional hover glow behind it.
+pub fn draw_aligned_with_glow(
+    canvas: &Canvas,
+    rect: Rect,
+    layout: &Layout,
+    metrics: &LayoutMetrics,
+    xalign: f64,
+    yalign: f64,
+    glow: Option<(&Layout, &LayoutMetrics)>,
+) {
+    draw_aligned_with_glow_colour(
+        canvas,
+        rect,
+        layout,
+        metrics,
+        xalign,
+        yalign,
+        glow,
+        HOVER_GLOW_COLOUR,
+    );
+}
+
+/// Draw an aligned layout with an optional glow in a chosen colour.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_aligned_with_glow_colour(
+    canvas: &Canvas,
+    rect: Rect,
+    layout: &Layout,
+    metrics: &LayoutMetrics,
+    xalign: f64,
+    yalign: f64,
+    glow: Option<(&Layout, &LayoutMetrics)>,
+    glow_colour: Paint,
+) {
+    let (x, y) = aligned_text_xy(rect, metrics, xalign, yalign);
+    if let Some((glow_layout, glow_metrics)) = glow {
+        glow::draw_text_glow(
+            canvas,
+            glow_layout,
+            x,
+            y,
+            glow_metrics,
+            glow_colour,
+            HOVER_GLOW_BLUR,
+        );
+    }
+    draw_layout_hclip(canvas, x, y, layout);
 }
 
 /// Draw one line of text vertically centred in `rect` with the chosen

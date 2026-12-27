@@ -6,6 +6,7 @@ use tinshell_app::PointerKind;
 use tinshell_config::ConfigStore;
 use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight};
 use tinshell_ui::card::{CardFrame, CardFrameSpec};
+use tinshell_ui::text::measure_canvas;
 use tinshell_ui::{
     HeadlessSurface, Key, Modifiers, RenderTarget, TextAlign, TextInput, UiError, UiStyle,
     draw_text,
@@ -138,37 +139,28 @@ fn input_text_style() -> TextStyle {
     style
 }
 
-fn measure_input<R>(draw: impl FnOnce(&Canvas) -> R) -> R {
-    let (surface, cr) = Canvas::new_surface(1, 1).expect("one pixel surface");
-    let canvas = Canvas::new(&cr);
-    let out = draw(&canvas);
-    drop(cr);
-    drop(surface);
-    out
-}
-
 fn input_index_at_x(input: &TextInput, rect: Rect, x: f64) -> usize {
     let style = input_text_style();
     let inner = input_inner_rect(rect);
-    measure_input(|canvas| input.index_at_x(canvas, inner, &style, x))
+    measure_canvas(|canvas| input.index_at_x(canvas, inner, &style, x))
 }
 
 fn input_press_at_x(input: &mut TextInput, rect: Rect, x: f64) -> usize {
     let style = input_text_style();
     let inner = input_inner_rect(rect);
-    measure_input(|canvas| input.pointer_press_x(canvas, inner, &style, x))
+    measure_canvas(|canvas| input.pointer_press_x(canvas, inner, &style, x))
 }
 
 fn input_drag_to_x(input: &mut TextInput, rect: Rect, x: f64) -> usize {
     let style = input_text_style();
     let inner = input_inner_rect(rect);
-    measure_input(|canvas| input.pointer_drag_x(canvas, inner, &style, x))
+    measure_canvas(|canvas| input.pointer_drag_x(canvas, inner, &style, x))
 }
 
 fn input_caret_x(input: &TextInput, rect: Rect, index: usize) -> f64 {
     let style = input_text_style();
     let inner = input_inner_rect(rect);
-    measure_input(|canvas| input.char_x(canvas, inner, &style, index))
+    measure_canvas(|canvas| input.char_x(canvas, inner, &style, index))
 }
 
 fn button(

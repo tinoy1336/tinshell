@@ -2,7 +2,7 @@
 
 use cairo::ImageSurface;
 use tinshell_config::ConfigStore;
-use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle};
+use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, hash_paint};
 use tinshell_ui::card::parse_colour;
 use tinshell_ui::chrome::{
     self as shared_header, CONTROL_CONTENT_HEIGHT, CONTROL_CONTENT_WIDTH, CONTROL_GLYPH_SIZE,
@@ -34,14 +34,6 @@ impl ChromeCache {
     pub(crate) fn recording(&self) -> &cairo::RecordingSurface {
         &self.recording
     }
-}
-
-fn hash_paint(hasher: &mut impl std::hash::Hasher, paint: Paint) {
-    use std::hash::Hash;
-    paint.r.to_bits().hash(hasher);
-    paint.g.to_bits().hash(hasher);
-    paint.b.to_bits().hash(hasher);
-    paint.a.to_bits().hash(hasher);
 }
 
 struct Palette {

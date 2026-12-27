@@ -14,7 +14,8 @@ use cairo::{Format, ImageSurface};
 use tinshell_draw::{Canvas, Rect};
 use tinshell_media::animated::{AnimatedPlayer, AnimationFrame, decode_gif};
 use tinshell_ui::image::{
-    ImageError as UiImageError, load_still, load_still_capped, paint_image, try_paint_rgba_gpu,
+    ImageError as UiImageError, load_still, load_still_capped, paint_image, premultiply_channel,
+    try_paint_rgba_gpu,
 };
 
 /// Maximum clipboard image payload accepted for paste.
@@ -292,10 +293,6 @@ fn load_animated_image(path: &Path, now_ms: u64) -> Option<AnimatedImage> {
         frame_surface: None,
         next_due_ms,
     })
-}
-
-fn premultiply_channel(channel: u8, alpha: u8) -> u8 {
-    ((u32::from(channel) * u32::from(alpha) + 127) / 255) as u8
 }
 
 fn animated_frame_surface(frame: &AnimationFrame) -> Option<ImageSurface> {
