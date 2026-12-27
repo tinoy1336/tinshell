@@ -702,6 +702,7 @@ fn press(
             let index = path_edit_press_at_x(window, &layout, x);
             state.text_drag = Some((TextDragField::Path, index));
             window.focus = crate::window::Focus::Path;
+            window.caret_pulse.touch(window.now_ms);
             true
         }
         ChooserHit::Place(index) => {
@@ -755,6 +756,7 @@ fn press(
             let index = name_entry_press_at_x(window, &layout, x);
             state.text_drag = Some((TextDragField::Name, index));
             window.focus = crate::window::Focus::Name;
+            window.caret_pulse.touch(window.now_ms);
             true
         }
         ChooserHit::PreviewToggle => {

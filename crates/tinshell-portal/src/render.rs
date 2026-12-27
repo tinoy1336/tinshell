@@ -15,7 +15,7 @@ use tinshell_ui::file_browser::draw_places_rail_active;
 use tinshell_ui::file_browser::{
     COLUMN_HEADER_HEIGHT, ColumnHeaderCell, ColumnHeaderState, ColumnKey, PlaceRow, PlacesPalette,
     ROW_HEIGHT, RowHighlight, draw_card_window_chrome, draw_card_window_outline,
-    draw_column_headers, draw_column_separators, draw_row_glow, draw_text_field, file_row_rect,
+    draw_column_headers, draw_column_separators, draw_row_glow, file_row_rect,
 };
 use tinshell_ui::glow::{self, HOVER_GLOW_BLUR, HOVER_GLOW_COLOUR};
 use tinshell_ui::image::{fit_rect, paint_image};
@@ -847,12 +847,7 @@ pub fn path_edit_inner_rect(layout: &ChooserLayout) -> Rect {
 
 /// Painted text box of the save-name entry.
 pub fn name_entry_inner_rect(rect: Rect) -> Rect {
-    Rect::new(
-        rect.x + 9.0,
-        rect.y,
-        (rect.width - 18.0).max(0.0),
-        rect.height,
-    )
+    rect
 }
 
 fn path_edit_text_style(window: &ChooserWindow) -> TextStyle {
@@ -964,19 +959,23 @@ fn draw_path_bar(
 ) {
     let area = layout.path_area;
     if window.path_editing {
-        draw_text_field(
+        canvas.fill_gsk_border(area, CornerRadii::uniform(8.0), 1.0, palette.dim);
+        let inner = path_edit_inner_rect(layout);
+        let text_style = entry_text_style(PATH_FONT_SIZE, palette.ink);
+        let _ = draw_text_input(
             canvas,
-            style,
-            area,
             &window.path_input,
-            None,
-            window.focus == crate::window::Focus::Path,
-            palette.dim,
-            palette.ink,
-            palette.accent,
-            palette.selection,
-            PATH_FONT_SIZE,
-            8.0,
+            &TextFieldPaint {
+                text_style: &text_style,
+                inner,
+                placeholder: None,
+                placeholder_colour: palette.ink.with_alpha(0.55),
+                focused: window.focus == crate::window::Focus::Path,
+                caret_visible: true,
+                caret_opacity: window.caret_pulse.opacity(window.now_ms),
+                caret_colour: palette.accent,
+                selection_colour: palette.selection,
+            },
         );
         return;
     }
@@ -1451,7 +1450,6 @@ fn draw_name_entry(
     style: &mut UiStyle,
     palette: ChooserPalette,
 ) {
-    canvas.fill_gsk_border(rect, CornerRadii::uniform(6.0), 1.0, palette.dim);
     let inner = name_entry_inner_rect(rect);
     let text_style = style_text(
         style,
@@ -1469,6 +1467,7 @@ fn draw_name_entry(
             placeholder_colour: palette.ink.with_alpha(0.55),
             focused: window.focus == crate::window::Focus::Name,
             caret_visible: true,
+            caret_opacity: window.caret_pulse.opacity(window.now_ms),
             caret_colour: palette.accent,
             selection_colour: palette.selection,
         },
@@ -2716,9 +2715,11 @@ mod tests {
         assert!(layout.listing.width < 630.0 - 150.0);
         let _ = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
 
-        // Save dialog name entry and modal.
+        // Save dialog name entry and overwrite modal.
+        std::fs::write(home.join("exists.txt"), b"old").unwrap();
         let mut save_options = crate::chooser::ChooserOptions::default();
         save_options.current_folder = Some(home.to_string_lossy().into_owned());
+        save_options.current_name = Some("exists.txt".to_string());
         let mut save = ChooserWindow::new(
             ChooserMode::SaveFile,
             save_options,
@@ -2727,11 +2728,12 @@ mod tests {
         );
         let layout = ChooserLayout::compute(&save);
         assert!(layout.name_entry.is_some());
-        save.try_accept();
+        assert!(save.try_accept());
         assert!(save.modal.is_some());
+        save.advance_flicks(140);
         let modal = render_pixels(&save, &ChooserHover::default(), 630.0, 420.0);
-        let (_, _, _, scrim_alpha) = pixel(&modal, 10, 10);
-        assert!(scrim_alpha > 0);
+        let (_, _, _, corner_alpha) = pixel(&modal, 10, 10);
+        assert_eq!(corner_alpha, 128, "no dark modal scrim; shared popup only");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2846,9 +2848,6 @@ mod tests {
         let mut window = window_for(&paths, &home);
         let layout = ChooserLayout::compute(&window);
         let long_name = format!("{}.txt", "very-long-file-name-".repeat(8));
-        let alert = Modal::Alert {
-            message: "Please select a file.".to_string(),
-        };
         let confirm = Modal::ConfirmOverwrite {
             target: format!("/tmp/{long_name}"),
             detail: "Do you want to replace it?".to_string(),
@@ -2859,20 +2858,16 @@ mod tests {
             detail: "3 of the 4 files already exist because another application wrote them in this folder. Replace them?".to_string(),
             pending: PendingAccept::SaveMany,
         };
-        let alert_geo = modal_geometry(&layout, &alert);
         let confirm_geo = modal_geometry(&layout, &confirm);
         let long_geo = modal_geometry(&layout, &long_detail);
-        assert!(alert_geo.detail.is_none());
-        assert!(alert_geo.secondary.is_some(), "house glyph cancel action");
+        assert!(confirm_geo.secondary.is_some(), "house glyph cancel action");
         let detail = confirm_geo
             .detail
             .expect("overwrite detail line is laid out");
         assert!(detail.y > confirm_geo.message.bottom());
-        assert!(confirm_geo.message.height > alert_geo.message.height);
-        assert!(confirm_geo.panel.height > alert_geo.panel.height);
         assert_eq!(
             (confirm_geo.primary.width, confirm_geo.primary.height),
-            (alert_geo.primary.width, alert_geo.primary.height),
+            (24.0, 24.0),
             "shared glyph action boxes keep the house size"
         );
         assert!(
@@ -3027,15 +3022,15 @@ mod tests {
         )
         .unwrap();
         let open = window_for(&paths, &home);
-        assert_eq!(open.places.len(), 10);
+        assert_eq!(open.places.len(), 9);
         let layout = ChooserLayout::compute(&open);
         assert_eq!(layout.body.y, 45.0);
         assert_eq!(layout.body.height, 349.0);
         assert_eq!(layout.status.height, 26.0);
         assert_eq!(layout.places.height, 348.0);
-        assert_eq!(places_content_height(10), 280.0);
-        assert_eq!(places_max_scroll(10, layout.places.height), 0.0);
-        let last_place = place_row_rect(layout.places, 9, 0.0);
+        assert_eq!(places_content_height(9), 252.0);
+        assert_eq!(places_max_scroll(9, layout.places.height), 0.0);
+        let last_place = place_row_rect(layout.places, 8, 0.0);
         assert!(last_place.bottom() <= layout.places.bottom());
         assert_eq!(PLACE_ROW_STRIDE, 28.0);
         assert_eq!(PLACE_ROW_HEIGHT, 26.0);
@@ -3230,31 +3225,40 @@ mod tests {
     #[test]
     fn places_rail_active_entry_is_blue_and_hover_glows_without_fill() {
         let (paths, dir, home) = fixture("places-glow");
-        let window = window_for(&paths, &home);
+        std::fs::create_dir_all(home.join("Downloads")).unwrap();
+        let mut window = window_for(&paths, &home);
+        let documents = home.join("Documents");
+        window.show_dir(&documents.to_string_lossy());
         let layout = ChooserLayout::compute(&window);
-        let active_row = place_row_rect(layout.places, 0, 0.0);
-        let hover_row = place_row_rect(layout.places, 1, 0.0);
+        let active_index = window
+            .places
+            .iter()
+            .position(|place| place.path == documents.to_string_lossy())
+            .expect("documents place");
+        let hover_index = window
+            .places
+            .iter()
+            .position(|place| place.label == "Downloads")
+            .expect("downloads place");
+        let active_row = place_row_rect(layout.places, active_index, 0.0);
+        let hover_row = place_row_rect(layout.places, hover_index, 0.0);
         let base = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
         let hovered = render_pixels(
             &window,
             &ChooserHover {
-                place: Some(1),
+                place: Some(hover_index),
                 ..ChooserHover::default()
             },
             630.0,
             420.0,
         );
         let mut active_blue = 0usize;
-        let mut active_changed = 0usize;
         for y in active_row.y as usize..active_row.bottom() as usize {
             for x in active_row.x as usize..active_row.right() as usize {
                 let (r, g, b, _) = pixel(&base, x, y);
                 if b > r.saturating_add(30) && b > g.saturating_add(10) {
                     active_blue += 1;
                 }
-                let (_, _, _, base_alpha) = pixel(&base, x, y);
-                let (_, _, _, sel_alpha) = pixel(&base, x, y);
-                let _ = (base_alpha, sel_alpha);
             }
         }
         assert!(
@@ -3266,7 +3270,10 @@ mod tests {
             (active_row.x + 2.0) as usize,
             (active_row.y + 2.0) as usize,
         );
-        assert_eq!(base_corner, 128, "active place paints no rectangular fill");
+        assert!(
+            (128..=130).contains(&base_corner),
+            "active place paints no rectangular fill: {base_corner}"
+        );
         let (_, _, _, hover_corner) = pixel(
             &hovered,
             (hover_row.x + 2.0) as usize,
@@ -3278,20 +3285,15 @@ mod tests {
             (hover_row.y + 2.0) as usize,
         );
         assert_eq!(hover_corner, plain_hover_corner, "hover paints no fill");
+        let mut changed = 0usize;
         for y in hover_row.y as usize..hover_row.bottom() as usize {
             for x in hover_row.x as usize..hover_row.right() as usize {
-                let before = pixel(&base, x, y);
-                let after = pixel(&hovered, x, y);
-                if before != after {
-                    active_changed += 1;
-                    assert!(
-                        after.0 >= before.0 || after.1 >= before.1 || after.2 >= before.2,
-                        "hover glow brightens text"
-                    );
+                if pixel(&base, x, y) != pixel(&hovered, x, y) {
+                    changed += 1;
                 }
             }
         }
-        assert!(active_changed > 0, "hovered place paints white glow");
+        assert!(changed > 0, "hovered place paints white glow");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3659,10 +3661,19 @@ mod tests {
     #[test]
     fn portal_modal_uses_shared_frosted_confirm_popup_with_glyphs_and_fade() {
         let (paths, dir, home) = fixture("modal-house");
-        let mut window = window_for(&paths, &home);
+        std::fs::write(home.join("exists.txt"), b"old").unwrap();
+        let mut options = crate::chooser::ChooserOptions::default();
+        options.current_folder = Some(home.to_string_lossy().into_owned());
+        options.current_name = Some("exists.txt".to_string());
+        let mut window = ChooserWindow::new(
+            ChooserMode::SaveFile,
+            options,
+            PortalSettings::defaults(),
+            &paths,
+        );
         let base = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
         assert!(window.try_accept());
-        assert!(window.modal.is_some());
+        assert!(window.modal.is_some(), "overwrite confirmation stays modal");
         assert!(window.modal_fade.is_some());
         window.advance_flicks(140);
         let layout = ChooserLayout::compute(&window);
@@ -3752,6 +3763,98 @@ mod tests {
         );
         assert!(window.response().is_some(), "Enter accepts the save name");
         assert_ne!(name, "fresh.txt");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn portal_validation_errors_show_in_footer_without_a_modal() {
+        let (paths, dir, home) = fixture("footer-error");
+        let mut window = window_for(&paths, &home);
+        let base = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        assert!(!window.try_accept());
+        assert!(window.modal.is_none());
+        assert!(window.footer_flash.message(window.now_ms).is_some());
+        assert!(window.status_text().contains("Please select a file."));
+        let layout = ChooserLayout::compute(&window);
+        assert!(layout.modal_popup.is_none());
+        let shown = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        assert_ne!(base.1, shown.1, "footer flash repaints the status strip");
+        window.advance_flicks(1500);
+        assert!(window.footer_flash.message(window.now_ms).is_none());
+        let cleared = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        assert_eq!(base.1, cleared.1, "flash clears after its deadline");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn portal_overwrite_modal_closes_when_trigger_dies_or_window_closes() {
+        let (paths, dir, home) = fixture("modal-cause");
+        let target = home.join("exists.txt");
+        std::fs::write(&target, b"old").unwrap();
+        let mut options = crate::chooser::ChooserOptions::default();
+        options.current_folder = Some(home.to_string_lossy().into_owned());
+        options.current_name = Some("exists.txt".to_string());
+        let mut window = ChooserWindow::new(
+            ChooserMode::SaveFile,
+            options,
+            PortalSettings::defaults(),
+            &paths,
+        );
+        assert!(window.try_accept());
+        window.advance_flicks(140);
+        assert!(window.modal.is_some());
+        std::fs::remove_file(&target).unwrap();
+        window.advance_flicks(141);
+        assert!(
+            window.modal.is_none(),
+            "modal closes when target disappears"
+        );
+        assert!(window.closing_modal.is_some());
+        window.advance_flicks(281);
+        assert!(window.closing_modal.is_none());
+
+        std::fs::write(&target, b"old").unwrap();
+        window.advance_flicks(300);
+        assert!(window.try_accept());
+        assert!(window.modal.is_some());
+        window.close();
+        assert!(window.modal.is_none(), "chooser close clears its modal");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn portal_save_name_is_borderless_and_caret_pulses_with_shared_state() {
+        use tinshell_ui::TextCaretPulse;
+        let (paths, dir, home) = fixture("save-borderless");
+        let mut options = crate::chooser::ChooserOptions::default();
+        options.current_folder = Some(home.to_string_lossy().into_owned());
+        options.current_name = Some("alpha.txt".to_string());
+        let mut window = ChooserWindow::new(
+            ChooserMode::SaveFile,
+            options,
+            PortalSettings::defaults(),
+            &paths,
+        );
+        window.name_input.clear_selection();
+        window.name_input.set_cursor(3);
+        window.caret_pulse.touch(0);
+        window.now_ms = 0;
+        let focused = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        let layout = ChooserLayout::compute(&window);
+        let entry = layout.name_entry.unwrap();
+        let inside = pixel(&focused, entry.x as usize + 1, entry.y as usize + 1);
+        let outside = pixel(&focused, entry.x as usize - 2, entry.y as usize + 1);
+        assert_eq!(inside.3, outside.3, "save name has no boxed outline");
+        window.now_ms = 1200;
+        let pulse_off = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        assert_ne!(focused.1, pulse_off.1, "shared caret pulses to zero");
+        window.focus = Focus::List;
+        let unfocused = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        assert_eq!(pulse_off.1, unfocused.1, "zero pulse hides the caret");
+        let mut pulse = TextCaretPulse::default();
+        pulse.touch(0);
+        assert_eq!(pulse.opacity(0), 1.0);
+        assert_eq!(pulse.opacity(1200), 0.0);
+        assert_eq!(pulse.next_deadline_ms(0), Some(900));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

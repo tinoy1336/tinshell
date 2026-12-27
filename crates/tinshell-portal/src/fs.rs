@@ -625,9 +625,8 @@ pub fn build_places(paths: &Paths) -> Vec<Place> {
         });
     };
     let home = paths.home.to_string_lossy().into_owned();
-    add("Home".to_string(), Some(home.clone()), PLACE_GLYPH_HOME);
     let user_dirs = user_dirs(paths, &home);
-    for (label, key, glyph, fallback) in [
+    for (_label, key, glyph, fallback) in [
         ("Desktop", "XDG_DESKTOP_DIR", PLACE_GLYPH_DESKTOP, "Desktop"),
         (
             "Documents",
@@ -666,7 +665,10 @@ pub fn build_places(paths: &Paths) -> Vec<Place> {
             .get(key)
             .cloned()
             .unwrap_or_else(|| join(&home, fallback));
-        add(label.to_string(), Some(path), glyph);
+        let label = basename(&path);
+        if !label.is_empty() {
+            add(label, Some(path), glyph);
+        }
     }
     let bookmarks = paths.config_home.join("gtk-3.0").join("bookmarks");
     if let Ok(text) = fs::read_to_string(bookmarks) {
@@ -683,13 +685,12 @@ pub fn build_places(paths: &Paths) -> Vec<Place> {
                 continue;
             };
             let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+            let _ = label;
             let path = percent_decode(rest);
-            let label = if label.is_empty() {
-                basename(&path)
-            } else {
-                label.to_string()
-            };
-            add(label, Some(path), PLACE_GLYPH_BOOKMARK);
+            let label = basename(&path);
+            if !label.is_empty() {
+                add(label, Some(path), PLACE_GLYPH_BOOKMARK);
+            }
         }
     }
     out
@@ -902,7 +903,8 @@ mod tests {
         // The /tmp bookmark targets do not exist as created fixtures here.
         let places = build_places(&paths);
         let labels: Vec<&str> = places.iter().map(|place| place.label.as_str()).collect();
-        assert!(labels.contains(&"Home"));
+        assert!(!labels.contains(&"Home"));
+        assert!(!labels.contains(&"home"));
         assert!(labels.contains(&"Documents"));
         assert!(labels.contains(&"Downloads"));
         assert!(!labels.contains(&"Music"));
@@ -935,5 +937,52 @@ mod tests {
         assert_eq!(guess_mime(&join(&root, "unknown")), "text/plain");
         assert_eq!(guess_mime(&join(&root, "folder")), "inode/directory");
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn places_use_actual_directory_names_and_omit_home() {
+        let dir = temp_dir("places-labels");
+        let home = dir.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let config_home = dir.join("config");
+        let paths = Paths::resolve(
+            &tinshell_paths::MapEnv::new()
+                .with("HOME", home.to_string_lossy())
+                .with("XDG_CONFIG_HOME", config_home.to_string_lossy())
+                .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
+                .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
+                .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
+                .with("XDG_RUNTIME_DIR", dir.join("run").to_string_lossy())
+                .with("TINSHELL_DEV", "1")
+                .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
+                .with("TINSHELL_RUN_DIR", dir.join("run-t").to_string_lossy())
+                .with(
+                    "TINSHELL_GREETER_DIR",
+                    dir.join("greeter").to_string_lossy(),
+                )
+                .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
+                .with(
+                    "TINSHELL_CRASH_LOG",
+                    dir.join("crash.log").to_string_lossy(),
+                ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.join("documents")).unwrap();
+        std::fs::create_dir_all(home.join("desktop")).unwrap();
+        let cfg = paths.config_home.join("user-dirs.dirs");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cfg,
+            "XDG_DOCUMENTS_DIR=\"$HOME/documents\"\nXDG_DESKTOP_DIR=\"$HOME/desktop\"\n",
+        )
+        .unwrap();
+        let places = build_places(&paths);
+        let labels: Vec<&str> = places.iter().map(|place| place.label.as_str()).collect();
+        assert_eq!(labels, vec!["desktop", "documents"]);
+        assert!(
+            !labels
+                .iter()
+                .any(|label| label.eq_ignore_ascii_case("home"))
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

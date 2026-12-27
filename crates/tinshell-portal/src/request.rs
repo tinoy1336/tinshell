@@ -20,6 +20,8 @@ pub enum BackendError {
 
 /// Notifier callback that wakes the host event loop.
 pub type WakeNotifier = Arc<dyn Fn() + Send + Sync>;
+/// Compositor focus callback for duplicate chooser requests.
+pub type FocusHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// One queued method reply to send on the bus.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +50,7 @@ pub struct PortalBackend {
     active: BTreeMap<String, ActiveRequest>,
     replies: Vec<QueuedReply>,
     preview_wake: Arc<Mutex<Option<WakeNotifier>>>,
+    focus_hook: Option<FocusHook>,
 }
 
 impl PortalBackend {
@@ -59,7 +62,14 @@ impl PortalBackend {
             active: BTreeMap::new(),
             replies: Vec::new(),
             preview_wake: Arc::new(Mutex::new(None)),
+            focus_hook: None,
         }
+    }
+
+    /// Replace the compositor focus callback used when a duplicate chooser
+    /// request targets an already open shell window.
+    pub fn set_focus_hook(&mut self, hook: FocusHook) {
+        self.focus_hook = Some(hook);
     }
 
     /// Wake the host when the shared preview store changes.
@@ -129,6 +139,23 @@ impl PortalBackend {
         reply_serial: u32,
     ) -> Result<(), BackendError> {
         if !valid_object_path(&handle) || self.active.contains_key(&handle) {
+            self.replies.push(QueuedReply {
+                destination,
+                reply_serial,
+                code: 2,
+                uris: None,
+            });
+            return Ok(());
+        }
+        if let Some(existing) = self.active.values().find(|request| {
+            request.mode == mode
+                && request.app_id == app_id
+                && request.parent_window == parent_window
+                && request.window.title() == title.as_str()
+        }) {
+            if let Some(hook) = &self.focus_hook {
+                hook(existing.window.title());
+            }
             self.replies.push(QueuedReply {
                 destination,
                 reply_serial,
@@ -468,6 +495,47 @@ mod tests {
         assert_eq!(replies[0].code, 2);
         assert!(replies[0].uris.is_none());
         let _ = json!(null);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn duplicate_request_focuses_existing_chooser_without_opening_another() {
+        let (mut backend, dir) = backend("duplicate-focus");
+        let home = backend.paths().home.to_string_lossy().into_owned();
+        let focused = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured = Arc::clone(&focused);
+        backend.set_focus_hook(Arc::new(move |title| {
+            captured.lock().unwrap().push(title.to_string());
+        }));
+        backend
+            .start_request(
+                ChooserMode::OpenFile,
+                HANDLE.to_string(),
+                "app".to_string(),
+                String::new(),
+                "Open media".to_string(),
+                &options(&home),
+                ":1.9".to_string(),
+                41,
+            )
+            .unwrap();
+        backend
+            .start_request(
+                ChooserMode::OpenFile,
+                "/org/freedesktop/portal/desktop/request/1_2/token2".to_string(),
+                "app".to_string(),
+                String::new(),
+                "Open media".to_string(),
+                &options(&home),
+                ":1.9".to_string(),
+                42,
+            )
+            .unwrap();
+        assert_eq!(backend.active_handles(), vec![HANDLE.to_string()]);
+        assert_eq!(*focused.lock().unwrap(), vec!["Open media".to_string()]);
+        let replies = backend.take_replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].reply_serial, 42);
+        assert_eq!(replies[0].code, 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

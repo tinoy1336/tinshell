@@ -6,6 +6,7 @@ use std::path::Path;
 
 use tinshell_paths::Paths;
 use tinshell_ui::confirm_popup::ConfirmPopupLayout;
+use tinshell_ui::footer_flash::FooterFlash;
 use tinshell_ui::path_navigator::{
     BreadcrumbPopupLayout, BreadcrumbPopupMenu, ClosingBreadcrumbPopup,
     breadcrumb_popup_deadline_ms, breadcrumb_popup_interactive, closing_breadcrumb_popup,
@@ -13,7 +14,7 @@ use tinshell_ui::path_navigator::{
     tick_breadcrumb_popup_fade,
 };
 use tinshell_ui::text_input::TextInput;
-use tinshell_ui::{Key, Modifiers, PopupFade};
+use tinshell_ui::{Key, Modifiers, PopupFade, TextCaretPulse};
 
 use crate::chooser::{ChooserMode, ChooserOptions};
 use crate::config::PortalSettings;
@@ -29,9 +30,6 @@ use tinshell_services::media_preview::{
 /// A modal alert or overwrite confirmation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Modal {
-    Alert {
-        message: String,
-    },
     ConfirmOverwrite {
         target: String,
         detail: String,
@@ -94,6 +92,7 @@ pub struct ChooserWindow {
     pub fixture_free_bytes: Option<u64>,
     pub entries: Vec<DirEntry>,
     pub error: Option<String>,
+    pub footer_flash: FooterFlash,
     pub loading: bool,
     pub hidden: bool,
     pub sort: SortOrder,
@@ -120,6 +119,7 @@ pub struct ChooserWindow {
     pub hover_segment: Option<usize>,
     /// Shared delayed lowercase tooltip state for header, places and footer actions.
     pub tooltip_state: tinshell_ui::TooltipState,
+    pub caret_pulse: TextCaretPulse,
     /// Open breadcrumb sibling-directory popup and its shared fade timeline.
     pub breadcrumb_popup: Option<BreadcrumbPopupMenu>,
     pub breadcrumb_fade: Option<PopupFade>,
@@ -217,6 +217,7 @@ impl ChooserWindow {
             fixture_free_bytes: None,
             entries: Vec::new(),
             error: None,
+            footer_flash: FooterFlash::default(),
             loading: true,
             hidden: false,
             sort: SortOrder::default(),
@@ -244,6 +245,7 @@ impl ChooserWindow {
             path_scroll: None,
             hover_segment: None,
             tooltip_state: tinshell_ui::TooltipState::default(),
+            caret_pulse: TextCaretPulse::default(),
             breadcrumb_popup: None,
             breadcrumb_fade: None,
             closing_breadcrumb_popup: None,
@@ -263,6 +265,8 @@ impl ChooserWindow {
         window.show_dir(&start);
         if !window.is_save() {
             window.focus = Focus::List;
+        } else {
+            window.caret_pulse.touch(window.now_ms);
         }
         window
     }
@@ -383,6 +387,9 @@ impl ChooserWindow {
         if self.breadcrumb_popup.is_some() {
             self.close_breadcrumb_popup();
         }
+        if self.modal.is_some() {
+            self.dismiss_modal();
+        }
         let changed = self.path != target;
         self.path = target.to_string();
         if changed {
@@ -391,6 +398,7 @@ impl ChooserWindow {
         }
         self.path_input.set_text(target);
         self.error = None;
+        self.footer_flash.clear();
         self.reload_now();
     }
 
@@ -409,13 +417,15 @@ impl ChooserWindow {
             Ok(items) => {
                 self.entries = items;
                 self.error = None;
+                if self.footer_flash.kind() == Some(tinshell_ui::FooterMessageKind::Error) {
+                    self.footer_flash.clear();
+                }
             }
             Err(message) => {
                 self.entries.clear();
-                self.error = Some(format!(
-                    "Error opening directory '{}': {message}",
-                    self.path
-                ));
+                let text = format!("Error opening directory '{}': {message}", self.path);
+                self.error = Some(text.clone());
+                self.footer_flash.set_error(text);
             }
         }
         self.loading = false;
@@ -499,7 +509,21 @@ impl ChooserWindow {
     }
 
     pub fn set_error(&mut self, message: Option<String>) {
-        self.error = message;
+        self.error = message.clone();
+        if let Some(message) = message {
+            self.footer_flash.set_error(message);
+        } else if self.footer_flash.kind() == Some(tinshell_ui::FooterMessageKind::Error) {
+            self.footer_flash.clear();
+        }
+    }
+
+    /// Show a transient validation/error message in the footer strip.
+    pub fn set_footer_flash(&mut self, message: impl Into<String>) {
+        self.footer_flash.set_flash(message, self.now_ms);
+    }
+
+    pub fn clear_footer_flash(&mut self) {
+        self.footer_flash.clear();
     }
 
     pub fn toggle_hidden(&mut self) {
@@ -531,6 +555,7 @@ impl ChooserWindow {
         self.path_input.set_text(self.path.clone());
         self.path_input.select_all();
         self.focus = Focus::Path;
+        self.caret_pulse.touch(self.now_ms);
     }
 
     pub fn end_path_edit(&mut self) {
@@ -708,10 +733,8 @@ impl ChooserWindow {
                 } else {
                     "Please select a file."
                 };
-                self.set_modal(Modal::Alert {
-                    message: message.to_string(),
-                });
-                return true;
+                self.set_footer_flash(message);
+                return false;
             }
             let uris = self.collect_uris();
             self.respond(0, uris);
@@ -750,16 +773,12 @@ impl ChooserWindow {
         }
         let name = self.name_input.text().trim().to_string();
         if name.is_empty() {
-            self.set_modal(Modal::Alert {
-                message: "Please enter a file name.".to_string(),
-            });
-            return true;
+            self.set_footer_flash("Please enter a file name.");
+            return false;
         }
         if name.contains('/') {
-            self.set_modal(Modal::Alert {
-                message: "A file name cannot contain a slash.".to_string(),
-            });
-            return true;
+            self.set_footer_flash("A file name cannot contain a slash.");
+            return false;
         }
         let target = join(&self.path, &name);
         if Path::new(&target).exists() {
@@ -806,13 +825,6 @@ impl ChooserWindow {
     }
 
     pub fn modal_ok(&mut self) {
-        let Some(modal) = self.modal.as_ref() else {
-            return;
-        };
-        if matches!(modal, Modal::Alert { .. }) {
-            self.dismiss_modal();
-            return;
-        }
         let Some(Modal::ConfirmOverwrite { pending, .. }) = self.modal.take() else {
             return;
         };
@@ -830,7 +842,24 @@ impl ChooserWindow {
         self.dismiss_modal();
     }
 
+    fn modal_cause_alive(&self) -> bool {
+        match &self.modal {
+            Some(Modal::ConfirmOverwrite { target, .. }) => {
+                let target_path = Path::new(target);
+                let parent_ok = target_path.parent().is_some_and(|parent| {
+                    parent.to_string_lossy().trim_end_matches('/')
+                        == self.path.trim_end_matches('/')
+                });
+                parent_ok && target_path.exists()
+            }
+            None => false,
+        }
+    }
+
     pub fn tick_modal(&mut self, now_ms: u64) -> bool {
+        if self.modal.is_some() && !self.modal_cause_alive() {
+            self.dismiss_modal();
+        }
         if let Some(fade) = self.modal_fade.as_mut() {
             fade.tick(now_ms);
         }
@@ -884,6 +913,7 @@ impl ChooserWindow {
     pub fn advance_flicks(&mut self, now_ms: u64) -> bool {
         let mut changed = self.tick_breadcrumb_popup(now_ms);
         changed |= self.tick_modal(now_ms);
+        changed |= self.footer_flash.tick(now_ms);
         if self.flick_listing.is_active() {
             let layout = crate::render::ChooserLayout::compute(self);
             let viewport =
@@ -947,6 +977,8 @@ impl ChooserWindow {
                 self.closing_modal
                     .as_ref()
                     .and_then(|closing| closing.fade.next_deadline_ms(now_ms)),
+                self.footer_flash.next_deadline_ms(now_ms),
+                self.caret_pulse.next_deadline_ms(now_ms),
             ]
             .into_iter()
             .flatten(),
@@ -984,6 +1016,7 @@ impl ChooserWindow {
         if self.is_save() {
             self.focus = Focus::Name;
             self.name_input.clear_selection();
+            self.caret_pulse.touch(self.now_ms);
         }
     }
 
@@ -1071,32 +1104,33 @@ impl ChooserWindow {
     }
 
     pub fn status_text(&self) -> String {
-        if let Some(error) = &self.error {
-            return format!("error: {error}");
-        }
-        let picked = self.picked_entries();
         let mut parts: Vec<String> = Vec::new();
-        if picked.len() == 1 {
-            let entry = &picked[0];
-            parts.push(format!(
-                "{}{}",
-                entry.display_name,
-                if entry.is_dir { "/" } else { "" }
-            ));
-        } else if picked.len() > 1 {
-            parts.push(format!("{} selected", picked.len()));
+        if self.error.is_none() {
+            let picked = self.picked_entries();
+            if picked.len() == 1 {
+                let entry = &picked[0];
+                parts.push(format!(
+                    "{}{}",
+                    entry.display_name,
+                    if entry.is_dir { "/" } else { "" }
+                ));
+            } else if picked.len() > 1 {
+                parts.push(format!("{} selected", picked.len()));
+            }
+            let count = self.visible_entries().len();
+            parts.push(format!("{count} item{}", if count == 1 { "" } else { "s" }));
+            let free = self.fixture_free_bytes.or_else(|| {
+                free_space(&self.path)
+                    .filter(|(_, total)| *total > 0)
+                    .map(|(free, _)| free)
+            });
+            if let Some(free) = free {
+                parts.push(format!("{} free", crate::fs::format_bytes(free)));
+            }
         }
-        let count = self.visible_entries().len();
-        parts.push(format!("{count} item{}", if count == 1 { "" } else { "s" }));
-        let free = self.fixture_free_bytes.or_else(|| {
-            free_space(&self.path)
-                .filter(|(_, total)| *total > 0)
-                .map(|(free, _)| free)
-        });
-        if let Some(free) = free {
-            parts.push(format!("{} free", crate::fs::format_bytes(free)));
-        }
-        parts.join("  \u{00b7}  ")
+        let base = parts.join("  \u{00b7}  ");
+        self.footer_flash
+            .format_status(&base, self.now_ms, "  \u{00b7}  ")
     }
 
     pub fn empty_text(&self) -> &'static str {
@@ -1118,12 +1152,14 @@ impl ChooserWindow {
             for ch in text.chars() {
                 self.path_input.insert_char(ch);
             }
+            self.caret_pulse.touch(self.now_ms);
             return true;
         }
         if self.is_save() && self.focus == Focus::Name {
             for ch in text.chars() {
                 self.name_input.insert_char(ch);
             }
+            self.caret_pulse.touch(self.now_ms);
             self.follow_current_item();
             return true;
         }
@@ -1254,6 +1290,7 @@ impl ChooserWindow {
                     if self.commit_typed_path(&text) {
                         self.end_path_edit();
                     }
+                    self.caret_pulse.touch(self.now_ms);
                     return KeyOutcome::Handled;
                 }
                 Key::Escape => {
@@ -1268,6 +1305,7 @@ impl ChooserWindow {
                         &modifiers,
                         &mut clipboard,
                     );
+                    self.caret_pulse.touch(self.now_ms);
                     return if changed || modifiers.ctrl {
                         KeyOutcome::Handled
                     } else {
@@ -1326,6 +1364,7 @@ impl ChooserWindow {
             if changed {
                 self.follow_current_item();
             }
+            self.caret_pulse.touch(self.now_ms);
             if key != Key::Enter {
                 return KeyOutcome::Handled;
             }
@@ -1378,7 +1417,6 @@ impl Modal {
     /// Main prompt text shown for this modal.
     pub fn message(&self) -> String {
         match self {
-            Modal::Alert { message } => message.clone(),
             Modal::ConfirmOverwrite { target, .. } => {
                 format!("A file named \"{}\" already exists.", basename(target))
             }
@@ -1388,7 +1426,6 @@ impl Modal {
     /// Secondary detail sentence shown below the prompt.
     pub fn detail(&self) -> Option<&str> {
         match self {
-            Modal::Alert { .. } => None,
             Modal::ConfirmOverwrite { detail, .. } => Some(detail),
         }
     }
@@ -1530,11 +1567,16 @@ mod tests {
             },
             &paths,
         );
-        plain.try_accept();
-        assert!(matches!(plain.modal, Some(Modal::Alert { .. })));
+        assert!(!plain.try_accept());
+        assert!(plain.modal.is_none(), "validation uses footer, not a modal");
+        assert_eq!(
+            plain.footer_flash.message(plain.now_ms),
+            Some("Please select a file.")
+        );
+        assert!(plain.status_text().contains("Please select a file."));
         assert!(plain.response().is_none());
-        plain.modal_ok();
-        assert!(plain.modal.is_none());
+        plain.clear_footer_flash();
+        assert!(!plain.status_text().contains("Please select a file."));
         let index = plain
             .visible_entries()
             .iter()
@@ -1606,20 +1648,22 @@ mod tests {
         let mut win = window(ChooserMode::SaveFile, options, &paths);
 
         win.name_input.clear();
-        win.try_accept();
+        assert!(!win.try_accept());
+        assert!(win.modal.is_none());
         assert_eq!(
-            win.modal.as_ref().map(|modal| modal.message()),
-            Some("Please enter a file name.".to_string())
+            win.footer_flash.message(win.now_ms),
+            Some("Please enter a file name.")
         );
-        win.modal_ok();
+        win.clear_footer_flash();
 
         win.name_input.set_text("a/b");
-        win.try_accept();
+        assert!(!win.try_accept());
+        assert!(win.modal.is_none());
         assert_eq!(
-            win.modal.as_ref().map(|modal| modal.message()),
-            Some("A file name cannot contain a slash.".to_string())
+            win.footer_flash.message(win.now_ms),
+            Some("A file name cannot contain a slash.")
         );
-        win.modal_ok();
+        win.clear_footer_flash();
 
         win.name_input.set_text("folder");
         win.try_accept();

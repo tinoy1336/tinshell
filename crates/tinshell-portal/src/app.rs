@@ -65,7 +65,13 @@ impl PortalApp {
             )));
         }
         let config = config::open(&env.paths);
-        let backend = PortalBackend::new(env.identity.service_names().clone(), env.paths.clone());
+        let mut backend =
+            PortalBackend::new(env.identity.service_names().clone(), env.paths.clone());
+        let portal_class = env.identity.app_id(WindowAppId::Portal);
+        backend.set_focus_hook(std::sync::Arc::new(move |title| {
+            let _ =
+                tinshell_services::portal::focus_existing_file_chooser(title, Some(&portal_class));
+        }));
         Ok(Self {
             config,
             env,
@@ -251,6 +257,8 @@ impl PortalApp {
                         ((closing.fade.opacity(window.now_ms) * 1000.0).round() as u64)
                             .hash(&mut hasher);
                     }
+                    window.footer_flash.hash(&mut hasher);
+                    window.caret_pulse.hash(&mut hasher);
                     window.modal.is_some().hash(&mut hasher);
                     if let Some(fade) = &window.modal_fade {
                         ((fade.opacity(window.now_ms) * 1000.0).round() as u64).hash(&mut hasher);
