@@ -2,7 +2,7 @@
 
 use cairo::ImageSurface;
 use tinshell_config::ConfigStore;
-use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle};
+use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight};
 use tinshell_ui::card::{CARD_BTN_RADIUS, parse_colour};
 use tinshell_ui::chrome::{
     self as shared_header, CONTROL_CONTENT_HEIGHT, CONTROL_CONTENT_WIDTH, CONTROL_GLYPH_SIZE,
@@ -20,6 +20,12 @@ use crate::layout::{
 use crate::style::AnnotateStyle;
 
 const LOADING_DOTS_SIZE: f64 = 18.0;
+const TOOLTIP_FONT_SIZE: f64 = 11.0;
+const TOOLTIP_PAD_X: f64 = 6.0;
+const TOOLTIP_PAD_Y: f64 = 3.0;
+const TOOLTIP_GAP: f64 = 6.0;
+const TOOLTIP_FILL: Paint = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.94);
+const TOOLTIP_BORDER: Paint = Paint::new(1.0, 1.0, 1.0, 0.14);
 
 /// Recorded header or status bar chrome keyed by its painted inputs.
 pub(crate) struct ChromeCache {
@@ -265,6 +271,87 @@ fn draw_editor(
         None => draw_status(canvas, editor, layout, palette, font_family),
     }
     draw_popovers(canvas, editor, layout, popovers, palette, font_family);
+    draw_tooltip(canvas, editor, layout, palette, font_family);
+}
+
+fn place_tooltip(anchor: Rect, surface: Rect, width: f64, height: f64) -> Rect {
+    let mut x = (anchor.x + (anchor.width - width) / 2.0).floor();
+    let mut y = (anchor.bottom() + TOOLTIP_GAP).round();
+    if y + height > surface.bottom() - 4.0 {
+        y = (anchor.y - TOOLTIP_GAP - height).round();
+    }
+    let max_x = (surface.right() - 4.0 - width).max(4.0);
+    let max_y = (surface.bottom() - 4.0 - height).max(4.0);
+    x = x.clamp(4.0, max_x);
+    y = y.clamp(4.0, max_y);
+    Rect::new(x, y, width, height)
+}
+
+fn tooltip_anchor_text(
+    editor: &EditorWindow,
+    layout: &EditorLayout,
+) -> Option<(Rect, &'static str)> {
+    let id = editor.tooltip?;
+    let placement = layout
+        .header
+        .leading
+        .iter()
+        .chain(layout.header.trailing.iter())
+        .find(|placement| placement.id == id)?;
+    Some((placement.rect, placement.tip))
+}
+
+fn tooltip_style(font_family: &str, colour: Paint) -> TextStyle {
+    let mut style = TextStyle::new(TOOLTIP_FONT_SIZE, colour);
+    style.family = font_family.to_string();
+    style.weight = TextStyleWeight::Normal;
+    style
+}
+
+/// Bounds of the visible header tooltip, if any.
+pub fn header_tooltip_bounds(editor: &EditorWindow, layout: &EditorLayout) -> Option<Rect> {
+    let (anchor, text) = tooltip_anchor_text(editor, layout)?;
+    let font_family = tinshell_ui::UiStyle::builtin().font_family;
+    let mut bounds = None;
+    let _ = HeadlessSurface::render(RenderTarget::new(1.0, 1.0, 1.0), |canvas| {
+        let style = tooltip_style(&font_family, Paint::new(1.0, 1.0, 1.0, 1.0));
+        let pango = canvas.pango_layout_logical(text, &style);
+        let metrics = canvas.layout_metrics(&pango);
+        let width = metrics.logical_width.ceil() + 2.0 * TOOLTIP_PAD_X;
+        let height = metrics.logical_height.ceil() + 2.0 * TOOLTIP_PAD_Y;
+        bounds = Some(place_tooltip(anchor, layout.surface, width, height));
+    });
+    bounds
+}
+
+fn draw_tooltip(
+    canvas: &Canvas,
+    editor: &EditorWindow,
+    layout: &EditorLayout,
+    palette: &Palette,
+    font_family: &str,
+) {
+    let Some((anchor, text)) = tooltip_anchor_text(editor, layout) else {
+        return;
+    };
+    let style = tooltip_style(font_family, palette.ink);
+    let pango = canvas.pango_layout_logical(text, &style);
+    let metrics = canvas.layout_metrics(&pango);
+    let width = metrics.logical_width.ceil() + 2.0 * TOOLTIP_PAD_X;
+    let height = metrics.logical_height.ceil() + 2.0 * TOOLTIP_PAD_Y;
+    let rect = place_tooltip(anchor, layout.surface, width, height);
+    let radii = CornerRadii::uniform(6.0);
+    canvas.fill_rounded_rect_masked(rect, radii, TOOLTIP_FILL);
+    canvas.stroke_rounded_rect(rect, radii, TOOLTIP_BORDER, 1.0);
+    let label = Rect::new(
+        rect.x + TOOLTIP_PAD_X,
+        rect.y + TOOLTIP_PAD_Y,
+        (rect.width - 2.0 * TOOLTIP_PAD_X).max(0.0),
+        (rect.height - 2.0 * TOOLTIP_PAD_Y).max(0.0),
+    );
+    let x = label.x + ((label.width - metrics.logical_width.ceil()) * 0.5).floor();
+    let y = label.y + ((label.height - metrics.logical_height.ceil()) * 0.5).floor();
+    canvas.draw_layout(x, y, &pango);
 }
 
 fn paint_recording(canvas: &Canvas, recording: &cairo::RecordingSurface) {
@@ -777,6 +864,45 @@ mod tests {
             editor.canvas_overlay_builds, 3,
             "new viewport rebuilds overlay"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn header_tooltips_render_inside_the_window_without_changing_hits() {
+        let dir = scratch("tooltip-render");
+        let paths = env_paths(&dir);
+        let config = crate::config::open(&paths);
+        let mut state = crate::state::AnnotateState::for_paths(&paths);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        let layout = editor.layout(630.0, 450.0);
+        let base_hits = editor.hit_map(630.0, 450.0);
+        let plain = editor.render(630.0, 450.0, 1.0, &config).unwrap();
+        editor.tooltip = Some(crate::layout::ids::FREEHAND);
+        assert_eq!(editor.hit_map(630.0, 450.0), base_hits);
+        let bounds = header_tooltip_bounds(&editor, &layout).unwrap();
+        let anchor = layout.header.leading[0].rect;
+        assert!(bounds.x >= 0.0 && bounds.y >= 0.0);
+        assert!(bounds.right() <= layout.surface.right() + 0.001);
+        assert!(bounds.bottom() <= layout.surface.bottom() + 0.001);
+        assert!(bounds.y >= anchor.bottom());
+        let tooltip = editor.render(630.0, 450.0, 1.0, &config).unwrap();
+        assert_ne!(
+            pixel(&plain, (bounds.x + 3.0) as i32, (bounds.y + 3.0) as i32),
+            pixel(&tooltip, (bounds.x + 3.0) as i32, (bounds.y + 3.0) as i32)
+        );
+        for placement in layout
+            .header
+            .leading
+            .iter()
+            .chain(layout.header.trailing.iter())
+        {
+            editor.tooltip = Some(placement.id);
+            let rect = header_tooltip_bounds(&editor, &layout).unwrap();
+            assert!(rect.x >= 0.0 && rect.y >= 0.0);
+            assert!(rect.right() <= layout.surface.right() + 0.001);
+            assert!(rect.bottom() <= layout.surface.bottom() + 0.001);
+        }
+        assert_eq!(editor.hit_map(630.0, 450.0), base_hits);
         let _ = std::fs::remove_dir_all(dir);
     }
 

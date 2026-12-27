@@ -143,6 +143,23 @@ pub const TOOLS: [ToolEntry; 6] = [
     },
 ];
 
+/// Tooltip text for the colour well.
+pub const TIP_COLOUR: &str = "colour";
+/// Tooltip text for the stroke width control.
+pub const TIP_WIDTH: &str = "stroke width";
+/// Tooltip text for undo.
+pub const TIP_UNDO: &str = "undo (Ctrl+Z)";
+/// Tooltip text for redo.
+pub const TIP_REDO: &str = "redo (Ctrl+Shift+Z)";
+/// Tooltip text for clear all.
+pub const TIP_CLEAR: &str = "clear all";
+/// Tooltip text for copy.
+pub const TIP_COPY: &str = "copy to clipboard (Ctrl+C)";
+/// Tooltip text for save as.
+pub const TIP_SAVE_AS: &str = "save as…";
+/// Tooltip text for save.
+pub const TIP_SAVE: &str = "save (Ctrl+S)";
+
 /// Glyph for the stroke width control.
 pub const GLYPH_WIDTH: &str = "\u{f05c9}";
 /// Glyph for undo.
@@ -157,6 +174,27 @@ pub const GLYPH_COPY: &str = "\u{f018f}";
 pub const GLYPH_SAVE_AS: &str = "\u{f0e27}";
 /// Glyph for save.
 pub const GLYPH_SAVE: &str = "\u{f0193}";
+
+/// Tooltip label for one header control, or `None` for non-control ids.
+pub fn tooltip_text(id: WidgetId) -> Option<&'static str> {
+    match id {
+        ids::FREEHAND => Some(TOOLS[0].tip),
+        ids::HIGHLIGHT => Some(TOOLS[1].tip),
+        ids::ARROW => Some(TOOLS[2].tip),
+        ids::RECT => Some(TOOLS[3].tip),
+        ids::ELLIPSE => Some(TOOLS[4].tip),
+        ids::TEXT => Some(TOOLS[5].tip),
+        ids::COLOUR_WELL => Some(TIP_COLOUR),
+        ids::WIDTH => Some(TIP_WIDTH),
+        ids::UNDO => Some(TIP_UNDO),
+        ids::REDO => Some(TIP_REDO),
+        ids::CLEAR => Some(TIP_CLEAR),
+        ids::COPY => Some(TIP_COPY),
+        ids::SAVE_AS => Some(TIP_SAVE_AS),
+        ids::SAVE => Some(TIP_SAVE),
+        _ => None,
+    }
+}
 
 /// What one header control does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,11 +305,11 @@ pub fn layout_header(width: f64, scroll: f64) -> HeaderLayout {
             TOOLS[5].tip,
             ControlKind::Tool(ToolMode::Text),
         ),
-        ("", "colour", ControlKind::ColourWell),
-        (GLYPH_WIDTH, "stroke width", ControlKind::Width),
-        (GLYPH_UNDO, "undo (Ctrl+Z)", ControlKind::Undo),
-        (GLYPH_REDO, "redo (Ctrl+Shift+Z)", ControlKind::Redo),
-        (GLYPH_CLEAR, "clear all", ControlKind::Clear),
+        ("", TIP_COLOUR, ControlKind::ColourWell),
+        (GLYPH_WIDTH, TIP_WIDTH, ControlKind::Width),
+        (GLYPH_UNDO, TIP_UNDO, ControlKind::Undo),
+        (GLYPH_REDO, TIP_REDO, ControlKind::Redo),
+        (GLYPH_CLEAR, TIP_CLEAR, ControlKind::Clear),
     ];
     for (index, (glyph, tip, kind)) in entries.into_iter().enumerate() {
         let id = match kind {
@@ -304,14 +342,14 @@ pub fn layout_header(width: f64, scroll: f64) -> HeaderLayout {
         });
     }
     let trailing_entries: [(&'static str, &'static str, ControlKind, WidgetId); 3] = [
+        (GLYPH_COPY, TIP_COPY, ControlKind::Copy, ids::COPY),
         (
-            GLYPH_COPY,
-            "copy to clipboard (Ctrl+C)",
-            ControlKind::Copy,
-            ids::COPY,
+            GLYPH_SAVE_AS,
+            TIP_SAVE_AS,
+            ControlKind::SaveAs,
+            ids::SAVE_AS,
         ),
-        (GLYPH_SAVE_AS, "save as…", ControlKind::SaveAs, ids::SAVE_AS),
-        (GLYPH_SAVE, "save (Ctrl+S)", ControlKind::Save, ids::SAVE),
+        (GLYPH_SAVE, TIP_SAVE, ControlKind::Save, ids::SAVE),
     ];
     let mut trailing = Vec::with_capacity(3);
     for (index, (glyph, tip, kind, id)) in trailing_entries.into_iter().enumerate() {
@@ -596,6 +634,44 @@ pub fn contains(rect: Rect, point: Point) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_header_control_has_a_distinct_tooltip_label() {
+        let header = layout_header(630.0, 0.0);
+        let controls: Vec<&ControlPlacement> = header
+            .leading
+            .iter()
+            .chain(header.trailing.iter())
+            .collect();
+        assert_eq!(controls.len(), 14);
+        for placement in &controls {
+            let tip = tooltip_text(placement.id).expect("header control tooltip");
+            assert_eq!(tip, placement.tip);
+            assert!(!tip.is_empty());
+        }
+        let expected = [
+            (ids::FREEHAND, "pen"),
+            (ids::HIGHLIGHT, "highlighter"),
+            (ids::ARROW, "arrow"),
+            (ids::RECT, "rectangle"),
+            (ids::ELLIPSE, "ellipse"),
+            (ids::TEXT, "text (click to place)"),
+            (ids::COLOUR_WELL, "colour"),
+            (ids::WIDTH, "stroke width"),
+            (ids::UNDO, "undo (Ctrl+Z)"),
+            (ids::REDO, "redo (Ctrl+Shift+Z)"),
+            (ids::CLEAR, "clear all"),
+            (ids::COPY, "copy to clipboard (Ctrl+C)"),
+            (ids::SAVE_AS, "save as…"),
+            (ids::SAVE, "save (Ctrl+S)"),
+        ];
+        for (id, label) in expected {
+            assert_eq!(tooltip_text(id), Some(label));
+        }
+        assert!(tooltip_text(ids::CANVAS).is_none());
+        assert!(tooltip_text(ids::STATUS).is_none());
+        assert!(tooltip_text(ids::POPOVER_BLOCK).is_none());
+    }
 
     #[test]
     fn header_places_eleven_shared_controls_and_three_trailing_controls() {

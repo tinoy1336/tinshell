@@ -361,6 +361,9 @@ impl AnnotateApp {
             if let Some(deadline) = editor.animation_deadline_ms(self.now_ms) {
                 next = Some(next.map_or(deadline, |current: u64| current.min(deadline)));
             }
+            if let Some(deadline) = editor.tooltip_deadline_ms(self.now_ms) {
+                next = Some(next.map_or(deadline, |current: u64| current.min(deadline)));
+            }
         }
         for dialog in &self.save_dialogs {
             if let Some(deadline) = dialog.flick_deadline_ms(self.now_ms) {
@@ -398,6 +401,7 @@ impl AnnotateApp {
             editor.recent_chips.hash(&mut hasher);
             editor.tools_scroll.to_bits().hash(&mut hasher);
             editor.hovered.map(|id| id.0).hash(&mut hasher);
+            editor.tooltip.map(|id| id.0).hash(&mut hasher);
             editor.pressed.map(|id| id.0).hash(&mut hasher);
             editor.focused.map(|id| id.0).hash(&mut hasher);
             let (width, height) = editor.mapped_size(&self.config);
@@ -649,6 +653,7 @@ impl AnnotateApp {
             let (width, _) = editor.mapped_size(&self.config);
             editor.advance_flick(now_ms, width);
             editor.advance_animation(now_ms);
+            editor.update_tooltip();
         }
         for dialog in &mut self.save_dialogs {
             dialog.advance_flick(now_ms);
@@ -1776,8 +1781,11 @@ impl WindowApplication for AnnotateApp {
                     for (other, editor) in self.editors.iter_mut().enumerate() {
                         if other != index {
                             editor.set_window_focused(false, self.now_ms);
+                            editor.clear_tooltip();
                         }
                     }
+                } else {
+                    self.editors[index].clear_tooltip();
                 }
                 self.editors[index].set_window_focused(*focused, self.now_ms);
             }
@@ -2483,6 +2491,100 @@ mod tests {
             .find(|placement| placement.id == target)
             .map(|placement| placement.rect)
             .unwrap()
+    }
+
+    #[test]
+    fn header_tooltips_show_after_delay_and_clear_on_leave_press_focus_and_close() {
+        let dir = scratch("tooltip-hover");
+        let image = fixture(&dir, "shot.png");
+        let mut app = test_app(&dir);
+        let id = app.open_resolved(&image);
+        let key = format!("annotate-{id}");
+        let freehand = header_rect(&app, id, ids::FREEHAND);
+        let (fx, fy) = center(freehand);
+        let arrow = header_rect(&app, id, ids::ARROW);
+        let (ax, ay) = center(arrow);
+        let backdate = |editor: &mut crate::editor::EditorWindow| {
+            editor.tooltip_since = Some(
+                std::time::Instant::now()
+                    - std::time::Duration::from_millis(crate::editor::TOOLTIP_DELAY_MS + 50),
+            );
+        };
+
+        app.window_event(&key, &pointer(PointerKind::Motion, fx, fy));
+        {
+            let editor = app.editor(id).unwrap();
+            assert_eq!(editor.hovered, Some(ids::FREEHAND));
+            assert!(editor.tooltip.is_none());
+            assert!(editor.tooltip_since.is_some());
+            let deadline = editor.tooltip_deadline_ms(0).unwrap();
+            assert!(deadline > 0 && deadline <= crate::editor::TOOLTIP_DELAY_MS);
+        }
+        app.editor_mut(id).unwrap().tooltip_since = Some(std::time::Instant::now());
+        app.tick(100);
+        assert!(app.editor(id).unwrap().tooltip.is_none());
+        let before = app.render_fingerprint();
+        backdate(app.editor_mut(id).unwrap());
+        app.tick(110);
+        assert_eq!(app.editor(id).unwrap().tooltip, Some(ids::FREEHAND));
+        assert_ne!(app.render_fingerprint(), before);
+
+        app.window_event(&key, &pointer(PointerKind::Motion, ax, ay));
+        {
+            let editor = app.editor(id).unwrap();
+            assert_eq!(editor.hovered, Some(ids::ARROW));
+            assert!(editor.tooltip.is_none());
+            assert!(editor.tooltip_since.is_some());
+        }
+        app.window_event(&key, &pointer(PointerKind::Leave, ax, ay));
+        {
+            let editor = app.editor(id).unwrap();
+            assert!(editor.hovered.is_none());
+            assert!(editor.tooltip.is_none());
+            assert!(editor.tooltip_since.is_none());
+        }
+
+        app.window_event(&key, &pointer(PointerKind::Motion, ax, ay));
+        backdate(app.editor_mut(id).unwrap());
+        app.tick(120);
+        assert_eq!(app.editor(id).unwrap().tooltip, Some(ids::ARROW));
+        app.window_event(&key, &pointer(PointerKind::Press(0x110), ax, ay));
+        {
+            let editor = app.editor(id).unwrap();
+            assert!(editor.tooltip.is_none());
+            assert!(editor.tooltip_since.is_none());
+        }
+        app.window_event(&key, &pointer(PointerKind::Release(0x110), ax, ay));
+        app.tick(130);
+        assert!(app.editor(id).unwrap().tooltip.is_none());
+
+        app.window_event(&key, &pointer(PointerKind::Leave, ax, ay));
+        app.window_event(&key, &pointer(PointerKind::Motion, ax, ay));
+        backdate(app.editor_mut(id).unwrap());
+        app.tick(140);
+        assert_eq!(app.editor(id).unwrap().tooltip, Some(ids::ARROW));
+        app.window_event(
+            &key,
+            &WindowEvent::Focus {
+                window: tinshell_app::WindowId(1),
+                focused: false,
+            },
+        );
+        {
+            let editor = app.editor(id).unwrap();
+            assert!(editor.tooltip.is_none());
+            assert!(editor.tooltip_since.is_none());
+        }
+
+        app.window_event(&key, &pointer(PointerKind::Leave, ax, ay));
+        app.window_event(&key, &pointer(PointerKind::Motion, ax, ay));
+        backdate(app.editor_mut(id).unwrap());
+        app.tick(150);
+        assert_eq!(app.editor(id).unwrap().tooltip, Some(ids::ARROW));
+        app.window_event(&key, &WindowEvent::Close(tinshell_app::WindowId(1)));
+        assert_eq!(app.editor_count(), 0);
+        assert_eq!(app.state.closed().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

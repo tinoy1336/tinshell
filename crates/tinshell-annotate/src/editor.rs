@@ -31,6 +31,8 @@ use crate::tools::{Stroke, ToolMode};
 
 /// How long a transient status flash stays visible.
 pub const FLASH_TIMEOUT_MS: u64 = 1500;
+/// Hover delay before a header control tooltip appears.
+pub const TOOLTIP_DELAY_MS: u64 = 350;
 /// Fallback ink when neither state nor config supplies a colour.
 pub const FALLBACK_ACCENT: &str = "#8ab5f7";
 
@@ -274,6 +276,8 @@ pub struct EditorWindow {
     pub hovered: Option<WidgetId>,
     pub pressed: Option<WidgetId>,
     pub focused: Option<WidgetId>,
+    pub(crate) tooltip: Option<WidgetId>,
+    pub(crate) tooltip_since: Option<Instant>,
     configured_width: Option<f64>,
     configured_height: Option<f64>,
     torn_down: bool,
@@ -348,6 +352,8 @@ impl EditorWindow {
             hovered: None,
             pressed: None,
             focused: None,
+            tooltip: None,
+            tooltip_since: None,
             configured_width: None,
             configured_height: None,
             torn_down: false,
@@ -1237,13 +1243,66 @@ impl EditorWindow {
         )
     }
 
+    /// Clear any visible or pending header tooltip.
+    pub fn clear_tooltip(&mut self) {
+        self.tooltip = None;
+        self.tooltip_since = None;
+    }
+
+    /// Reveal the hovered header control tooltip once the hover delay passes.
+    pub fn update_tooltip(&mut self) {
+        let Some(id) = self.hovered else {
+            self.tooltip = None;
+            return;
+        };
+        if self.pressed.is_some() || crate::layout::tooltip_text(id).is_none() {
+            self.tooltip = None;
+            return;
+        }
+        if self.tooltip == Some(id) {
+            return;
+        }
+        if self.tooltip_since.is_some_and(|since| {
+            since.elapsed() >= std::time::Duration::from_millis(TOOLTIP_DELAY_MS)
+        }) {
+            self.tooltip = Some(id);
+        }
+    }
+
+    /// Next hover-delay deadline while a tooltip is pending.
+    pub(crate) fn tooltip_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        let id = self.hovered?;
+        if self.pressed.is_some()
+            || crate::layout::tooltip_text(id).is_none()
+            || self.tooltip == Some(id)
+        {
+            return None;
+        }
+        let since = self.tooltip_since?;
+        let delay = std::time::Duration::from_millis(TOOLTIP_DELAY_MS);
+        let elapsed = since.elapsed();
+        if elapsed >= delay {
+            return Some(now_ms);
+        }
+        let remaining = delay - elapsed;
+        let remaining_ms = ((remaining.as_micros().saturating_add(999)) / 1000).max(1) as u64;
+        Some(now_ms.saturating_add(remaining_ms))
+    }
+
     /// Update hover state from a pointer position.
     pub fn pointer_move(&mut self, x: f64, y: f64, width: f64, height: f64) {
         if self.pressed == Some(crate::layout::ids::TEXT_ENTRY) {
             self.text_pointer_drag(x, width, height);
         }
         let map = self.hit_map(width, height);
-        self.hovered = map.hit(tinshell_draw::Point::new(x, y));
+        let hovered = map.hit(tinshell_draw::Point::new(x, y));
+        if hovered != self.hovered {
+            self.tooltip = None;
+            self.tooltip_since = hovered
+                .filter(|id| crate::layout::tooltip_text(*id).is_some() && self.pressed.is_none())
+                .map(|_| Instant::now());
+            self.hovered = hovered;
+        }
     }
 
     fn text_popover_inner(&self, width: f64, height: f64) -> Option<tinshell_draw::Rect> {
@@ -1361,12 +1420,17 @@ impl EditorWindow {
 
     pub fn pointer_leave(&mut self) {
         self.hovered = None;
+        self.clear_tooltip();
     }
 
     /// Pan the leading tool row by a raw wheel delta in logical pixels.
     pub fn scroll_tools(&mut self, delta_y: f64, window_width: f64) {
         let (_, max) = crate::layout::clamp_tools_scroll(self.tools_scroll, window_width);
-        self.tools_scroll = (self.tools_scroll + delta_y).clamp(0.0, max);
+        let next = (self.tools_scroll + delta_y).clamp(0.0, max);
+        if next != self.tools_scroll {
+            self.clear_tooltip();
+        }
+        self.tools_scroll = next;
     }
 
     /// Feed one axis input to the tool row. Wheel input stays stepwise while
@@ -1411,6 +1475,7 @@ impl EditorWindow {
         if (offset - before).abs() <= f64::EPSILON {
             return false;
         }
+        self.clear_tooltip();
         self.tools_scroll = offset;
         true
     }
@@ -1424,6 +1489,7 @@ impl EditorWindow {
 
     /// Press at a window-local point.
     pub fn pointer_down(&mut self, x: f64, y: f64, width: f64, height: f64) -> Option<WidgetId> {
+        self.clear_tooltip();
         let map = self.hit_map(width, height);
         let point = tinshell_draw::Point::new(x, y);
         let target = map.hit(point);
@@ -1888,6 +1954,7 @@ impl EditorWindow {
         modifiers: Modifiers,
         config: &mut ConfigStore,
     ) -> KeyCommand {
+        self.clear_tooltip();
         if self.text_popover.is_some() {
             match key {
                 Key::Enter => {
@@ -2082,6 +2149,7 @@ impl EditorWindow {
         self.text_popover = None;
         self.image = None;
         self.source_path = None;
+        self.clear_tooltip();
         self.reset_animation();
         self.canvas_overlay = None;
         self.header_cache = None;
