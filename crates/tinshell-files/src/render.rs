@@ -2166,9 +2166,15 @@ fn control_enabled(window: &BrowserWindow, control: BrowserControl) -> bool {
 
 /// Draw the whole browser frame.
 pub fn draw_browser(canvas: &Canvas, window: &BrowserWindow) {
+    draw_browser_with_corners(canvas, window, false);
+}
+
+/// Draw the whole browser frame with square card corners when `square_corners`
+/// is set (the window is the sole tiled window in its workspace).
+pub fn draw_browser_with_corners(canvas: &Canvas, window: &BrowserWindow, square_corners: bool) {
     let layout = compute_layout(window);
     let ui_style = UiStyle::builtin();
-    draw_window_chrome(canvas, layout.surface, window.style.card);
+    draw_window_chrome(canvas, layout.surface, window.style.card, square_corners);
     draw_header(canvas, window, &layout, &ui_style);
     if let Some(list) = layout.list {
         draw_listing(canvas, window, list, &ui_style);
@@ -2222,7 +2228,7 @@ pub fn draw_browser(canvas: &Canvas, window: &BrowserWindow) {
     if let Some(ghost) = &window.drag_ghost {
         draw_drag_ghost(canvas, ghost, &ui_style);
     }
-    draw_window_outline(canvas, layout.surface);
+    draw_window_outline(canvas, layout.surface, square_corners);
 }
 
 /// Frost fill requested by the breadcrumb sibling-directory popup.
@@ -2694,7 +2700,11 @@ fn draw_tooltip(
     draw_aligned(canvas, label, &text_layout, &metrics, 0.5, 0.5);
 }
 
-fn draw_window_chrome(canvas: &Canvas, rect: Rect, card: Paint) {
+fn draw_window_chrome(canvas: &Canvas, rect: Rect, card: Paint, square_corners: bool) {
+    if square_corners {
+        canvas.fill_rect(rect, card);
+        return;
+    }
     let radii = CornerRadii::uniform(WINDOW_RADIUS);
     let shadows = [
         GskShadow {
@@ -2732,10 +2742,11 @@ fn draw_window_chrome(canvas: &Canvas, rect: Rect, card: Paint) {
     canvas.fill_rounded_rect_masked(rect, radii, card);
 }
 
-fn draw_window_outline(canvas: &Canvas, rect: Rect) {
+fn draw_window_outline(canvas: &Canvas, rect: Rect, square_corners: bool) {
+    let radius = if square_corners { 0.0 } else { WINDOW_RADIUS };
     canvas.fill_gsk_border(
         rect,
-        CornerRadii::uniform(WINDOW_RADIUS),
+        CornerRadii::uniform(radius),
         1.0,
         Paint::new(1.0, 1.0, 1.0, 0.07),
     );
@@ -4484,9 +4495,19 @@ pub fn render_browser_surface(
     window: &BrowserWindow,
     scale: f64,
 ) -> Result<cairo::ImageSurface, UiError> {
+    render_browser_surface_with_corners(window, scale, false)
+}
+
+/// Render one browser frame with square corners when the window is the sole
+/// tiled window in its workspace.
+pub fn render_browser_surface_with_corners(
+    window: &BrowserWindow,
+    scale: f64,
+    square_corners: bool,
+) -> Result<cairo::ImageSurface, UiError> {
     HeadlessSurface::render(
         RenderTarget::new(window_width(window), window.height.max(360.0), scale),
-        |canvas| draw_browser(canvas, window),
+        |canvas| draw_browser_with_corners(canvas, window, square_corners),
     )
 }
 
@@ -4663,6 +4684,37 @@ mod tests {
             },
             reload_debounce_ms: 300,
         }
+    }
+
+    #[test]
+    fn square_corners_fill_the_card_corner_pixels() {
+        let window = sample_window(false, 620.0, 390.0);
+        let rounded = render_browser_surface(&window, 1.0).unwrap();
+        let square = render_browser_surface_with_corners(&window, 1.0, true).unwrap();
+        let corner_alpha = |surface: &cairo::ImageSurface| {
+            let stride = surface.stride() as usize;
+            let mut alpha = 0;
+            let _ = surface.with_data(|data| {
+                alpha = data[3];
+                let _ = stride;
+            });
+            alpha
+        };
+        assert!(corner_alpha(&square) >= 100, "square corner fills the card");
+        assert!(
+            corner_alpha(&rounded) < corner_alpha(&square),
+            "rounded corner keeps the cut-out"
+        );
+        let center = |surface: &cairo::ImageSurface| {
+            let stride = surface.stride() as usize;
+            let mut pixel = [0u8; 4];
+            let _ = surface.with_data(|data| {
+                let offset = 195 * stride + 310 * 4;
+                pixel.copy_from_slice(&data[offset..offset + 4]);
+            });
+            pixel
+        };
+        assert_eq!(center(&rounded), center(&square));
     }
 
     fn pixel(image: &(i32, i32, usize, Vec<u8>), x: i32, y: i32) -> (u8, u8, u8, u8) {

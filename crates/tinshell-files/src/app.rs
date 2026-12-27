@@ -940,6 +940,7 @@ impl FilesApp {
         let mut hasher = DefaultHasher::new();
         for window in self.registry.windows() {
             window.id.hash(&mut hasher);
+            self.session.is_sole_tiled(&window.key).hash(&mut hasher);
             window.width.to_bits().hash(&mut hasher);
             window.height.to_bits().hash(&mut hasher);
             window.path.hash(&mut hasher);
@@ -3651,7 +3652,9 @@ impl WindowApplication for FilesApp {
         let Some(window) = self.registry.get(id) else {
             return Err(format!("files window '{key}' is not open"));
         };
-        crate::render::render_browser_surface(window, scale).map_err(|error| error.to_string())
+        let square_corners = self.session.is_sole_tiled(&window.key);
+        crate::render::render_browser_surface_with_corners(window, scale, square_corners)
+            .map_err(|error| error.to_string())
     }
 
     fn output_event(&mut self, event: &OutputEvent) {
@@ -7615,6 +7618,61 @@ mod tests {
             rules[0]
                 .contains("workspace = \"2 silent\", move = { 400, 100 }, size = { 1000, 700 }")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sole_tiled_window_squares_corners_and_updates_with_client_changes() {
+        use tinshell_app::session::{HyprClient, HyprWorkspace};
+
+        let dir = scratch("square-corners");
+        let work = dir.join("work");
+        add_files(&work, 1);
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let key = app.registry.get(id).unwrap().key.clone();
+        let title = app.registry.get(id).unwrap().title.clone();
+        let class = app.env.identity.app_id(WindowAppId::Files);
+        let own = HyprClient {
+            address: "0x1".into(),
+            class,
+            title,
+            at: vec![0.0, 0.0],
+            size: vec![620.0, 390.0],
+            workspace: Some(HyprWorkspace {
+                id: Some(1.0),
+                name: Some("1".into()),
+            }),
+            floating: false,
+        };
+        let hypr = FakeHypr::new(vec![own.clone()]);
+        let handle = hypr.clone();
+        app.set_hyprland(Box::new(hypr));
+        let before = app.render_fingerprint();
+        app.tick(250);
+        assert!(app.session.is_sole_tiled(&key));
+        assert_ne!(app.render_fingerprint(), before);
+        let square = WindowApplication::render_window(&mut app, &key, 620, 390, 1.0).unwrap();
+        let corner_alpha = |surface: &ImageSurface| {
+            let mut alpha = 0;
+            let _ = surface.with_data(|data| alpha = data[3]);
+            alpha
+        };
+        assert!(corner_alpha(&square) >= 100);
+
+        let mut peer = own.clone();
+        peer.address = "0x2".into();
+        peer.class = "other.app".into();
+        peer.title = "peer".into();
+        handle.inner.lock().unwrap().clients = Ok(vec![own, peer]);
+        let before = app.render_fingerprint();
+        let deadline = app.session.poll_deadline().unwrap();
+        app.tick(deadline);
+        assert!(!app.session.is_sole_tiled(&key));
+        assert_ne!(app.render_fingerprint(), before);
+        let rounded = WindowApplication::render_window(&mut app, &key, 620, 390, 1.0).unwrap();
+        assert!(corner_alpha(&rounded) < corner_alpha(&square));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -387,6 +387,12 @@ impl FilesSession {
     pub fn failsafe_deadline(&self) -> Option<u64> {
         self.placement.failsafe_deadline()
     }
+
+    /// True when the tracked window `key` is the sole tiled window in its
+    /// workspace and paints square card corners.
+    pub fn is_sole_tiled(&self, key: &str) -> bool {
+        self.placement.is_sole_tiled(key)
+    }
 }
 
 #[cfg(test)]
