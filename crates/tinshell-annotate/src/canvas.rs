@@ -76,6 +76,156 @@ pub fn window_to_image(
     Some([ix.clamp(0.0, image_width), iy.clamp(0.0, image_height)])
 }
 
+/// Cached logical-coordinate recording of the bounds outline and strokes.
+pub struct StrokeOverlayCache {
+    key: OverlayKey,
+    recording: cairo::RecordingSurface,
+}
+
+impl StrokeOverlayCache {
+    pub fn recording(&self) -> &cairo::RecordingSurface {
+        &self.recording
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OverlayKey {
+    viewport: [u64; 4],
+    image: [u64; 2],
+    scale: u64,
+    strokes: u64,
+}
+
+fn strokes_hash(strokes: &[Stroke]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for stroke in strokes {
+        match stroke {
+            Stroke::Freehand {
+                colour,
+                width,
+                points,
+                highlighter,
+            } => {
+                0_u8.hash(&mut hasher);
+                colour.hash(&mut hasher);
+                width.to_bits().hash(&mut hasher);
+                highlighter.hash(&mut hasher);
+                points.len().hash(&mut hasher);
+                for point in points {
+                    point[0].to_bits().hash(&mut hasher);
+                    point[1].to_bits().hash(&mut hasher);
+                }
+            }
+            Stroke::Arrow {
+                colour,
+                width,
+                from,
+                to,
+            } => {
+                1_u8.hash(&mut hasher);
+                colour.hash(&mut hasher);
+                width.to_bits().hash(&mut hasher);
+                for value in [from[0], from[1], to[0], to[1]] {
+                    value.to_bits().hash(&mut hasher);
+                }
+            }
+            Stroke::Rect {
+                colour,
+                width,
+                from,
+                to,
+                ellipse,
+            } => {
+                2_u8.hash(&mut hasher);
+                colour.hash(&mut hasher);
+                width.to_bits().hash(&mut hasher);
+                ellipse.hash(&mut hasher);
+                for value in [from[0], from[1], to[0], to[1]] {
+                    value.to_bits().hash(&mut hasher);
+                }
+            }
+            Stroke::Text {
+                colour,
+                width,
+                pos,
+                text,
+                font_size,
+            } => {
+                3_u8.hash(&mut hasher);
+                colour.hash(&mut hasher);
+                width.to_bits().hash(&mut hasher);
+                pos[0].to_bits().hash(&mut hasher);
+                pos[1].to_bits().hash(&mut hasher);
+                text.hash(&mut hasher);
+                font_size.to_bits().hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
+}
+
+fn build_overlay_recording(
+    viewport: Rect,
+    image_width: f64,
+    image_height: f64,
+    strokes: &[Stroke],
+    transform: FitTransform,
+) -> cairo::RecordingSurface {
+    // Gtk.DrawingArea records its Cairo overlay at logical size and Gsk scales
+    // the recording, so paths rasterize with those coordinates.
+    let recording = cairo::RecordingSurface::create(cairo::Content::ColorAlpha, None)
+        .expect("recording surface");
+    let rec_cr = cairo::Context::new(&recording).expect("recording context");
+    let overlay = Canvas::new(&rec_cr);
+    rec_cr.rectangle(viewport.x, viewport.y, viewport.width, viewport.height);
+    rec_cr.clip();
+    rec_cr.translate(
+        viewport.x + transform.offset_x,
+        viewport.y + transform.offset_y,
+    );
+    rec_cr.scale(transform.scale, transform.scale);
+    rec_cr.set_source_rgba(0.0, 0.0, 0.0, 0.12);
+    rec_cr.set_line_width(1.0 / transform.scale);
+    rec_cr.new_path();
+    rec_cr.rectangle(0.0, 0.0, image_width, image_height);
+    let _ = rec_cr.stroke();
+    for stroke in strokes {
+        crate::tools::render_stroke_with_context_scale(&overlay, stroke, 1.0, transform.scale);
+    }
+    recording
+}
+
+/// Rebuild the cached overlay only when the viewport, image size, fit scale or
+/// stroke content changed. Returns true when a new recording was built.
+pub fn ensure_overlay(
+    cache: &mut Option<StrokeOverlayCache>,
+    viewport: Rect,
+    image_width: f64,
+    image_height: f64,
+    strokes: &[Stroke],
+) -> bool {
+    let transform = fit_transform(image_width, image_height, viewport);
+    let key = OverlayKey {
+        viewport: [
+            viewport.x.to_bits(),
+            viewport.y.to_bits(),
+            viewport.width.to_bits(),
+            viewport.height.to_bits(),
+        ],
+        image: [image_width.to_bits(), image_height.to_bits()],
+        scale: transform.scale.to_bits(),
+        strokes: strokes_hash(strokes),
+    };
+    if cache.as_ref().is_some_and(|entry| entry.key == key) {
+        return false;
+    }
+    let recording =
+        build_overlay_recording(viewport, image_width, image_height, strokes, transform);
+    *cache = Some(StrokeOverlayCache { key, recording });
+    true
+}
+
 /// Draw the image and its strokes into `viewport`.
 ///
 /// The image pixels render through the fitted destination, while the bounds
@@ -85,6 +235,17 @@ pub fn render_canvas(
     viewport: Rect,
     image: Option<&LoadedImage>,
     strokes: &[Stroke],
+) -> f64 {
+    render_canvas_with_overlay(canvas, viewport, image, strokes, None)
+}
+
+/// Draw the image and replay a prepared overlay recording when supplied.
+pub fn render_canvas_with_overlay(
+    canvas: &Canvas,
+    viewport: Rect,
+    image: Option<&LoadedImage>,
+    strokes: &[Stroke],
+    overlay: Option<&cairo::RecordingSurface>,
 ) -> f64 {
     let Some(image) = image else {
         return 1.0;
@@ -108,30 +269,21 @@ pub fn render_canvas(
     cr.rectangle(viewport.x, viewport.y, viewport.width, viewport.height);
     cr.clip();
     paint_fitted_image(cr, &image.surface, dest);
-    // Gtk.DrawingArea records its Cairo overlay at logical size and Gsk scales
-    // the recording, so paths rasterize with those coordinates.
-    let recording = cairo::RecordingSurface::create(cairo::Content::ColorAlpha, None)
-        .expect("recording surface");
-    {
-        let rec_cr = cairo::Context::new(&recording).expect("recording context");
-        let overlay = Canvas::new(&rec_cr);
-        rec_cr.rectangle(viewport.x, viewport.y, viewport.width, viewport.height);
-        rec_cr.clip();
-        rec_cr.translate(
-            viewport.x + transform.offset_x,
-            viewport.y + transform.offset_y,
-        );
-        rec_cr.scale(transform.scale, transform.scale);
-        rec_cr.set_source_rgba(0.0, 0.0, 0.0, 0.12);
-        rec_cr.set_line_width(1.0 / transform.scale);
-        rec_cr.new_path();
-        rec_cr.rectangle(0.0, 0.0, image.width(), image.height());
-        let _ = rec_cr.stroke();
-        for stroke in strokes {
-            crate::tools::render_stroke_with_context_scale(&overlay, stroke, 1.0, transform.scale);
+    let fresh;
+    let recording = match overlay {
+        Some(recording) => recording,
+        None => {
+            fresh = build_overlay_recording(
+                viewport,
+                image.width(),
+                image.height(),
+                strokes,
+                transform,
+            );
+            &fresh
         }
-    }
-    let _ = cr.set_source_surface(&recording, 0.0, 0.0);
+    };
+    let _ = cr.set_source_surface(recording, 0.0, 0.0);
     let _ = cr.paint();
     let _ = cr.restore();
     transform.scale

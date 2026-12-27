@@ -2004,9 +2004,9 @@ impl WindowApplication for AnnotateApp {
             .position(|editor| editor.id == id)
             .ok_or_else(|| format!("annotate window '{key}' is not open"))?;
         let (width, height) = self.editors[index].mapped_size(&self.config);
-        let config = self.config.clone();
-        self.editors[index]
-            .render(width, height, scale, &config)
+        let (editors, config) = (&mut self.editors, &self.config);
+        editors[index]
+            .render(width, height, scale, config)
             .map_err(|error| error.to_string())
     }
 }

@@ -10,7 +10,7 @@ use tinshell_ui::chrome::{
 };
 use tinshell_ui::{HeadlessSurface, RenderTarget, TextAlign, UiError, draw_text};
 
-use crate::canvas::{paint_inset_ring, paint_swatch, render_canvas};
+use crate::canvas::{paint_inset_ring, paint_swatch, render_canvas_with_overlay};
 use crate::editor::EditorWindow;
 use crate::layout::{
     CHIP_BOX, CHIP_GAP, CHIP_SWATCH, CUSTOM_BUTTON_HEIGHT, ControlKind, ControlPlacement,
@@ -20,6 +20,26 @@ use crate::layout::{
 use crate::style::AnnotateStyle;
 
 const LOADING_DOTS_SIZE: f64 = 18.0;
+
+/// Recorded header or status bar chrome keyed by its painted inputs.
+pub(crate) struct ChromeCache {
+    key: u64,
+    recording: cairo::RecordingSurface,
+}
+
+impl ChromeCache {
+    pub(crate) fn recording(&self) -> &cairo::RecordingSurface {
+        &self.recording
+    }
+}
+
+fn hash_paint(hasher: &mut impl std::hash::Hasher, paint: Paint) {
+    use std::hash::Hash;
+    paint.r.to_bits().hash(hasher);
+    paint.g.to_bits().hash(hasher);
+    paint.b.to_bits().hash(hasher);
+    paint.a.to_bits().hash(hasher);
+}
 
 struct Palette {
     card: Paint,
@@ -53,6 +73,89 @@ impl Palette {
 }
 
 impl EditorWindow {
+    fn prepare_chrome_cache(
+        &mut self,
+        width: f64,
+        height: f64,
+        layout: &EditorLayout,
+        palette: &Palette,
+        font_family: &str,
+    ) {
+        use std::hash::{Hash, Hasher};
+        let header_key = {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            width.to_bits().hash(&mut hasher);
+            height.to_bits().hash(&mut hasher);
+            self.tools_scroll.to_bits().hash(&mut hasher);
+            font_family.hash(&mut hasher);
+            self.colour.hash(&mut hasher);
+            (self.mode as u8).hash(&mut hasher);
+            self.hovered.map(|id| id.0).hash(&mut hasher);
+            self.pressed.map(|id| id.0).hash(&mut hasher);
+            self.can_undo().hash(&mut hasher);
+            self.can_redo().hash(&mut hasher);
+            hash_paint(&mut hasher, palette.ink);
+            hash_paint(&mut hasher, palette.ink_dim);
+            hash_paint(&mut hasher, palette.selection);
+            hash_paint(&mut hasher, palette.hover);
+            hash_paint(&mut hasher, palette.hairline);
+            hasher.finish()
+        };
+        if self
+            .header_cache
+            .as_ref()
+            .is_none_or(|cache| cache.key != header_key)
+        {
+            let recording = cairo::RecordingSurface::create(cairo::Content::ColorAlpha, None)
+                .expect("header recording surface");
+            {
+                let cr = cairo::Context::new(&recording).expect("header recording context");
+                let canvas = Canvas::new(&cr);
+                draw_header(&canvas, self, layout, palette, font_family);
+            }
+            self.header_cache = Some(ChromeCache {
+                key: header_key,
+                recording,
+            });
+            #[cfg(test)]
+            {
+                self.header_cache_builds += 1;
+            }
+        }
+        let status_key = {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            width.to_bits().hash(&mut hasher);
+            height.to_bits().hash(&mut hasher);
+            font_family.hash(&mut hasher);
+            (self.hovered == Some(ids::STATUS_NAME)).hash(&mut hasher);
+            hash_paint(&mut hasher, palette.ink);
+            hash_paint(&mut hasher, palette.ink_muted);
+            self.status_segments().hash(&mut hasher);
+            hasher.finish()
+        };
+        if self
+            .status_cache
+            .as_ref()
+            .is_none_or(|cache| cache.key != status_key)
+        {
+            let recording = cairo::RecordingSurface::create(cairo::Content::ColorAlpha, None)
+                .expect("status recording surface");
+            {
+                let cr = cairo::Context::new(&recording).expect("status recording context");
+                let canvas = Canvas::new(&cr);
+                draw_status(&canvas, self, layout, palette, font_family);
+            }
+            self.status_cache = Some(ChromeCache {
+                key: status_key,
+                recording,
+            });
+            #[cfg(test)]
+            {
+                self.status_cache_builds += 1;
+            }
+        }
+    }
+
     /// Render the editor at logical size and scale.
     pub fn render(
         &mut self,
@@ -61,13 +164,15 @@ impl EditorWindow {
         scale: f64,
         config: &ConfigStore,
     ) -> Result<ImageSurface, UiError> {
-        if self.image.is_some() {
-            self.last_scale = self.fit_scale_for(width, height);
-        }
         let layout = self.layout(width, height);
+        if self.image.is_some() {
+            self.last_scale = self.fit_scale_in(layout.body);
+        }
+        self.prepare_canvas_overlay(layout.body);
         let popovers = self.popover_layout(width, height);
         let palette = Palette::from_store(config);
         let font_family = tinshell_ui::UiStyle::builtin().font_family;
+        self.prepare_chrome_cache(width, height, &layout, &palette, &font_family);
         HeadlessSurface::render(RenderTarget::new(width, height, scale), |canvas| {
             draw_editor(canvas, self, &layout, &popovers, &palette, &font_family);
         })
@@ -81,13 +186,15 @@ impl EditorWindow {
         scale: f64,
         config: &ConfigStore,
     ) -> Result<Vec<u8>, UiError> {
-        if self.image.is_some() {
-            self.last_scale = self.fit_scale_for(width, height);
-        }
         let layout = self.layout(width, height);
+        if self.image.is_some() {
+            self.last_scale = self.fit_scale_in(layout.body);
+        }
+        self.prepare_canvas_overlay(layout.body);
         let popovers = self.popover_layout(width, height);
         let palette = Palette::from_store(config);
         let font_family = tinshell_ui::UiStyle::builtin().font_family;
+        self.prepare_chrome_cache(width, height, &layout, &palette, &font_family);
         HeadlessSurface::render_png(RenderTarget::new(width, height, scale), |canvas| {
             draw_editor(canvas, self, &layout, &popovers, &palette, &font_family);
         })
@@ -103,7 +210,10 @@ fn draw_editor(
     font_family: &str,
 ) {
     canvas.fill_rect(layout.surface, palette.card);
-    draw_header(canvas, editor, layout, palette, font_family);
+    match &editor.header_cache {
+        Some(cache) => paint_recording(canvas, cache.recording()),
+        None => draw_header(canvas, editor, layout, palette, font_family),
+    }
     if editor.loading {
         let dots = tinshell_ui::loading::layout(
             font_family,
@@ -119,10 +229,30 @@ fn draw_editor(
             palette.ink,
         );
     } else {
-        render_canvas(canvas, layout.body, editor.image.as_ref(), &editor.strokes);
+        render_canvas_with_overlay(
+            canvas,
+            layout.body,
+            editor.image.as_ref(),
+            &editor.strokes,
+            editor
+                .canvas_overlay
+                .as_ref()
+                .map(|cache| cache.recording()),
+        );
     }
-    draw_status(canvas, editor, layout, palette, font_family);
+    match &editor.status_cache {
+        Some(cache) => paint_recording(canvas, cache.recording()),
+        None => draw_status(canvas, editor, layout, palette, font_family),
+    }
     draw_popovers(canvas, editor, layout, popovers, palette, font_family);
+}
+
+fn paint_recording(canvas: &Canvas, recording: &cairo::RecordingSurface) {
+    let cr = canvas.context();
+    let _ = cr.save();
+    let _ = cr.set_source_surface(recording, 0.0, 0.0);
+    let _ = cr.paint();
+    let _ = cr.restore();
 }
 
 fn draw_header(
@@ -545,6 +675,74 @@ mod tests {
         assert_ne!(pixel(&surface, 10, 10), pixel(&surface, 300, 46));
         let scaled = editor.render(630.0, 450.0, 2.0, &config).unwrap();
         assert_eq!((scaled.width(), scaled.height()), (1260, 900));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn canvas_and_chrome_caches_reuse_until_their_inputs_change() {
+        let dir = scratch("render-caches");
+        let paths = env_paths(&dir);
+        let config = crate::config::open(&paths);
+        let mut state = crate::state::AnnotateState::for_paths(&paths);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        let fixture = write_fixture(&dir);
+        editor.load(Some(&fixture));
+        editor.push_stroke(Stroke::Rect {
+            colour: "#ff0000".into(),
+            width: 2.0,
+            from: [2.0, 2.0],
+            to: [20.0, 20.0],
+            ellipse: false,
+        });
+        let first = editor.render_png(630.0, 450.0, 1.0, &config).unwrap();
+        assert_eq!(editor.canvas_overlay_builds, 1);
+        assert_eq!(editor.header_cache_builds, 1);
+        assert_eq!(editor.status_cache_builds, 1);
+        let second = editor.render_png(630.0, 450.0, 1.0, &config).unwrap();
+        assert_eq!(first, second, "cached recording replays identical pixels");
+        assert_eq!(editor.canvas_overlay_builds, 1);
+        assert_eq!(editor.header_cache_builds, 1);
+        assert_eq!(editor.status_cache_builds, 1);
+
+        editor.pointer_move(10.0, 10.0, 630.0, 450.0);
+        let _ = editor.render_png(630.0, 450.0, 1.0, &config).unwrap();
+        assert_eq!(editor.canvas_overlay_builds, 1, "hover keeps the overlay");
+        assert!(
+            editor.header_cache_builds > 1,
+            "header hover repaints header"
+        );
+        let header_builds = editor.header_cache_builds;
+
+        editor.push_stroke(Stroke::Arrow {
+            colour: "#00ff00".into(),
+            width: 2.0,
+            from: [4.0, 4.0],
+            to: [40.0, 20.0],
+        });
+        let _ = editor.render_png(630.0, 450.0, 1.0, &config).unwrap();
+        assert_eq!(
+            editor.canvas_overlay_builds, 2,
+            "new stroke rebuilds overlay"
+        );
+        assert_eq!(editor.header_cache_builds, header_builds);
+
+        let status_builds = editor.status_cache_builds;
+        editor.set_flash("saved");
+        let _ = editor.render_png(630.0, 450.0, 1.0, &config).unwrap();
+        assert_eq!(editor.canvas_overlay_builds, 2);
+        assert_eq!(editor.header_cache_builds, header_builds);
+        assert_eq!(
+            editor.status_cache_builds,
+            status_builds + 1,
+            "flash rebuilds status only"
+        );
+
+        let resized = editor.render_png(720.0, 450.0, 1.0, &config).unwrap();
+        let _ = resized;
+        assert_eq!(
+            editor.canvas_overlay_builds, 3,
+            "new viewport rebuilds overlay"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

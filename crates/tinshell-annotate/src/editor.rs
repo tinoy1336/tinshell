@@ -276,6 +276,15 @@ pub struct EditorWindow {
     configured_width: Option<f64>,
     configured_height: Option<f64>,
     torn_down: bool,
+    pub(crate) canvas_overlay: Option<crate::canvas::StrokeOverlayCache>,
+    pub(crate) header_cache: Option<crate::render::ChromeCache>,
+    pub(crate) status_cache: Option<crate::render::ChromeCache>,
+    #[cfg(test)]
+    pub(crate) canvas_overlay_builds: u64,
+    #[cfg(test)]
+    pub(crate) header_cache_builds: u64,
+    #[cfg(test)]
+    pub(crate) status_cache_builds: u64,
 }
 
 impl EditorWindow {
@@ -336,7 +345,41 @@ impl EditorWindow {
             configured_width: None,
             configured_height: None,
             torn_down: false,
+            canvas_overlay: None,
+            header_cache: None,
+            status_cache: None,
+            #[cfg(test)]
+            canvas_overlay_builds: 0,
+            #[cfg(test)]
+            header_cache_builds: 0,
+            #[cfg(test)]
+            status_cache_builds: 0,
         }
+    }
+
+    /// Refresh the cached stroke overlay for `viewport` when its inputs change.
+    pub(crate) fn prepare_canvas_overlay(&mut self, viewport: tinshell_draw::Rect) {
+        let Some((width, height)) = self
+            .image
+            .as_ref()
+            .map(|image| (image.width(), image.height()))
+        else {
+            self.canvas_overlay = None;
+            return;
+        };
+        let rebuilt = crate::canvas::ensure_overlay(
+            &mut self.canvas_overlay,
+            viewport,
+            width,
+            height,
+            &self.strokes,
+        );
+        #[cfg(test)]
+        if rebuilt {
+            self.canvas_overlay_builds += 1;
+        }
+        #[cfg(not(test))]
+        let _ = rebuilt;
     }
 
     /// Adopt a compositor configure extent for live rendering and hit testing.
@@ -1838,6 +1881,9 @@ impl EditorWindow {
         self.text_popover = None;
         self.image = None;
         self.source_path = None;
+        self.canvas_overlay = None;
+        self.header_cache = None;
+        self.status_cache = None;
         self.loading = false;
         self.loading_frame = 0;
         self.reset_history();
@@ -1846,10 +1892,13 @@ impl EditorWindow {
 
     /// Fit scale for the current image and canvas size.
     pub fn fit_scale_for(&self, width: f64, height: f64) -> f64 {
+        self.fit_scale_in(self.layout(width, height).body)
+    }
+
+    pub(crate) fn fit_scale_in(&self, body: tinshell_draw::Rect) -> f64 {
         let Some(image) = &self.image else {
             return 1.0;
         };
-        let body = self.layout(width, height).body;
         let transform = fit_transform(image.width(), image.height(), body);
         if transform.scale > 0.0 {
             transform.scale

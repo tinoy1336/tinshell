@@ -7,7 +7,7 @@ use std::sync::Arc;
 use cairo::{Format, ImageSurface};
 use tinshell_media::animated::{AnimationFrame, MIN_DELAY_MS, decode_gif};
 
-use crate::export::render_composite;
+use crate::export::{render_composite, render_strokes_over_surface};
 use crate::tools::Stroke;
 
 /// Maximum GIF frames kept in memory for one editor.
@@ -58,12 +58,14 @@ fn validate_decoded(decoded: &tinshell_media::animated::DecodedAnimation) -> Res
     Ok(())
 }
 
-/// Convert one straight-RGBA frame to a premultiplied Cairo ARGB32 surface.
-pub fn surface_from_straight_rgba(
+/// Premultiply straight-RGBA pixels into an ARGB32 buffer and stride.
+///
+/// Opaque and fully transparent rows take direct copy/fill paths.
+pub fn premultiplied_argb32(
     width: u32,
     height: u32,
     rgba: &[u8],
-) -> Result<ImageSurface, String> {
+) -> Result<(i32, Vec<u8>), String> {
     if width == 0 || height == 0 {
         return Err("empty animation frame".to_string());
     }
@@ -73,26 +75,74 @@ pub fn surface_from_straight_rgba(
     let stride = Format::ARgb32
         .stride_for_width(width)
         .map_err(|error| error.to_string())?;
+    let row_len = width as usize * 4;
     let mut data = vec![0u8; stride as usize * height as usize];
     for y in 0..height as usize {
-        for x in 0..width as usize {
-            let src = (y * width as usize + x) * 4;
-            let (r, g, b, a) = (rgba[src], rgba[src + 1], rgba[src + 2], rgba[src + 3]);
-            let premultiply = |channel: u8| ((u32::from(channel) * u32::from(a) + 127) / 255) as u8;
-            let dst = y * stride as usize + x * 4;
+        let src_row = &rgba[y * row_len..(y + 1) * row_len];
+        let dst_row = &mut data[y * stride as usize..y * stride as usize + row_len];
+        let opaque = src_row.chunks_exact(4).all(|px| px[3] == 255);
+        if opaque {
             if cfg!(target_endian = "little") {
-                data[dst] = premultiply(b);
-                data[dst + 1] = premultiply(g);
-                data[dst + 2] = premultiply(r);
-                data[dst + 3] = a;
+                for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    dst[0] = src[2];
+                    dst[1] = src[1];
+                    dst[2] = src[0];
+                    dst[3] = src[3];
+                }
             } else {
-                data[dst] = a;
-                data[dst + 1] = premultiply(r);
-                data[dst + 2] = premultiply(g);
-                data[dst + 3] = premultiply(b);
+                for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    dst[0] = src[3];
+                    dst[1] = src[0];
+                    dst[2] = src[1];
+                    dst[3] = src[2];
+                }
+            }
+            continue;
+        }
+        for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            let (r, g, b, a) = (src[0], src[1], src[2], src[3]);
+            if a == 0 {
+                dst.fill(0);
+                continue;
+            }
+            if a == 255 {
+                if cfg!(target_endian = "little") {
+                    dst[0] = b;
+                    dst[1] = g;
+                    dst[2] = r;
+                    dst[3] = a;
+                } else {
+                    dst[0] = a;
+                    dst[1] = r;
+                    dst[2] = g;
+                    dst[3] = b;
+                }
+                continue;
+            }
+            let premultiply = |channel: u8| ((u32::from(channel) * u32::from(a) + 127) / 255) as u8;
+            if cfg!(target_endian = "little") {
+                dst[0] = premultiply(b);
+                dst[1] = premultiply(g);
+                dst[2] = premultiply(r);
+                dst[3] = a;
+            } else {
+                dst[0] = a;
+                dst[1] = premultiply(r);
+                dst[2] = premultiply(g);
+                dst[3] = premultiply(b);
             }
         }
     }
+    Ok((stride, data))
+}
+
+/// Convert one straight-RGBA frame to a premultiplied Cairo ARGB32 surface.
+pub fn surface_from_straight_rgba(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<ImageSurface, String> {
+    let (stride, data) = premultiplied_argb32(width, height, rgba)?;
     ImageSurface::create_for_data(data, Format::ARgb32, width as i32, height as i32, stride)
         .map_err(|error| error.to_string())
 }
@@ -106,7 +156,8 @@ pub fn straight_rgba_from_surface(surface: &ImageSurface) -> Result<(u32, u32, V
         return Err("empty image surface".to_string());
     }
     let stride = surface.stride() as usize;
-    let mut rgba = vec![0u8; width as usize * height as usize * 4];
+    let row_len = width as usize * 4;
+    let mut rgba = vec![0u8; row_len * height as usize];
     surface
         .with_data(|data| {
             let unpremultiply = |channel: u8, alpha: u8| -> u8 {
@@ -117,18 +168,30 @@ pub fn straight_rgba_from_surface(surface: &ImageSurface) -> Result<(u32, u32, V
                     as u8
             };
             for y in 0..height as usize {
-                for x in 0..width as usize {
-                    let src = y * stride + x * 4;
-                    let dst = (y * width as usize + x) * 4;
+                let src_row = &data[y * stride..y * stride + row_len];
+                let dst_row = &mut rgba[y * row_len..(y + 1) * row_len];
+                let opaque = if cfg!(target_endian = "little") {
+                    src_row.chunks_exact(4).all(|px| px[3] == 255)
+                } else {
+                    src_row.chunks_exact(4).all(|px| px[0] == 255)
+                };
+                for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
                     let (r, g, b, a) = if cfg!(target_endian = "little") {
-                        (data[src + 2], data[src + 1], data[src], data[src + 3])
+                        (src[2], src[1], src[0], src[3])
                     } else {
-                        (data[src + 1], data[src + 2], data[src + 3], data[src])
+                        (src[1], src[2], src[3], src[0])
                     };
-                    rgba[dst] = unpremultiply(r, a);
-                    rgba[dst + 1] = unpremultiply(g, a);
-                    rgba[dst + 2] = unpremultiply(b, a);
-                    rgba[dst + 3] = a;
+                    if opaque {
+                        dst[0] = r;
+                        dst[1] = g;
+                        dst[2] = b;
+                        dst[3] = a;
+                    } else {
+                        dst[0] = unpremultiply(r, a);
+                        dst[1] = unpremultiply(g, a);
+                        dst[2] = unpremultiply(b, a);
+                        dst[3] = a;
+                    }
                 }
             }
         })
@@ -136,21 +199,29 @@ pub fn straight_rgba_from_surface(surface: &ImageSurface) -> Result<(u32, u32, V
     Ok((width as u32, height as u32, rgba))
 }
 
-/// Decode GIF bytes into the first-frame surface and its animation.
-pub fn decode_gif_document(bytes: &[u8]) -> Result<(ImageSurface, Animation), String> {
+/// Decode GIF bytes into an animation without creating a Cairo surface.
+pub fn decode_gif_animation(bytes: &[u8]) -> Result<Animation, String> {
     let decoded = decode_gif(bytes).map_err(|error| format!("cannot decode gif: {error}"))?;
     validate_decoded(&decoded)?;
-    let first = decoded
-        .frames
-        .first()
-        .ok_or_else(|| "gif has no frames".to_string())?;
-    let surface = surface_from_straight_rgba(decoded.width, decoded.height, &first.rgba)?;
-    let animation = Animation {
+    if decoded.frames.is_empty() {
+        return Err("gif has no frames".to_string());
+    }
+    Ok(Animation {
         width: decoded.width,
         height: decoded.height,
         frames: Arc::new(decoded.frames),
         loop_count: decoded.loop_count,
-    };
+    })
+}
+
+/// Decode GIF bytes into the first-frame surface and its animation.
+pub fn decode_gif_document(bytes: &[u8]) -> Result<(ImageSurface, Animation), String> {
+    let animation = decode_gif_animation(bytes)?;
+    let first = animation
+        .frames
+        .first()
+        .ok_or_else(|| "gif has no frames".to_string())?;
+    let surface = surface_from_straight_rgba(animation.width, animation.height, &first.rgba)?;
     Ok((surface, animation))
 }
 
@@ -173,9 +244,12 @@ fn composite_frame(
     rgba: &[u8],
     strokes: &[Stroke],
 ) -> Result<Vec<u8>, String> {
+    if strokes.is_empty() {
+        return Ok(rgba.to_vec());
+    }
     let surface = surface_from_straight_rgba(width, height, rgba)?;
-    let composite = render_composite(&surface, strokes).map_err(|error| error.to_string())?;
-    let (_, _, out) = straight_rgba_from_surface(&composite)?;
+    render_strokes_over_surface(&surface, strokes).map_err(|error| error.to_string())?;
+    let (_, _, out) = straight_rgba_from_surface(&surface)?;
     Ok(out)
 }
 
@@ -197,8 +271,13 @@ pub fn encode_gif(
             }
         }
         _ => {
-            let (width, height, rgba) = straight_rgba_from_surface(surface)?;
-            let rgba = composite_frame(width, height, &rgba, strokes)?;
+            let (width, height, rgba) = if strokes.is_empty() {
+                straight_rgba_from_surface(surface)?
+            } else {
+                let composite =
+                    render_composite(surface, strokes).map_err(|error| error.to_string())?;
+                straight_rgba_from_surface(&composite)?
+            };
             let image = image::RgbaImage::from_raw(width, height, rgba)
                 .ok_or_else(|| "gif frame buffer is the wrong size".to_string())?;
             frames.push((image, MIN_DELAY_MS));
@@ -341,6 +420,83 @@ mod tests {
         let decoded = tinshell_media::animated::decode_gif(&encoded).unwrap();
         assert_eq!(decoded.frames[0].delay_ms, MIN_DELAY_MS);
         assert_eq!(decoded.frames[1].delay_ms, MIN_DELAY_MS);
+    }
+
+    #[test]
+    fn premultiplied_round_trip_matches_reference_and_keeps_opaque_pixels() {
+        let width = 4_u32;
+        let height = 2_u32;
+        let pixels: Vec<[u8; 4]> = vec![
+            [200, 100, 50, 255],
+            [200, 100, 50, 0],
+            [200, 100, 50, 1],
+            [255, 0, 127, 128],
+            [12, 34, 56, 254],
+            [250, 249, 248, 255],
+            [1, 2, 3, 64],
+            [0, 0, 0, 255],
+        ];
+        let rgba: Vec<u8> = pixels.iter().flatten().copied().collect();
+        let surface = surface_from_straight_rgba(width, height, &rgba).unwrap();
+        let (w, h, back) = straight_rgba_from_surface(&surface).unwrap();
+        assert_eq!((w, h), (width, height));
+        let reference = |channel: u8, alpha: u8| -> u8 {
+            if alpha == 0 {
+                return 0;
+            }
+            ((u32::from(channel) * 255 + u32::from(alpha) / 2) / u32::from(alpha)).min(255) as u8
+        };
+        let premultiply = |channel: u8, alpha: u8| -> u8 {
+            ((u32::from(channel) * u32::from(alpha) + 127) / 255) as u8
+        };
+        let mut alpha_seen = [false; 3];
+        for (index, [r, g, b, a]) in pixels.iter().copied().enumerate() {
+            let offset = index * 4;
+            let expected = [
+                reference(premultiply(r, a), a),
+                reference(premultiply(g, a), a),
+                reference(premultiply(b, a), a),
+                a,
+            ];
+            assert_eq!(&back[offset..offset + 4], &expected, "pixel {index}");
+            if a == 255 {
+                assert_eq!(&back[offset..offset + 4], &[r, g, b, a]);
+                alpha_seen[2] = true;
+            } else if a == 0 {
+                alpha_seen[0] = true;
+            } else {
+                alpha_seen[1] = true;
+            }
+        }
+        assert!(alpha_seen.iter().all(|seen| *seen));
+    }
+
+    #[test]
+    fn direct_stroke_over_frame_matches_composite_pipeline() {
+        let width = 6_u32;
+        let height = 6_u32;
+        let mut rgba = vec![0_u8; (width * height * 4) as usize];
+        for (index, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+            let x = (index as u32 % width) as u8;
+            let y = (index as u32 / width) as u8;
+            pixel.copy_from_slice(&[x * 40, y * 40, 90, 255]);
+        }
+        // One partially transparent pixel without any stroke coverage.
+        rgba[(3 * width as usize + 3) * 4 + 3] = 128;
+        let stroke = Stroke::Arrow {
+            colour: "#ff0000".into(),
+            width: 2.0,
+            from: [0.5, 0.5],
+            to: [4.5, 4.5],
+        };
+        let direct = composite_frame(width, height, &rgba, std::slice::from_ref(&stroke)).unwrap();
+        let expected_surface = surface_from_straight_rgba(width, height, &rgba).unwrap();
+        let expected_composite =
+            render_composite(&expected_surface, std::slice::from_ref(&stroke)).unwrap();
+        let (_, _, expected) = straight_rgba_from_surface(&expected_composite).unwrap();
+        assert_eq!(direct, expected);
+        let untouched = composite_frame(width, height, &rgba, &[]).unwrap();
+        assert_eq!(untouched, rgba);
     }
 
     #[test]

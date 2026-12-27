@@ -49,6 +49,23 @@ pub enum ExportError {
     Io(String),
 }
 
+/// Draw strokes directly over an existing premultiplied image surface.
+pub fn render_strokes_over_surface(
+    surface: &ImageSurface,
+    strokes: &[Stroke],
+) -> Result<(), ExportError> {
+    if surface.width() <= 0 || surface.height() <= 0 {
+        return Err(ExportError::Cairo("empty image surface".to_string()));
+    }
+    let cr = cairo::Context::new(surface).map_err(|error| ExportError::Cairo(error.to_string()))?;
+    let canvas = Canvas::new(&cr);
+    for stroke in strokes {
+        render_stroke(&canvas, stroke, 1.0);
+    }
+    surface.flush();
+    Ok(())
+}
+
 /// Render the source image with every stroke at full resolution.
 pub fn render_composite(
     image: &ImageSurface,
@@ -58,6 +75,9 @@ pub fn render_composite(
     let height = image.height();
     if width <= 0 || height <= 0 {
         return Err(ExportError::Cairo("empty image surface".to_string()));
+    }
+    if strokes.is_empty() {
+        return Ok(image.clone());
     }
     let (surface, cr) = Canvas::new_surface(width, height)
         .map_err(|error| ExportError::Cairo(error.to_string()))?;

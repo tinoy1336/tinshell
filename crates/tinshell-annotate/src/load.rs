@@ -8,7 +8,7 @@ use std::thread;
 
 use cairo::{Format, ImageSurface};
 
-use crate::animation::{Animation, decode_document_file};
+use crate::animation::{Animation, decode_gif_animation, is_gif_bytes, premultiplied_argb32};
 
 /// Pixel buffer and optional GIF animation moved from the decode worker to the
 /// UI thread.
@@ -21,7 +21,7 @@ struct DecodedImage {
 }
 
 impl DecodedImage {
-    fn from_document(surface: ImageSurface, animation: Option<Animation>) -> Result<Self, String> {
+    fn from_surface(surface: ImageSurface) -> Result<Self, String> {
         surface.flush();
         let width = surface.width();
         let height = surface.height();
@@ -42,8 +42,33 @@ impl DecodedImage {
             height,
             stride,
             data,
-            animation,
+            animation: None,
         })
+    }
+
+    /// Decode a document file into transferable pixel data. GIF first frames
+    /// premultiply straight into the transfer buffer without an intermediate
+    /// surface copy.
+    fn from_file(path: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|error| format!("image io failed: {error}"))?;
+        if is_gif_bytes(&bytes) {
+            let animation = decode_gif_animation(&bytes)?;
+            let first = animation
+                .frames
+                .first()
+                .ok_or_else(|| "gif has no frames".to_string())?;
+            let (stride, data) =
+                premultiplied_argb32(animation.width, animation.height, &first.rgba)?;
+            return Ok(Self {
+                width: animation.width as i32,
+                height: animation.height as i32,
+                stride,
+                data,
+                animation: Some(animation),
+            });
+        }
+        let surface = tinshell_ui::decode_still(&bytes).map_err(|error| error.to_string())?;
+        Self::from_surface(surface)
     }
 
     fn into_parts(self) -> Result<(ImageSurface, Option<Animation>), String> {
@@ -76,9 +101,7 @@ impl PendingImageLoad {
         thread::Builder::new()
             .name("tinshell-annotate-load".to_string())
             .spawn(move || {
-                let result = decode_document_file(&worker_path).and_then(|(surface, animation)| {
-                    DecodedImage::from_document(surface, animation)
-                });
+                let result = DecodedImage::from_file(&worker_path);
                 if !worker_cancel.load(Ordering::Relaxed) {
                     let _ = sender.send(result);
                 }
