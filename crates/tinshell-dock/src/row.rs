@@ -99,6 +99,7 @@ pub struct DockRow {
     pending_visible: BTreeSet<String>,
     pending_appear: BTreeMap<String, PendingAppear>,
     revealed_entries: BTreeSet<String>,
+    deferred_reconcile: bool,
     mode: OverflowMode,
     revealed: bool,
     revealing: bool,
@@ -197,6 +198,7 @@ impl DockRow {
             pending_visible: BTreeSet::new(),
             pending_appear: BTreeMap::new(),
             revealed_entries: BTreeSet::new(),
+            deferred_reconcile: false,
             mode,
             revealed: false,
             revealing: false,
@@ -684,6 +686,44 @@ impl DockRow {
         self.apply_visibility_change(name, new_effective);
     }
 
+    /// Update a deactivation flag without starting its visibility animation so
+    /// the layer allocation can settle first.
+    pub fn stage_applet_deactivated(&mut self, name: &str, deactivated: bool) {
+        if !self.applets.iter().any(|candidate| candidate == name) {
+            return;
+        }
+        let changed = if deactivated {
+            self.deactivated.insert(name.to_string())
+        } else {
+            self.deactivated.remove(name)
+        };
+        if changed {
+            self.deferred_reconcile = true;
+        }
+    }
+
+    pub fn has_deferred_reconcile(&self) -> bool {
+        self.deferred_reconcile
+    }
+
+    pub fn has_pending_visible(&self) -> bool {
+        !self.pending_visible.is_empty()
+    }
+
+    pub fn clear_deferred_reconcile(&mut self) {
+        self.deferred_reconcile = false;
+    }
+
+    pub fn flush_deferred_reconcile(&mut self, now_ms: f64) {
+        if !self.deferred_reconcile {
+            return;
+        }
+        self.deferred_reconcile = false;
+        self.pending_visible.clear();
+        self.last_now_ms = now_ms;
+        self.reconcile_visibility();
+    }
+
     fn apply_visibility_change(&mut self, name: &str, now_hidden: bool) {
         if self.move_mode {
             return;
@@ -1138,40 +1178,47 @@ impl DockRow {
 
     /// Complete a running reveal or collapse animation and arm the idle timer.
     pub fn complete_session(&mut self, now_ms: f64) {
+        self.complete_session_inner(now_ms, false);
+    }
+
+    /// Finish a collapse session while leaving pending visible applets staged
+    /// until the pill layer extent configures.
+    pub fn complete_session_deferred(&mut self, now_ms: f64) {
+        self.complete_session_inner(now_ms, true);
+    }
+
+    fn complete_session_inner(&mut self, now_ms: f64, defer_pending: bool) {
         self.finish_animations();
         if !self.revealing {
             if !self.revealed {
-                self.revealed_entries.clear();
-                let hidden = self.hidden_names();
-                for name in hidden {
-                    if let Some(entry) = self.entry_mut(&name) {
-                        entry.hidden = true;
-                        entry.suppressed = false;
-                        entry.appear = 0.0;
-                    }
-                }
-                self.overflow_rot = self.caret_angles.0;
-                self.apply_offsets(false);
-                self.apply_pending_visible();
+                self.finalize_collapsed_session(defer_pending);
             }
             return;
         }
         self.revealing = false;
         if !self.revealed {
-            self.revealed_entries.clear();
-            let hidden = self.hidden_names();
-            for name in hidden {
-                if let Some(entry) = self.entry_mut(&name) {
-                    entry.hidden = true;
-                    entry.suppressed = false;
-                    entry.appear = 0.0;
-                }
-            }
-            self.overflow_rot = self.caret_angles.0;
-            self.apply_offsets(false);
-            self.apply_pending_visible();
+            self.finalize_collapsed_session(defer_pending);
         }
         self.refresh_session(now_ms);
+    }
+
+    fn finalize_collapsed_session(&mut self, defer_pending: bool) {
+        self.revealed_entries.clear();
+        let hidden = self.hidden_names();
+        for name in hidden {
+            if let Some(entry) = self.entry_mut(&name) {
+                entry.hidden = true;
+                entry.suppressed = false;
+                entry.appear = 0.0;
+            }
+        }
+        self.overflow_rot = self.caret_angles.0;
+        self.apply_offsets(false);
+        if defer_pending && !self.pending_visible.is_empty() {
+            self.deferred_reconcile = true;
+        } else {
+            self.apply_pending_visible();
+        }
     }
 
     pub fn end_reveal(&mut self, now_ms: f64) {

@@ -445,8 +445,17 @@ impl DockApp {
         let now = now_ms as f64;
         self.host_now_ms = now_ms;
         match event {
-            WindowEvent::Configure { window, .. } => {
+            WindowEvent::Configure {
+                window,
+                width,
+                height,
+            } => {
                 self.configured_windows.insert(*window);
+                if self.window_role(*window) == Some(DockWindowRole::Pill) {
+                    self.configured_pill_size = Some((*width, *height));
+                    let events = self.flush_deferred_pill_layout(now);
+                    self.apply_route_events(events, now);
+                }
                 Vec::new()
             }
             WindowEvent::Close(window) => {
@@ -1026,8 +1035,17 @@ impl DockApp {
         let models = &self.models;
         if models.tablet_seeded {
             let deactivated = !models.tablet;
-            self.row.set_applet_deactivated("workspaces", deactivated);
-            self.row.set_applet_deactivated("keyboard", deactivated);
+            if deactivated {
+                self.row.clear_deferred_reconcile();
+                self.row.set_applet_deactivated("workspaces", true);
+                self.row.set_applet_deactivated("keyboard", true);
+            } else if !self.row.is_revealed() && self.configured_pill_size.is_some() {
+                self.row.stage_applet_deactivated("workspaces", false);
+                self.row.stage_applet_deactivated("keyboard", false);
+            } else {
+                self.row.set_applet_deactivated("workspaces", false);
+                self.row.set_applet_deactivated("keyboard", false);
+            }
         }
         self.row.set_applet_hidden("lockSession", true);
         self.row.set_applet_hidden("power", true);
@@ -1046,13 +1064,33 @@ impl DockApp {
             && !self.row.is_animating()
             && !self.row.is_move_mode();
         self.refresh_allocation_band(now, allow_shrink);
-        if self.row.is_revealing() || self.row.is_animating() {
+        let mut settled = if self.row.is_revealing() || self.row.is_animating() {
             self.router
                 .recompute_band(&self.row, &self.typed_config, now);
             Vec::new()
         } else {
             self.router.settle_band(&self.row, &self.typed_config, now)
+        };
+        settled.extend(self.flush_deferred_pill_layout(now));
+        settled
+    }
+
+    /// Start a staged visibility animation once the pill layer extent matches
+    /// the requested allocation, so the first frame lands on the resized layer.
+    fn flush_deferred_pill_layout(&mut self, now: f64) -> Vec<RouteEvent> {
+        if !self.row.has_deferred_reconcile() {
+            return Vec::new();
         }
+        if self.configured_pill_size != Some(self.layer_specs()[0].wire_size()) {
+            return Vec::new();
+        }
+        self.row.flush_deferred_reconcile(now);
+        self.scene_dirty = true;
+        self.deadline_cache = Some(0);
+        self.router
+            .recompute_band(&self.row, &self.typed_config, now);
+        self.refresh_live_samples();
+        self.router.settle_band(&self.row, &self.typed_config, now)
     }
 
     fn screengrab_resting_step(&self) -> usize {
@@ -2808,7 +2846,13 @@ impl DockApp {
         match action {
             RowAction::None => {}
             RowAction::Collapse => {
-                self.row.complete_session(now_ms);
+                let layout_pending = self.configured_pill_size.is_some()
+                    && self.configured_pill_size != Some(self.layer_specs()[0].wire_size());
+                if layout_pending && self.row.has_pending_visible() {
+                    self.row.complete_session_deferred(now_ms);
+                } else {
+                    self.row.complete_session(now_ms);
+                }
                 self.refresh_allocation_band(now_ms, true);
                 let events = self
                     .router
@@ -8751,6 +8795,418 @@ mod tests {
                         );
                     }
                     seen.push((entry.slot, entry.name.clone()));
+                }
+            }
+        }
+    }
+
+    fn laptop_tablet_frame_app(name: &str, position: &str) -> DockApp {
+        let mut app = overflow_dock_app(name, position, OverflowMode::Auto);
+        app.models.tablet_seeded = true;
+        app.models.tablet = false;
+        app.models.wifi.hidden = false;
+        app.models.media.hidden = false;
+        app.models.bluetooth.hidden = true;
+        app.models.screengrab.hidden = true;
+        app.sync_model_visibility();
+        app
+    }
+
+    fn configured_pill_bridge(
+        app: &mut DockApp,
+    ) -> (WindowBridge, FramePresenter, WindowId, u32, u32) {
+        let mut bridge = WindowBridge::new(1.0);
+        let mut presenter = FramePresenter::new();
+        bridge.sync(&mut presenter, app).unwrap();
+        let pill = bridge.window_id("pill").unwrap();
+        let (width, height) = app.layer_specs()[0].wire_size();
+        presenter.configure(pill, width, height);
+        bridge
+            .handle_event(
+                &mut presenter,
+                app,
+                &WindowEvent::Configure {
+                    window: pill,
+                    width,
+                    height,
+                },
+            )
+            .unwrap();
+        assert_eq!(bridge.present_dirty(&mut presenter, app).unwrap(), 1);
+        presenter.frames.clear();
+        presenter.attempts.clear();
+        presenter.duplicate_attempts = 0;
+        (bridge, presenter, pill, width, height)
+    }
+
+    fn mark_presenter_fingerprint_dirty(
+        app: &DockApp,
+        bridge: &mut WindowBridge,
+        last: &mut BTreeMap<&'static str, u64>,
+    ) {
+        for (key, fingerprint) in app.scene_window_fingerprints() {
+            if last.insert(key, fingerprint) != Some(fingerprint)
+                && let Some(window) = bridge.window_id(key)
+            {
+                bridge.mark_window_dirty(window);
+            }
+        }
+    }
+
+    fn assert_painted_entries_disjoint(app: &DockApp, label: &str) {
+        let icon = app.typed_config.layout.icon_size;
+        let mut painted: Vec<(String, f64)> = app
+            .row
+            .entries()
+            .iter()
+            .filter(|entry| !entry.hidden && entry.appear > 0.001)
+            .map(|entry| (entry.name.clone(), entry.slot))
+            .collect();
+        painted.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for pair in painted.windows(2) {
+            assert!(
+                pair[1].1 >= pair[0].1 + icon - 0.5,
+                "{label}: {} at {} overlaps {} at {}",
+                pair[0].0,
+                pair[0].1,
+                pair[1].0,
+                pair[1].1
+            );
+        }
+    }
+
+    #[test]
+    fn laptop_to_tablet_waits_for_pill_extent_then_animates_disjoint_frames() {
+        for position in ["top-left", "bottom-middle", "top-right", "left-top"] {
+            let label = position;
+            let mut app = laptop_tablet_frame_app("laptop-tablet-extent", position);
+            let mut t = settle_row_animations(&mut app, 1_000);
+            let (mut bridge, mut presenter, pill, w0, h0) = configured_pill_bridge(&mut app);
+            let before: Vec<(String, f64, bool)> = app
+                .row
+                .entries()
+                .iter()
+                .map(|entry| (entry.name.clone(), entry.slot, entry.hidden))
+                .collect();
+            let overflow_start = app.row.entry("overflow").unwrap().slot;
+            app.models.tablet = true;
+            t += 16;
+            app.tick(t);
+            assert!(
+                app.row.has_deferred_reconcile(),
+                "{label}: restore was not staged for resize"
+            );
+            assert!(
+                !app.row.is_animating(),
+                "{label}: animation started before pill configure"
+            );
+            for (name, slot, hidden) in &before {
+                let entry = app.row.entry(name).expect(name);
+                assert_eq!(entry.hidden, *hidden, "{label}: {name} hidden state moved");
+                assert!(
+                    (entry.slot - *slot).abs() < 0.001,
+                    "{label}: {name} slot moved before configure"
+                );
+            }
+            let (w1, h1) = app.layer_specs()[0].wire_size();
+            assert_ne!((w0, h0), (w1, h1), "{label}: allocation did not grow");
+            bridge.sync(&mut presenter, &app).unwrap();
+            assert_eq!(
+                presenter.take_configured(),
+                vec![(pill, w1, h1)],
+                "{label}: expected one pill resize"
+            );
+            assert_eq!(
+                bridge.present_dirty(&mut presenter, &mut app).unwrap(),
+                0,
+                "{label}: presented before configure"
+            );
+            for _ in 0..2 {
+                t += 16;
+                app.tick(t);
+                assert!(app.row.has_deferred_reconcile());
+                assert!(!app.row.is_animating());
+                for name in ["workspaces", "keyboard"] {
+                    assert!(
+                        app.row.entry(name).is_some_and(|entry| entry.hidden),
+                        "{label}: {name} appeared before configure"
+                    );
+                }
+                bridge.sync(&mut presenter, &app).unwrap();
+                assert!(presenter.take_configured().is_empty());
+                assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 0);
+            }
+            presenter.configure(pill, w1, h1);
+            bridge
+                .handle_event(
+                    &mut presenter,
+                    &mut app,
+                    &WindowEvent::Configure {
+                        window: pill,
+                        width: w1,
+                        height: h1,
+                    },
+                )
+                .unwrap();
+            assert!(
+                app.row.is_animating(),
+                "{label}: restore did not start on configure"
+            );
+            for name in ["workspaces", "keyboard"] {
+                let entry = app.row.entry(name).expect(name);
+                assert!(!entry.hidden && entry.suppressed && entry.appear == 0.0);
+            }
+            let mut saw_glide = false;
+            let mut mid_appear = 0usize;
+            let mut presented = 0usize;
+            let mut last_fingerprints: BTreeMap<&'static str, u64> = BTreeMap::new();
+            mark_presenter_fingerprint_dirty(&app, &mut bridge, &mut last_fingerprints);
+            for frame in 0..400 {
+                bridge.sync(&mut presenter, &app).unwrap();
+                if bridge.present_dirty(&mut presenter, &mut app).unwrap() > 0 {
+                    presented += 1;
+                    let (_, fw, fh, _, _) = presenter.frames.last().cloned().unwrap();
+                    assert_eq!(
+                        (fw, fh),
+                        (w1, h1),
+                        "{label}: frame presented at wrong extent"
+                    );
+                }
+                assert_painted_entries_disjoint(&app, &format!("{label} frame {frame}"));
+                let workspaces_appear = app.row.entry("workspaces").unwrap().appear;
+                if workspaces_appear > 0.001 && workspaces_appear < 0.999 {
+                    mid_appear += 1;
+                }
+                if (app.row.entry("overflow").unwrap().slot - overflow_start).abs() > 0.5
+                    && workspaces_appear <= 0.001
+                {
+                    saw_glide = true;
+                }
+                if !app.row.is_animating() && !app.row.is_revealing() {
+                    break;
+                }
+                t = app.next_deadline_ms().unwrap_or(t + 16).max(t + 1);
+                app.tick(t);
+                mark_presenter_fingerprint_dirty(&app, &mut bridge, &mut last_fingerprints);
+                assert!(frame < 399, "{label}: restore did not settle");
+            }
+            assert!(presented >= 2, "{label}: restore frames {presented}");
+            assert!(mid_appear >= 2, "{label}: appear frames {mid_appear}");
+            assert!(saw_glide, "{label}: new applets appeared before glide");
+            for name in ["workspaces", "keyboard"] {
+                let entry = app.row.entry(name).expect(name);
+                assert!(!entry.hidden && !entry.suppressed, "{label}: {name} hidden");
+                assert_eq!(entry.appear, 1.0, "{label}: {name} appear");
+            }
+            let offsets = app.row.compute_offsets_for(app.row.geometry(), false);
+            for entry in app.row.entries() {
+                if entry.hidden {
+                    continue;
+                }
+                let target = offsets.get(&entry.name).copied().unwrap_or(entry.slot);
+                assert!(
+                    (entry.slot - target).abs() < 0.001,
+                    "{label}: {} settled at {} instead of {target}",
+                    entry.name,
+                    entry.slot
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn laptop_to_tablet_expanded_waits_for_extent_and_restores_cleanly() {
+        for position in ["top-left", "bottom-middle", "top-right"] {
+            for collapse_before_configure in [false, true] {
+                let label = format!("{position} preconfigure={collapse_before_configure}");
+                let mut app = laptop_tablet_frame_app("laptop-tablet-expanded", position);
+                let mut t = settle_row_animations(&mut app, 1_000);
+                let (mut bridge, mut presenter, pill, w0, h0) = configured_pill_bridge(&mut app);
+                app.router.note_geometry_commit(-1_000.0);
+                pointer_enter(&mut app, "overflow", t + 100);
+                t = settle_row_animations(&mut app, t + 200);
+                assert!(app.row.is_revealed(), "{label}: reveal did not open");
+                let before: Vec<(String, f64, bool)> = app
+                    .row
+                    .entries()
+                    .iter()
+                    .map(|entry| (entry.name.clone(), entry.slot, entry.hidden))
+                    .collect();
+                app.models.tablet = true;
+                t += 16;
+                app.tick(t);
+                assert!(app.row.is_revealed(), "{label}: toggle closed reveal");
+                assert!(
+                    app.row.has_pending_visible(),
+                    "{label}: pending restore missing"
+                );
+                assert!(
+                    !app.row.is_animating(),
+                    "{label}: animation started while revealed"
+                );
+                for (name, slot, hidden) in &before {
+                    let entry = app.row.entry(name).expect(name);
+                    assert_eq!(entry.hidden, *hidden, "{label}: {name} hidden state moved");
+                    assert!(
+                        (entry.slot - *slot).abs() < 0.001,
+                        "{label}: {name} slot moved while revealed"
+                    );
+                }
+                let (w1, h1) = app.layer_specs()[0].wire_size();
+                assert_ne!((w0, h0), (w1, h1), "{label}: allocation did not grow");
+                bridge.sync(&mut presenter, &app).unwrap();
+                assert_eq!(
+                    presenter.take_configured(),
+                    vec![(pill, w1, h1)],
+                    "{label}: expected one pill resize"
+                );
+                assert_eq!(
+                    bridge.present_dirty(&mut presenter, &mut app).unwrap(),
+                    0,
+                    "{label}: presented before configure"
+                );
+                let mut now = t + 100;
+                if collapse_before_configure {
+                    app.clear_hover_state(now as f64);
+                    app.close_overflow_panel(now as f64);
+                    for _ in 0..3000 {
+                        if app.row.has_deferred_reconcile() {
+                            break;
+                        }
+                        let Some(deadline) = app.next_deadline_ms() else {
+                            break;
+                        };
+                        now = deadline.max(now + 1);
+                        app.tick(now);
+                    }
+                    assert!(
+                        app.row.has_deferred_reconcile(),
+                        "{label}: collapse did not defer restore animation"
+                    );
+                    assert!(!app.row.is_animating(), "{label}: restored early");
+                    for name in ["workspaces", "keyboard"] {
+                        assert!(
+                            app.row.entry(name).is_some_and(|entry| entry.hidden),
+                            "{label}: {name} appeared before configure"
+                        );
+                    }
+                    presenter.configure(pill, w1, h1);
+                    bridge
+                        .handle_event(
+                            &mut presenter,
+                            &mut app,
+                            &WindowEvent::Configure {
+                                window: pill,
+                                width: w1,
+                                height: h1,
+                            },
+                        )
+                        .unwrap();
+                    assert!(
+                        app.row.is_animating(),
+                        "{label}: restore did not start on configure"
+                    );
+                    t = now;
+                } else {
+                    for _ in 0..2 {
+                        t += 16;
+                        app.tick(t);
+                        assert!(!app.row.is_animating(), "{label}: animated early");
+                        for name in ["workspaces", "keyboard"] {
+                            assert!(
+                                app.row.entry(name).is_some_and(|entry| entry.hidden),
+                                "{label}: {name} restored while revealed"
+                            );
+                        }
+                    }
+                    presenter.configure(pill, w1, h1);
+                    bridge
+                        .handle_event(
+                            &mut presenter,
+                            &mut app,
+                            &WindowEvent::Configure {
+                                window: pill,
+                                width: w1,
+                                height: h1,
+                            },
+                        )
+                        .unwrap();
+                    assert!(
+                        !app.row.is_animating(),
+                        "{label}: revealed restore animated"
+                    );
+                    now = t + 100;
+                    app.clear_hover_state(now as f64);
+                    app.close_overflow_panel(now as f64);
+                    for _ in 0..3000 {
+                        if app.row.is_animating()
+                            && !app.row.is_revealed()
+                            && !app.row.is_revealing()
+                        {
+                            break;
+                        }
+                        let Some(deadline) = app.next_deadline_ms() else {
+                            break;
+                        };
+                        now = deadline.max(now + 1);
+                        app.tick(now);
+                    }
+                    assert!(
+                        app.row.is_animating(),
+                        "{label}: restore did not start after collapse"
+                    );
+                    t = now;
+                }
+                let mut mid_appear = 0usize;
+                let mut presented = 0usize;
+                let mut last_fingerprints: BTreeMap<&'static str, u64> = BTreeMap::new();
+                mark_presenter_fingerprint_dirty(&app, &mut bridge, &mut last_fingerprints);
+                for frame in 0..500 {
+                    bridge.sync(&mut presenter, &app).unwrap();
+                    if bridge.present_dirty(&mut presenter, &mut app).unwrap() > 0 {
+                        presented += 1;
+                        let (_, fw, fh, _, _) = presenter.frames.last().cloned().unwrap();
+                        assert_eq!((fw, fh), (w1, h1), "{label}: restore frame at wrong extent");
+                    }
+                    assert_painted_entries_disjoint(
+                        &app,
+                        &format!("{label} restore frame {frame}"),
+                    );
+                    let workspaces_appear = app.row.entry("workspaces").unwrap().appear;
+                    if workspaces_appear > 0.001 && workspaces_appear < 0.999 {
+                        mid_appear += 1;
+                    }
+                    if !app.row.is_revealing() && !app.row.is_animating() && !app.row.is_revealed()
+                    {
+                        break;
+                    }
+                    let Some(deadline) = app.next_deadline_ms() else {
+                        break;
+                    };
+                    t = deadline.max(t + 1);
+                    app.tick(t);
+                    mark_presenter_fingerprint_dirty(&app, &mut bridge, &mut last_fingerprints);
+                    assert!(frame < 499, "{label}: restore did not settle");
+                }
+                assert!(presented >= 2, "{label}: restore frames {presented}");
+                assert!(mid_appear >= 2, "{label}: appear frames {mid_appear}");
+                for name in ["workspaces", "keyboard"] {
+                    let entry = app.row.entry(name).expect(name);
+                    assert!(!entry.hidden && !entry.suppressed, "{label}: {name} hidden");
+                    assert_eq!(entry.appear, 1.0, "{label}: {name} appear");
+                }
+                let offsets = app.row.compute_offsets_for(app.row.geometry(), false);
+                for entry in app.row.entries() {
+                    if entry.hidden {
+                        continue;
+                    }
+                    let target = offsets.get(&entry.name).copied().unwrap_or(entry.slot);
+                    assert!(
+                        (entry.slot - target).abs() < 0.001,
+                        "{label}: {} settled at {} instead of {target}",
+                        entry.name,
+                        entry.slot
+                    );
                 }
             }
         }
