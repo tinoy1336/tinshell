@@ -5,6 +5,8 @@ use crate::preview::{PreviewSession, PreviewSettings};
 use tinshell_ui::file_browser::{
     COLUMN_INDICATOR_GAP, SORT_CARET_HALF_HEIGHT, SORT_CARET_HALF_WIDTH, column_title_x,
 };
+use tinshell_ui::glow::HOVER_GLOW_BLUR;
+use tinshell_ui::text::{aligned_text_xy, draw_aligned, measure_canvas};
 
 fn wait_preview(window: &mut BrowserWindow) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);

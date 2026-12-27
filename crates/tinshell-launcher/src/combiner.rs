@@ -218,18 +218,7 @@ impl Combiner {
                 pending.units = crate::sources::units::unit_rows(trimmed);
             }
             if !is_bang {
-                for shape in shape_rows(trimmed, ctx.now_ms as i64) {
-                    pending.shapes.push(
-                        LauncherRow::new(
-                            format!("shape:{}", shape.title),
-                            shape.title,
-                            RowCategory::Calc,
-                        )
-                        .description(shape.description)
-                        .icon("accessories-calculator")
-                        .action(crate::types::RowAction::Preview),
-                    );
-                }
+                pending.shapes = shape_rows_for(trimmed, ctx.now_ms as i64);
             }
         }
 
@@ -440,3 +429,19 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests;
+
+fn shape_rows_for(text: &str, now_ms: i64) -> Vec<LauncherRow> {
+    shape_rows(text, now_ms)
+        .into_iter()
+        .map(|shape| {
+            LauncherRow::new(
+                format!("shape:{}", shape.title),
+                shape.title,
+                RowCategory::Calc,
+            )
+            .description(shape.description)
+            .icon("accessories-calculator")
+            .action(crate::types::RowAction::Preview)
+        })
+        .collect()
+}

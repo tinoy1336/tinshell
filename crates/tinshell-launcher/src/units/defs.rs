@@ -1,24 +1,49 @@
 use super::{Family, Unit};
 
 pub(super) fn unit_defs() -> Vec<Unit> {
+    let mut out = Vec::with_capacity(131);
+    length_units(&mut out);
+    mass_units(&mut out);
+    volume_units_a(&mut out);
+    volume_units_b(&mut out);
+    data_units(&mut out);
+    data_rate_units(&mut out);
+    speed_units(&mut out);
+    time_units(&mut out);
+    energy_units(&mut out);
+    power_units(&mut out);
+    pressure_units(&mut out);
+    force_units(&mut out);
+    frequency_units(&mut out);
+    torque_units(&mut out);
+    typography_units(&mut out);
+    acceleration_units(&mut out);
+    out
+}
+
+fn add(
+    out: &mut Vec<Unit>,
+    family: Family,
+    display: &'static str,
+    factor: f64,
+    names: &'static [&'static str],
+    to: &'static [&'static str],
+    note: Option<&'static str>,
+) {
+    out.push(Unit {
+        family,
+        display,
+        factor,
+        names,
+        to,
+        note,
+    });
+}
+
+fn length_units(out: &mut Vec<Unit>) {
     use Family::*;
-    let mut out = Vec::new();
-    let mut add = |family: Family,
-                   display: &'static str,
-                   factor: f64,
-                   names: &'static [&'static str],
-                   to: &'static [&'static str],
-                   note: Option<&'static str>| {
-        out.push(Unit {
-            family,
-            display,
-            factor,
-            names,
-            to,
-            note,
-        });
-    };
     add(
+        out,
         Length,
         "mm",
         0.001,
@@ -27,6 +52,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Length,
         "cm",
         0.01,
@@ -35,6 +61,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Length,
         "m",
         1.0,
@@ -43,6 +70,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Length,
         "km",
         1000.0,
@@ -51,6 +79,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Length,
         "in",
         0.0254,
@@ -59,6 +88,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Length,
         "ft",
         0.3048,
@@ -66,9 +96,26 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["m", "in"],
         None,
     );
-    add(Length, "yd", 0.9144, &["yd", "yard"], &["m", "ft"], None);
-    add(Length, "mi", 1609.344, &["mi", "mile"], &["km", "m"], None);
     add(
+        out,
+        Length,
+        "yd",
+        0.9144,
+        &["yd", "yard"],
+        &["m", "ft"],
+        None,
+    );
+    add(
+        out,
+        Length,
+        "mi",
+        1609.344,
+        &["mi", "mile"],
+        &["km", "m"],
+        None,
+    );
+    add(
+        out,
         Length,
         "nmi",
         1852.0,
@@ -77,6 +124,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Length,
         "µm",
         1e-6,
@@ -85,6 +133,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Length,
         "nm",
         1e-9,
@@ -93,6 +142,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Length,
         "au",
         149_597_870_700.0,
@@ -101,6 +151,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Length,
         "ly",
         9_460_730_472_580_800.0,
@@ -108,8 +159,12 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["km", "au"],
         None,
     );
+}
 
+fn mass_units(out: &mut Vec<Unit>) {
+    use Family::*;
     add(
+        out,
         Mass,
         "mg",
         1e-6,
@@ -118,6 +173,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Mass,
         "g",
         0.001,
@@ -126,6 +182,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Mass,
         "kg",
         1.0,
@@ -134,6 +191,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Mass,
         "t",
         1000.0,
@@ -141,8 +199,17 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["kg", "lb"],
         None,
     );
-    add(Mass, "lb", 0.45359237, &["lb", "pound"], &["kg", "g"], None);
     add(
+        out,
+        Mass,
+        "lb",
+        0.45359237,
+        &["lb", "pound"],
+        &["kg", "g"],
+        None,
+    );
+    add(
+        out,
         Mass,
         "oz",
         0.028349523125,
@@ -151,6 +218,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Mass,
         "st",
         6.35029318,
@@ -159,6 +227,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Mass,
         "ton",
         907.18474,
@@ -167,6 +236,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         Some("US customary (2000 lb)"),
     );
     add(
+        out,
         Mass,
         "long ton",
         1016.0469088,
@@ -175,6 +245,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         Some("imperial (2240 lb)"),
     );
     add(
+        out,
         Mass,
         "µg",
         1e-9,
@@ -182,8 +253,17 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["mg", "g"],
         None,
     );
-    add(Mass, "ct", 0.0002, &["ct", "carat"], &["g", "mg"], None);
     add(
+        out,
+        Mass,
+        "ct",
+        0.0002,
+        &["ct", "carat"],
+        &["g", "mg"],
+        None,
+    );
+    add(
+        out,
         Mass,
         "gr",
         0.00006479891,
@@ -192,6 +272,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Mass,
         "slug",
         (0.45359237 * 9.80665) / 0.3048,
@@ -199,8 +280,12 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["kg", "lb"],
         None,
     );
+}
 
+fn volume_units_a(out: &mut Vec<Unit>) {
+    use Family::*;
     add(
+        out,
         Volume,
         "mL",
         0.001,
@@ -209,6 +294,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Volume,
         "L",
         1.0,
@@ -217,6 +303,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Volume,
         "tsp",
         0.005,
@@ -225,6 +312,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         Some("metric (Canadian)"),
     );
     add(
+        out,
         Volume,
         "tbsp",
         0.015,
@@ -233,6 +321,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         Some("metric (Canadian)"),
     );
     add(
+        out,
         Volume,
         "cup",
         0.25,
@@ -241,6 +330,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         Some("metric (Canadian)"),
     );
     add(
+        out,
         Volume,
         "US tsp",
         0.00492892159375,
@@ -249,6 +339,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         Some("US customary"),
     );
     add(
+        out,
         Volume,
         "US tbsp",
         0.01478676478125,
@@ -257,6 +348,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         Some("US customary"),
     );
     add(
+        out,
         Volume,
         "US cup",
         0.2365882365,
@@ -264,7 +356,12 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["mL", "cup"],
         Some("US customary"),
     );
+}
+
+fn volume_units_b(out: &mut Vec<Unit>) {
+    use Family::*;
     add(
+        out,
         Volume,
         "fl oz",
         0.0295735295625,
@@ -273,6 +370,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         Some("US customary"),
     );
     add(
+        out,
         Volume,
         "pint",
         0.473176473,
@@ -281,6 +379,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         Some("US customary"),
     );
     add(
+        out,
         Volume,
         "qt",
         0.946352946,
@@ -289,6 +388,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         Some("US customary"),
     );
     add(
+        out,
         Volume,
         "gal",
         3.785411784,
@@ -297,6 +397,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         Some("US customary"),
     );
     add(
+        out,
         Volume,
         "stick",
         0.11829411825,
@@ -305,6 +406,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         Some("US customary (1/2 US cup)"),
     );
     add(
+        out,
         Volume,
         "imp gal",
         4.54609,
@@ -313,6 +415,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         Some("imperial"),
     );
     add(
+        out,
         Volume,
         "imp pint",
         0.56826125,
@@ -321,6 +424,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         Some("imperial"),
     );
     add(
+        out,
         Volume,
         "imp fl oz",
         0.0284130625,
@@ -328,9 +432,13 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["mL", "fl oz"],
         Some("imperial"),
     );
+}
 
-    add(Data, "bit", 0.125, &["bit", "b"], &["B"], None);
+fn data_units(out: &mut Vec<Unit>) {
+    use Family::*;
+    add(out, Data, "bit", 0.125, &["bit", "b"], &["B"], None);
     add(
+        out,
         Data,
         "kbit",
         125.0,
@@ -339,6 +447,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Data,
         "Mbit",
         125_000.0,
@@ -347,6 +456,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Data,
         "Gbit",
         125_000_000.0,
@@ -354,8 +464,9 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["MB", "Mbit"],
         None,
     );
-    add(Data, "B", 1.0, &["B", "byte"], &["KB", "KiB"], None);
+    add(out, Data, "B", 1.0, &["B", "byte"], &["KB", "KiB"], None);
     add(
+        out,
         Data,
         "KB",
         1000.0,
@@ -363,11 +474,44 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["MB", "KiB"],
         None,
     );
-    add(Data, "MB", 1e6, &["MB", "megabyte"], &["GB", "MiB"], None);
-    add(Data, "GB", 1e9, &["GB", "gigabyte"], &["TB", "GiB"], None);
-    add(Data, "TB", 1e12, &["TB", "terabyte"], &["GB", "TiB"], None);
-    add(Data, "PB", 1e15, &["PB", "petabyte"], &["TB", "PiB"], None);
     add(
+        out,
+        Data,
+        "MB",
+        1e6,
+        &["MB", "megabyte"],
+        &["GB", "MiB"],
+        None,
+    );
+    add(
+        out,
+        Data,
+        "GB",
+        1e9,
+        &["GB", "gigabyte"],
+        &["TB", "GiB"],
+        None,
+    );
+    add(
+        out,
+        Data,
+        "TB",
+        1e12,
+        &["TB", "terabyte"],
+        &["GB", "TiB"],
+        None,
+    );
+    add(
+        out,
+        Data,
+        "PB",
+        1e15,
+        &["PB", "petabyte"],
+        &["TB", "PiB"],
+        None,
+    );
+    add(
+        out,
         Data,
         "KiB",
         1024.0,
@@ -376,6 +520,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Data,
         "MiB",
         1_048_576.0,
@@ -384,6 +529,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Data,
         "GiB",
         1_073_741_824.0,
@@ -392,6 +538,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Data,
         "TiB",
         1_099_511_627_776.0,
@@ -400,6 +547,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Data,
         "PiB",
         1_125_899_906_842_624.0,
@@ -407,9 +555,21 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["PB", "TiB"],
         None,
     );
+}
 
-    add(DataRate, "bit/s", 0.125, &["bit/s", "bps"], &["B/s"], None);
+fn data_rate_units(out: &mut Vec<Unit>) {
+    use Family::*;
     add(
+        out,
+        DataRate,
+        "bit/s",
+        0.125,
+        &["bit/s", "bps"],
+        &["B/s"],
+        None,
+    );
+    add(
+        out,
         DataRate,
         "kbit/s",
         125.0,
@@ -418,6 +578,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         DataRate,
         "Mbit/s",
         125_000.0,
@@ -426,6 +587,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         DataRate,
         "Gbit/s",
         125_000_000.0,
@@ -434,6 +596,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         DataRate,
         "B/s",
         1.0,
@@ -442,6 +605,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         DataRate,
         "kB/s",
         1000.0,
@@ -450,6 +614,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         DataRate,
         "MB/s",
         1e6,
@@ -458,6 +623,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         DataRate,
         "GB/s",
         1e9,
@@ -466,6 +632,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         DataRate,
         "TB/s",
         1e12,
@@ -473,8 +640,12 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["GB/s", "Gbit/s"],
         None,
     );
+}
 
+fn speed_units(out: &mut Vec<Unit>) {
+    use Family::*;
     add(
+        out,
         Speed,
         "m/s",
         1.0,
@@ -483,6 +654,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Speed,
         "km/h",
         1000.0 / 3600.0,
@@ -499,6 +671,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Speed,
         "mph",
         1609.344 / 3600.0,
@@ -507,6 +680,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Speed,
         "kn",
         1852.0 / 3600.0,
@@ -515,6 +689,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Speed,
         "ft/s",
         0.3048,
@@ -522,9 +697,21 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["m/s", "km/h"],
         None,
     );
+}
 
-    add(Time, "ns", 1e-9, &["ns", "nanosecond"], &["µs", "ms"], None);
+fn time_units(out: &mut Vec<Unit>) {
+    use Family::*;
     add(
+        out,
+        Time,
+        "ns",
+        1e-9,
+        &["ns", "nanosecond"],
+        &["µs", "ms"],
+        None,
+    );
+    add(
+        out,
         Time,
         "µs",
         1e-6,
@@ -532,13 +719,46 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["ms", "s"],
         None,
     );
-    add(Time, "ms", 0.001, &["ms", "millisecond"], &["s"], None);
-    add(Time, "s", 1.0, &["s", "sec", "second"], &["min", "h"], None);
-    add(Time, "min", 60.0, &["min", "minute"], &["h", "s"], None);
-    add(Time, "h", 3600.0, &["h", "hr", "hour"], &["min", "d"], None);
-    add(Time, "d", 86_400.0, &["d", "day"], &["h", "wk"], None);
-    add(Time, "wk", 604_800.0, &["wk", "week"], &["d", "h"], None);
+    add(out, Time, "ms", 0.001, &["ms", "millisecond"], &["s"], None);
     add(
+        out,
+        Time,
+        "s",
+        1.0,
+        &["s", "sec", "second"],
+        &["min", "h"],
+        None,
+    );
+    add(
+        out,
+        Time,
+        "min",
+        60.0,
+        &["min", "minute"],
+        &["h", "s"],
+        None,
+    );
+    add(
+        out,
+        Time,
+        "h",
+        3600.0,
+        &["h", "hr", "hour"],
+        &["min", "d"],
+        None,
+    );
+    add(out, Time, "d", 86_400.0, &["d", "day"], &["h", "wk"], None);
+    add(
+        out,
+        Time,
+        "wk",
+        604_800.0,
+        &["wk", "week"],
+        &["d", "h"],
+        None,
+    );
+    add(
+        out,
         Time,
         "fortnight",
         1_209_600.0,
@@ -547,6 +767,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Time,
         "yr",
         31_557_600.0,
@@ -555,6 +776,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         Some("Julian year (365.25 d)"),
     );
     add(
+        out,
         Time,
         "decade",
         315_576_000.0,
@@ -563,6 +785,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Time,
         "century",
         3_155_760_000.0,
@@ -570,9 +793,13 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["decade", "yr"],
         None,
     );
+}
 
-    add(Energy, "J", 1.0, &["j", "joule"], &["kJ", "cal"], None);
+fn energy_units(out: &mut Vec<Unit>) {
+    use Family::*;
+    add(out, Energy, "J", 1.0, &["j", "joule"], &["kJ", "cal"], None);
     add(
+        out,
         Energy,
         "kJ",
         1000.0,
@@ -581,6 +808,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Energy,
         "MJ",
         1e6,
@@ -589,6 +817,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Energy,
         "cal",
         4.184,
@@ -597,6 +826,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         Some("thermochemical (4.184 J)"),
     );
     add(
+        out,
         Energy,
         "kcal",
         4184.0,
@@ -605,6 +835,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         Some("thermochemical (4184 J)"),
     );
     add(
+        out,
         Energy,
         "Wh",
         3600.0,
@@ -613,6 +844,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Energy,
         "kWh",
         3.6e6,
@@ -621,6 +853,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Energy,
         "BTU",
         1055.05585262,
@@ -629,6 +862,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         Some("IT (1055.05585262 J)"),
     );
     add(
+        out,
         Energy,
         "therm",
         105_505_585.262,
@@ -637,6 +871,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         Some("IT (100 000 BTU)"),
     );
     add(
+        out,
         Energy,
         "eV",
         1.602176634e-19,
@@ -644,11 +879,31 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["J"],
         None,
     );
+}
 
-    add(Power, "W", 1.0, &["w", "watt"], &["kW", "hp"], None);
-    add(Power, "kW", 1000.0, &["kw", "kilowatt"], &["W", "hp"], None);
-    add(Power, "MW", 1e6, &["mw", "megawatt"], &["kW", "hp"], None);
+fn power_units(out: &mut Vec<Unit>) {
+    use Family::*;
+    add(out, Power, "W", 1.0, &["w", "watt"], &["kW", "hp"], None);
     add(
+        out,
+        Power,
+        "kW",
+        1000.0,
+        &["kw", "kilowatt"],
+        &["W", "hp"],
+        None,
+    );
+    add(
+        out,
+        Power,
+        "MW",
+        1e6,
+        &["mw", "megawatt"],
+        &["kW", "hp"],
+        None,
+    );
+    add(
+        out,
         Power,
         "hp",
         550.0 * 0.3048 * 0.45359237 * 9.80665,
@@ -657,6 +912,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         Some("mechanical (550 ft·lbf/s)"),
     );
     add(
+        out,
         Power,
         "PS",
         735.49875,
@@ -665,6 +921,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         Some("metric (75 kgf·m/s)"),
     );
     add(
+        out,
         Power,
         "BTU/h",
         0.2930710701722222,
@@ -672,8 +929,12 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["W", "kW"],
         None,
     );
+}
 
+fn pressure_units(out: &mut Vec<Unit>) {
+    use Family::*;
     add(
+        out,
         Pressure,
         "Pa",
         1.0,
@@ -682,6 +943,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Pressure,
         "hPa",
         100.0,
@@ -690,6 +952,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Pressure,
         "kPa",
         1000.0,
@@ -698,6 +961,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Pressure,
         "MPa",
         1e6,
@@ -705,8 +969,9 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["bar", "psi"],
         None,
     );
-    add(Pressure, "bar", 1e5, &["bar"], &["psi", "kPa"], None);
+    add(out, Pressure, "bar", 1e5, &["bar"], &["psi", "kPa"], None);
     add(
+        out,
         Pressure,
         "mbar",
         100.0,
@@ -715,6 +980,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Pressure,
         "atm",
         101_325.0,
@@ -723,6 +989,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Pressure,
         "psi",
         (0.45359237 * 9.80665) / (0.0254_f64 * 0.0254),
@@ -731,6 +998,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Pressure,
         "torr",
         101_325.0 / 760.0,
@@ -739,6 +1007,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Pressure,
         "mmHg",
         133.322387415,
@@ -747,6 +1016,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         Some("conventional (133.322387415 Pa)"),
     );
     add(
+        out,
         Pressure,
         "inHg",
         3386.388640341,
@@ -754,11 +1024,39 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["kPa", "hPa"],
         None,
     );
+}
 
-    add(Force, "N", 1.0, &["n", "newton"], &["lbf", "kgf"], None);
-    add(Force, "kN", 1000.0, &["kilonewton"], &["N", "lbf"], None);
-    add(Force, "dyn", 1e-5, &["dyn", "dyne"], &["N", "lbf"], None);
+fn force_units(out: &mut Vec<Unit>) {
+    use Family::*;
     add(
+        out,
+        Force,
+        "N",
+        1.0,
+        &["n", "newton"],
+        &["lbf", "kgf"],
+        None,
+    );
+    add(
+        out,
+        Force,
+        "kN",
+        1000.0,
+        &["kilonewton"],
+        &["N", "lbf"],
+        None,
+    );
+    add(
+        out,
+        Force,
+        "dyn",
+        1e-5,
+        &["dyn", "dyne"],
+        &["N", "lbf"],
+        None,
+    );
+    add(
+        out,
         Force,
         "lbf",
         0.45359237 * 9.80665,
@@ -767,6 +1065,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Force,
         "kgf",
         9.80665,
@@ -774,8 +1073,12 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["N", "lbf"],
         None,
     );
+}
 
+fn frequency_units(out: &mut Vec<Unit>) {
+    use Family::*;
     add(
+        out,
         Frequency,
         "Hz",
         1.0,
@@ -784,6 +1087,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Frequency,
         "kHz",
         1000.0,
@@ -792,6 +1096,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Frequency,
         "MHz",
         1e6,
@@ -800,6 +1105,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Frequency,
         "GHz",
         1e9,
@@ -808,6 +1114,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Frequency,
         "THz",
         1e12,
@@ -816,6 +1123,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Frequency,
         "rpm",
         1.0 / 60.0,
@@ -823,8 +1131,12 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["Hz", "kHz"],
         None,
     );
+}
 
+fn torque_units(out: &mut Vec<Unit>) {
+    use Family::*;
     add(
+        out,
         Torque,
         "N·m",
         1.0,
@@ -833,6 +1145,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Torque,
         "ft·lb",
         0.3048 * 0.45359237 * 9.80665,
@@ -841,6 +1154,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Torque,
         "in·lb",
         (0.3048 * 0.45359237 * 9.80665) / 12.0,
@@ -849,6 +1163,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Torque,
         "kgf·m",
         9.80665,
@@ -856,9 +1171,21 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["N·m", "ft·lb"],
         None,
     );
+}
 
-    add(Typography, "px", 1.0, &["px", "pixel"], &["pt", "pc"], None);
+fn typography_units(out: &mut Vec<Unit>) {
+    use Family::*;
     add(
+        out,
+        Typography,
+        "px",
+        1.0,
+        &["px", "pixel"],
+        &["pt", "pc"],
+        None,
+    );
+    add(
+        out,
         Typography,
         "pt",
         4.0 / 3.0,
@@ -866,9 +1193,21 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["px", "pc"],
         None,
     );
-    add(Typography, "pc", 16.0, &["pc", "pica"], &["pt", "px"], None);
-
     add(
+        out,
+        Typography,
+        "pc",
+        16.0,
+        &["pc", "pica"],
+        &["pt", "px"],
+        None,
+    );
+}
+
+fn acceleration_units(out: &mut Vec<Unit>) {
+    use Family::*;
+    add(
+        out,
         Acceleration,
         "m/s²",
         1.0,
@@ -877,6 +1216,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Acceleration,
         "ft/s²",
         0.3048,
@@ -885,6 +1225,7 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         None,
     );
     add(
+        out,
         Acceleration,
         "g",
         9.80665,
@@ -892,5 +1233,4 @@ pub(super) fn unit_defs() -> Vec<Unit> {
         &["m/s²", "ft/s²"],
         Some("standard gravity (9.80665 m/s²)"),
     );
-    out
 }

@@ -8,6 +8,11 @@ use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use tinshell_paths::Paths;
+use tinshell_ui::file_browser::{
+    GLYPH_ARCHIVE, GLYPH_AUDIO, GLYPH_C, GLYPH_CODE, GLYPH_CPP, GLYPH_CSS, GLYPH_DB, GLYPH_EXEC,
+    GLYPH_FILE, GLYPH_FOLDER, GLYPH_GO, GLYPH_HTML, GLYPH_IMAGE, GLYPH_JS, GLYPH_LINK, GLYPH_PDF,
+    GLYPH_PNG, GLYPH_PPT, GLYPH_PY, GLYPH_TEXT, GLYPH_VIDEO, GLYPH_WORD, GLYPH_XLS, GLYPH_ZIP,
+};
 
 /// One directory entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,31 +59,6 @@ pub struct Place {
     pub path: String,
     pub glyph: String,
 }
-
-pub const GLYPH_FOLDER: &str = "\u{f024b}";
-pub const GLYPH_FILE: &str = "\u{f0214}";
-pub const GLYPH_TEXT: &str = "\u{f0219}";
-pub const GLYPH_IMAGE: &str = "\u{f021f}";
-pub const GLYPH_AUDIO: &str = "\u{f0223}";
-pub const GLYPH_VIDEO: &str = "\u{f022b}";
-pub const GLYPH_ARCHIVE: &str = "\u{f003c}";
-pub const GLYPH_PDF: &str = "\u{f0226}";
-pub const GLYPH_CODE: &str = "\u{f022e}";
-pub const GLYPH_EXEC: &str = "\u{f08c6}";
-pub const GLYPH_LINK: &str = "\u{f0337}";
-pub const GLYPH_DB: &str = "\u{f01bc}";
-pub const GLYPH_HTML: &str = "\u{f031d}";
-pub const GLYPH_CSS: &str = "\u{f031c}";
-pub const GLYPH_JS: &str = "\u{f031e}";
-pub const GLYPH_PY: &str = "\u{f0320}";
-pub const GLYPH_C: &str = "\u{f0671}";
-pub const GLYPH_CPP: &str = "\u{f0672}";
-pub const GLYPH_GO: &str = "\u{f07d3}";
-pub const GLYPH_PNG: &str = "\u{f0e2d}";
-pub const GLYPH_ZIP: &str = "\u{f05c4}";
-pub const GLYPH_WORD: &str = "\u{f022c}";
-pub const GLYPH_XLS: &str = "\u{f021b}";
-pub const GLYPH_PPT: &str = "\u{f0227}";
 
 pub const PLACE_GLYPH_HOME: &str = "\u{f02de}";
 pub const PLACE_GLYPH_DESKTOP: &str = "\u{f0379}";

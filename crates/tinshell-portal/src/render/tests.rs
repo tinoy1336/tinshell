@@ -10,6 +10,7 @@ use tinshell_ui::HeadlessSurface;
 use tinshell_ui::file_browser::{place_row_rect, places_content_height, places_max_scroll};
 use tinshell_ui::path_navigator::breadcrumb_hit_boxes;
 use tinshell_ui::preview_divider::{PANED_HANDLE_STRIP, PREVIEW_MIN_WIDTH};
+use tinshell_ui::text::measure_canvas;
 
 fn fixture(name: &str) -> (Paths, std::path::PathBuf, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!(

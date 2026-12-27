@@ -147,11 +147,11 @@ struct CoverPayload {
     data: Vec<u8>,
 }
 
-pub const PREVIEW_GLYPH_FILE: &str = crate::fs::GLYPH_FILE;
-pub const PREVIEW_GLYPH_IMAGE: &str = crate::fs::GLYPH_IMAGE;
-pub const PREVIEW_GLYPH_VIDEO: &str = crate::fs::GLYPH_VIDEO;
-pub const PREVIEW_GLYPH_AUDIO: &str = crate::fs::GLYPH_AUDIO;
-pub const PREVIEW_GLYPH_FOLDER: &str = crate::fs::GLYPH_FOLDER;
+pub const PREVIEW_GLYPH_FILE: &str = tinshell_ui::file_browser::GLYPH_FILE;
+pub const PREVIEW_GLYPH_IMAGE: &str = tinshell_ui::file_browser::GLYPH_IMAGE;
+pub const PREVIEW_GLYPH_VIDEO: &str = tinshell_ui::file_browser::GLYPH_VIDEO;
+pub const PREVIEW_GLYPH_AUDIO: &str = tinshell_ui::file_browser::GLYPH_AUDIO;
+pub const PREVIEW_GLYPH_FOLDER: &str = tinshell_ui::file_browser::GLYPH_FOLDER;
 
 /// One window's preview pane content and layout state.
 pub struct PreviewView {
@@ -742,14 +742,13 @@ fn load_preview_payload(
                     if cancel.load(Ordering::Relaxed) {
                         return None;
                     }
-                    return Some(PreviewPayload {
-                        content: PreviewPayloadContent::Placeholder {
-                            glyph: PREVIEW_GLYPH_IMAGE,
-                            note: "cannot preview",
-                        },
-                        details: file_details(path, &entry.display_name, kind, None),
-                        openable: true,
-                    });
+                    return Some(placeholder_preview_payload(
+                        path,
+                        entry,
+                        kind,
+                        PREVIEW_GLYPH_IMAGE,
+                        "cannot preview",
+                    ));
                 }
             }
         }
@@ -787,27 +786,25 @@ fn load_preview_payload(
                         });
                     }
                 }
-                Some(PreviewPayload {
-                    content: PreviewPayloadContent::Placeholder {
-                        glyph: PREVIEW_GLYPH_IMAGE,
-                        note: "cannot preview",
-                    },
-                    details: file_details(path, &entry.display_name, kind, None),
-                    openable: true,
-                })
+                Some(placeholder_preview_payload(
+                    path,
+                    entry,
+                    kind,
+                    PREVIEW_GLYPH_IMAGE,
+                    "cannot preview",
+                ))
             }
             Err(_) => {
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
-                Some(PreviewPayload {
-                    content: PreviewPayloadContent::Placeholder {
-                        glyph: PREVIEW_GLYPH_IMAGE,
-                        note: "cannot preview",
-                    },
-                    details: file_details(path, &entry.display_name, kind, None),
-                    openable: true,
-                })
+                Some(placeholder_preview_payload(
+                    path,
+                    entry,
+                    kind,
+                    PREVIEW_GLYPH_IMAGE,
+                    "cannot preview",
+                ))
             }
         }
     } else {
@@ -841,11 +838,21 @@ fn load_preview_payload(
                 _ => (PREVIEW_GLYPH_FILE, "no preview"),
             }
         };
-        Some(PreviewPayload {
-            content: PreviewPayloadContent::Placeholder { glyph, note },
-            details: file_details(path, &entry.display_name, kind, None),
-            openable: true,
-        })
+        Some(placeholder_preview_payload(path, entry, kind, glyph, note))
+    }
+}
+
+fn placeholder_preview_payload(
+    path: &str,
+    entry: &DirEntry,
+    kind: MediaKind,
+    glyph: &'static str,
+    note: &'static str,
+) -> PreviewPayload {
+    PreviewPayload {
+        content: PreviewPayloadContent::Placeholder { glyph, note },
+        details: file_details(path, &entry.display_name, kind, None),
+        openable: true,
     }
 }
 

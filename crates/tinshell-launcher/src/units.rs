@@ -873,32 +873,7 @@ fn ingredient_conversion(s: &str) -> Option<Vec<UnitConversion>> {
         Some((head, target)) => (head.trim(), Some(target.trim())),
         None => (s.trim(), None),
     };
-    let mut parsed = None;
-    for (index, ch) in head.char_indices() {
-        if !ch.is_whitespace() {
-            continue;
-        }
-        let amount_candidate = head[..index].trim();
-        if parse_amount(amount_candidate).is_none() {
-            continue;
-        }
-        let tail = head[index..].trim();
-        let words: Vec<&str> = tail.split_whitespace().collect();
-        for count in (1..=3.min(words.len())).rev() {
-            let unit_text = words[..count].join(" ");
-            if resolve_unit(&unit_text).is_some() {
-                let after = words[count..].join(" ");
-                if !after.is_empty() {
-                    parsed = Some((amount_candidate.to_string(), unit_text, after));
-                    break;
-                }
-            }
-        }
-        if parsed.is_some() {
-            break;
-        }
-    }
-    let (amount_text, from_token, after) = parsed?;
+    let (amount_text, from_token, after) = parse_ingredient_unit(head)?;
     let Some(Ref::Unit(from_index)) = resolve_unit(&from_token) else {
         return None;
     };
@@ -991,6 +966,63 @@ fn ingredient_conversion(s: &str) -> Option<Vec<UnitConversion>> {
     Some(rows)
 }
 
+fn parse_ingredient_unit(head: &str) -> Option<(String, String, String)> {
+    let mut parsed = None;
+    for (index, ch) in head.char_indices() {
+        if !ch.is_whitespace() {
+            continue;
+        }
+        let amount_candidate = head[..index].trim();
+        if parse_amount(amount_candidate).is_none() {
+            continue;
+        }
+        let tail = head[index..].trim();
+        let words: Vec<&str> = tail.split_whitespace().collect();
+        for count in (1..=3.min(words.len())).rev() {
+            let unit_text = words[..count].join(" ");
+            if resolve_unit(&unit_text).is_some() {
+                let after = words[count..].join(" ");
+                if !after.is_empty() {
+                    parsed = Some((amount_candidate.to_string(), unit_text, after));
+                    break;
+                }
+            }
+        }
+        if parsed.is_some() {
+            break;
+        }
+    }
+    parsed
+}
+
+fn rows_for_no_target(from: Ref, amount_text: &str, amount: f64) -> Vec<UnitConversion> {
+    match from {
+        Ref::Temp(scale_index) => SCALES[scale_index]
+            .to
+            .iter()
+            .filter_map(|display| by_display(display))
+            .filter_map(|reference| match reference {
+                Ref::Temp(index) => Some(temperature_row(amount_text, amount, scale_index, index)),
+                _ => None,
+            })
+            .collect(),
+        Ref::Unit(index) => {
+            let source = &table().units[index];
+            let family = source.family;
+            source
+                .to
+                .iter()
+                .filter_map(|display| by_display(display))
+                .filter_map(|reference| match reference {
+                    Ref::Unit(target_index) if table().units[target_index].family == family => {
+                        Some(linear_row(amount_text, amount, from, reference))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+}
 fn to_celsius(scale: usize, value: f64) -> f64 {
     match scale {
         0 => value,
@@ -1149,37 +1181,7 @@ pub fn unit_conversions(query: &str) -> Vec<UnitConversion> {
         return Vec::new();
     }
     if parsed.to_token.is_none() {
-        return match from {
-            Ref::Temp(scale_index) => SCALES[scale_index]
-                .to
-                .iter()
-                .filter_map(|display| by_display(display))
-                .filter_map(|reference| match reference {
-                    Ref::Temp(index) => Some(temperature_row(
-                        &parsed.amount_text,
-                        amount,
-                        scale_index,
-                        index,
-                    )),
-                    _ => None,
-                })
-                .collect(),
-            Ref::Unit(index) => {
-                let source = &table().units[index];
-                let family = source.family;
-                source
-                    .to
-                    .iter()
-                    .filter_map(|display| by_display(display))
-                    .filter_map(|reference| match reference {
-                        Ref::Unit(target_index) if table().units[target_index].family == family => {
-                            Some(linear_row(&parsed.amount_text, amount, from, reference))
-                        }
-                        _ => None,
-                    })
-                    .collect()
-            }
-        };
+        return rows_for_no_target(from, &parsed.amount_text, amount);
     }
     let to_token = parsed.to_token.as_deref().unwrap_or("");
     let from_family = match from {

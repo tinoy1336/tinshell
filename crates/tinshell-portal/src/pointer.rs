@@ -110,15 +110,7 @@ pub fn hit_test(window: &ChooserWindow, _filter_open: bool, x: f64, y: f64) -> C
             return ChooserHit::PathEntry;
         }
     } else if inside(layout.path_area, x, y) {
-        if let Some(index) = breadcrumb_segment_at(&layout.path_nav, x, y)
-            && let Some(segment) = layout.path_nav.segments.get(index)
-        {
-            if segment.is_separator() {
-                return ChooserHit::CrumbArrow(index);
-            }
-            return ChooserHit::Crumb(segment.target.to_string());
-        }
-        return ChooserHit::PathBar;
+        return hit_path_bar(&layout, x, y);
     }
     if inside(layout.places, x, y) {
         let max_scroll = places_max_scroll(window.places.len(), layout.places.height);
@@ -149,50 +141,8 @@ pub fn hit_test(window: &ChooserWindow, _filter_open: bool, x: f64, y: f64) -> C
             return ChooserHit::PreviewPane;
         }
     }
-    if inside(
-        Rect::new(
-            layout.listing.x,
-            layout.body.y,
-            layout.listing.width,
-            layout.body.height,
-        ),
-        x,
-        y,
-    ) {
-        if y < layout.listing.y + COLUMN_HEADER_HEIGHT {
-            for (_, boundary, rect) in column_separator_hits(
-                layout.columns.header,
-                layout.columns.name_column.height,
-                (layout.columns.size_column.width > 0.0).then_some(layout.columns.size_column.x),
-                (layout.columns.modified_column.width > 0.0)
-                    .then_some(layout.columns.modified_column.x),
-            ) {
-                if inside(rect, x, y) {
-                    return ChooserHit::ColumnSeparator(boundary);
-                }
-            }
-            for key in [SortKey::Name, SortKey::Size, SortKey::Modified] {
-                if inside(layout.columns.header_cell(key), x, y) {
-                    return ChooserHit::Column(key);
-                }
-            }
-        }
-        if y >= layout.listing.y + COLUMN_HEADER_HEIGHT {
-            let offset = y - (layout.listing.y + COLUMN_HEADER_HEIGHT) + window.scroll_offset;
-            let index = (offset / ROW_HEIGHT).floor();
-            if index >= 0.0 {
-                let index = index as usize;
-                let row = layout.row_rect(index, window.scroll_offset);
-                if inside(row, x, y)
-                    && y >= layout.body.y
-                    && y < layout.body.bottom()
-                    && index < window.visible_entries().len()
-                {
-                    return ChooserHit::Row(index);
-                }
-            }
-        }
-        return ChooserHit::ListingEmpty;
+    if inside(listing_hit_area(&layout), x, y) {
+        return hit_listing(window, &layout, x, y);
     }
     if let Some(rect) = layout.name_entry
         && inside(rect, x, y)
@@ -208,6 +158,64 @@ pub fn hit_test(window: &ChooserWindow, _filter_open: bool, x: f64, y: f64) -> C
         }
     }
     ChooserHit::None
+}
+
+fn hit_path_bar(layout: &ChooserLayout, x: f64, y: f64) -> ChooserHit {
+    if let Some(index) = breadcrumb_segment_at(&layout.path_nav, x, y)
+        && let Some(segment) = layout.path_nav.segments.get(index)
+    {
+        if segment.is_separator() {
+            return ChooserHit::CrumbArrow(index);
+        }
+        return ChooserHit::Crumb(segment.target.to_string());
+    }
+    ChooserHit::PathBar
+}
+
+fn listing_hit_area(layout: &ChooserLayout) -> Rect {
+    Rect::new(
+        layout.listing.x,
+        layout.body.y,
+        layout.listing.width,
+        layout.body.height,
+    )
+}
+
+fn hit_listing(window: &ChooserWindow, layout: &ChooserLayout, x: f64, y: f64) -> ChooserHit {
+    if y < layout.listing.y + COLUMN_HEADER_HEIGHT {
+        for (_, boundary, rect) in column_separator_hits(
+            layout.columns.header,
+            layout.columns.name_column.height,
+            (layout.columns.size_column.width > 0.0).then_some(layout.columns.size_column.x),
+            (layout.columns.modified_column.width > 0.0)
+                .then_some(layout.columns.modified_column.x),
+        ) {
+            if inside(rect, x, y) {
+                return ChooserHit::ColumnSeparator(boundary);
+            }
+        }
+        for key in [SortKey::Name, SortKey::Size, SortKey::Modified] {
+            if inside(layout.columns.header_cell(key), x, y) {
+                return ChooserHit::Column(key);
+            }
+        }
+    }
+    if y >= layout.listing.y + COLUMN_HEADER_HEIGHT {
+        let offset = y - (layout.listing.y + COLUMN_HEADER_HEIGHT) + window.scroll_offset;
+        let index = (offset / ROW_HEIGHT).floor();
+        if index >= 0.0 {
+            let index = index as usize;
+            let row = layout.row_rect(index, window.scroll_offset);
+            if inside(row, x, y)
+                && y >= layout.body.y
+                && y < layout.body.bottom()
+                && index < window.visible_entries().len()
+            {
+                return ChooserHit::Row(index);
+            }
+        }
+    }
+    ChooserHit::ListingEmpty
 }
 
 fn hover_for(hit: &ChooserHit) -> ChooserHover {
@@ -352,45 +360,8 @@ pub fn handle_pointer(
     };
     let now = Instant::now();
     match kind {
-        PointerKind::Enter | PointerKind::Motion => {
-            if state.breadcrumb_scroll_drag.is_some() {
-                return drag_breadcrumb_scrollbar(window, state, *x, *y);
-            }
-            if state.preview_drag.is_some() {
-                drag_preview(window, state, *x);
-                return true;
-            }
-            if state.column_resize.is_some() {
-                drag_column_resize(window, state, *x);
-                return true;
-            }
-            if let Some((field, anchor)) = state.text_drag {
-                let layout = ChooserLayout::compute(window);
-                match field {
-                    TextDragField::Path => {
-                        path_edit_drag_to_x(window, &layout, *x, anchor);
-                    }
-                    TextDragField::Name => {
-                        name_entry_drag_to_x(window, &layout, *x, anchor);
-                    }
-                }
-                return true;
-            }
-            let hit = hit_test(window, false, *x, *y);
-            update_hover(window, state, hit, *x, *y);
-            true
-        }
-        PointerKind::Leave => {
-            state.hover = ChooserHover::default();
-            state.preview_drag = None;
-            state.breadcrumb_scroll_drag = None;
-            state.column_resize = None;
-            state.text_drag = None;
-            window.hover_segment = None;
-            window.hover_breadcrumb_row = None;
-            window.tooltip_state.clear();
-            true
-        }
+        PointerKind::Enter | PointerKind::Motion => handle_pointer_motion(window, state, *x, *y),
+        PointerKind::Leave => handle_pointer_leave(window, state),
         PointerKind::Press(button) if *button == 0x110 => {
             window.cancel_flicks();
             window.tooltip_state.clear();
@@ -398,41 +369,11 @@ pub fn handle_pointer(
             begin_press(window, state, hit, now, *x, *y)
         }
         PointerKind::Release(button) if *button == 0x110 => {
-            if state.preview_drag.is_some() {
-                drag_preview(window, state, *x);
-            }
-            if state.column_resize.is_some() {
-                drag_column_resize(window, state, *x);
-            }
-            state.preview_drag = None;
-            state.breadcrumb_scroll_drag = None;
-            state.column_resize = None;
-            state.text_drag = None;
+            finish_pointer_drag(window, state, *x);
             false
         }
         PointerKind::Axis { dx, dy, .. } if *dy != 0.0 || *dx != 0.0 => {
-            window.cancel_flicks();
-            let layout = ChooserLayout::compute(window);
-            if window.breadcrumb_popup_interactive()
-                && let Some(popup_layout) = layout.breadcrumb_popup.as_ref()
-                && breadcrumb_popup_contains(popup_layout, *x, *y)
-            {
-                if let Some(menu) = window.breadcrumb_popup.as_mut() {
-                    scroll_breadcrumb_popup(menu, popup_layout, *dx, *dy);
-                }
-                return true;
-            }
-            if inside(layout.path_area, *x, *y) {
-                let delta = if *dx != 0.0 { *dx } else { *dy };
-                return window.scroll_path_by(delta);
-            }
-            if inside(layout.places, *x, *y) {
-                return window.scroll_places_by(*dy);
-            }
-            if inside(layout.listing, *x, *y) {
-                return window.scroll_by(*dy);
-            }
-            false
+            handle_pointer_axis(window, state, *x, *y, *dx, *dy)
         }
         PointerKind::ScrollAxis {
             dx,
@@ -440,44 +381,166 @@ pub fn handle_pointer(
             source,
             stop,
             timestamp_ms,
-        } => {
-            let source = map_axis_source(*source);
-            let layout = ChooserLayout::compute(window);
-            if window.breadcrumb_popup_interactive()
-                && let Some(popup_layout) = layout.breadcrumb_popup.as_ref()
-                && breadcrumb_popup_contains(popup_layout, *x, *y)
-            {
-                if let Some(menu) = window.breadcrumb_popup.as_mut() {
-                    scroll_breadcrumb_popup(menu, popup_layout, *dx, *dy);
-                }
-                return true;
-            }
-            if inside(layout.path_area, *x, *y) {
-                let delta = if *dx != 0.0 { *dx } else { *dy };
-                return window.scroll_path_by(delta);
-            }
-            if inside(layout.places, *x, *y) {
-                window
-                    .flick_places
-                    .input(*dx, *dy, source, *stop, *timestamp_ms);
-                if *dy != 0.0 {
-                    return window.scroll_places_by(*dy);
-                }
-                return true;
-            }
-            if inside(layout.listing, *x, *y) {
-                window
-                    .flick_listing
-                    .input(*dx, *dy, source, *stop, *timestamp_ms);
-                if *dy != 0.0 {
-                    return window.scroll_by(*dy);
-                }
-                return true;
-            }
-            false
-        }
+        } => handle_pointer_scroll_axis(
+            window,
+            state,
+            *x,
+            *y,
+            *dx,
+            *dy,
+            *source,
+            *stop,
+            *timestamp_ms,
+        ),
         PointerKind::Press(_) | PointerKind::Release(_) | PointerKind::Axis { .. } => false,
     }
+}
+
+fn handle_pointer_motion(
+    window: &mut ChooserWindow,
+    state: &mut PortalPointerState,
+    x: f64,
+    y: f64,
+) -> bool {
+    if state.breadcrumb_scroll_drag.is_some() {
+        return drag_breadcrumb_scrollbar(window, state, x, y);
+    }
+    if state.preview_drag.is_some() {
+        drag_preview(window, state, x);
+        return true;
+    }
+    if state.column_resize.is_some() {
+        drag_column_resize(window, state, x);
+        return true;
+    }
+    if state.text_drag.is_some() {
+        drag_text_selection(window, state, x);
+        return true;
+    }
+    let hit = hit_test(window, false, x, y);
+    update_hover(window, state, hit, x, y);
+    true
+}
+
+fn handle_pointer_leave(window: &mut ChooserWindow, state: &mut PortalPointerState) -> bool {
+    state.hover = ChooserHover::default();
+    state.preview_drag = None;
+    state.breadcrumb_scroll_drag = None;
+    state.column_resize = None;
+    state.text_drag = None;
+    window.hover_segment = None;
+    window.hover_breadcrumb_row = None;
+    window.tooltip_state.clear();
+    true
+}
+
+fn drag_text_selection(window: &mut ChooserWindow, state: &PortalPointerState, x: f64) {
+    let Some((field, anchor)) = state.text_drag else {
+        return;
+    };
+    let layout = ChooserLayout::compute(window);
+    match field {
+        TextDragField::Path => {
+            path_edit_drag_to_x(window, &layout, x, anchor);
+        }
+        TextDragField::Name => {
+            name_entry_drag_to_x(window, &layout, x, anchor);
+        }
+    }
+}
+
+fn finish_pointer_drag(window: &mut ChooserWindow, state: &mut PortalPointerState, x: f64) {
+    if state.preview_drag.is_some() {
+        drag_preview(window, state, x);
+    }
+    if state.column_resize.is_some() {
+        drag_column_resize(window, state, x);
+    }
+    state.preview_drag = None;
+    state.breadcrumb_scroll_drag = None;
+    state.column_resize = None;
+    state.text_drag = None;
+}
+
+fn handle_pointer_axis(
+    window: &mut ChooserWindow,
+    state: &mut PortalPointerState,
+    x: f64,
+    y: f64,
+    dx: f64,
+    dy: f64,
+) -> bool {
+    let _ = state;
+    window.cancel_flicks();
+    let layout = ChooserLayout::compute(window);
+    if window.breadcrumb_popup_interactive()
+        && let Some(popup_layout) = layout.breadcrumb_popup.as_ref()
+        && breadcrumb_popup_contains(popup_layout, x, y)
+    {
+        if let Some(menu) = window.breadcrumb_popup.as_mut() {
+            scroll_breadcrumb_popup(menu, popup_layout, dx, dy);
+        }
+        return true;
+    }
+    if inside(layout.path_area, x, y) {
+        let delta = if dx != 0.0 { dx } else { dy };
+        return window.scroll_path_by(delta);
+    }
+    if inside(layout.places, x, y) {
+        return window.scroll_places_by(dy);
+    }
+    if inside(layout.listing, x, y) {
+        return window.scroll_by(dy);
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_pointer_scroll_axis(
+    window: &mut ChooserWindow,
+    _state: &mut PortalPointerState,
+    x: f64,
+    y: f64,
+    dx: f64,
+    dy: f64,
+    source: AxisSource,
+    stop: bool,
+    timestamp_ms: u64,
+) -> bool {
+    let source = map_axis_source(source);
+    let layout = ChooserLayout::compute(window);
+    if window.breadcrumb_popup_interactive()
+        && let Some(popup_layout) = layout.breadcrumb_popup.as_ref()
+        && breadcrumb_popup_contains(popup_layout, x, y)
+    {
+        if let Some(menu) = window.breadcrumb_popup.as_mut() {
+            scroll_breadcrumb_popup(menu, popup_layout, dx, dy);
+        }
+        return true;
+    }
+    if inside(layout.path_area, x, y) {
+        let delta = if dx != 0.0 { dx } else { dy };
+        return window.scroll_path_by(delta);
+    }
+    if inside(layout.places, x, y) {
+        window
+            .flick_places
+            .input(dx, dy, source, stop, timestamp_ms);
+        if dy != 0.0 {
+            return window.scroll_places_by(dy);
+        }
+        return true;
+    }
+    if inside(layout.listing, x, y) {
+        window
+            .flick_listing
+            .input(dx, dy, source, stop, timestamp_ms);
+        if dy != 0.0 {
+            return window.scroll_by(dy);
+        }
+        return true;
+    }
+    false
 }
 
 /// Apply one touch event to a chooser window. Touch motion updates a divider
@@ -659,15 +722,7 @@ fn press(
     x: f64,
 ) -> bool {
     match hit {
-        ChooserHit::ModalPrimary => {
-            window.modal_ok();
-            state.last_row_click = None;
-            true
-        }
-        ChooserHit::ModalSecondary => {
-            window.modal_cancel();
-            true
-        }
+        ChooserHit::ModalPrimary | ChooserHit::ModalSecondary => press_modal(window, state, hit),
         ChooserHit::Back => {
             if window.can_go_back() {
                 window.back();
@@ -730,39 +785,10 @@ fn press(
             true
         }
         ChooserHit::ColumnSeparator(boundary) => {
-            let layout = ChooserLayout::compute(window);
-            let mins = column_min_widths(true, true);
-            state.column_resize = ColumnResize::begin(
-                boundary,
-                x,
-                layout.columns.name_column.width,
-                layout.columns.size_column.width,
-                layout.columns.modified_column.width,
-                mins,
-            );
-            state.last_row_click = None;
+            press_column_separator(window, state, boundary, x);
             true
         }
-        ChooserHit::Row(index) => {
-            let mods = state.modifiers;
-            let activate = !mods.ctrl
-                && !mods.shift
-                && state.last_row_click.is_some_and(|(last, at)| {
-                    last == index
-                        && now.duration_since(at) <= Duration::from_millis(DOUBLE_CLICK_MS)
-                });
-            if activate {
-                state.last_row_click = None;
-                window.activate_row(index);
-            } else if mods.ctrl || mods.shift {
-                state.last_row_click = None;
-                window.select_row(index, mods.ctrl, mods.shift);
-            } else {
-                state.last_row_click = Some((index, now));
-                window.select_row(index, false, false);
-            }
-            true
-        }
+        ChooserHit::Row(index) => press_row(window, state, index, now),
         ChooserHit::PreviewDivider => {
             let start_width = window.preview_width().min(preview_max_width(window));
             state.preview_drag = Some(PreviewDividerDrag::begin(x, start_width));
@@ -799,4 +825,62 @@ fn press(
         }
         ChooserHit::ListingEmpty | ChooserHit::None => false,
     }
+}
+
+fn press_modal(
+    window: &mut ChooserWindow,
+    state: &mut PortalPointerState,
+    hit: ChooserHit,
+) -> bool {
+    if hit == ChooserHit::ModalPrimary {
+        window.modal_ok();
+        state.last_row_click = None;
+    } else {
+        window.modal_cancel();
+    }
+    true
+}
+
+fn press_column_separator(
+    window: &ChooserWindow,
+    state: &mut PortalPointerState,
+    boundary: ColumnResizeBoundary,
+    x: f64,
+) {
+    let layout = ChooserLayout::compute(window);
+    let mins = column_min_widths(true, true);
+    state.column_resize = ColumnResize::begin(
+        boundary,
+        x,
+        layout.columns.name_column.width,
+        layout.columns.size_column.width,
+        layout.columns.modified_column.width,
+        mins,
+    );
+    state.last_row_click = None;
+}
+
+fn press_row(
+    window: &mut ChooserWindow,
+    state: &mut PortalPointerState,
+    index: usize,
+    now: Instant,
+) -> bool {
+    let mods = state.modifiers;
+    let activate = !mods.ctrl
+        && !mods.shift
+        && state.last_row_click.is_some_and(|(last, at)| {
+            last == index && now.duration_since(at) <= Duration::from_millis(DOUBLE_CLICK_MS)
+        });
+    if activate {
+        state.last_row_click = None;
+        window.activate_row(index);
+    } else if mods.ctrl || mods.shift {
+        state.last_row_click = None;
+        window.select_row(index, mods.ctrl, mods.shift);
+    } else {
+        state.last_row_click = Some((index, now));
+        window.select_row(index, false, false);
+    }
+    true
 }

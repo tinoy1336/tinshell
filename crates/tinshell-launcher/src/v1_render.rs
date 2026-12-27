@@ -3,6 +3,7 @@
 use tinshell_config::ConfigStore;
 use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight};
 use tinshell_ui::geometry::Size;
+use tinshell_ui::text::measure_canvas;
 
 use crate::config;
 use crate::row_caps::{CAP_PX_DESC, CAP_PX_TITLE, ROW_CHROME, cap_chars, text_budget};
@@ -397,15 +398,6 @@ fn style(size: f64, colour: Paint, weight: TextStyleWeight) -> TextStyle {
 
 fn entry_text_style() -> TextStyle {
     style(16.0, INK, TextStyleWeight::Normal)
-}
-
-fn measure_canvas<R>(draw: impl FnOnce(&Canvas) -> R) -> R {
-    let (surface, cr) = Canvas::new_surface(1, 1).expect("one pixel surface");
-    let canvas = Canvas::new(&cr);
-    let out = draw(&canvas);
-    drop(cr);
-    drop(surface);
-    out
 }
 
 /// Character boundary under pointer x in the launcher entry.

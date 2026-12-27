@@ -12,7 +12,7 @@ tinshell_config::app_config!(
 /// Default insert mode.
 pub const DEFAULT_INSERT_MODE: &str = "paste";
 /// Default typer.
-pub const DEFAULT_TYPER: &str = "wtype";
+pub const DEFAULT_TYPER: &str = crate::insert::TYPER_WTYPE;
 
 fn value<'a>(store: &'a ConfigStore, path: &str) -> Option<&'a Value> {
     store.get(path)

@@ -23,12 +23,18 @@ impl LauncherWindow {
         })
     }
 
-    fn paint(&self, canvas: &Canvas, width: f64, height: f64, store: &ConfigStore) {
+    pub(super) fn paint(&self, canvas: &Canvas, width: f64, height: f64, store: &ConfigStore) {
         crate::v1_render::paint(self, canvas, width, height, store);
     }
 
     #[allow(dead_code)]
-    fn legacy_paint(&self, canvas: &Canvas, width: f64, height: f64, store: &ConfigStore) {
+    pub(super) fn legacy_paint(
+        &self,
+        canvas: &Canvas,
+        width: f64,
+        height: f64,
+        store: &ConfigStore,
+    ) {
         let layout = self.legacy_layout(width, height, store);
         let style = UiStyle::builtin();
         canvas.fill_rounded_rect(layout.card, CornerRadii::uniform(CARD_RADIUS), style.panel);
@@ -55,7 +61,12 @@ impl LauncherWindow {
     }
 
     #[allow(dead_code)]
-    fn paint_scrollbars(&self, canvas: &Canvas, layout: &LauncherLayout, store: &ConfigStore) {
+    pub(super) fn paint_scrollbars(
+        &self,
+        canvas: &Canvas,
+        layout: &LauncherLayout,
+        store: &ConfigStore,
+    ) {
         let thumb = Paint::from_rgb8(255, 255, 255, 0.22);
         if layout.list_content_height > layout.list.height + 0.5 {
             let ratio = layout.list.height / layout.list_content_height;
@@ -101,7 +112,7 @@ impl LauncherWindow {
     }
 
     #[allow(dead_code)]
-    fn paint_entry(
+    pub(super) fn paint_entry(
         &self,
         canvas: &Canvas,
         layout: &LauncherLayout,
@@ -210,7 +221,13 @@ impl LauncherWindow {
     }
 
     #[allow(dead_code)]
-    fn paint_row(&self, canvas: &Canvas, slot: &RowSlot, style: &UiStyle, store: &ConfigStore) {
+    pub(super) fn paint_row(
+        &self,
+        canvas: &Canvas,
+        slot: &RowSlot,
+        style: &UiStyle,
+        store: &ConfigStore,
+    ) {
         let row = &self.results[slot.index];
         let selected = slot.index == self.selected;
         if !row.emoji_entries.is_empty() {
@@ -226,59 +243,13 @@ impl LauncherWindow {
             style.hover
         };
         canvas.fill_rounded_rect(slot.rect, CornerRadii::uniform(ROW_RADIUS), background);
-        let mut text_rect = Rect::new(
+        let text_rect = Rect::new(
             slot.rect.x + ROW_PAD_X,
             slot.rect.y + ROW_PAD_Y,
             slot.rect.width - ROW_PAD_X * 2.0,
             slot.rect.height - ROW_PAD_Y * 2.0,
         );
-        if let Some(icon) = row.icon.as_deref() {
-            let icon_colour = if selected {
-                style.ink_emphasis
-            } else {
-                style.ink_muted
-            };
-            let _ = tinshell_ui::icon::draw_icon(
-                canvas,
-                text_rect.x + ROW_ICON_SIZE / 2.0,
-                slot.rect.y + slot.rect.height / 2.0,
-                icon_glyph(icon),
-                style,
-                ROW_ICON_SIZE,
-                icon_colour,
-            );
-            let offset = ROW_ICON_SIZE + ROW_SPACING;
-            text_rect = Rect::new(
-                text_rect.x + offset,
-                text_rect.y,
-                (text_rect.width - offset).max(0.0),
-                text_rect.height,
-            );
-        }
-        if let Some(prime_rect) = slot.prime_rect {
-            let offset = 20.0 + 4.0;
-            text_rect = Rect::new(
-                text_rect.x,
-                text_rect.y,
-                (text_rect.width - offset).max(0.0),
-                text_rect.height,
-            );
-            let green = (selected && self.ctrl_held) || self.hovered_prime == Some(slot.index);
-            let colour = if green {
-                Paint::from_rgb8(118, 185, 0, 1.0)
-            } else {
-                Paint::from_rgb8(255, 255, 255, 0.6)
-            };
-            let _ = tinshell_ui::icon::draw_icon(
-                canvas,
-                prime_rect.x + prime_rect.width / 2.0,
-                prime_rect.y + prime_rect.height / 2.0,
-                "\u{f0239}",
-                style,
-                16.0,
-                colour,
-            );
-        }
+        let text_rect = self.paint_row_icons(canvas, slot, row, style, selected, text_rect);
         let title_colour = if selected {
             style.ink_emphasis
         } else {
@@ -350,8 +321,67 @@ impl LauncherWindow {
         }
     }
 
+    fn paint_row_icons(
+        &self,
+        canvas: &Canvas,
+        slot: &RowSlot,
+        row: &LauncherRow,
+        style: &UiStyle,
+        selected: bool,
+        mut text_rect: Rect,
+    ) -> Rect {
+        if let Some(icon) = row.icon.as_deref() {
+            let icon_colour = if selected {
+                style.ink_emphasis
+            } else {
+                style.ink_muted
+            };
+            let _ = tinshell_ui::icon::draw_icon(
+                canvas,
+                text_rect.x + ROW_ICON_SIZE / 2.0,
+                slot.rect.y + slot.rect.height / 2.0,
+                icon_glyph(icon),
+                style,
+                ROW_ICON_SIZE,
+                icon_colour,
+            );
+            let offset = ROW_ICON_SIZE + ROW_SPACING;
+            text_rect = Rect::new(
+                text_rect.x + offset,
+                text_rect.y,
+                (text_rect.width - offset).max(0.0),
+                text_rect.height,
+            );
+        }
+        if let Some(prime_rect) = slot.prime_rect {
+            let offset = 20.0 + 4.0;
+            text_rect = Rect::new(
+                text_rect.x,
+                text_rect.y,
+                (text_rect.width - offset).max(0.0),
+                text_rect.height,
+            );
+            let green = (selected && self.ctrl_held) || self.hovered_prime == Some(slot.index);
+            let colour = if green {
+                Paint::from_rgb8(118, 185, 0, 1.0)
+            } else {
+                Paint::from_rgb8(255, 255, 255, 0.6)
+            };
+            let _ = tinshell_ui::icon::draw_icon(
+                canvas,
+                prime_rect.x + prime_rect.width / 2.0,
+                prime_rect.y + prime_rect.height / 2.0,
+                "\u{f0239}",
+                style,
+                16.0,
+                colour,
+            );
+        }
+        text_rect
+    }
+
     #[allow(dead_code)]
-    fn paint_emoji_row(
+    pub(super) fn paint_emoji_row(
         &self,
         canvas: &Canvas,
         slot: &RowSlot,

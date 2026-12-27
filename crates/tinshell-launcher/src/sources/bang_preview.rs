@@ -1434,61 +1434,7 @@ where
     };
     let attempt = run_attempt(kind, word, &mut fetch);
     let mut state = lock_state();
-    let items = match attempt {
-        Attempt::Rows(items) => {
-            let count = items.len();
-            cache_set(&mut state, &key, items.clone(), kind.ttl_ms(), now_ms);
-            record_locked(
-                &mut state,
-                &key,
-                "rows",
-                "rows",
-                &format!("{count} row(s)"),
-                now_ms,
-            );
-            items
-        }
-        Attempt::Empty => {
-            cache_set(
-                &mut state,
-                &key,
-                Vec::new(),
-                DEFINITIVE_NEGATIVE_TTL_MS,
-                now_ms,
-            );
-            record_locked(
-                &mut state,
-                &key,
-                "empty",
-                "definitive-negative",
-                "no match",
-                now_ms,
-            );
-            Vec::new()
-        }
-        Attempt::Definitive(reason) => {
-            cache_set(
-                &mut state,
-                &key,
-                Vec::new(),
-                DEFINITIVE_NEGATIVE_TTL_MS,
-                now_ms,
-            );
-            record_locked(
-                &mut state,
-                &key,
-                "error",
-                "definitive-negative",
-                &reason,
-                now_ms,
-            );
-            Vec::new()
-        }
-        Attempt::Transient(reason) => {
-            record_locked(&mut state, &key, "error", "transient", &reason, now_ms);
-            Vec::new()
-        }
-    };
+    let items = record_attempt(&mut state, &key, attempt, kind, now_ms);
     let mut inner = flight
         .state
         .lock()
@@ -1499,6 +1445,51 @@ where
     drop(inner);
     state.inflight.remove(&key);
     items
+}
+
+fn record_attempt(
+    state: &mut PreviewState,
+    key: &str,
+    attempt: Attempt,
+    kind: EnrichKind,
+    now_ms: u64,
+) -> Vec<PreviewItem> {
+    match attempt {
+        Attempt::Rows(items) => {
+            let count = items.len();
+            cache_set(state, key, items.clone(), kind.ttl_ms(), now_ms);
+            record_locked(
+                state,
+                key,
+                "rows",
+                "rows",
+                &format!("{count} row(s)"),
+                now_ms,
+            );
+            items
+        }
+        Attempt::Empty => {
+            cache_set(state, key, Vec::new(), DEFINITIVE_NEGATIVE_TTL_MS, now_ms);
+            record_locked(
+                state,
+                key,
+                "empty",
+                "definitive-negative",
+                "no match",
+                now_ms,
+            );
+            Vec::new()
+        }
+        Attempt::Definitive(reason) => {
+            cache_set(state, key, Vec::new(), DEFINITIVE_NEGATIVE_TTL_MS, now_ms);
+            record_locked(state, key, "error", "definitive-negative", &reason, now_ms);
+            Vec::new()
+        }
+        Attempt::Transient(reason) => {
+            record_locked(state, key, "error", "transient", &reason, now_ms);
+            Vec::new()
+        }
+    }
 }
 
 /// Fetch and parse one preview query for one source. Empty means the caller

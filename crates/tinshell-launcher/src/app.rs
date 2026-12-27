@@ -300,8 +300,8 @@ impl LauncherExecutor for SystemExecutor {
                 return;
             }
             let target_after = probe_active_window();
-            let wtype_available = SystemInsertDeps.has_binary("wtype");
-            let ydotool_available = SystemInsertDeps.has_binary("ydotool");
+            let wtype_available = SystemInsertDeps.has_binary(crate::insert::TYPER_WTYPE);
+            let ydotool_available = SystemInsertDeps.has_binary(crate::insert::TYPER_YDOTOOL);
             let req = InsertRequest {
                 glyph: glyphs.clone(),
                 mode: settings.mode,

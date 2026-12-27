@@ -1,5 +1,9 @@
 //! Emoji insertion decision ladder and argv builders.
 
+/// Synthetic typer binary names.
+pub(crate) const TYPER_WTYPE: &str = "wtype";
+pub(crate) const TYPER_YDOTOOL: &str = "ydotool";
+
 /// Insertion mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertMode {
@@ -27,7 +31,7 @@ pub enum Typer {
 
 impl Typer {
     pub fn parse(text: &str) -> Self {
-        if text == "ydotool" {
+        if text == TYPER_YDOTOOL {
             Self::Ydotool
         } else {
             Self::Wtype
@@ -36,8 +40,8 @@ impl Typer {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::Wtype => "wtype",
-            Self::Ydotool => "ydotool",
+            Self::Wtype => TYPER_WTYPE,
+            Self::Ydotool => TYPER_YDOTOOL,
         }
     }
 }
@@ -117,14 +121,14 @@ pub trait InsertDeps {
 fn chord_argv(typer: Typer, chord: PasteChord) -> Vec<String> {
     match (typer, chord) {
         (Typer::Wtype, PasteChord::CtrlV) => vec![
-            "wtype".into(),
+            TYPER_WTYPE.into(),
             "-M".into(),
             "ctrl".into(),
             "-k".into(),
             "v".into(),
         ],
         (Typer::Wtype, PasteChord::CtrlShiftV) => vec![
-            "wtype".into(),
+            TYPER_WTYPE.into(),
             "-M".into(),
             "ctrl".into(),
             "-M".into(),
@@ -133,7 +137,7 @@ fn chord_argv(typer: Typer, chord: PasteChord) -> Vec<String> {
             "v".into(),
         ],
         (Typer::Ydotool, PasteChord::CtrlV) => vec![
-            "ydotool".into(),
+            TYPER_YDOTOOL.into(),
             "key".into(),
             "29:1".into(),
             "47:1".into(),
@@ -141,7 +145,7 @@ fn chord_argv(typer: Typer, chord: PasteChord) -> Vec<String> {
             "29:0".into(),
         ],
         (Typer::Ydotool, PasteChord::CtrlShiftV) => vec![
-            "ydotool".into(),
+            TYPER_YDOTOOL.into(),
             "key".into(),
             "29:1".into(),
             "42:1".into(),
@@ -155,8 +159,8 @@ fn chord_argv(typer: Typer, chord: PasteChord) -> Vec<String> {
 
 fn type_argv(typer: Typer, text: &str) -> Vec<String> {
     match typer {
-        Typer::Wtype => vec!["wtype".into(), text.to_string()],
-        Typer::Ydotool => vec!["ydotool".into(), "type".into(), text.to_string()],
+        Typer::Wtype => vec![TYPER_WTYPE.into(), text.to_string()],
+        Typer::Ydotool => vec![TYPER_YDOTOOL.into(), "type".into(), text.to_string()],
     }
 }
 

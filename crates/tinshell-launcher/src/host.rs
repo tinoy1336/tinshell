@@ -96,202 +96,221 @@ impl LauncherApp {
                 window,
                 width,
                 height,
-            } => {
-                self.window_id = Some(*window);
-                if *width > 0 && *height > 0 {
-                    self.surface_size = (*width as f64, *height as f64);
-                }
-                true
-            }
-            WindowEvent::Close(_) => {
-                self.window.focused = false;
-                self.pressed_pointer = None;
-                self.hide();
-                self.persist_history();
-                true
-            }
-            WindowEvent::Focus { focused, .. } => {
-                self.window.focused = *focused;
-                if *focused {
-                    self.window.reset_cursor_blink(self.host_now_ms);
-                }
-                if !*focused {
-                    self.pressed_pointer = None;
-                    self.window_context(|window, _| window.pointer_leave());
-                    if self.window.visible {
-                        self.hide();
-                        self.persist_history();
-                        return true;
-                    }
-                }
-                true
-            }
+            } => self.handle_configure(*window, *width, *height),
+            WindowEvent::Close(_) => self.handle_close(),
+            WindowEvent::Focus { focused, .. } => self.handle_focus(*focused),
             WindowEvent::Key {
                 keysym,
                 utf8,
                 pressed,
                 modifiers,
                 ..
-            } => {
-                let mapped = map_modifiers(modifiers);
-                self.modifiers = mapped;
-                if !*pressed {
-                    return false;
-                }
-                let text = utf8.as_deref();
-                let printable = !mapped.ctrl && !mapped.alt && !mapped.super_key;
-                if printable
-                    && let Some(text) = text
-                    && text.chars().count() > 1
-                    && text.chars().all(|ch| !ch.is_control())
-                {
-                    for ch in text.chars() {
-                        let outcome = self.key(Key::Character(ch), mapped);
-                        if matches!(outcome, KeyOutcome::Hide) {
-                            break;
-                        }
-                    }
-                    return true;
-                }
-                let Some(key) = map_window_key(*keysym, text) else {
-                    return false;
-                };
-                let _ = self.key(key, mapped);
-                true
-            }
+            } => self.handle_key_event(*keysym, utf8.as_deref(), *pressed, modifiers),
             WindowEvent::Pointer {
                 kind, source, x, y, ..
-            } => {
-                if *source == InputSource::Touch && !matches!(kind, PointerKind::Motion) {
-                    return false;
-                }
-                let point = Point::new(*x, *y);
-                match kind {
-                    PointerKind::Enter | PointerKind::Motion => {
-                        if !self.window.visible {
-                            return false;
-                        }
-                        let size = self.surface_size;
-                        let dragging = self.window_context(|window, ctx| {
-                            if window.pointer_drag_text(point, size.0, size.1, ctx.config) {
-                                return true;
-                            }
-                            window.pointer_move(point, size.0, size.1, ctx.config);
-                            false
-                        });
-                        if dragging {
-                            self.flush_pending_effects();
-                            self.persist_history();
-                        }
-                        true
-                    }
-                    PointerKind::Leave => {
-                        self.pressed_pointer = None;
-                        self.window_context(|window, _| window.pointer_leave());
-                        true
-                    }
-                    PointerKind::Press(button) if *button == PRIMARY_POINTER_BUTTON => {
-                        self.pressed_pointer = Some((*x, *y));
-                        if self.window.visible {
-                            let size = self.surface_size;
-                            self.window_context(|window, ctx| {
-                                window.pointer_press_text(point, size.0, size.1, ctx.config);
-                            });
-                        }
-                        true
-                    }
-                    PointerKind::Release(button) if *button == PRIMARY_POINTER_BUTTON => {
-                        let press = self.pressed_pointer.take();
-                        let dragged =
-                            self.window_context(|window, _| window.pointer_release_text());
-                        if dragged {
-                            self.flush_pending_effects();
-                            self.persist_history();
-                            return true;
-                        }
-                        if press.is_none() || !self.window.visible {
-                            return false;
-                        }
-                        self.click_at(point, self.modifiers.shift)
-                    }
-                    PointerKind::Axis { dy, .. } => {
-                        if !self.window.visible || *dy == 0.0 {
-                            return false;
-                        }
-                        self.window.cancel_flicks();
-                        let size = self.surface_size;
-                        self.window_context(|window, ctx| {
-                            window.handle_scroll(
-                                point,
-                                *dy,
-                                ScrollUnit::Wheel,
-                                size.0,
-                                size.1,
-                                ctx.config,
-                            )
-                        });
-                        true
-                    }
-                    PointerKind::ScrollAxis {
-                        dx,
-                        dy,
-                        source,
-                        stop,
-                        timestamp_ms,
-                    } => {
-                        if !self.window.visible {
-                            return false;
-                        }
-                        let source = map_axis_source(*source);
-                        let size = self.surface_size;
-                        self.window.anim_clock_ms = *timestamp_ms;
-                        self.window.touchpad_scroll(
-                            point,
-                            *dx,
-                            *dy,
-                            source,
-                            *stop,
-                            *timestamp_ms,
-                            size.0,
-                            size.1,
-                            &self.config,
-                        );
-                        true
-                    }
-                    _ => false,
-                }
-            }
+            } => self.handle_pointer_event(kind, *source, Point::new(*x, *y)),
             WindowEvent::Touch { phase, x, y, .. } => {
-                let point = Point::new(*x, *y);
-                match phase {
-                    TouchPhase::Down => {
-                        self.pressed_pointer = Some((*x, *y));
-                        true
-                    }
-                    TouchPhase::Motion => {
-                        if !self.window.visible {
-                            return false;
-                        }
-                        let size = self.surface_size;
-                        self.window_context(|window, ctx| {
-                            window.pointer_move(point, size.0, size.1, ctx.config)
-                        });
-                        true
-                    }
-                    TouchPhase::Up => {
-                        if self.pressed_pointer.take().is_none() || !self.window.visible {
-                            return false;
-                        }
-                        self.click_at(point, self.modifiers.shift)
-                    }
-                    TouchPhase::Cancel => {
-                        self.pressed_pointer = None;
-                        self.window_context(|window, _| window.pointer_leave());
-                        true
-                    }
-                }
+                self.handle_touch_event(*phase, Point::new(*x, *y))
             }
             _ => false,
+        }
+    }
+
+    fn handle_configure(
+        &mut self,
+        window: tinshell_app::WindowId,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        self.window_id = Some(window);
+        if width > 0 && height > 0 {
+            self.surface_size = (width as f64, height as f64);
+        }
+        true
+    }
+
+    fn handle_close(&mut self) -> bool {
+        self.window.focused = false;
+        self.pressed_pointer = None;
+        self.hide();
+        self.persist_history();
+        true
+    }
+
+    fn handle_focus(&mut self, focused: bool) -> bool {
+        self.window.focused = focused;
+        if focused {
+            self.window.reset_cursor_blink(self.host_now_ms);
+        }
+        if !focused {
+            self.pressed_pointer = None;
+            self.window_context(|window, _| window.pointer_leave());
+            if self.window.visible {
+                self.hide();
+                self.persist_history();
+                return true;
+            }
+        }
+        true
+    }
+
+    fn handle_key_event(
+        &mut self,
+        keysym: Option<u32>,
+        text: Option<&str>,
+        pressed: bool,
+        modifiers: &KeyModifiers,
+    ) -> bool {
+        let mapped = map_modifiers(modifiers);
+        self.modifiers = mapped;
+        if !pressed {
+            return false;
+        }
+        let printable = !mapped.ctrl && !mapped.alt && !mapped.super_key;
+        if printable
+            && let Some(text) = text
+            && text.chars().count() > 1
+            && text.chars().all(|ch| !ch.is_control())
+        {
+            for ch in text.chars() {
+                let outcome = self.key(Key::Character(ch), mapped);
+                if matches!(outcome, KeyOutcome::Hide) {
+                    break;
+                }
+            }
+            return true;
+        }
+        let Some(key) = map_window_key(keysym, text) else {
+            return false;
+        };
+        let _ = self.key(key, mapped);
+        true
+    }
+
+    fn handle_pointer_event(
+        &mut self,
+        kind: &PointerKind,
+        source: InputSource,
+        point: Point,
+    ) -> bool {
+        if source == InputSource::Touch && !matches!(kind, PointerKind::Motion) {
+            return false;
+        }
+        match kind {
+            PointerKind::Enter | PointerKind::Motion => {
+                if !self.window.visible {
+                    return false;
+                }
+                let size = self.surface_size;
+                let dragging = self.window_context(|window, ctx| {
+                    if window.pointer_drag_text(point, size.0, size.1, ctx.config) {
+                        return true;
+                    }
+                    window.pointer_move(point, size.0, size.1, ctx.config);
+                    false
+                });
+                if dragging {
+                    self.flush_pending_effects();
+                    self.persist_history();
+                }
+                true
+            }
+            PointerKind::Leave => {
+                self.pressed_pointer = None;
+                self.window_context(|window, _| window.pointer_leave());
+                true
+            }
+            PointerKind::Press(button) if *button == PRIMARY_POINTER_BUTTON => {
+                self.pressed_pointer = Some((point.x, point.y));
+                if self.window.visible {
+                    let size = self.surface_size;
+                    self.window_context(|window, ctx| {
+                        window.pointer_press_text(point, size.0, size.1, ctx.config);
+                    });
+                }
+                true
+            }
+            PointerKind::Release(button) if *button == PRIMARY_POINTER_BUTTON => {
+                let press = self.pressed_pointer.take();
+                let dragged = self.window_context(|window, _| window.pointer_release_text());
+                if dragged {
+                    self.flush_pending_effects();
+                    self.persist_history();
+                    return true;
+                }
+                if press.is_none() || !self.window.visible {
+                    return false;
+                }
+                self.click_at(point, self.modifiers.shift)
+            }
+            PointerKind::Axis { dy, .. } => {
+                if !self.window.visible || *dy == 0.0 {
+                    return false;
+                }
+                self.window.cancel_flicks();
+                let size = self.surface_size;
+                self.window_context(|window, ctx| {
+                    window.handle_scroll(point, *dy, ScrollUnit::Wheel, size.0, size.1, ctx.config)
+                });
+                true
+            }
+            PointerKind::ScrollAxis {
+                dx,
+                dy,
+                source,
+                stop,
+                timestamp_ms,
+            } => {
+                if !self.window.visible {
+                    return false;
+                }
+                let source = map_axis_source(*source);
+                let size = self.surface_size;
+                self.window.anim_clock_ms = *timestamp_ms;
+                self.window.touchpad_scroll(
+                    point,
+                    *dx,
+                    *dy,
+                    source,
+                    *stop,
+                    *timestamp_ms,
+                    size.0,
+                    size.1,
+                    &self.config,
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_touch_event(&mut self, phase: TouchPhase, point: Point) -> bool {
+        match phase {
+            TouchPhase::Down => {
+                self.pressed_pointer = Some((point.x, point.y));
+                true
+            }
+            TouchPhase::Motion => {
+                if !self.window.visible {
+                    return false;
+                }
+                let size = self.surface_size;
+                self.window_context(|window, ctx| {
+                    window.pointer_move(point, size.0, size.1, ctx.config)
+                });
+                true
+            }
+            TouchPhase::Up => {
+                if self.pressed_pointer.take().is_none() || !self.window.visible {
+                    return false;
+                }
+                self.click_at(point, self.modifiers.shift)
+            }
+            TouchPhase::Cancel => {
+                self.pressed_pointer = None;
+                self.window_context(|window, _| window.pointer_leave());
+                true
+            }
         }
     }
 

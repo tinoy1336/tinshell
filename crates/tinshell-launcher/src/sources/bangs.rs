@@ -370,52 +370,90 @@ fn produced_bang(entry: &BangEntry, arg: &str, ctx: &SourceContext<'_>) -> Optio
     let search_base = config::search_url(ctx.config);
     let trimmed = arg.trim();
     match key {
-        "!g" => url_bang_row(entry, arg, site_search(&search_base, arg)?, ctx).into(),
-        "!wiki" => url_bang_row(entry, arg, site_wikipedia(arg)?, ctx).into(),
-        "!aw" => url_bang_row(entry, arg, site_arch_wiki(arg)?, ctx).into(),
-        "!gh" => url_bang_row(entry, arg, site_github(arg)?, ctx).into(),
-        "!yt" => url_bang_row(entry, arg, site_youtube(arg)?, ctx).into(),
-        "!def" => url_bang_row(entry, arg, site_dictionary(arg)?, ctx).into(),
-        "!pac" => url_bang_row(entry, arg, site_arch_package(arg)?, ctx).into(),
-        "!aur" => url_bang_row(entry, arg, site_aur(arg)?, ctx).into(),
+        "!g" | "!wiki" | "!aw" | "!gh" | "!yt" | "!def" | "!pac" | "!aur" | "!tr" => {
+            produced_search_bang(entry, arg, ctx, key)
+        }
+        "!fp" | "!ci" => produced_browser_bang(entry, arg, ctx, key, search_base, trimmed),
+        "!man" | "!grab" | "!pick" | "!kill" | "!mixer" | "!n" | "!code" => {
+            produced_system_bang(entry, arg, ctx, key, trimmed)
+        }
+        "!port" => produced_port_bang(entry, arg, ctx, trimmed),
+        "!b64" | "!b64d" | "!enc" | "!dec" | "!wc" | "!cc" => {
+            produced_encoder_bang(entry, arg, key, trimmed)
+        }
+        "!sha" | "!md5" | "!uuid" => produced_hash_bang(entry, arg, key, trimmed),
+        "!json" | "!rgb" => produced_data_bang(entry, arg, key, trimmed),
+        "!cron" | "!jwt" | "!epoch" => produced_clock_bang(entry, arg, ctx, key, trimmed),
+        _ => None,
+    }
+}
+
+fn produced_search_bang(
+    entry: &BangEntry,
+    arg: &str,
+    ctx: &SourceContext<'_>,
+    key: &str,
+) -> Option<LauncherRow> {
+    let url = match key {
+        "!g" => site_search(&config::search_url(ctx.config), arg)?,
+        "!wiki" => site_wikipedia(arg)?,
+        "!aw" => site_arch_wiki(arg)?,
+        "!gh" => site_github(arg)?,
+        "!yt" => site_youtube(arg)?,
+        "!def" => site_dictionary(arg)?,
+        "!pac" => site_arch_package(arg)?,
+        "!aur" => site_aur(arg)?,
         "!tr" => {
             let (text, target) = split_translate_target(arg);
-            url_bang_row(entry, arg, site_translate(&text, &target)?, ctx).into()
+            site_translate(&text, &target)?
         }
-        "!fp" => {
-            let url = site_search(&search_base, arg)?;
-            Some(
-                LauncherRow::new(
-                    format!("bang:fp:{trimmed}"),
-                    value_title(&titled(entry, arg)),
-                    RowCategory::Bang,
-                )
-                .description(entry.description)
-                .icon(entry.icon)
-                .action(RowAction::Spawn(vec![
-                    config::browser_firefox(ctx.config),
-                    "--private-window".into(),
-                    url,
-                ])),
-            )
-        }
-        "!ci" => {
-            let url = site_search(&search_base, arg)?;
-            Some(
-                LauncherRow::new(
-                    format!("bang:ci:{trimmed}"),
-                    value_title(&titled(entry, arg)),
-                    RowCategory::Bang,
-                )
-                .description(entry.description)
-                .icon(entry.icon)
-                .action(RowAction::Spawn(vec![
-                    config::browser_chromium(ctx.config),
-                    "--incognito".into(),
-                    url,
-                ])),
-            )
-        }
+        _ => return None,
+    };
+    Some(url_bang_row(entry, arg, url, ctx))
+}
+
+fn produced_browser_bang(
+    entry: &BangEntry,
+    arg: &str,
+    ctx: &SourceContext<'_>,
+    key: &str,
+    search_base: String,
+    trimmed: &str,
+) -> Option<LauncherRow> {
+    let url = site_search(&search_base, arg)?;
+    let flags: Vec<String> = match key {
+        "!fp" => vec![
+            config::browser_firefox(ctx.config),
+            "--private-window".into(),
+            url,
+        ],
+        "!ci" => vec![
+            config::browser_chromium(ctx.config),
+            "--incognito".into(),
+            url,
+        ],
+        _ => return None,
+    };
+    Some(
+        LauncherRow::new(
+            format!("bang:{}:{trimmed}", &key[1..]),
+            value_title(&titled(entry, arg)),
+            RowCategory::Bang,
+        )
+        .description(entry.description)
+        .icon(entry.icon)
+        .action(RowAction::Spawn(flags)),
+    )
+}
+
+fn produced_system_bang(
+    entry: &BangEntry,
+    arg: &str,
+    ctx: &SourceContext<'_>,
+    key: &str,
+    trimmed: &str,
+) -> Option<LauncherRow> {
+    match key {
         "!man" => {
             if trimmed.is_empty() {
                 return None;
@@ -434,39 +472,6 @@ fn produced_bang(entry: &BangEntry, arg: &str, ctx: &SourceContext<'_>) -> Optio
                     "man".into(),
                     trimmed.to_string(),
                 ])),
-            )
-        }
-        "!port" => {
-            let Some(port) = parse_port(arg) else {
-                return if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(value_refusal("Not a port number", "a port is 1-65535"))
-                };
-            };
-            let names = services_for_port(ctx.services, port, 6);
-            if names.is_empty() {
-                return Some(value_refusal(
-                    &format!("Port {port}"),
-                    "no service in /etc/services declares this port",
-                ));
-            }
-            Some(
-                LauncherRow::new(
-                    format!("bang:port:{port}"),
-                    format!(
-                        "Port {port} — {}",
-                        names.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
-                    ),
-                    RowCategory::Bang,
-                )
-                .description(format!(
-                    "{} /etc/services entr{}",
-                    names.len(),
-                    if names.len() == 1 { "y" } else { "ies" }
-                ))
-                .icon(entry.icon)
-                .action(RowAction::Copy(names.join(" "))),
             )
         }
         "!grab" => Some(
@@ -510,6 +515,95 @@ fn produced_bang(entry: &BangEntry, arg: &str, ctx: &SourceContext<'_>) -> Optio
                 .icon(entry.icon)
                 .action(RowAction::Spawn(vec!["pavucontrol".into()])),
         ),
+        "!n" => {
+            if trimmed.is_empty() {
+                return None;
+            }
+            Some(
+                LauncherRow::new(
+                    format!("bang:n:{trimmed}"),
+                    format!("Note: {trimmed}"),
+                    RowCategory::Bang,
+                )
+                .description("open or create in the notes app")
+                .icon(entry.icon)
+                .action(RowAction::Spawn(vec![
+                    tree_script(ctx, "scripts/ensure-notes-new.sh"),
+                    "open".into(),
+                    trimmed.to_string(),
+                ])),
+            )
+        }
+        "!code" => {
+            if trimmed.is_empty() {
+                return None;
+            }
+            let path = expand_path_in(
+                arg,
+                std::path::Path::new(&ctx.home),
+                std::path::Path::new(&ctx.cwd),
+            );
+            Some(
+                LauncherRow::new(
+                    format!("bang:code:{trimmed}"),
+                    format!("VS Code: {trimmed}"),
+                    RowCategory::Bang,
+                )
+                .description("open file or directory in Visual Studio Code")
+                .icon(entry.icon)
+                .action(RowAction::Spawn(vec!["code".into(), path])),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn produced_port_bang(
+    entry: &BangEntry,
+    arg: &str,
+    ctx: &SourceContext<'_>,
+    trimmed: &str,
+) -> Option<LauncherRow> {
+    let Some(port) = parse_port(arg) else {
+        return if trimmed.is_empty() {
+            None
+        } else {
+            Some(value_refusal("Not a port number", "a port is 1-65535"))
+        };
+    };
+    let names = services_for_port(ctx.services, port, 6);
+    if names.is_empty() {
+        return Some(value_refusal(
+            &format!("Port {port}"),
+            "no service in /etc/services declares this port",
+        ));
+    }
+    Some(
+        LauncherRow::new(
+            format!("bang:port:{port}"),
+            format!(
+                "Port {port} — {}",
+                names.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+            ),
+            RowCategory::Bang,
+        )
+        .description(format!(
+            "{} /etc/services entr{}",
+            names.len(),
+            if names.len() == 1 { "y" } else { "ies" }
+        ))
+        .icon(entry.icon)
+        .action(RowAction::Copy(names.join(" "))),
+    )
+}
+
+fn produced_encoder_bang(
+    entry: &BangEntry,
+    arg: &str,
+    key: &str,
+    trimmed: &str,
+) -> Option<LauncherRow> {
+    match key {
         "!b64" => {
             if trimmed.is_empty() {
                 return None;
@@ -565,6 +659,98 @@ fn produced_bang(entry: &BangEntry, arg: &str, ctx: &SourceContext<'_>) -> Optio
                     .action(RowAction::Copy(decoded)),
             )
         }
+        "!wc" => {
+            if trimmed.is_empty() {
+                return None;
+            }
+            let n = arg
+                .split_whitespace()
+                .filter(|word| !word.is_empty())
+                .count();
+            let shown = truncate_chars(arg, MAX_TITLE);
+            Some(
+                LauncherRow::new(
+                    "bang:wc",
+                    format!("{n} word{}", if n == 1 { "" } else { "s" }),
+                    RowCategory::Bang,
+                )
+                .description(format!("word count of \"{shown}\""))
+                .icon(entry.icon)
+                .action(RowAction::Copy(n.to_string())),
+            )
+        }
+        "!cc" => {
+            if trimmed.is_empty() {
+                return None;
+            }
+            let n = arg.chars().count();
+            let shown = truncate_chars(arg, MAX_TITLE);
+            Some(
+                LauncherRow::new(
+                    "bang:cc",
+                    format!("{n} char{}", if n == 1 { "" } else { "s" }),
+                    RowCategory::Bang,
+                )
+                .description(format!("char count of \"{shown}\""))
+                .icon(entry.icon)
+                .action(RowAction::Copy(n.to_string())),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn produced_hash_bang(
+    entry: &BangEntry,
+    arg: &str,
+    key: &str,
+    trimmed: &str,
+) -> Option<LauncherRow> {
+    match key {
+        "!sha" => {
+            if trimmed.is_empty() {
+                return None;
+            }
+            let digest = sha256_hex(arg);
+            Some(
+                LauncherRow::new("bang:sha", digest.clone(), RowCategory::Bang)
+                    .description("sha256 — Enter copies it")
+                    .icon(entry.icon)
+                    .action(RowAction::Copy(digest)),
+            )
+        }
+        "!md5" => {
+            if trimmed.is_empty() {
+                return None;
+            }
+            let digest = md5_hex(arg.as_bytes());
+            Some(
+                LauncherRow::new("bang:md5", digest.clone(), RowCategory::Bang)
+                    .description("md5 — Enter copies it")
+                    .icon(entry.icon)
+                    .action(RowAction::Copy(digest)),
+            )
+        }
+        "!uuid" => {
+            let uuid = random_uuid();
+            Some(
+                LauncherRow::new("bang:uuid", uuid.clone(), RowCategory::Bang)
+                    .description("random v4 UUID — Enter copies it")
+                    .icon(entry.icon)
+                    .action(RowAction::Copy(uuid)),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn produced_data_bang(
+    entry: &BangEntry,
+    arg: &str,
+    key: &str,
+    trimmed: &str,
+) -> Option<LauncherRow> {
+    match key {
         "!json" => {
             if trimmed.is_empty() {
                 return None;
@@ -626,6 +812,18 @@ fn produced_bang(entry: &BangEntry, arg: &str, ctx: &SourceContext<'_>) -> Optio
                 .action(RowAction::Copy(copy)),
             )
         }
+        _ => None,
+    }
+}
+
+fn produced_clock_bang(
+    entry: &BangEntry,
+    arg: &str,
+    ctx: &SourceContext<'_>,
+    key: &str,
+    trimmed: &str,
+) -> Option<LauncherRow> {
+    match key {
         "!cron" => {
             if trimmed.is_empty() {
                 return None;
@@ -720,115 +918,6 @@ fn produced_bang(entry: &BangEntry, arg: &str, ctx: &SourceContext<'_>) -> Optio
                     ))
                     .icon(entry.icon)
                     .action(RowAction::Copy(instant.iso)),
-            )
-        }
-        "!sha" => {
-            if trimmed.is_empty() {
-                return None;
-            }
-            let digest = sha256_hex(arg);
-            Some(
-                LauncherRow::new("bang:sha", digest.clone(), RowCategory::Bang)
-                    .description("sha256 — Enter copies it")
-                    .icon(entry.icon)
-                    .action(RowAction::Copy(digest)),
-            )
-        }
-        "!md5" => {
-            if trimmed.is_empty() {
-                return None;
-            }
-            let digest = md5_hex(arg.as_bytes());
-            Some(
-                LauncherRow::new("bang:md5", digest.clone(), RowCategory::Bang)
-                    .description("md5 — Enter copies it")
-                    .icon(entry.icon)
-                    .action(RowAction::Copy(digest)),
-            )
-        }
-        "!uuid" => {
-            let uuid = random_uuid();
-            Some(
-                LauncherRow::new("bang:uuid", uuid.clone(), RowCategory::Bang)
-                    .description("random v4 UUID — Enter copies it")
-                    .icon(entry.icon)
-                    .action(RowAction::Copy(uuid)),
-            )
-        }
-        "!wc" => {
-            if trimmed.is_empty() {
-                return None;
-            }
-            let n = arg
-                .split_whitespace()
-                .filter(|word| !word.is_empty())
-                .count();
-            let shown = truncate_chars(arg, MAX_TITLE);
-            Some(
-                LauncherRow::new(
-                    "bang:wc",
-                    format!("{n} word{}", if n == 1 { "" } else { "s" }),
-                    RowCategory::Bang,
-                )
-                .description(format!("word count of \"{shown}\""))
-                .icon(entry.icon)
-                .action(RowAction::Copy(n.to_string())),
-            )
-        }
-        "!cc" => {
-            if trimmed.is_empty() {
-                return None;
-            }
-            let n = arg.chars().count();
-            let shown = truncate_chars(arg, MAX_TITLE);
-            Some(
-                LauncherRow::new(
-                    "bang:cc",
-                    format!("{n} char{}", if n == 1 { "" } else { "s" }),
-                    RowCategory::Bang,
-                )
-                .description(format!("char count of \"{shown}\""))
-                .icon(entry.icon)
-                .action(RowAction::Copy(n.to_string())),
-            )
-        }
-        "!n" => {
-            if trimmed.is_empty() {
-                return None;
-            }
-            Some(
-                LauncherRow::new(
-                    format!("bang:n:{trimmed}"),
-                    format!("Note: {trimmed}"),
-                    RowCategory::Bang,
-                )
-                .description("open or create in the notes app")
-                .icon(entry.icon)
-                .action(RowAction::Spawn(vec![
-                    tree_script(ctx, "scripts/ensure-notes-new.sh"),
-                    "open".into(),
-                    trimmed.to_string(),
-                ])),
-            )
-        }
-        "!code" => {
-            if trimmed.is_empty() {
-                return None;
-            }
-            let path = expand_path_in(
-                arg,
-                std::path::Path::new(&ctx.home),
-                std::path::Path::new(&ctx.cwd),
-            );
-            Some(
-                LauncherRow::new(
-                    format!("bang:code:{trimmed}"),
-                    format!("VS Code: {trimmed}"),
-                    RowCategory::Bang,
-                )
-                .description("open file or directory in Visual Studio Code")
-                .icon(entry.icon)
-                .action(RowAction::Spawn(vec!["code".into(), path])),
             )
         }
         _ => None,

@@ -640,54 +640,55 @@ fn ranges_text(values: &[i64], labels: Option<&[&str]>, pad: bool) -> String {
     join_list(&parts)
 }
 
+const CRON_MONTH_NAMES: &[(&str, i64)] = &[
+    ("jan", 1),
+    ("feb", 2),
+    ("mar", 3),
+    ("apr", 4),
+    ("may", 5),
+    ("jun", 6),
+    ("jul", 7),
+    ("aug", 8),
+    ("sep", 9),
+    ("oct", 10),
+    ("nov", 11),
+    ("dec", 12),
+];
+const CRON_DOW_NAMES: &[(&str, i64)] = &[
+    ("sun", 0),
+    ("mon", 1),
+    ("tue", 2),
+    ("wed", 3),
+    ("thu", 4),
+    ("fri", 5),
+    ("sat", 6),
+];
+const CRON_MONTH_LABELS: &[&str] = &[
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+const CRON_DOW_LABELS: &[&str] = &[
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+
 /// Describe a five-field cron expression or `@daily`-style macro.
 pub fn describe_cron(expr: &str) -> Option<String> {
-    const MONTH_NAMES: &[(&str, i64)] = &[
-        ("jan", 1),
-        ("feb", 2),
-        ("mar", 3),
-        ("apr", 4),
-        ("may", 5),
-        ("jun", 6),
-        ("jul", 7),
-        ("aug", 8),
-        ("sep", 9),
-        ("oct", 10),
-        ("nov", 11),
-        ("dec", 12),
-    ];
-    const DOW_NAMES: &[(&str, i64)] = &[
-        ("sun", 0),
-        ("mon", 1),
-        ("tue", 2),
-        ("wed", 3),
-        ("thu", 4),
-        ("fri", 5),
-        ("sat", 6),
-    ];
-    const MONTH_LABELS: &[&str] = &[
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    const DOW_LABELS: &[&str] = &[
-        "Sunday",
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
-    ];
     let text = expr.trim();
     if text.is_empty() {
         return None;
@@ -708,8 +709,8 @@ pub fn describe_cron(expr: &str) -> Option<String> {
     let minute = parse_cron_field(fields[0], 0, 59, None)?;
     let hour = parse_cron_field(fields[1], 0, 23, None)?;
     let dom = parse_cron_field(fields[2], 1, 31, None)?;
-    let month = parse_cron_field(fields[3], 1, 12, Some(MONTH_NAMES))?;
-    let dow = parse_cron_field(fields[4], 0, 7, Some(DOW_NAMES))?;
+    let month = parse_cron_field(fields[3], 1, 12, Some(CRON_MONTH_NAMES))?;
+    let dow = parse_cron_field(fields[4], 0, 7, Some(CRON_DOW_NAMES))?;
     let mut dow_normalized: Vec<i64> = dow
         .iter()
         .map(|day| if *day == 7 { 0 } else { *day })
@@ -717,76 +718,8 @@ pub fn describe_cron(expr: &str) -> Option<String> {
     dow_normalized.sort_unstable();
     dow_normalized.dedup();
 
-    let minute_any = minute.len() == 60;
-    let hour_any = hour.len() == 24;
-    let step_of = |raw: &str| -> Option<i64> {
-        raw.trim()
-            .strip_prefix("*/")
-            .and_then(|rest| rest.parse().ok())
-    };
-    let minute_step = step_of(fields[0]);
-    let hour_step = step_of(fields[1]);
-    let time = if minute_any && hour_any {
-        "Every minute".to_string()
-    } else if let Some(step) = minute_step.filter(|_| hour_any) {
-        format!("Every {step} minutes")
-    } else if let Some(step) = minute_step {
-        format!(
-            "Every {step} minutes in hour {}",
-            ranges_text(&hour, None, false)
-        )
-    } else if let Some(step) = hour_step.filter(|_| minute.len() == 1) {
-        format!("Every {step} hours at minute {:02}", minute[0])
-    } else if minute_any {
-        format!("Every minute of hour {}", ranges_text(&hour, None, false))
-    } else if hour_any {
-        format!("Every hour at minute {}", ranges_text(&minute, None, true))
-    } else if minute.len() == 1 && hour.len() == 1 {
-        format!("At {:02}:{:02}", hour[0], minute[0])
-    } else if minute.len() == 1 {
-        format!(
-            "At {:02} minutes past hour {}",
-            minute[0],
-            ranges_text(&hour, None, false)
-        )
-    } else if hour.len() == 1 {
-        format!(
-            "At minute {} of hour {:02}",
-            ranges_text(&minute, None, true),
-            hour[0]
-        )
-    } else {
-        format!(
-            "At minute {} of hours {}",
-            ranges_text(&minute, None, true),
-            ranges_text(&hour, None, false)
-        )
-    };
-    let mut date_parts = Vec::new();
-    if dom.len() != 31 {
-        date_parts.push(format!(
-            "on day {} of the month",
-            ranges_text(&dom, None, false)
-        ));
-    }
-    if month.len() != 12 {
-        let months: Vec<i64> = month.iter().map(|value| value - 1).collect();
-        date_parts.push(format!(
-            "in {}",
-            ranges_text(&months, Some(MONTH_LABELS), false)
-        ));
-    }
-    if dow_normalized.len() != 7 {
-        date_parts.push(format!(
-            "on {}",
-            ranges_text(&dow_normalized, Some(DOW_LABELS), false)
-        ));
-    }
-    let date = if date_parts.is_empty() {
-        String::new()
-    } else {
-        format!(" {}", date_parts.join(", "))
-    };
+    let time = cron_time_text(&minute, &hour, fields[0], fields[1]);
+    let date = cron_date_text(&dom, &month, &dow_normalized);
     let both_days = dom.len() != 31 && dow_normalized.len() != 7;
     Some(format!(
         "{time}{date}{}",
@@ -796,6 +729,82 @@ pub fn describe_cron(expr: &str) -> Option<String> {
             ""
         }
     ))
+}
+
+fn cron_time_text(minute: &[i64], hour: &[i64], minute_field: &str, hour_field: &str) -> String {
+    let minute_any = minute.len() == 60;
+    let hour_any = hour.len() == 24;
+    let step_of = |raw: &str| -> Option<i64> {
+        raw.trim()
+            .strip_prefix("*/")
+            .and_then(|rest| rest.parse().ok())
+    };
+    let minute_step = step_of(minute_field);
+    let hour_step = step_of(hour_field);
+    if minute_any && hour_any {
+        "Every minute".to_string()
+    } else if let Some(step) = minute_step.filter(|_| hour_any) {
+        format!("Every {step} minutes")
+    } else if let Some(step) = minute_step {
+        format!(
+            "Every {step} minutes in hour {}",
+            ranges_text(hour, None, false)
+        )
+    } else if let Some(step) = hour_step.filter(|_| minute.len() == 1) {
+        format!("Every {step} hours at minute {:02}", minute[0])
+    } else if minute_any {
+        format!("Every minute of hour {}", ranges_text(hour, None, false))
+    } else if hour_any {
+        format!("Every hour at minute {}", ranges_text(minute, None, true))
+    } else if minute.len() == 1 && hour.len() == 1 {
+        format!("At {:02}:{:02}", hour[0], minute[0])
+    } else if minute.len() == 1 {
+        format!(
+            "At {:02} minutes past hour {}",
+            minute[0],
+            ranges_text(hour, None, false)
+        )
+    } else if hour.len() == 1 {
+        format!(
+            "At minute {} of hour {:02}",
+            ranges_text(minute, None, true),
+            hour[0]
+        )
+    } else {
+        format!(
+            "At minute {} of hours {}",
+            ranges_text(minute, None, true),
+            ranges_text(hour, None, false)
+        )
+    }
+}
+
+fn cron_date_text(dom: &[i64], month: &[i64], dow: &[i64]) -> String {
+    let mut date_parts = Vec::new();
+    if dom.len() != 31 {
+        date_parts.push(format!(
+            "on day {} of the month",
+            ranges_text(dom, None, false)
+        ));
+    }
+    if month.len() != 12 {
+        let months: Vec<i64> = month.iter().map(|value| value - 1).collect();
+        date_parts.push(format!(
+            "in {}",
+            ranges_text(&months, Some(CRON_MONTH_LABELS), false)
+        ));
+    }
+    if dow.len() != 7 {
+        date_parts.push(format!(
+            "on {}",
+            ranges_text(dow, Some(CRON_DOW_LABELS), false)
+        ));
+    }
+    if date_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", date_parts.join(", "))
+    }
 }
 
 /// Decoded JWT header and payload.

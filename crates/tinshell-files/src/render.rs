@@ -9,17 +9,17 @@ use std::rc::Rc;
 use cairo::ImageSurface;
 
 use tinshell_draw::{
-    Canvas, CornerRadii, Frost, LayoutMetrics, Paint, Rect, TextStyle, TextStyleWeight,
+    Canvas, CornerRadii, Frost, LayoutMetrics, Paint, Rect, TextStyle, TextStyleWeight, hash_paint,
 };
 use tinshell_media::animated::AnimationFrame;
 use tinshell_ui::confirm_popup::ConfirmPopupLayout;
 use tinshell_ui::file_browser::{
-    ColumnHeaderCell, ColumnHeaderState, ColumnKey, column_header_title_width,
+    ColumnHeaderCell, ColumnHeaderState, ColumnKey, ROW_GLYPHS, column_header_title_width,
     column_indicator_rect, column_min_widths, column_separator_hits, draw_card_window_chrome,
     draw_card_window_outline, draw_column_headers, draw_column_separators, draw_row_glow,
-    draw_text_field, resolve_column_widths,
+    draw_text_field, draw_undershoot_top, resolve_column_widths,
 };
-use tinshell_ui::glow::{self, HOVER_GLOW_BLUR, HOVER_GLOW_COLOUR};
+use tinshell_ui::glow::{self, HOVER_GLOW_COLOUR};
 use tinshell_ui::headless::{HeadlessSurface, RenderTarget, UiError};
 use tinshell_ui::image::{fit_rect, paint_image, try_paint_rgba_gpu};
 use tinshell_ui::pango::Layout;
@@ -37,6 +37,7 @@ use tinshell_ui::scroll::{
     SCROLLBAR_MIN_THUMB, SCROLLBAR_RIGHT_INSET, SCROLLBAR_THIN_ALPHA, SCROLLBAR_THIN_WIDTH,
     ScrollState, Scrollbar, ScrollbarOrientation, ScrollbarSpec, ScrollbarVisibility,
 };
+use tinshell_ui::text::{draw_aligned, draw_layout_hclip, measure_canvas};
 use tinshell_ui::tooltip;
 use tinshell_ui::{
     CursorRole, HitMap, HitRegion, LIVE_INHERITED_FONT_SIZE, UiStyle, WidgetId, draw_text_centered,
@@ -46,9 +47,7 @@ use crate::browser::{
     BreadcrumbMenu, BrowserControl, BrowserWindow, COLUMN_HEADER_HEIGHT, DropHoverTarget,
     HEADER_HEIGHT, ROW_HEIGHT, STATUS_HEIGHT, STATUS_SEPARATOR, SwipeDirection,
 };
-use crate::fs::{
-    DirEntry, ROW_GLYPHS, SortKey, glyph_for, listing_modified_text, listing_size_text,
-};
+use crate::fs::{DirEntry, SortKey, glyph_for, listing_modified_text, listing_size_text};
 use crate::preview::{PreviewContent, PreviewMode, PreviewView};
 use crate::style::FilesStyle;
 
@@ -60,6 +59,19 @@ use tinshell_ui::chrome::{
     layout_header as shared_header_layout, layout_status, status_bar_hit, status_bar_rect,
     status_name_hit,
 };
+mod cache;
+mod layout;
+mod preview;
+
+pub(crate) use cache::*;
+pub(crate) use layout::*;
+pub use layout::{
+    BrowserLayout, ColumnLayout, PreviewLayout, compute_layout, listing_scrollbar_viewport,
+    path_bar_area, path_bar_scroll_bounds, preview_max_width, row_rect, scroll_path_bar_to,
+    window_width,
+};
+pub(crate) use preview::*;
+
 const PATH_CONTENT_HEIGHT: f64 = 28.0;
 const PATH_EDIT_PAD: f64 = 4.0;
 const ENTRY_PAD_X: f64 = 8.0;
@@ -153,1516 +165,10 @@ pub struct ControlPlacement {
 /// One placed path bar segment.
 pub type SegmentPlacement = BreadcrumbSegment;
 
-const TEXT_LAYOUT_CACHE_CAP: usize = 4096;
-const ROW_TEXT_CACHE_CAP: usize = 512;
-
-#[derive(Clone, PartialEq, Eq)]
-struct TextLayoutKey {
-    text: String,
-    family: String,
-    size_bits: u64,
-    weight: u8,
-    colour: [u64; 4],
-    wrap_bits: Option<u64>,
-    ellipsize: bool,
-}
-
-impl TextLayoutKey {
-    fn hash_value(&self) -> u64 {
-        text_layout_hash(
-            &self.family,
-            &self.text,
-            self.size_bits,
-            self.weight,
-            self.colour,
-            self.wrap_bits,
-            self.ellipsize,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn matches(
-        &self,
-        family: &str,
-        text: &str,
-        size_bits: u64,
-        weight: u8,
-        colour: [u64; 4],
-        wrap_bits: Option<u64>,
-        ellipsize: bool,
-    ) -> bool {
-        self.family == family
-            && self.text == text
-            && self.size_bits == size_bits
-            && self.weight == weight
-            && self.colour == colour
-            && self.wrap_bits == wrap_bits
-            && self.ellipsize == ellipsize
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn text_layout_hash(
-    family: &str,
-    text: &str,
-    size_bits: u64,
-    weight: u8,
-    colour: [u64; 4],
-    wrap_bits: Option<u64>,
-    ellipsize: bool,
-) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    family.hash(&mut hasher);
-    text.hash(&mut hasher);
-    size_bits.hash(&mut hasher);
-    weight.hash(&mut hasher);
-    colour.hash(&mut hasher);
-    wrap_bits.hash(&mut hasher);
-    ellipsize.hash(&mut hasher);
-    hasher.finish()
-}
-
-struct CachedTextLayout {
-    layout: Layout,
-    metrics: LayoutMetrics,
-}
-
-struct TextLayoutCache {
-    entries: HashMap<u64, Vec<(TextLayoutKey, Rc<CachedTextLayout>)>>,
-    order: VecDeque<TextLayoutKey>,
-    len: usize,
-}
-
-impl TextLayoutCache {
-    fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            len: 0,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn get(
-        &self,
-        family: &str,
-        text: &str,
-        size_bits: u64,
-        weight: u8,
-        colour: [u64; 4],
-        wrap_bits: Option<u64>,
-        ellipsize: bool,
-    ) -> Option<Rc<CachedTextLayout>> {
-        let hash = text_layout_hash(
-            family, text, size_bits, weight, colour, wrap_bits, ellipsize,
-        );
-        self.entries.get(&hash).and_then(|bucket| {
-            bucket
-                .iter()
-                .find(|(key, _)| {
-                    key.matches(
-                        family, text, size_bits, weight, colour, wrap_bits, ellipsize,
-                    )
-                })
-                .map(|(_, value)| Rc::clone(value))
-        })
-    }
-
-    fn insert(&mut self, key: TextLayoutKey, value: Rc<CachedTextLayout>) {
-        if self.len >= TEXT_LAYOUT_CACHE_CAP
-            && let Some(oldest) = self.order.pop_front()
-        {
-            let hash = oldest.hash_value();
-            if let Some(bucket) = self.entries.get_mut(&hash) {
-                if let Some(position) = bucket.iter().position(|(stored, _)| *stored == oldest) {
-                    bucket.remove(position);
-                }
-                if bucket.is_empty() {
-                    self.entries.remove(&hash);
-                }
-            }
-            self.len = self.len.saturating_sub(1);
-        }
-        let hash = key.hash_value();
-        self.order.push_back(key.clone());
-        self.entries.entry(hash).or_default().push((key, value));
-        self.len += 1;
-    }
-}
-
-thread_local! {
-    static TEXT_LAYOUT_CACHE: RefCell<TextLayoutCache> =
-        RefCell::new(TextLayoutCache::new());
-    static TEXT_LAYOUT_STATS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
-}
-
-fn weight_bits(weight: TextStyleWeight) -> u8 {
-    match weight {
-        TextStyleWeight::Normal => 0,
-        TextStyleWeight::SemiBold => 1,
-        TextStyleWeight::Bold => 2,
-    }
-}
-
-fn paint_bits(paint: Paint) -> [u64; 4] {
-    [
-        paint.r.to_bits(),
-        paint.g.to_bits(),
-        paint.b.to_bits(),
-        paint.a.to_bits(),
-    ]
-}
-
-#[allow(clippy::too_many_arguments)]
-fn cached_text_layout(
-    family: &str,
-    text: &str,
-    size: f64,
-    colour: Paint,
-    weight: TextStyleWeight,
-    wrap_width: Option<f64>,
-    ellipsize: bool,
-    build: impl FnOnce() -> (Layout, LayoutMetrics),
-) -> Rc<CachedTextLayout> {
-    let size_bits = size.to_bits();
-    let weight = weight_bits(weight);
-    let colour = paint_bits(colour);
-    let wrap_bits = wrap_width.map(f64::to_bits);
-    if let Some(hit) = TEXT_LAYOUT_CACHE.with(|cache| {
-        cache.borrow().get(
-            family, text, size_bits, weight, colour, wrap_bits, ellipsize,
-        )
-    }) {
-        TEXT_LAYOUT_STATS.with(|stats| {
-            let (hits, misses) = stats.get();
-            stats.set((hits + 1, misses));
-        });
-        return hit;
-    }
-    let (layout, metrics) = build();
-    let cached = Rc::new(CachedTextLayout { layout, metrics });
-    let key = TextLayoutKey {
-        text: text.to_string(),
-        family: family.to_string(),
-        size_bits,
-        weight,
-        colour,
-        wrap_bits,
-        ellipsize,
-    };
-    TEXT_LAYOUT_CACHE.with(|cache| cache.borrow_mut().insert(key, Rc::clone(&cached)));
-    TEXT_LAYOUT_STATS.with(|stats| {
-        let (hits, misses) = stats.get();
-        stats.set((hits, misses + 1));
-    });
-    cached
-}
-
-#[cfg(test)]
-pub(crate) fn reset_text_layout_cache_stats() {
-    TEXT_LAYOUT_STATS.with(|stats| stats.set((0, 0)));
-}
-
-#[cfg(test)]
-pub(crate) fn text_layout_cache_stats() -> (u64, u64) {
-    TEXT_LAYOUT_STATS.with(|stats| stats.get())
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct RowTextIdentity {
-    display_name: String,
-    kind: u8,
-    is_dir: bool,
-    is_symlink: bool,
-    is_executable: bool,
-    hidden: bool,
-    size: u64,
-    modified_ms: u64,
-}
-
-impl RowTextIdentity {
-    fn matches(&self, entry: &DirEntry, kind: u8) -> bool {
-        self.display_name == entry.display_name
-            && self.kind == kind
-            && self.is_dir == entry.is_dir
-            && self.is_symlink == entry.is_symlink
-            && self.is_executable == entry.is_executable
-            && self.hidden == entry.hidden
-            && self.size == entry.size
-            && self.modified_ms == entry.modified_ms
-    }
-
-    fn from_entry(entry: &DirEntry, kind: u8) -> Self {
-        Self {
-            display_name: entry.display_name.clone(),
-            kind,
-            is_dir: entry.is_dir,
-            is_symlink: entry.is_symlink,
-            is_executable: entry.is_executable,
-            hidden: entry.hidden,
-            size: entry.size,
-            modified_ms: entry.modified_ms,
-        }
-    }
-}
-
-struct RowTextEntry {
-    identity: RowTextIdentity,
-    size_text: String,
-    modified_text: String,
-    last_used: u64,
-}
-
-struct MetaWidthsCache {
-    rows_revision: u64,
-    meta_size_bits: u64,
-    show_size: bool,
-    show_modified: bool,
-    widths: (f64, f64, f64),
-}
-
-struct PathSegmentsCache {
-    path: String,
-    bases: Vec<BreadcrumbBase>,
-    content_width: f64,
-}
-
-struct PreviewFrameCache {
-    owner: u64,
-    index: usize,
-    width: u32,
-    height: u32,
-    surface: Rc<ImageSurface>,
-}
-
-/// Per-window caches for row metadata and measured column widths. Scroll
-/// frames reuse the same entries while only newly visible rows render.
-#[derive(Default)]
-pub(crate) struct BrowserRenderCache {
-    meta: Option<MetaWidthsCache>,
-    path_segments: Option<PathSegmentsCache>,
-    icon_cell: Option<(u64, f64, f64)>,
-    icon_bounds: Option<(u64, HashMap<String, IconInkBounds>)>,
-    preview_frame: Option<PreviewFrameCache>,
-    row_texts: HashMap<String, RowTextEntry>,
-    row_clock: u64,
-    #[cfg(test)]
-    pub(crate) meta_builds: u64,
-    #[cfg(test)]
-    pub(crate) path_segment_builds: u64,
-    #[cfg(test)]
-    pub(crate) path_drawn_segments: u64,
-    #[cfg(test)]
-    pub(crate) row_text_builds: u64,
-    #[cfg(test)]
-    pub(crate) icon_bounds_builds: u64,
-}
-
-impl BrowserRenderCache {
-    fn row_texts_mut(&mut self, entry: &DirEntry) -> &RowTextEntry {
-        let kind = match entry.kind {
-            crate::fs::EntryKind::File => 0u8,
-            crate::fs::EntryKind::Directory => 1,
-            crate::fs::EntryKind::Symlink => 2,
-            crate::fs::EntryKind::Other => 3,
-        };
-        self.row_clock = self.row_clock.wrapping_add(1);
-        let clock = self.row_clock;
-        let path = entry.path.as_str();
-        if self
-            .row_texts
-            .get(path)
-            .is_some_and(|value| value.identity.matches(entry, kind))
-        {
-            let value = self
-                .row_texts
-                .get_mut(path)
-                .expect("row text entry checked");
-            value.last_used = clock;
-            return value;
-        }
-        if !self.row_texts.contains_key(path)
-            && self.row_texts.len() >= ROW_TEXT_CACHE_CAP
-            && let Some(oldest) = self
-                .row_texts
-                .iter()
-                .min_by_key(|(_, value)| value.last_used)
-                .map(|(key, _)| key.clone())
-        {
-            self.row_texts.remove(&oldest);
-        }
-        let size_text = listing_size_text(entry);
-        let modified_text = listing_modified_text(entry);
-        #[cfg(test)]
-        {
-            self.row_text_builds += 1;
-        }
-        self.row_texts.insert(
-            entry.path.clone(),
-            RowTextEntry {
-                identity: RowTextIdentity::from_entry(entry, kind),
-                size_text,
-                modified_text,
-                last_used: clock,
-            },
-        );
-        self.row_texts.get(path).expect("row text entry inserted")
-    }
-}
-
 /// Geometry of an open breadcrumb sibling-directory popup.
 pub use tinshell_ui::path_navigator::BreadcrumbPopupLayout as BreadcrumbMenuLayout;
 /// Visible sibling-directory row in a breadcrumb popup.
 pub use tinshell_ui::path_navigator::BreadcrumbPopupRowLayout as BreadcrumbMenuRowLayout;
-
-/// Listing column rectangles.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ColumnLayout {
-    pub header: Rect,
-    pub name_header: Rect,
-    pub size_header: Option<Rect>,
-    pub modified_header: Option<Rect>,
-    pub name_column: Rect,
-    pub size_column: Option<Rect>,
-    pub modified_column: Option<Rect>,
-    pub name_indicator: Rect,
-    pub size_indicator: Option<Rect>,
-    pub modified_indicator: Option<Rect>,
-}
-
-/// Preview pane geometry.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PreviewLayout {
-    pub pane: Rect,
-    pub inner: Rect,
-    pub view: Rect,
-    pub details: Option<Rect>,
-    pub details_content: Option<Rect>,
-    pub details_content_height: f64,
-    pub details_scroll_offset: f64,
-    pub details_scrollbar: Option<Rect>,
-    pub details_row_height: f64,
-    pub details_label_width: f64,
-    pub details_value_x: f64,
-    pub placeholder_glyph_ink: Option<Rect>,
-    pub placeholder_label_ink: Option<Rect>,
-    pub loading_dots: Option<tinshell_ui::loading::LoadingDots>,
-    pub open_button: Option<Rect>,
-}
-
-impl PreviewLayout {
-    /// Largest useful scroll offset for the details viewport.
-    pub fn details_max_scroll(&self) -> f64 {
-        let viewport = self.details.map(|rect| rect.height).unwrap_or(0.0);
-        (self.details_content_height - viewport).max(0.0)
-    }
-
-    /// Label and value rectangles for one detail row in painted coordinates.
-    pub fn details_row_geometry(&self, index: usize) -> Option<(Rect, Rect)> {
-        let content = self.details_content?;
-        if self.details_row_height <= 0.0 {
-            return None;
-        }
-        let step = self.details_row_height + PANE_DETAILS_ROW_SPACING;
-        let y = content.y - self.details_scroll_offset + index as f64 * step;
-        let label = Rect::new(
-            content.x,
-            y,
-            self.details_label_width,
-            self.details_row_height,
-        );
-        let value_width = (content.right() - self.details_value_x).max(0.0);
-        let value = Rect::new(
-            self.details_value_x,
-            y,
-            value_width,
-            self.details_row_height,
-        );
-        Some((label, value))
-    }
-}
-
-/// Geometry of one rendered browser frame.
-#[derive(Debug, Clone, PartialEq)]
-pub struct BrowserLayout {
-    pub surface: Rect,
-    pub header: Rect,
-    pub header_content: Rect,
-    pub controls: Vec<ControlPlacement>,
-    pub path_area: Rect,
-    pub path_scroll: PathScrollLayout,
-    pub segments: Vec<SegmentPlacement>,
-    pub body: Rect,
-    pub list: Option<Rect>,
-    pub preview: Option<PreviewLayout>,
-    pub preview_outer: Option<Rect>,
-    pub divider_x: Option<f64>,
-    pub columns: Option<ColumnLayout>,
-    pub status: Rect,
-    pub status_name: Option<Rect>,
-    pub status_separator: Option<Rect>,
-    pub status_counts: Option<Rect>,
-    pub breadcrumb_menu: Option<BreadcrumbMenuLayout>,
-    pub listing_scrollbar: Option<Rect>,
-    pub confirm_popup: Option<ConfirmPopupLayout>,
-}
-
-impl BrowserLayout {
-    pub fn control_rect(&self, control: BrowserControl) -> Option<Rect> {
-        self.controls
-            .iter()
-            .find(|placement| placement.control == control)
-            .map(|placement| placement.rect)
-    }
-
-    /// Hit map for controls, path segments, rows and the list scroll area.
-    pub fn hit_map(&self, window: &BrowserWindow) -> HitMap {
-        let mut map = HitMap::new();
-        if let Some(list) = self.list
-            && !window.rows.is_empty()
-        {
-            map.push(HitRegion::new(WidgetId(10), list).scrollable());
-            for index in self.visible_row_range(window) {
-                let row = row_rect(list, index, window.scroll.offset);
-                map.push(HitRegion::new(WidgetId(1000 + index as u64), row));
-            }
-        }
-        if let Some(preview) = &self.preview
-            && let Some(details) = preview.details
-            && details.width > 0.0
-            && details.height > 0.0
-        {
-            map.push(HitRegion::new(WidgetId(13), details).scrollable());
-        }
-        if let Some(divider_x) = self.divider_x {
-            let divider = Rect::new(
-                divider_x - DIVIDER_HIT_WIDTH / 2.0,
-                self.body.y,
-                DIVIDER_HIT_WIDTH,
-                self.body.height,
-            );
-            map.push(HitRegion::new(WidgetId(400), divider).cursor(CursorRole::EwResize));
-        }
-        if let Some(preview) = &self.preview
-            && let Some(button) = preview.open_button
-        {
-            map.push(HitRegion::new(WidgetId(300), button).focusable());
-        }
-        map.push(status_bar_hit(WidgetId(11), self.status));
-        if let Some(name) = self.status_name {
-            map.push(status_name_hit(WidgetId(12), name));
-        }
-        if window.status_rename.is_some() {
-            map.push(
-                HitRegion::new(WidgetId(11), status_rename_area(self))
-                    .cursor(tinshell_ui::text_input_cursor()),
-            );
-        }
-
-        map.push(header_absorb_hit(
-            WidgetId(HEADER_ABSORB_HIT_ID),
-            self.surface.width,
-        ));
-        if let Some(list) = self.list {
-            map.push(HitRegion::new(
-                WidgetId(HEADER_ABSORB_HIT_ID),
-                Rect::new(list.x, list.y, list.width, COLUMN_HEADER_HEIGHT),
-            ));
-        }
-
-        for placement in &self.controls {
-            map.push(header_control_hit(
-                WidgetId(placement.control.id()),
-                placement.rect,
-            ));
-        }
-        if !window.path_bar.is_editing() {
-            let tail_start = self
-                .segments
-                .iter()
-                .rev()
-                .find(|segment| !segment.target.is_empty())
-                .map(|segment| segment.rect.right())
-                .unwrap_or(self.path_area.x)
-                .clamp(self.path_area.x, self.path_area.right());
-            let tail_width = (self.path_area.right() - tail_start).max(0.0);
-            if tail_width > 0.0 {
-                map.push(
-                    HitRegion::new(
-                        WidgetId(9),
-                        Rect::new(
-                            tail_start,
-                            self.path_area.y,
-                            tail_width,
-                            self.path_area.height,
-                        ),
-                    )
-                    .focusable(),
-                );
-            }
-            let nav = path_navigator::PathNavigatorLayout {
-                area: self.path_area,
-                segments: self.segments.clone(),
-                path_scroll: self.path_scroll,
-            };
-            for (clipped, index) in path_navigator::breadcrumb_hit_boxes(&nav) {
-                map.push(
-                    HitRegion::new(WidgetId(PATH_SEGMENT_HIT_BASE + index as u64), clipped)
-                        .focusable(),
-                );
-            }
-        } else {
-            map.push(
-                HitRegion::new(WidgetId(9), self.path_area)
-                    .focusable()
-                    .cursor(tinshell_ui::text_input_cursor()),
-            );
-        }
-        if let Some(columns) = &self.columns {
-            if !window.rows.is_empty() {
-                for header in [
-                    Some(columns.name_header),
-                    columns.size_header,
-                    columns.modified_header,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    map.push(HitRegion::new(WidgetId(200), header).focusable());
-                }
-            }
-            for (id, _, rect) in column_separator_hits(
-                columns.header,
-                columns.name_column.height,
-                columns.size_column.map(|column| column.x),
-                columns.modified_column.map(|column| column.x),
-            ) {
-                map.push(HitRegion::new(WidgetId(id), rect).cursor(CursorRole::EwResize));
-            }
-        }
-        if let Some(menu) = &self.breadcrumb_menu
-            && window.breadcrumb_menu_interactive()
-        {
-            map.push(HitRegion::new(WidgetId(BREADCRUMB_MENU_HIT_ID), menu.rect).scrollable());
-            for (rect, index) in path_navigator::breadcrumb_popup_hit_rows(menu) {
-                map.push(
-                    HitRegion::new(WidgetId(BREADCRUMB_ROW_HIT_BASE + index as u64), rect)
-                        .focusable(),
-                );
-            }
-            if let Some(hit) = path_navigator::breadcrumb_popup_scrollbar_hit(menu) {
-                map.push(HitRegion::new(WidgetId(660), hit).cursor(CursorRole::Grab));
-            }
-        }
-        if let Some(list) = self.list {
-            let viewport = listing_scrollbar_viewport(list);
-            if let Some(rect) = window.listing_scrollbar.hit_rect(viewport, &window.scroll) {
-                map.push(HitRegion::new(WidgetId(650), rect).cursor(CursorRole::Grab));
-            }
-        }
-        if let Some(preview) = &self.preview
-            && let Some(details) = preview.details
-        {
-            let state = ScrollState {
-                offset: preview.details_scroll_offset,
-                content: preview.details_content_height,
-                viewport: details.height,
-            };
-            if let Some(rect) =
-                Scrollbar::new(PREVIEW_DETAILS_SCROLLBAR_SPEC).hit_rect(details, &state)
-            {
-                map.push(HitRegion::new(WidgetId(651), rect).cursor(CursorRole::Grab));
-            }
-        }
-        if let Some(popup) = self.confirm_popup {
-            map.push(HitRegion::new(WidgetId(602), popup.panel));
-            map.push(HitRegion::new(WidgetId(600), popup.cancel).focusable());
-            map.push(HitRegion::new(WidgetId(601), popup.confirm).focusable());
-        }
-        map
-    }
-
-    pub(crate) fn visible_row_range(&self, window: &BrowserWindow) -> std::ops::Range<usize> {
-        let Some(list) = self.list else {
-            return 0..0;
-        };
-        let viewport = (list.height - COLUMN_HEADER_HEIGHT).max(0.0);
-        let start =
-            ((window.scroll.offset / ROW_HEIGHT).floor().max(0.0) as usize).min(window.rows.len());
-        let end = (((window.scroll.offset + viewport) / ROW_HEIGHT)
-            .ceil()
-            .max(0.0) as usize)
-            .min(window.rows.len())
-            .max(start);
-        start..end
-    }
-}
-
-/// Viewport handed to the shared listing scrollbar. Translating the rows
-/// viewport by the notes spec inset keeps its 8 px margin at the row edges.
-pub fn listing_scrollbar_viewport(list: Rect) -> Rect {
-    let top = list.y + COLUMN_HEADER_HEIGHT;
-    let rows_height = (list.height - COLUMN_HEADER_HEIGHT).max(0.0);
-    Rect::new(
-        list.x,
-        top - SCROLLBAR_RIGHT_INSET,
-        (list.width + GRAB_RESERVE).max(0.0),
-        rows_height + 2.0 * SCROLLBAR_RIGHT_INSET,
-    )
-}
-
-/// True when `(x, y)` is in the listing right gutter reserved beside rows.
-pub(crate) fn listing_scrollbar_gutter_contains(list: Rect, x: f64, y: f64) -> bool {
-    x >= list.right()
-        && x <= list.right() + GRAB_RESERVE
-        && y >= list.y + COLUMN_HEADER_HEIGHT
-        && y <= list.bottom()
-}
-
-/// Row rectangle for one visible row index.
-pub fn row_rect(list: Rect, index: usize, scroll: f64) -> Rect {
-    Rect::new(
-        list.x + 2.0,
-        list.y + COLUMN_HEADER_HEIGHT + index as f64 * ROW_HEIGHT - scroll,
-        (list.width - 4.0).max(0.0),
-        ROW_HEIGHT,
-    )
-}
-
-fn measure_canvas<R>(draw: impl FnOnce(&Canvas) -> R) -> R {
-    let (surface, cr) = Canvas::new_surface(1, 1).expect("one pixel surface");
-    let canvas = Canvas::new(&cr);
-    let out = draw(&canvas);
-    drop(cr);
-    drop(surface);
-    out
-}
-
-fn entry_text_style(ui_style: &UiStyle, size: f64, colour: Paint) -> TextStyle {
-    let mut text_style = TextStyle::new(size, colour);
-    text_style.family = ui_style.font_family.clone();
-    text_style.weight = TextStyleWeight::Normal;
-    text_style
-}
-
-fn text_layout(
-    canvas: &Canvas,
-    style: &UiStyle,
-    size: f64,
-    colour: Paint,
-    weight: TextStyleWeight,
-    text: &str,
-) -> (Layout, LayoutMetrics) {
-    let cached = cached_text_layout(
-        &style.font_family,
-        text,
-        size,
-        colour,
-        weight,
-        None,
-        false,
-        || {
-            let mut text_style = TextStyle::new(size, colour);
-            text_style.family = style.font_family.clone();
-            text_style.weight = weight;
-            let layout = canvas.pango_layout_logical(text, &text_style);
-            let metrics = canvas.layout_metrics(&layout);
-            (layout, metrics)
-        },
-    );
-    (cached.layout.clone(), cached.metrics)
-}
-
-fn styled_layout(
-    canvas: &Canvas,
-    style: &UiStyle,
-    text: &str,
-    spec: LayoutSpec,
-) -> (Layout, LayoutMetrics) {
-    let cached = cached_text_layout(
-        &style.font_family,
-        text,
-        spec.size,
-        spec.colour,
-        spec.weight,
-        spec.wrap_width,
-        spec.ellipsize,
-        || {
-            let mut text_style = TextStyle::new(spec.size, spec.colour);
-            text_style.family = style.font_family.clone();
-            text_style.weight = spec.weight;
-            text_style.wrap_width = spec.wrap_width;
-            text_style.ellipsize = spec.ellipsize;
-            let layout = canvas.pango_layout_logical(text, &text_style);
-            let metrics = canvas.layout_metrics(&layout);
-            (layout, metrics)
-        },
-    );
-    (cached.layout.clone(), cached.metrics)
-}
-
-#[derive(Clone, Copy)]
-struct LayoutSpec {
-    size: f64,
-    colour: Paint,
-    weight: TextStyleWeight,
-    wrap_width: Option<f64>,
-    ellipsize: bool,
-}
-
-fn natural_width(metrics: &LayoutMetrics) -> f64 {
-    metrics.logical_width.ceil()
-}
-
-fn natural_height(metrics: &LayoutMetrics) -> f64 {
-    metrics.logical_height.ceil()
-}
-
-fn draw_layout_at(canvas: &Canvas, x: f64, y: f64, layout: &Layout) {
-    draw_layout_hclip(canvas, x, y, layout);
-}
-
-/// Single-line text clips horizontally with outward pixel rounding and stays
-/// vertically unbounded so glyph ascenders and descenders are never cut.
-fn draw_layout_hclip(canvas: &Canvas, x: f64, y: f64, layout: &Layout) {
-    let metrics = canvas.layout_metrics(layout);
-    let left = (x + metrics.ink_x).floor();
-    let right = (x + metrics.ink_x + metrics.ink_width).ceil();
-    let cr = canvas.context();
-    let _ = cr.save();
-    cr.rectangle(left, -10000.0, (right - left).max(0.0), 20000.0);
-    cr.clip();
-    canvas.draw_layout(x, y, layout);
-    let _ = cr.restore();
-}
-
-fn aligned_text_xy(rect: Rect, metrics: &LayoutMetrics, xalign: f64, yalign: f64) -> (f64, f64) {
-    let pixel_width = metrics.logical_width.ceil();
-    let pixel_height = metrics.logical_height.ceil();
-    (
-        rect.x + ((rect.width - pixel_width) * xalign).floor(),
-        rect.y + ((rect.height - pixel_height) * yalign).floor(),
-    )
-}
-
-fn draw_aligned(
-    canvas: &Canvas,
-    rect: Rect,
-    layout: &Layout,
-    metrics: &LayoutMetrics,
-    xalign: f64,
-    yalign: f64,
-) {
-    draw_aligned_with_glow(canvas, rect, layout, metrics, xalign, yalign, None);
-}
-
-fn draw_aligned_with_glow(
-    canvas: &Canvas,
-    rect: Rect,
-    layout: &Layout,
-    metrics: &LayoutMetrics,
-    xalign: f64,
-    yalign: f64,
-    glow: Option<(&Layout, &LayoutMetrics)>,
-) {
-    let (x, y) = aligned_text_xy(rect, metrics, xalign, yalign);
-    if let Some((glow_layout, glow_metrics)) = glow {
-        draw_text_shadow(
-            canvas,
-            glow_layout,
-            x,
-            y,
-            glow_metrics,
-            HOVER_GLOW_COLOUR,
-            HOVER_GLOW_BLUR,
-        );
-    }
-    draw_layout_at(canvas, x, y, layout);
-}
-
-fn draw_text_shadow(
-    canvas: &Canvas,
-    layout: &Layout,
-    x: f64,
-    y: f64,
-    metrics: &LayoutMetrics,
-    shadow: Paint,
-    blur: f64,
-) -> Option<Rect> {
-    glow::draw_text_glow(canvas, layout, x, y, metrics, shadow, blur)
-}
-
-fn text_metrics(
-    style: &UiStyle,
-    size: f64,
-    colour: Paint,
-    weight: TextStyleWeight,
-    text: &str,
-) -> LayoutMetrics {
-    let cached = cached_text_layout(
-        &style.font_family,
-        text,
-        size,
-        colour,
-        weight,
-        None,
-        false,
-        || {
-            measure_canvas(|canvas| {
-                let mut text_style = TextStyle::new(size, colour);
-                text_style.family = style.font_family.clone();
-                text_style.weight = weight;
-                let layout = canvas.pango_layout_logical(text, &text_style);
-                let metrics = canvas.layout_metrics(&layout);
-                (layout, metrics)
-            })
-        },
-    );
-    cached.metrics
-}
-
-fn text_width(style: &UiStyle, size: f64, text: &str, weight: TextStyleWeight) -> f64 {
-    let colour = Paint::new(1.0, 1.0, 1.0, 1.0);
-    let cached = cached_text_layout(
-        &style.font_family,
-        text,
-        size,
-        colour,
-        weight,
-        None,
-        false,
-        || {
-            measure_canvas(|canvas| {
-                let mut text_style = TextStyle::new(size, colour);
-                text_style.family = style.font_family.clone();
-                text_style.weight = weight;
-                let layout = canvas.pango_layout_logical(text, &text_style);
-                let metrics = canvas.layout_metrics(&layout);
-                (layout, metrics)
-            })
-        },
-    );
-    natural_width(&cached.metrics)
-}
-
-/// Live window width clamped to the card minimum. The configured extent is
-/// authoritative so rendered buffers and input geometry stay aligned with the
-/// compositor window.
-pub fn window_width(window: &BrowserWindow) -> f64 {
-    window.width.max(window.frame.spec().min_width)
-}
-
-/// Minimum widths that still show each column's title.
-pub(crate) fn column_title_widths(window: &BrowserWindow) -> (f64, f64, f64) {
-    let visible = if window.rows.is_empty() {
-        Vec::new()
-    } else {
-        window.policy.visible_columns()
-    };
-    column_min_widths(
-        visible.contains(&SortKey::Size),
-        visible.contains(&SortKey::Modified),
-    )
-}
-
-fn meta_column_widths(window: &BrowserWindow) -> (f64, f64, f64) {
-    let meta_size_bits = window.style.meta_size.to_bits();
-    let show_size = window.policy.show_size && !window.rows.is_empty();
-    let show_modified = window.policy.show_modified && !window.rows.is_empty();
-    {
-        let cache = window.render_cache.borrow();
-        if let Some(meta) = &cache.meta
-            && meta.rows_revision == window.rows_revision
-            && meta.meta_size_bits == meta_size_bits
-            && meta.show_size == show_size
-            && meta.show_modified == show_modified
-        {
-            return meta.widths;
-        }
-    }
-    let style = UiStyle::builtin();
-    let (name, size_header, modified_header) = column_title_widths(window);
-    let size = if show_size {
-        let cells = window
-            .rows
-            .iter()
-            .map(listing_size_text)
-            .filter(|text| !text.is_empty())
-            .map(|text| {
-                text_width(
-                    &style,
-                    window.style.meta_size,
-                    &text,
-                    TextStyleWeight::Normal,
-                ) + META_CELL_EXTRA
-            })
-            .fold(0.0_f64, f64::max);
-        size_header.max(cells)
-    } else {
-        0.0
-    };
-    let modified = if show_modified {
-        let cells = window
-            .rows
-            .iter()
-            .map(listing_modified_text)
-            .filter(|text| !text.is_empty())
-            .map(|text| {
-                text_width(
-                    &style,
-                    window.style.meta_size,
-                    &text,
-                    TextStyleWeight::Normal,
-                ) + META_CELL_EXTRA
-            })
-            .fold(0.0_f64, f64::max);
-        modified_header.max(cells)
-    } else {
-        0.0
-    };
-    let widths = (name, size, modified);
-    let mut cache = window.render_cache.borrow_mut();
-    cache.meta = Some(MetaWidthsCache {
-        rows_revision: window.rows_revision,
-        meta_size_bits,
-        show_size,
-        show_modified,
-        widths,
-    });
-    #[cfg(test)]
-    {
-        cache.meta_builds += 1;
-    }
-    widths
-}
-
-/// Largest preview width that still leaves the listing columns at their minimum.
-pub fn preview_max_width(window: &BrowserWindow) -> f64 {
-    let width = window_width(window);
-    let (name_min, size_width, modified_width) = meta_column_widths(window);
-    let list_min = name_min + size_width + modified_width;
-    (width - list_min - 2.0 * PANED_HANDLE_STRIP).max(0.0)
-}
-
-fn resolved_column_widths(listing_width: f64, window: &BrowserWindow) -> (f64, f64, f64) {
-    resolve_column_widths(
-        listing_width,
-        meta_column_widths(window),
-        column_title_widths(window),
-        window.column_widths,
-    )
-}
-
-/// Compute frame geometry for one browser window.
-pub fn compute_layout(window: &BrowserWindow) -> BrowserLayout {
-    let style = UiStyle::builtin();
-    let width = window_width(window);
-    let height = window.height.max(360.0);
-    let surface = Rect::new(0.0, 0.0, width, height);
-    let leading = [
-        BrowserControl::Back,
-        BrowserControl::Forward,
-        BrowserControl::Up,
-    ];
-    let trailing = [
-        BrowserControl::NewFolder,
-        BrowserControl::NewWindow,
-        BrowserControl::Hidden,
-        BrowserControl::Preview,
-        BrowserControl::Reload,
-    ];
-    let slots = shared_header_layout(width, leading.len(), trailing.len(), 0.0);
-    let header = slots.bar.rect;
-    let header_content = slots.bar.content;
-    let mut controls: Vec<ControlPlacement> = leading
-        .iter()
-        .zip(slots.leading.iter())
-        .map(|(control, rect)| ControlPlacement {
-            control: *control,
-            rect: *rect,
-        })
-        .collect();
-    let trailing_placements: Vec<ControlPlacement> = trailing
-        .iter()
-        .zip(slots.trailing.iter())
-        .map(|(control, rect)| ControlPlacement {
-            control: *control,
-            rect: *rect,
-        })
-        .collect();
-    let path_area = slots.middle;
-    controls.extend(trailing_placements);
-
-    let (segments, path_scroll) = if window.path_bar.is_editing() {
-        (Vec::new(), PathScrollLayout::none(path_area))
-    } else {
-        compute_segments(window, path_area, &style)
-    };
-    let body = Rect::new(
-        0.0,
-        HEADER_HEIGHT,
-        width,
-        (height - HEADER_HEIGHT - STATUS_HEIGHT).max(0.0),
-    );
-    let mut list = Some(Rect::new(
-        body.x,
-        body.y,
-        (body.width - GRAB_RESERVE).max(0.0),
-        body.height,
-    ));
-    let mut preview = None;
-    let mut preview_outer = None;
-    let mut divider_x = None;
-    if window.preview.enabled {
-        if window.preview.mode == PreviewMode::Full {
-            list = None;
-            preview_outer = Some(body);
-            preview = Some(compute_preview_layout(
-                &window.preview,
-                body,
-                &style,
-                window.style.font_size,
-                window.style.icon_size,
-            ));
-        } else {
-            let stored = window.preview.width.max(0.0);
-            let (name_min, size_width, modified_width) = meta_column_widths(window);
-            let list_min = name_min + size_width + modified_width;
-            let split = preview_divider::layout_preview_divider(body, stored, list_min);
-            divider_x = Some(split.divider_x);
-            preview_outer = Some(split.outer);
-            list = Some(split.list);
-            preview = Some(compute_preview_layout(
-                &window.preview,
-                split.pane,
-                &style,
-                window.style.font_size,
-                window.style.icon_size,
-            ));
-        }
-    }
-    let columns = list.map(|rect| compute_columns(rect, window));
-    let status = status_bar_rect(width, height);
-    let (status_name, status_separator, status_counts) = match window.status_name_label() {
-        Some(label) => {
-            let name_width = text_width(&style, STATUS_FONT_SIZE, &label, TextStyleWeight::Normal);
-            let separator_width = text_width(
-                &style,
-                STATUS_FONT_SIZE,
-                STATUS_SEPARATOR,
-                TextStyleWeight::Normal,
-            );
-            let counts_width = text_width(
-                &style,
-                STATUS_FONT_SIZE,
-                &window.status_counts_text(),
-                TextStyleWeight::Normal,
-            );
-            let details = [(window.status_counts_text(), counts_width)];
-            let slots = layout_status(status, Some((label, name_width)), separator_width, &details);
-            (
-                slots.name.map(|span| span.rect),
-                slots.separators.first().copied(),
-                slots.details.first().map(|span| span.rect),
-            )
-        }
-        None => (None, None, None),
-    };
-    let breadcrumb_menu = window.breadcrumb_menu.as_ref().and_then(|menu| {
-        let arrow = segments.get(menu.arrow_index)?.rect;
-        Some(path_navigator::layout_breadcrumb_popup(
-            menu, arrow, surface, &style,
-        ))
-    });
-    let listing_scrollbar = list.and_then(|list| {
-        let viewport = listing_scrollbar_viewport(list);
-        window
-            .listing_scrollbar
-            .layout(viewport, &window.scroll)
-            .map(|layout| layout.thumb)
-    });
-    let confirm_popup = window
-        .pending_confirmation
-        .as_ref()
-        .map(|pending| pending.popup.layout(surface));
-    BrowserLayout {
-        surface,
-        header,
-        header_content,
-        controls,
-        path_area,
-        path_scroll,
-        segments,
-        body,
-        list,
-        preview,
-        preview_outer,
-        divider_x,
-        columns,
-        status,
-        status_name,
-        status_separator,
-        status_counts,
-        breadcrumb_menu,
-        listing_scrollbar,
-        confirm_popup,
-    }
-}
-
-fn ensure_path_segments_cache(window: &BrowserWindow, style: &UiStyle) {
-    let fresh = window
-        .render_cache
-        .borrow()
-        .path_segments
-        .as_ref()
-        .is_some_and(|cache| cache.path == window.path_bar.path());
-    if fresh {
-        return;
-    }
-    let items = window.path_bar.items();
-    let bases = path_navigator::breadcrumb_bases(style, &items);
-    let content_width = path_navigator::breadcrumb_content_width(&bases);
-    let mut cache = window.render_cache.borrow_mut();
-    cache.path_segments = Some(PathSegmentsCache {
-        path: window.path_bar.path().to_string(),
-        bases,
-        content_width,
-    });
-    #[cfg(test)]
-    {
-        cache.path_segment_builds += 1;
-    }
-}
-
-fn compute_segments(
-    window: &BrowserWindow,
-    area: Rect,
-    style: &UiStyle,
-) -> (Vec<SegmentPlacement>, PathScrollLayout) {
-    ensure_path_segments_cache(window, style);
-    let cache = window.render_cache.borrow();
-    let cached = cache.path_segments.as_ref().expect("path segment cache");
-    let layout = path_navigator::layout_path_navigator(area, window.path_scroll, &cached.bases);
-    (layout.segments, layout.path_scroll)
-}
-
-fn path_area_rect(width: f64) -> Rect {
-    let inner_width = (width - 2.0 * HEADER_PAD_SIDE).max(0.0);
-    let leading = 3.0 * (CONTROL_WIDTH + CONTROL_GAP);
-    let trailing = 5.0 * CONTROL_WIDTH + 4.0 * CONTROL_GAP;
-    Rect::new(
-        HEADER_PAD_SIDE + leading,
-        HEADER_PAD_TOP,
-        (inner_width - leading - trailing - CONTROL_GAP).max(0.0),
-        HEADER_CONTENT_HEIGHT,
-    )
-}
-
-pub fn path_bar_area(window: &BrowserWindow) -> Rect {
-    path_area_rect(window_width(window))
-}
-
-pub fn path_bar_scroll_bounds(window: &BrowserWindow) -> (Rect, f64, f64) {
-    let style = UiStyle::builtin();
-    ensure_path_segments_cache(window, &style);
-    let area = path_bar_area(window);
-    let content_width = window
-        .render_cache
-        .borrow()
-        .path_segments
-        .as_ref()
-        .map(|cache| cache.content_width)
-        .unwrap_or(0.0);
-    let viewport_width = area.width.max(0.0);
-    let max_offset = (content_width - viewport_width).max(0.0);
-    let offset = window
-        .path_scroll
-        .unwrap_or(max_offset)
-        .clamp(0.0, max_offset);
-    (area, offset, max_offset)
-}
-
-pub fn scroll_path_bar_to(window: &mut BrowserWindow, target: f64) -> f64 {
-    let (_, _, max_offset) = path_bar_scroll_bounds(window);
-    let offset = target.clamp(0.0, max_offset);
-    window.path_scroll = Some(offset);
-    offset
-}
-
-fn compute_columns(listing: Rect, window: &BrowserWindow) -> ColumnLayout {
-    let header = Rect::new(listing.x, listing.y, listing.width, COLUMN_HEADER_HEIGHT);
-    let (name_min, size_width, modified_width) = resolved_column_widths(listing.width, window);
-    let has_size = size_width > 0.0;
-    let has_modified = modified_width > 0.0;
-    let name_width = (listing.width - size_width - modified_width).max(name_min);
-    let row_top = listing.y + COLUMN_HEADER_HEIGHT;
-    let row_height = (listing.height - COLUMN_HEADER_HEIGHT).max(0.0);
-    let size_column =
-        has_size.then(|| Rect::new(listing.x + name_width, row_top, size_width, row_height));
-    let modified_column = has_modified.then(|| {
-        Rect::new(
-            listing.x + name_width + size_width,
-            row_top,
-            modified_width,
-            row_height,
-        )
-    });
-    let name_column = Rect::new(listing.x, row_top, name_width, row_height);
-    let name_header = Rect::new(listing.x, listing.y, name_width, COLUMN_HEADER_HEIGHT);
-    let size_header =
-        size_column.map(|rect| Rect::new(rect.x, listing.y, size_width, COLUMN_HEADER_HEIGHT));
-    let modified_header = modified_column
-        .map(|rect| Rect::new(rect.x, listing.y, modified_width, COLUMN_HEADER_HEIGHT));
-    ColumnLayout {
-        header,
-        name_header,
-        size_header,
-        modified_header,
-        name_column,
-        size_column,
-        modified_column,
-        name_indicator: column_indicator_rect(name_header, true, column_header_title_width("name")),
-        size_indicator: size_header
-            .map(|rect| column_indicator_rect(rect, false, column_header_title_width("size"))),
-        modified_indicator: modified_header
-            .map(|rect| column_indicator_rect(rect, false, column_header_title_width("modified"))),
-    }
-}
-
-fn preview_placeholder_content(preview: &PreviewView) -> (&'static str, &'static str) {
-    match &preview.content {
-        PreviewContent::Placeholder { glyph, note } => (glyph, note),
-        PreviewContent::Loading { .. } => (crate::preview::PREVIEW_GLYPH_FILE, "..."),
-        _ => (crate::preview::PREVIEW_GLYPH_FILE, "nothing selected"),
-    }
-}
-
-fn placeholder_layout_metrics(
-    style: &UiStyle,
-    glyph_size: f64,
-    note_size: f64,
-    glyph: &str,
-    note: &str,
-) -> (LayoutMetrics, LayoutMetrics) {
-    let white = Paint::new(1.0, 1.0, 1.0, 1.0);
-    let glyph_metrics = text_metrics(style, glyph_size, white, TextStyleWeight::Normal, glyph);
-    let note_metrics = text_metrics(style, note_size, white, TextStyleWeight::Normal, note);
-    (glyph_metrics, note_metrics)
-}
-
-fn placeholder_geometry(
-    style: &UiStyle,
-    glyph_size: f64,
-    note_size: f64,
-    view: Rect,
-    glyph: &str,
-    note: &str,
-) -> (Rect, Rect) {
-    let (glyph_metrics, note_metrics) =
-        placeholder_layout_metrics(style, glyph_size, note_size, glyph, note);
-    let glyph_width = glyph_metrics.ink_width.max(1.0);
-    let glyph_height = glyph_metrics.ink_height.max(1.0);
-    let note_width = note_metrics.ink_width.max(1.0);
-    let note_height = note_metrics.ink_height.max(1.0);
-    let total = glyph_height + PLACEHOLDER_GAP + note_height;
-    let top = (view.y + ((view.height - total) / 2.0).floor()).round();
-    let glyph_x = (view.x + ((view.width - glyph_width) / 2.0).floor()).round();
-    let note_x = (view.x + ((view.width - note_width) / 2.0).floor()).round();
-    let glyph_rect = Rect::new(glyph_x, top, glyph_width, glyph_height);
-    let note_rect = Rect::new(
-        note_x,
-        top + glyph_height + PLACEHOLDER_GAP,
-        note_width,
-        note_height,
-    );
-    (glyph_rect, note_rect)
-}
-
-fn compute_preview_layout(
-    preview: &PreviewView,
-    pane: Rect,
-    style: &UiStyle,
-    font_size: f64,
-    icon_size: f64,
-) -> PreviewLayout {
-    let note_size = (font_size - 3.0).max(10.0);
-    let note_metrics = text_metrics(
-        style,
-        note_size,
-        Paint::new(1.0, 1.0, 1.0, 1.0),
-        TextStyleWeight::Normal,
-        "Ag",
-    );
-    let row_height = natural_height(&note_metrics);
-    let natural_details_height = if preview.details.is_empty() {
-        0.0
-    } else {
-        let rows = preview.details.len() as f64;
-        rows * row_height + (rows - 1.0) * PANE_DETAILS_ROW_SPACING
-    };
-    let (button_width, button_height) = if preview.openable && preview.current.is_some() {
-        let label_metrics = text_metrics(
-            style,
-            ACTION_FONT_SIZE,
-            PRIMARY_INK,
-            TextStyleWeight::SemiBold,
-            "open",
-        );
-        (
-            natural_width(&label_metrics) + 2.0 * PANE_BUTTON_PAD_X,
-            (natural_height(&label_metrics) + 2.0 * PANE_BUTTON_PAD_Y).max(PANE_BUTTON_MIN_HEIGHT),
-        )
-    } else {
-        (0.0, 0.0)
-    };
-    let has_details = !preview.details.is_empty();
-    let has_button = button_height > 0.0;
-    let mut gaps = 0.0;
-    if has_details {
-        gaps += PANE_SPACING;
-    }
-    if has_button {
-        gaps += PANE_SPACING;
-    }
-    let glyph_size = icon_size * 2.0;
-    let (placeholder_glyph, placeholder_note) = preview_placeholder_content(preview);
-    let compact_view = match &preview.content {
-        PreviewContent::Still { .. }
-        | PreviewContent::Animated { .. }
-        | PreviewContent::Loading { .. } => None,
-        _ => {
-            let (glyph_metrics, note_metrics) = placeholder_layout_metrics(
-                style,
-                glyph_size,
-                note_size,
-                placeholder_glyph,
-                placeholder_note,
-            );
-            Some(
-                glyph_metrics.ink_height.max(1.0)
-                    + PLACEHOLDER_GAP
-                    + note_metrics.ink_height.max(1.0),
-            )
-        }
-    };
-    let other_fixed = (if has_button { button_height } else { 0.0 }) + gaps;
-    let available_details = (pane.height - compact_view.unwrap_or(0.0) - other_fixed).max(0.0);
-    let details_height = if has_details {
-        natural_details_height.min(available_details)
-    } else {
-        0.0
-    };
-    let total_fixed = other_fixed + details_height;
-    let view = if let Some(compact) = compact_view {
-        let offset = ((pane.height - compact - total_fixed) / 2.0)
-            .floor()
-            .max(0.0);
-        Rect::new(pane.x, pane.y + offset, pane.width, compact)
-    } else {
-        let view_height = (pane.height - total_fixed).max(0.0);
-        Rect::new(pane.x, pane.y, pane.width, view_height)
-    };
-    let mut y = view.bottom();
-    let details = has_details.then(|| {
-        y = (y + PANE_SPACING).round();
-        let rect = Rect::new(pane.x, y, pane.width, details_height);
-        y = rect.bottom();
-        rect
-    });
-    let open_button = has_button.then(|| {
-        y = (y + PANE_SPACING).round();
-        Rect::new(
-            (pane.x + ((pane.width - button_width) / 2.0).floor()).round(),
-            y,
-            button_width,
-            button_height,
-        )
-    });
-    let details_content = details.map(|rect| {
-        Rect::new(
-            (rect.x + PANE_DETAILS_PAD_X).round(),
-            rect.y,
-            (rect.width - 2.0 * PANE_DETAILS_PAD_X).max(0.0).round(),
-            rect.height,
-        )
-    });
-    let details_max_scroll = (natural_details_height - details_height).max(0.0);
-    let details_scroll_offset = preview.details_scroll.offset.clamp(0.0, details_max_scroll);
-    let details_scrollbar = details.and_then(|rect| {
-        let state = ScrollState {
-            offset: details_scroll_offset,
-            content: natural_details_height,
-            viewport: rect.height,
-        };
-        Scrollbar::new(PREVIEW_DETAILS_SCROLLBAR_SPEC)
-            .layout(rect, &state)
-            .map(|layout| layout.thumb)
-    });
-    let (details_label_width, details_value_x) = match details_content {
-        Some(content) => {
-            let label_width =
-                preview_detail_label_width(style, note_size, &preview.details, content.width)
-                    .ceil();
-            (
-                label_width,
-                (content.x + label_width + PANE_DETAILS_COLUMN_SPACING).round(),
-            )
-        }
-        None => (0.0, 0.0),
-    };
-    let (placeholder_glyph_ink, placeholder_label_ink, loading_dots) = match &preview.content {
-        PreviewContent::Loading { frame } => {
-            let dots = tinshell_ui::loading::layout(&style.font_family, note_size, view, *frame);
-            (None, Some(dots.bounds), Some(dots))
-        }
-        _ if compact_view.is_some() => {
-            let (glyph_rect, note_rect) = placeholder_geometry(
-                style,
-                glyph_size,
-                note_size,
-                view,
-                placeholder_glyph,
-                placeholder_note,
-            );
-            (Some(glyph_rect), Some(note_rect), None)
-        }
-        _ => (None, None, None),
-    };
-    PreviewLayout {
-        pane,
-        inner: pane,
-        view,
-        details,
-        details_content,
-        details_content_height: natural_details_height,
-        details_scroll_offset,
-        details_scrollbar,
-        details_row_height: row_height,
-        details_label_width,
-        details_value_x,
-        placeholder_glyph_ink,
-        placeholder_label_ink,
-        loading_dots,
-        open_button,
-    }
-}
-
-fn control_glyph(window: &BrowserWindow, control: BrowserControl) -> &'static str {
-    match control {
-        BrowserControl::Hidden if window.show_hidden => PREVIEW_GLYPH_HIDDEN_HIDE,
-        BrowserControl::Preview if !window.preview_session.enabled => PREVIEW_GLYPH_EYE_OFF,
-        _ => control.glyph(),
-    }
-}
-
-fn control_enabled(window: &BrowserWindow, control: BrowserControl) -> bool {
-    match control {
-        BrowserControl::Back => window.can_go_back(),
-        BrowserControl::Forward => window.can_go_forward(),
-        BrowserControl::Up => window.can_go_up(),
-        _ => true,
-    }
-}
 
 /// Draw the whole browser frame.
 pub fn draw_browser(canvas: &Canvas, window: &BrowserWindow) {
@@ -1749,13 +255,6 @@ pub fn breadcrumb_menu_surface(style: &UiStyle) -> (Frost, CornerRadii, Paint) {
     )
 }
 
-fn hash_paint(hasher: &mut DefaultHasher, paint: Paint) {
-    paint.r.to_bits().hash(hasher);
-    paint.g.to_bits().hash(hasher);
-    paint.b.to_bits().hash(hasher);
-    paint.a.to_bits().hash(hasher);
-}
-
 fn popup_surface_cache_key(
     window: &BrowserWindow,
     layout: &BrowserLayout,
@@ -1773,33 +272,40 @@ fn popup_surface_cache_key(
     layout.surface.height.to_bits().hash(&mut hasher);
     scale_x.to_bits().hash(&mut hasher);
     scale_y.to_bits().hash(&mut hasher);
-    window.id.hash(&mut hasher);
-    window.width.to_bits().hash(&mut hasher);
-    window.height.to_bits().hash(&mut hasher);
-    window.path.hash(&mut hasher);
-    window.path_scroll.map(f64::to_bits).hash(&mut hasher);
-    window.generation.hash(&mut hasher);
-    window.loading.hash(&mut hasher);
-    window.error.hash(&mut hasher);
-    window.rows.len().hash(&mut hasher);
-    window.rows_revision.hash(&mut hasher);
+    popup_window_key(window, &mut hasher);
+    popup_preview_key(window, &mut hasher);
+    popup_style_key(window, ui_style, &mut hasher);
+    hasher.finish()
+}
+
+fn popup_window_key(window: &BrowserWindow, hasher: &mut DefaultHasher) {
+    window.id.hash(hasher);
+    window.width.to_bits().hash(hasher);
+    window.height.to_bits().hash(hasher);
+    window.path.hash(hasher);
+    window.path_scroll.map(f64::to_bits).hash(hasher);
+    window.generation.hash(hasher);
+    window.loading.hash(hasher);
+    window.error.hash(hasher);
+    window.rows.len().hash(hasher);
+    window.rows_revision.hash(hasher);
     for row in &window.rows {
-        row.name.hash(&mut hasher);
-        row.display_name.hash(&mut hasher);
-        row.path.hash(&mut hasher);
-        row.is_dir.hash(&mut hasher);
-        row.is_symlink.hash(&mut hasher);
-        row.is_executable.hash(&mut hasher);
-        row.hidden.hash(&mut hasher);
-        row.size.hash(&mut hasher);
-        row.modified_ms.hash(&mut hasher);
+        row.name.hash(hasher);
+        row.display_name.hash(hasher);
+        row.path.hash(hasher);
+        row.is_dir.hash(hasher);
+        row.is_symlink.hash(hasher);
+        row.is_executable.hash(hasher);
+        row.hidden.hash(hasher);
+        row.size.hash(hasher);
+        row.modified_ms.hash(hasher);
     }
-    window.selection.hash(&mut hasher);
-    window.selection_revision.hash(&mut hasher);
-    window.hover_row.hash(&mut hasher);
-    window.hover_segment.hash(&mut hasher);
-    window.drop_target.hash(&mut hasher);
-    window.drop_pulse_phase().to_bits().hash(&mut hasher);
+    window.selection.hash(hasher);
+    window.selection_revision.hash(hasher);
+    window.hover_row.hash(hasher);
+    window.hover_segment.hash(hasher);
+    window.drop_target.hash(hasher);
+    window.drop_pulse_phase().to_bits().hash(hasher);
     window
         .hover_column
         .map(|key| match key {
@@ -1807,45 +313,31 @@ fn popup_surface_cache_key(
             SortKey::Size => 1,
             SortKey::Modified => 2,
         })
-        .hash(&mut hasher);
-    window.hover_status_name.hash(&mut hasher);
-    window
-        .hover_control
-        .map(BrowserControl::id)
-        .hash(&mut hasher);
-    window
-        .pressed_control
-        .map(BrowserControl::id)
-        .hash(&mut hasher);
+        .hash(hasher);
+    window.hover_status_name.hash(hasher);
+    window.hover_control.map(BrowserControl::id).hash(hasher);
+    window.pressed_control.map(BrowserControl::id).hash(hasher);
     window
         .swipe_glow
         .map(|direction| match direction {
             SwipeDirection::Back => 0u8,
             SwipeDirection::Forward => 1,
         })
-        .hash(&mut hasher);
-    window.show_hidden.hash(&mut hasher);
-    window.order.ascending.hash(&mut hasher);
+        .hash(hasher);
+    window.show_hidden.hash(hasher);
+    window.order.ascending.hash(hasher);
     let order_key = match window.order.key {
         SortKey::Name => 0u8,
         SortKey::Size => 1,
         SortKey::Modified => 2,
     };
-    order_key.hash(&mut hasher);
-    window.policy.dirs_first.hash(&mut hasher);
-    window.policy.show_size.hash(&mut hasher);
-    window.policy.show_modified.hash(&mut hasher);
-    window.scroll.offset.to_bits().hash(&mut hasher);
-    window
-        .column_widths
-        .size
-        .map(f64::to_bits)
-        .hash(&mut hasher);
-    window
-        .column_widths
-        .modified
-        .map(f64::to_bits)
-        .hash(&mut hasher);
+    order_key.hash(hasher);
+    window.policy.dirs_first.hash(hasher);
+    window.policy.show_size.hash(hasher);
+    window.policy.show_modified.hash(hasher);
+    window.scroll.offset.to_bits().hash(hasher);
+    window.column_widths.size.map(f64::to_bits).hash(hasher);
+    window.column_widths.modified.map(f64::to_bits).hash(hasher);
     window
         .status_rename
         .as_ref()
@@ -1857,81 +349,78 @@ fn popup_surface_cache_key(
                 rename.input.selection(),
             )
         })
-        .hash(&mut hasher);
+        .hash(hasher);
     window
         .free_space
         .map(|space| (space.free, space.total))
-        .hash(&mut hasher);
-    window.path_bar.is_editing().hash(&mut hasher);
-    window.path_scroll.map(f64::to_bits).hash(&mut hasher);
-    window.path_bar.input().text().hash(&mut hasher);
-    window.path_bar.input().cursor().hash(&mut hasher);
-    window.path_bar.input().selection().hash(&mut hasher);
-    window.preview.enabled.hash(&mut hasher);
+        .hash(hasher);
+    window.path_bar.is_editing().hash(hasher);
+    window.path_scroll.map(f64::to_bits).hash(hasher);
+    window.path_bar.input().text().hash(hasher);
+    window.path_bar.input().cursor().hash(hasher);
+    window.path_bar.input().selection().hash(hasher);
+}
+
+fn popup_preview_key(window: &BrowserWindow, hasher: &mut DefaultHasher) {
+    window.preview.enabled.hash(hasher);
     let preview_mode = match window.preview.mode {
         PreviewMode::Pane => 0u8,
         PreviewMode::Full => 1,
     };
-    preview_mode.hash(&mut hasher);
-    window.preview.width.to_bits().hash(&mut hasher);
+    preview_mode.hash(hasher);
+    window.preview.width.to_bits().hash(hasher);
     window
         .preview
         .current
         .as_ref()
         .map(|entry| &entry.path)
-        .hash(&mut hasher);
-    window.preview.identity.hash(&mut hasher);
-    window.preview.openable.hash(&mut hasher);
+        .hash(hasher);
+    window.preview.identity.hash(hasher);
+    window.preview.openable.hash(hasher);
     match &window.preview.content {
-        PreviewContent::Empty => 0u8.hash(&mut hasher),
+        PreviewContent::Empty => 0u8.hash(hasher),
         PreviewContent::Loading { frame } => {
-            1u8.hash(&mut hasher);
-            frame.hash(&mut hasher);
+            1u8.hash(hasher);
+            frame.hash(hasher);
         }
-        PreviewContent::Still { .. } => 2u8.hash(&mut hasher),
+        PreviewContent::Still { .. } => 2u8.hash(hasher),
         PreviewContent::Animated { player, .. } => {
-            4u8.hash(&mut hasher);
-            player.identity().hash(&mut hasher);
-            player.current_index().hash(&mut hasher);
+            4u8.hash(hasher);
+            player.identity().hash(hasher);
+            player.current_index().hash(hasher);
         }
-        PreviewContent::Placeholder { .. } => 3u8.hash(&mut hasher),
+        PreviewContent::Placeholder { .. } => 3u8.hash(hasher),
     }
-    window.preview.details.len().hash(&mut hasher);
-    window
-        .preview
-        .details_scroll
-        .offset
-        .to_bits()
-        .hash(&mut hasher);
-    window.tooltip.map(BrowserControl::id).hash(&mut hasher);
-    window.path_tooltip.hash(&mut hasher);
-    window.header_state.hovered.map(|id| id.0).hash(&mut hasher);
-    window
-        .pending_scroll_offset
-        .map(f64::to_bits)
-        .hash(&mut hasher);
-    window.pending_preview_item.hash(&mut hasher);
+    window.preview.details.len().hash(hasher);
+    window.preview.details_scroll.offset.to_bits().hash(hasher);
+    window.tooltip.map(BrowserControl::id).hash(hasher);
+    window.path_tooltip.hash(hasher);
+    window.header_state.hovered.map(|id| id.0).hash(hasher);
+    window.pending_scroll_offset.map(f64::to_bits).hash(hasher);
+    window.pending_preview_item.hash(hasher);
     if let Some(menu) = &window.breadcrumb_menu {
-        menu.arrow_index.hash(&mut hasher);
-        menu.parent.hash(&mut hasher);
+        menu.arrow_index.hash(hasher);
+        menu.parent.hash(hasher);
     }
-    hash_paint(&mut hasher, window.style.card);
-    hash_paint(&mut hasher, window.style.ink);
-    hash_paint(&mut hasher, window.style.text);
-    hash_paint(&mut hasher, window.style.icon);
-    hash_paint(&mut hasher, window.style.muted);
-    hash_paint(&mut hasher, window.style.dim);
-    hash_paint(&mut hasher, window.style.accent);
-    hash_paint(&mut hasher, window.style.selection);
-    hash_paint(&mut hasher, window.style.hover);
-    hash_paint(&mut hasher, window.style.hairline);
-    window.style.font_size.to_bits().hash(&mut hasher);
-    window.style.icon_size.to_bits().hash(&mut hasher);
-    window.style.meta_size.to_bits().hash(&mut hasher);
-    hash_paint(&mut hasher, ui_style.panel);
-    hash_paint(&mut hasher, ui_style.hairline);
-    ui_style.panel_radius.to_bits().hash(&mut hasher);
-    hasher.finish()
+}
+
+fn popup_style_key(window: &BrowserWindow, ui_style: &UiStyle, hasher: &mut DefaultHasher) {
+    hash_paint(hasher, window.style.card);
+    hash_paint(hasher, window.style.ink);
+    hash_paint(hasher, window.style.text);
+    hash_paint(hasher, window.style.icon);
+    hash_paint(hasher, window.style.muted);
+    hash_paint(hasher, window.style.dim);
+    hash_paint(hasher, window.style.accent);
+    hash_paint(hasher, window.style.selection);
+    hash_paint(hasher, window.style.hover);
+    hash_paint(hasher, window.style.hairline);
+    window.style.font_size.to_bits().hash(hasher);
+    window.style.icon_size.to_bits().hash(hasher);
+    window.style.meta_size.to_bits().hash(hasher);
+    hash_paint(hasher, ui_style.panel);
+    hash_paint(hasher, ui_style.hairline);
+    ui_style.panel_radius.to_bits().hash(hasher);
 }
 
 #[cfg(test)]
@@ -2181,7 +670,7 @@ fn draw_listing(canvas: &Canvas, window: &BrowserWindow, list: Rect, ui_style: &
             width,
             height,
         );
-        draw_layout_at(canvas, rect.x, rect.y, &empty_layout);
+        draw_layout_hclip(canvas, rect.x, rect.y, &empty_layout);
         return;
     }
     let columns = compute_columns(list, window);
@@ -2327,7 +816,7 @@ fn right_aligned_meta_label(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct IconInkBounds {
+pub(crate) struct IconInkBounds {
     x: f64,
     y: f64,
     width: f64,
@@ -2543,6 +1032,145 @@ impl RowHighlight {
     }
 }
 
+type MetaRender = (Rect, f64, Rect, Layout, LayoutMetrics);
+
+#[allow(clippy::too_many_arguments)]
+fn meta_column_render(
+    canvas: &Canvas,
+    window: &BrowserWindow,
+    ui_style: &UiStyle,
+    row_x: f64,
+    name_column_x: f64,
+    column: Option<Rect>,
+    content_y: f64,
+    content_height: f64,
+    colour: Paint,
+    text: &str,
+) -> Option<MetaRender> {
+    let col = column?;
+    if text.is_empty() {
+        return None;
+    }
+    let (layout, metrics) = text_layout(
+        canvas,
+        ui_style,
+        window.style.meta_size,
+        colour,
+        TextStyleWeight::Normal,
+        text,
+    );
+    let w = natural_width(&metrics);
+    let cell_x = row_x + (col.x - name_column_x);
+    let label = right_aligned_meta_label(cell_x, col.width, content_y, content_height, w);
+    Some((col, cell_x, label, layout, metrics))
+}
+
+struct RowGlowRequest<'a> {
+    canvas: &'a Canvas<'a>,
+    window: &'a BrowserWindow,
+    ui_style: &'a UiStyle,
+    entry: &'a DirEntry,
+    row: Rect,
+    name_box: Rect,
+    name_colour: Paint,
+    meta_colour: Paint,
+    name_width: f64,
+    name_layout: &'a Layout,
+    name_metrics: &'a LayoutMetrics,
+    size_text: &'a str,
+    modified_text: &'a str,
+    size_render: &'a Option<MetaRender>,
+    modified_render: &'a Option<MetaRender>,
+    highlight: RowHighlight,
+    opacity: f64,
+}
+
+fn draw_row_highlight_glow(req: RowGlowRequest<'_>) {
+    let Some(colour) = req.highlight.glow_colour(req.window) else {
+        return;
+    };
+    let name_glow_owned = (req.name_colour != colour).then(|| {
+        styled_layout(
+            req.canvas,
+            req.ui_style,
+            &req.entry.display_name,
+            LayoutSpec {
+                size: req.window.style.font_size,
+                colour,
+                weight: TextStyleWeight::Normal,
+                wrap_width: Some(req.name_width + 0.5),
+                ellipsize: true,
+            },
+        )
+    });
+    let size_glow_owned = (req.meta_colour != colour).then(|| {
+        req.size_render.as_ref().map(|(_, _, _, _, _)| {
+            text_layout(
+                req.canvas,
+                req.ui_style,
+                req.window.style.meta_size,
+                colour,
+                TextStyleWeight::Normal,
+                req.size_text,
+            )
+        })
+    });
+    let modified_glow_owned = (req.meta_colour != colour).then(|| {
+        req.modified_render.as_ref().map(|(_, _, _, _, _)| {
+            text_layout(
+                req.canvas,
+                req.ui_style,
+                req.window.style.meta_size,
+                colour,
+                TextStyleWeight::Normal,
+                req.modified_text,
+            )
+        })
+    });
+    let (name_glow_layout, name_glow_metrics) = match &name_glow_owned {
+        Some((layout, metrics)) => (layout, metrics),
+        None => (req.name_layout, req.name_metrics),
+    };
+    let size_glow = req
+        .size_render
+        .as_ref()
+        .map(|(_, _, label, layout, metrics)| {
+            let (layout, metrics) = match &size_glow_owned {
+                Some(Some((glow_layout, glow_metrics))) => (glow_layout, glow_metrics),
+                _ => (layout, metrics),
+            };
+            (*label, layout, metrics)
+        });
+    let modified_glow = req
+        .modified_render
+        .as_ref()
+        .map(|(_, _, label, layout, metrics)| {
+            let (layout, metrics) = match &modified_glow_owned {
+                Some(Some((glow_layout, glow_metrics))) => (glow_layout, glow_metrics),
+                _ => (layout, metrics),
+            };
+            (*label, layout, metrics)
+        });
+    let draw_glow = |target: &Canvas| {
+        draw_row_glow(
+            target,
+            req.row,
+            req.name_box,
+            req.name_metrics,
+            (name_glow_layout, name_glow_metrics),
+            size_glow,
+            modified_glow,
+            colour,
+        );
+    };
+    if req.opacity < 1.0 || req.highlight.glow_opacity(req.window) < 1.0 {
+        let glow_opacity = req.opacity * req.highlight.glow_opacity(req.window);
+        req.canvas.paint_group(glow_opacity, draw_glow);
+    } else {
+        draw_glow(req.canvas);
+    }
+}
+
 fn draw_row_content(
     canvas: &Canvas,
     window: &BrowserWindow,
@@ -2588,119 +1216,82 @@ fn draw_row_content(
         natural_width(&name_metrics)
     };
     let name_box = Rect::new(name_x, content_y, name_draw_width, content_height);
-    let size_render = columns.size_column.and_then(|size_col| {
-        if size_text.is_empty() {
-            return None;
-        }
-        let (layout, metrics) = text_layout(
-            canvas,
-            ui_style,
-            window.style.meta_size,
-            meta_colour,
-            TextStyleWeight::Normal,
-            size_text,
-        );
-        let w = natural_width(&metrics);
-        let cell_x = row.x + (size_col.x - columns.name_column.x);
-        let label = right_aligned_meta_label(cell_x, size_col.width, content_y, content_height, w);
-        Some((size_col, cell_x, label, layout, metrics))
+    let size_render = meta_column_render(
+        canvas,
+        window,
+        ui_style,
+        row.x,
+        columns.name_column.x,
+        columns.size_column,
+        content_y,
+        content_height,
+        meta_colour,
+        size_text,
+    );
+    let modified_render = meta_column_render(
+        canvas,
+        window,
+        ui_style,
+        row.x,
+        columns.name_column.x,
+        columns.modified_column,
+        content_y,
+        content_height,
+        meta_colour,
+        modified_text,
+    );
+    draw_row_highlight_glow(RowGlowRequest {
+        canvas,
+        window,
+        ui_style,
+        entry,
+        row,
+        name_box,
+        name_colour,
+        meta_colour,
+        name_width,
+        name_layout: &name_layout,
+        name_metrics: &name_metrics,
+        size_text,
+        modified_text,
+        size_render: &size_render,
+        modified_render: &modified_render,
+        highlight,
+        opacity,
     });
-    let modified_render = columns.modified_column.and_then(|modified_col| {
-        if modified_text.is_empty() {
-            return None;
-        }
-        let (layout, metrics) = text_layout(
-            canvas,
-            ui_style,
-            window.style.meta_size,
-            meta_colour,
-            TextStyleWeight::Normal,
-            modified_text,
-        );
-        let w = natural_width(&metrics);
-        let cell_x = row.x + (modified_col.x - columns.name_column.x);
-        let label =
-            right_aligned_meta_label(cell_x, modified_col.width, content_y, content_height, w);
-        Some((modified_col, cell_x, label, layout, metrics))
-    });
-    if let Some(colour) = highlight.glow_colour(window) {
-        let name_glow_owned = (name_colour != colour).then(|| {
-            styled_layout(
-                canvas,
-                ui_style,
-                &entry.display_name,
-                LayoutSpec {
-                    size: window.style.font_size,
-                    colour,
-                    weight: TextStyleWeight::Normal,
-                    wrap_width: Some(name_width + 0.5),
-                    ellipsize: true,
-                },
-            )
-        });
-        let size_glow_owned = (meta_colour != colour).then(|| {
-            size_render.as_ref().map(|(_, _, _, _, _)| {
-                text_layout(
-                    canvas,
-                    ui_style,
-                    window.style.meta_size,
-                    colour,
-                    TextStyleWeight::Normal,
-                    size_text,
-                )
-            })
-        });
-        let modified_glow_owned = (meta_colour != colour).then(|| {
-            modified_render.as_ref().map(|(_, _, _, _, _)| {
-                text_layout(
-                    canvas,
-                    ui_style,
-                    window.style.meta_size,
-                    colour,
-                    TextStyleWeight::Normal,
-                    modified_text,
-                )
-            })
-        });
-        let (name_glow_layout, name_glow_metrics) = match &name_glow_owned {
-            Some((layout, metrics)) => (layout, metrics),
-            None => (&name_layout, &name_metrics),
-        };
-        let size_glow = size_render.as_ref().map(|(_, _, label, layout, metrics)| {
-            let (layout, metrics) = match &size_glow_owned {
-                Some(Some((glow_layout, glow_metrics))) => (glow_layout, glow_metrics),
-                _ => (layout, metrics),
-            };
-            (*label, layout, metrics)
-        });
-        let modified_glow = modified_render
-            .as_ref()
-            .map(|(_, _, label, layout, metrics)| {
-                let (layout, metrics) = match &modified_glow_owned {
-                    Some(Some((glow_layout, glow_metrics))) => (glow_layout, glow_metrics),
-                    _ => (layout, metrics),
-                };
-                (*label, layout, metrics)
-            });
-        let draw_glow = |target: &Canvas| {
-            draw_row_glow(
-                target,
-                row,
-                name_box,
-                &name_metrics,
-                (name_glow_layout, name_glow_metrics),
-                size_glow,
-                modified_glow,
-                colour,
-            );
-        };
-        if opacity < 1.0 || highlight.glow_opacity(window) < 1.0 {
-            let glow_opacity = opacity * highlight.glow_opacity(window);
-            canvas.paint_group(glow_opacity, draw_glow);
-        } else {
-            draw_glow(canvas);
-        }
+    draw_row_icon_and_name(
+        canvas,
+        row,
+        columns,
+        opacity,
+        icon.x,
+        icon.y,
+        &icon_layout,
+        name_box,
+        &name_layout,
+        &name_metrics,
+    );
+    if let Some((size_col, cell_x, label, layout, metrics)) = &size_render {
+        draw_clipped_meta(canvas, row, *size_col, *cell_x, *label, layout, metrics);
     }
+    if let Some((modified_col, cell_x, label, layout, metrics)) = &modified_render {
+        draw_clipped_meta(canvas, row, *modified_col, *cell_x, *label, layout, metrics);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_row_icon_and_name(
+    canvas: &Canvas,
+    row: Rect,
+    columns: &ColumnLayout,
+    opacity: f64,
+    icon_x: f64,
+    icon_y: f64,
+    icon_layout: &Layout,
+    name_box: Rect,
+    name_layout: &Layout,
+    name_metrics: &LayoutMetrics,
+) {
     let cr = canvas.context();
     let _ = cr.save();
     cr.rectangle(
@@ -2712,384 +1303,36 @@ fn draw_row_content(
     cr.clip();
     if opacity < 1.0 {
         canvas.paint_group(opacity, |group| {
-            draw_layout_at(group, icon.x, icon.y, &icon_layout);
+            draw_layout_hclip(group, icon_x, icon_y, icon_layout);
         });
     } else {
-        draw_layout_at(canvas, icon.x, icon.y, &icon_layout);
+        draw_layout_hclip(canvas, icon_x, icon_y, icon_layout);
     }
     if opacity < 1.0 {
         canvas.paint_group(opacity, |group| {
-            draw_aligned(group, name_box, &name_layout, &name_metrics, 0.0, 0.5);
+            draw_aligned(group, name_box, name_layout, name_metrics, 0.0, 0.5);
         });
     } else {
-        draw_aligned(canvas, name_box, &name_layout, &name_metrics, 0.0, 0.5);
+        draw_aligned(canvas, name_box, name_layout, name_metrics, 0.0, 0.5);
     }
     let _ = cr.restore();
-    if let Some((size_col, cell_x, label, layout, metrics)) = &size_render {
-        let cr = canvas.context();
-        let _ = cr.save();
-        cr.rectangle(*cell_x, row.y, size_col.width.max(0.0), row.height.max(0.0));
-        cr.clip();
-        draw_aligned(canvas, *label, layout, metrics, 1.0, 0.5);
-        let _ = cr.restore();
-    }
-    if let Some((modified_col, cell_x, label, layout, metrics)) = &modified_render {
-        let cr = canvas.context();
-        let _ = cr.save();
-        cr.rectangle(
-            *cell_x,
-            row.y,
-            modified_col.width.max(0.0),
-            row.height.max(0.0),
-        );
-        cr.clip();
-        draw_aligned(canvas, *label, layout, metrics, 1.0, 0.5);
-        let _ = cr.restore();
-    }
 }
 
-fn draw_undershoot_top(canvas: &Canvas, list: Rect) {
-    let top = list.y + COLUMN_HEADER_HEIGHT;
-    let rect = Rect::new(list.x, top, list.width, 4.0);
+fn draw_clipped_meta(
+    canvas: &Canvas,
+    row: Rect,
+    column: Rect,
+    cell_x: f64,
+    label: Rect,
+    layout: &Layout,
+    metrics: &LayoutMetrics,
+) {
     let cr = canvas.context();
     let _ = cr.save();
-    let gradient = cairo::LinearGradient::new(0.0, top, 0.0, top + 4.0);
-    gradient.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.1875);
-    gradient.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0);
-    let _ = cr.set_source(&gradient);
-    cr.rectangle(rect.x, rect.y, rect.width, rect.height);
-    let _ = cr.fill();
+    cr.rectangle(cell_x, row.y, column.width.max(0.0), row.height.max(0.0));
+    cr.clip();
+    draw_aligned(canvas, label, layout, metrics, 1.0, 0.5);
     let _ = cr.restore();
-    canvas.fill_rect(
-        Rect::new(list.x, top, list.width, 1.0),
-        Paint::new(0.0, 0.0, 0.0, 0.1875),
-    );
-}
-
-fn preview_detail_label_width(
-    ui_style: &UiStyle,
-    note_size: f64,
-    _details: &[crate::preview::DetailRow],
-    available_width: f64,
-) -> f64 {
-    let advance = (text_width(ui_style, note_size, "000000", TextStyleWeight::Normal) / 6.0).ceil();
-    let min_label = advance * 6.0;
-    let natural_label = PREVIEW_DETAIL_LABELS
-        .iter()
-        .map(|label| text_width(ui_style, note_size, label, TextStyleWeight::Normal).ceil())
-        .fold(0.0_f64, f64::max);
-    let min_value = advance * PREVIEW_DETAIL_VALUE_MIN_CHARS;
-    let available_for_label =
-        (available_width - PANE_DETAILS_COLUMN_SPACING - min_value).max(min_label);
-    natural_label.min(available_for_label)
-}
-
-fn draw_preview(
-    canvas: &Canvas,
-    window: &BrowserWindow,
-    layout: &BrowserLayout,
-    outer: Rect,
-    preview_layout: &PreviewLayout,
-    ui_style: &UiStyle,
-) {
-    if window.preview.mode == PreviewMode::Pane
-        && let Some(divider) = layout.divider_x
-    {
-        preview_divider::draw_preview_divider_line(canvas, outer, divider, window.style.hairline);
-    }
-    let note_size = (window.style.font_size - 3.0).max(10.0);
-    draw_preview_view(canvas, window, preview_layout, note_size, ui_style);
-    if let (Some(details), Some(_content)) =
-        (preview_layout.details, preview_layout.details_content)
-    {
-        let cr = canvas.context();
-        let _ = cr.save();
-        cr.rectangle(details.x, details.y, details.width, details.height);
-        cr.clip();
-        for (index, row) in window.preview.details.iter().enumerate() {
-            let Some((label_rect, value_rect)) = preview_layout.details_row_geometry(index) else {
-                break;
-            };
-            let (label_layout, label_metrics) = styled_layout(
-                canvas,
-                ui_style,
-                &row.label,
-                LayoutSpec {
-                    size: note_size,
-                    colour: window.style.ink.with_alpha(0.45),
-                    weight: TextStyleWeight::Normal,
-                    wrap_width: Some(label_rect.width),
-                    ellipsize: true,
-                },
-            );
-            draw_aligned(canvas, label_rect, &label_layout, &label_metrics, 0.0, 0.5);
-            let (value_layout, value_metrics) = styled_layout(
-                canvas,
-                ui_style,
-                &row.value,
-                LayoutSpec {
-                    size: note_size,
-                    colour: window.style.ink.with_alpha(0.75),
-                    weight: TextStyleWeight::Normal,
-                    wrap_width: Some(value_rect.width),
-                    ellipsize: true,
-                },
-            );
-            draw_aligned(canvas, value_rect, &value_layout, &value_metrics, 0.0, 0.5);
-        }
-        let _ = cr.restore();
-    }
-    if preview_layout.details_scrollbar.is_some()
-        && let Some(details) = preview_layout.details
-    {
-        let state = ScrollState {
-            offset: preview_layout.details_scroll_offset,
-            content: preview_layout.details_content_height,
-            viewport: details.height,
-        };
-        let _ = Scrollbar::new(PREVIEW_DETAILS_SCROLLBAR_SPEC).paint(canvas, details, &state);
-    }
-    if let Some(button) = preview_layout.open_button {
-        canvas.fill_rounded_rect_masked(button, CornerRadii::uniform(8.0), window.style.accent);
-        let (button_layout, metrics) = text_layout(
-            canvas,
-            ui_style,
-            ACTION_FONT_SIZE,
-            PRIMARY_INK,
-            TextStyleWeight::SemiBold,
-            "open",
-        );
-        let label = Rect::new(button.x, button.y, button.width, button.height);
-        draw_aligned(canvas, label, &button_layout, &metrics, 0.5, 0.5);
-    }
-}
-
-fn placeholder_text(
-    canvas: &Canvas,
-    ui_style: &UiStyle,
-    glyph: &str,
-    note: &str,
-    note_size: f64,
-    window: &BrowserWindow,
-    inks: (Rect, Rect),
-) {
-    let (glyph_ink, label_ink) = inks;
-    let glyph_colour = window.style.ink.with_alpha(0.4);
-    let note_colour = window.style.ink.with_alpha(0.5);
-    let (glyph_layout, glyph_metrics) = text_layout(
-        canvas,
-        ui_style,
-        window.style.icon_size * 2.0,
-        glyph_colour,
-        TextStyleWeight::Normal,
-        glyph,
-    );
-    let (note_layout, note_metrics) = text_layout(
-        canvas,
-        ui_style,
-        note_size,
-        note_colour,
-        TextStyleWeight::Normal,
-        note,
-    );
-    let glyph_x = (glyph_ink.x - glyph_metrics.ink_x).round();
-    let glyph_y = (glyph_ink.y - glyph_metrics.ink_y).round();
-    draw_layout_at(canvas, glyph_x, glyph_y, &glyph_layout);
-    let note_x = (label_ink.x - note_metrics.ink_x).round();
-    let note_y = (label_ink.y - note_metrics.ink_y).round();
-    draw_layout_at(canvas, note_x, note_y, &note_layout);
-}
-
-fn still_preview_dest(source_width: f64, source_height: f64, view: Rect) -> Rect {
-    let fitted = fit_rect(source_width, source_height, view);
-    if fitted.width <= 0.0 || fitted.height <= 0.0 {
-        return fitted;
-    }
-    let width = fitted.width.round().max(1.0).min(view.width);
-    let height = fitted.height.round().max(1.0).min(view.height);
-    let x = (view.x + (view.width - width) / 2.0).round();
-    let y = (view.y + (view.height - height) / 2.0).round();
-    Rect::new(
-        x.clamp(view.x, (view.right() - width).max(view.x)),
-        y.clamp(view.y, (view.bottom() - height).max(view.y)),
-        width,
-        height,
-    )
-}
-
-fn draw_preview_view(
-    canvas: &Canvas,
-    window: &BrowserWindow,
-    preview_layout: &PreviewLayout,
-    note_size: f64,
-    ui_style: &UiStyle,
-) {
-    let view = preview_layout.view;
-    match &window.preview.content {
-        PreviewContent::Empty => {
-            if let (Some(glyph_ink), Some(label_ink)) = (
-                preview_layout.placeholder_glyph_ink,
-                preview_layout.placeholder_label_ink,
-            ) {
-                placeholder_text(
-                    canvas,
-                    ui_style,
-                    crate::preview::PREVIEW_GLYPH_FILE,
-                    "nothing selected",
-                    note_size,
-                    window,
-                    (glyph_ink, label_ink),
-                );
-            }
-        }
-        PreviewContent::Loading { .. } => {
-            let Some(dots) = preview_layout.loading_dots else {
-                return;
-            };
-            dots.paint(
-                canvas,
-                &ui_style.font_family,
-                note_size,
-                window.style.ink.with_alpha(0.45),
-                window.style.ink,
-            );
-        }
-        PreviewContent::Placeholder { .. } => {
-            let (glyph, note) = preview_placeholder_content(&window.preview);
-            if let (Some(glyph_ink), Some(label_ink)) = (
-                preview_layout.placeholder_glyph_ink,
-                preview_layout.placeholder_label_ink,
-            ) {
-                placeholder_text(
-                    canvas,
-                    ui_style,
-                    glyph,
-                    note,
-                    note_size,
-                    window,
-                    (glyph_ink, label_ink),
-                );
-            }
-        }
-        PreviewContent::Still {
-            surface,
-            width,
-            height,
-        } => {
-            if *width > 0 && *height > 0 {
-                let dest = still_preview_dest(f64::from(*width), f64::from(*height), view);
-                paint_image(canvas, surface.as_ref(), dest, 1.0);
-            }
-        }
-        PreviewContent::Animated { player, .. } => {
-            let frame = player.current();
-            if frame.width > 0 && frame.height > 0 {
-                let dest =
-                    still_preview_dest(f64::from(frame.width), f64::from(frame.height), view);
-                paint_animation_preview_frame(
-                    canvas,
-                    window,
-                    player.identity(),
-                    player.current_index(),
-                    frame,
-                    dest,
-                );
-            }
-        }
-    }
-}
-
-fn premultiplied_preview_surface(width: u32, height: u32, rgba: &[u8]) -> Option<ImageSurface> {
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let stride = cairo::Format::ARgb32.stride_for_width(width).ok()?;
-    let mut data = vec![0u8; stride as usize * height as usize];
-    let pixel_count = (width as usize).saturating_mul(height as usize);
-    let little = cfg!(target_endian = "little");
-    for (dst, source) in data
-        .chunks_exact_mut(4)
-        .take(pixel_count)
-        .zip(rgba.chunks_exact(4))
-    {
-        let alpha = source[3];
-        if alpha == 0 {
-            continue;
-        }
-        let (red, green, blue) = if alpha == 255 {
-            (source[0], source[1], source[2])
-        } else {
-            let premultiply =
-                |channel: u8| ((u32::from(channel) * u32::from(alpha) + 127) / 255) as u8;
-            (
-                premultiply(source[0]),
-                premultiply(source[1]),
-                premultiply(source[2]),
-            )
-        };
-        if little {
-            dst[0] = blue;
-            dst[1] = green;
-            dst[2] = red;
-            dst[3] = alpha;
-        } else {
-            dst[0] = alpha;
-            dst[1] = red;
-            dst[2] = green;
-            dst[3] = blue;
-        }
-    }
-    ImageSurface::create_for_data(
-        data,
-        cairo::Format::ARgb32,
-        width as i32,
-        height as i32,
-        stride,
-    )
-    .ok()
-}
-
-fn paint_animation_preview_frame(
-    canvas: &Canvas,
-    window: &BrowserWindow,
-    owner: u64,
-    index: usize,
-    frame: &AnimationFrame,
-    dest: Rect,
-) {
-    if try_paint_rgba_gpu(canvas, frame.width, frame.height, &frame.rgba, dest, 1.0) {
-        return;
-    }
-    let surface = {
-        let mut cache = window.render_cache.borrow_mut();
-        let hit = cache.preview_frame.as_ref().is_some_and(|entry| {
-            entry.owner == owner
-                && entry.index == index
-                && entry.width == frame.width
-                && entry.height == frame.height
-        });
-        if !hit {
-            let Some(surface) =
-                premultiplied_preview_surface(frame.width, frame.height, &frame.rgba)
-            else {
-                return;
-            };
-            cache.preview_frame = Some(PreviewFrameCache {
-                owner,
-                index,
-                width: frame.width,
-                height: frame.height,
-                surface: Rc::new(surface),
-            });
-        }
-        cache
-            .preview_frame
-            .as_ref()
-            .map(|entry| Rc::clone(&entry.surface))
-    };
-    if let Some(surface) = surface {
-        paint_image(canvas, surface.as_ref(), dest, 1.0);
-    }
 }
 
 fn draw_status(
