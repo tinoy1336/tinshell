@@ -385,7 +385,7 @@ impl KeyRepeat {
 }
 
 fn is_repeatable_keysym(keysym: u32) -> bool {
-    !matches!(keysym, 0xff0d | 0xff8d | 0xff1b | 0xff09 | 0xfe20)
+    !matches!(keysym, 0xff1b | 0xff09 | 0xfe20)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -3901,9 +3901,11 @@ mod tests {
         let mut repeat = repeat_state(25, 20, now);
         repeat.press(window, 42, None, None, now);
         assert!(repeat.next_due().is_none());
-        repeat.press(window, 28, Some(0xff0d), None, now);
-        assert!(repeat.next_due().is_none());
         repeat.press(window, 28, Some(0xff1b), None, now);
+        assert!(repeat.next_due().is_none());
+        repeat.press(window, 23, Some(0xff09), None, now);
+        assert!(repeat.next_due().is_none());
+        repeat.press(window, 23, Some(0xfe20), None, now);
         assert!(repeat.next_due().is_none());
         repeat.press(window, 14, Some(0xff08), None, now);
         assert!(repeat.next_due().is_some());
@@ -3912,6 +3914,29 @@ mod tests {
         repeat.set_info(0, 20, now);
         repeat.press(window, 14, Some(0xff08), None, now);
         assert!(repeat.next_due().is_none());
+    }
+
+    #[test]
+    fn key_repeat_emits_repeated_enter_presses() {
+        let now = Instant::now();
+        let window = WindowId(6);
+        let mut repeat = repeat_state(20, 100, now);
+        repeat.press(window, 28, Some(0xff0d), Some("\r".into()), now);
+        assert_eq!(repeat.next_due(), Some(now + Duration::from_millis(100)));
+        let first = repeat.take_due(now + Duration::from_millis(149));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].keysym, Some(0xff0d));
+        assert_eq!(first[0].utf8.as_deref(), Some("\r"));
+        let second = repeat.take_due(now + Duration::from_millis(151));
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].keysym, Some(0xff0d));
+        repeat.release(28);
+        assert!(repeat.take_due(now + Duration::from_secs(1)).is_empty());
+
+        let mut keypad = repeat_state(20, 100, now);
+        keypad.press(window, 28, Some(0xff8d), None, now);
+        assert_eq!(keypad.next_due(), Some(now + Duration::from_millis(100)));
+        assert_eq!(keypad.take_due(now + Duration::from_millis(100)).len(), 1);
     }
 
     #[test]

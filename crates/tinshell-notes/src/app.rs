@@ -2116,6 +2116,43 @@ mod tests {
     }
 
     #[test]
+    fn holding_enter_inserts_repeated_newlines() {
+        let dir = scratch("enter-repeat");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        settle_note_loads(&mut app);
+        let path = app.windows[0].path.clone();
+        let enter = |pressed: bool, modifiers| WindowEvent::Key {
+            window: tinshell_app::WindowId(1),
+            keycode: 28,
+            keysym: Some(0xff0d),
+            utf8: Some("\r".to_string()),
+            pressed,
+            modifiers,
+        };
+        app.window_event(&path, &enter(true, tinshell_app::KeyModifiers::default()));
+        for _ in 0..3 {
+            app.window_event(&path, &enter(true, tinshell_app::KeyModifiers::default()));
+        }
+        assert_eq!(app.editor_for(&path).unwrap().text(), "\n\n\n\n");
+        assert_eq!(app.editor_for(&path).unwrap().buffer().cursor(), 4);
+        app.window_event(&path, &enter(false, tinshell_app::KeyModifiers::default()));
+        assert_eq!(app.editor_for(&path).unwrap().text(), "\n\n\n\n");
+        app.window_event(
+            &path,
+            &enter(
+                true,
+                tinshell_app::KeyModifiers {
+                    ctrl: true,
+                    ..tinshell_app::KeyModifiers::default()
+                },
+            ),
+        );
+        assert_eq!(app.editor_for(&path).unwrap().text(), "\n\n\n\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn typing_sixty_characters_keeps_one_window_and_clamps_title() {
         let dir = scratch("typing-churn");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
