@@ -18,6 +18,8 @@ use pango::{AttrColor, AttrList, EllipsizeMode, FontDescription, Layout, Weight}
 use pangocairo::functions::{create_context, show_layout};
 use tinshell_theme::{Colour, FONT_FAMILY};
 
+pub mod caret;
+
 /// Straight alpha colour with 0..1 channels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Paint {
