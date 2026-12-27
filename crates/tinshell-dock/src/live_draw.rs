@@ -384,7 +384,56 @@ pub fn draw_step_icon(
                 false,
             );
         }
-        crate::live::StepIcon::Bluetooth { glyph } => {
+        crate::live::StepIcon::Bluetooth {
+            glyph,
+            down_ring,
+            up_ring,
+        } => {
+            if rf > 0.001 {
+                let down = config
+                    .appearance
+                    .ring_colours
+                    .bluetooth_rate
+                    .get("down")
+                    .copied()
+                    .unwrap_or(ConfigColour {
+                        rgb: [0.54, 0.71, 0.97],
+                        alpha: 1.0,
+                    });
+                let up = config
+                    .appearance
+                    .ring_colours
+                    .bluetooth_rate
+                    .get("up")
+                    .copied()
+                    .unwrap_or(ConfigColour {
+                        rgb: [0.72, 0.55, 0.95],
+                        alpha: 1.0,
+                    });
+                let rings = [
+                    OverlapRing {
+                        value: *down_ring,
+                        colour: paint_of(down),
+                        radius_offset: 0.0,
+                        thickness: None,
+                    },
+                    OverlapRing {
+                        value: *up_ring,
+                        colour: paint_of(up),
+                        radius_offset: 0.0,
+                        thickness: None,
+                    },
+                ];
+                canvas.draw_overlap_rings(
+                    cx,
+                    cy,
+                    radius,
+                    thickness,
+                    &rings,
+                    rf,
+                    -std::f64::consts::FRAC_PI_2,
+                );
+            }
             let gc = config.appearance.glyph_colour;
             draw_glyph_centered(
                 config,
@@ -1912,6 +1961,75 @@ mod tests {
             assert!(red_dominant(&frame) > 0);
             assert_eq!(outer_red(&frame), 0, "no lockSession ring decoration");
         }
+    }
+
+    #[test]
+    fn bluetooth_step_icon_draws_blue_down_and_violet_up_rings() {
+        let config = DockConfig::default();
+        let render = |down_ring: f64, up_ring: f64, config: &DockConfig| -> Vec<u8> {
+            let (surface, cr) = Canvas::new_surface(34, 34).unwrap();
+            let canvas = Canvas::new(&cr);
+            canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+            draw_step_icon(
+                &canvas,
+                config,
+                "bluetooth",
+                &crate::live::StepIcon::Bluetooth {
+                    glyph: "bluetoothConnected".to_string(),
+                    down_ring,
+                    up_ring,
+                },
+                17.0,
+                17.0,
+                34.0,
+                1.0,
+                1.0,
+                false,
+            );
+            surface.flush();
+            let mut bytes = Vec::new();
+            surface
+                .with_data(|data| bytes.extend_from_slice(data))
+                .unwrap();
+            bytes
+        };
+        let blue_dominant = |bytes: &[u8]| {
+            bytes
+                .chunks_exact(4)
+                .filter(|pixel| {
+                    pixel[3] > 0
+                        && u16::from(pixel[0]) > u16::from(pixel[2]) + 20
+                        && u16::from(pixel[1]) > u16::from(pixel[2]) + 10
+                })
+                .count()
+        };
+        let violet_dominant = |bytes: &[u8]| {
+            bytes
+                .chunks_exact(4)
+                .filter(|pixel| {
+                    pixel[3] > 0
+                        && u16::from(pixel[2]) > u16::from(pixel[1]) + 30
+                        && u16::from(pixel[0]) > u16::from(pixel[1]) + 30
+                })
+                .count()
+        };
+        let idle = render(0.0, 0.0, &config);
+        assert_eq!(blue_dominant(&idle), 0);
+        assert_eq!(violet_dominant(&idle), 0);
+        let down_only = render(80.0, 0.0, &config);
+        assert!(blue_dominant(&down_only) > 0, "blue download arc missing");
+        assert_eq!(violet_dominant(&down_only), 0);
+        let up_only = render(0.0, 80.0, &config);
+        assert_eq!(blue_dominant(&up_only), 0);
+        assert!(violet_dominant(&up_only) > 0, "violet upload arc missing");
+        let custom = DockConfig::from_value(&serde_json::json!({
+            "appearance": {"ringColours": {"bluetoothRate": {
+                "down": {"rgb": [0.0, 0.0, 1.0], "alpha": 1.0},
+                "up": {"rgb": [0.5, 0.0, 0.5], "alpha": 1.0}
+            }}}
+        }));
+        assert_eq!(render(80.0, 80.0, &config), render(80.0, 80.0, &config));
+        assert_ne!(render(80.0, 0.0, &custom), down_only);
     }
 
     #[test]

@@ -292,6 +292,7 @@ pub struct RingColours {
     pub cpu: BTreeMap<String, ConfigColour>,
     pub ram: ConfigColour,
     pub wifi_rate: BTreeMap<String, ConfigColour>,
+    pub bluetooth_rate: BTreeMap<String, ConfigColour>,
     pub media: ConfigColour,
     pub volume_by_type: BTreeMap<String, ConfigColour>,
     pub media_by_player: BTreeMap<String, ConfigColour>,
@@ -543,6 +544,20 @@ mod tests {
             "\u{f16ac}"
         );
         assert_eq!(config.appearance.step_colours.overflow.len(), 4);
+        assert_eq!(
+            config.appearance.ring_colours.bluetooth_rate.get("down"),
+            Some(&ConfigColour {
+                rgb: [0.54, 0.71, 0.97],
+                alpha: 1.0,
+            })
+        );
+        assert_eq!(
+            config.appearance.ring_colours.bluetooth_rate.get("up"),
+            Some(&ConfigColour {
+                rgb: [0.72, 0.55, 0.95],
+                alpha: 1.0,
+            })
+        );
         assert_eq!(config.timing.pill_anim, 300.0);
         assert_eq!(config.timing.fade_anim, 180.0);
         assert_eq!(config.timing.fade_easing, FadeEasing::EaseOut);
@@ -563,6 +578,40 @@ mod tests {
         assert_eq!(config.appearance.clock.mode, ClockMode::Analogue);
         assert_eq!(config.appearance.clock.digital_layout, ClockLayout::OneLine);
         assert_eq!(config.appearance.clock.minor_ticks_per_gap, 3);
+    }
+
+    #[test]
+    fn bluetooth_rate_colours_override_and_schema_accepts_the_block() {
+        let config = DockConfig::from_value(&serde_json::json!({
+            "appearance": {
+                "ringColours": {
+                    "bluetoothRate": {
+                        "down": {"rgb": [0.0, 0.0, 1.0], "alpha": 0.5},
+                        "up": {"rgb": [0.5, 0.0, 0.5], "alpha": 0.75}
+                    }
+                }
+            }
+        }));
+        assert_eq!(
+            config.appearance.ring_colours.bluetooth_rate.get("down"),
+            Some(&ConfigColour {
+                rgb: [0.0, 0.0, 1.0],
+                alpha: 0.5,
+            })
+        );
+        assert_eq!(
+            config.appearance.ring_colours.bluetooth_rate.get("up"),
+            Some(&ConfigColour {
+                rgb: [0.5, 0.0, 0.5],
+                alpha: 0.75,
+            })
+        );
+        let schema: serde_json::Value = serde_json::from_str(SCHEMA_JSON).unwrap();
+        assert!(
+            schema["properties"]["appearance"]["properties"]["ringColours"]["properties"]
+                ["bluetoothRate"]
+                .is_object()
+        );
     }
 
     #[test]

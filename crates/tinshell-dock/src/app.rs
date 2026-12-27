@@ -547,7 +547,7 @@ impl DockApp {
             "performance" | "performance.profile" => "performance",
             "battery" | "battery.cap" => "battery",
             "wifi" | "wifi.net" => "wifi",
-            "bluetooth" => "bluetooth",
+            "bluetooth" | "bluetooth.net" => "bluetooth",
             "screengrab" => "screengrab",
             "media" => "media",
             "workspaces" => "workspaces",
@@ -642,6 +642,7 @@ impl DockApp {
             "wifi",
             "wifi.net",
             "bluetooth",
+            "bluetooth.net",
             "screengrab",
             "power",
             "keyboard",
@@ -2818,6 +2819,7 @@ fn poll_job_interval_ms(config: &DockConfig, key: &str) -> f64 {
         "wifi" => poll("wifi"),
         "wifi.net" => 1500.0,
         "bluetooth" => poll("bluetooth"),
+        "bluetooth.net" => 1500.0,
         "screengrab" => 500.0,
         "power" => poll("uptime"),
         "keyboard" => 5000.0,
@@ -3054,9 +3056,15 @@ fn hash_step_icon<H: Hasher>(hasher: &mut H, icon: &crate::live::StepIcon) {
             hash_f64(hasher, *down_ring);
             hash_f64(hasher, *up_ring);
         }
-        StepIcon::Bluetooth { glyph } => {
+        StepIcon::Bluetooth {
+            glyph,
+            down_ring,
+            up_ring,
+        } => {
             3u8.hash(hasher);
             glyph.hash(hasher);
+            hash_f64(hasher, *down_ring);
+            hash_f64(hasher, *up_ring);
         }
         StepIcon::Screengrab {
             recording,
@@ -4543,6 +4551,158 @@ mod tests {
         }
         assert!(intermediate >= 3);
         assert_eq!(app.models.wifi.down_smoother.value(), 80.0);
+    }
+
+    #[test]
+    fn bluetooth_net_arm_uses_default_scale_and_glides_rings() {
+        use std::sync::{Arc, Mutex};
+        struct BluetoothDomain {
+            calls: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+            down: Arc<Mutex<f64>>,
+            up: Arc<Mutex<f64>>,
+        }
+        impl tinshell_applets::domains::Domain for BluetoothDomain {
+            fn name(&self) -> &'static str {
+                "bluetooth"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &[
+                    "bluetoothStatus",
+                    "adapterDiscovering",
+                    "adapterExists",
+                    "bluetoothEnabledStore.get",
+                    "bluetoothRate",
+                ]
+            }
+            fn call(
+                &mut self,
+                member: &str,
+                args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                self.calls.lock().unwrap().push((
+                    member.to_string(),
+                    args.first().cloned().unwrap_or_default(),
+                ));
+                Ok(match member {
+                    "bluetoothStatus" => serde_json::json!({"enabled": true, "connected": true}),
+                    "adapterDiscovering" => serde_json::json!(false),
+                    "adapterExists" => serde_json::json!(true),
+                    "bluetoothEnabledStore.get" => serde_json::json!(true),
+                    "bluetoothRate" => serde_json::json!({
+                        "downRing": *self.down.lock().unwrap(),
+                        "upRing": *self.up.lock().unwrap()
+                    }),
+                    _ => serde_json::Value::Null,
+                })
+            }
+        }
+        let mut app = app("bt-net");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let down = Arc::new(Mutex::new(10.0));
+        let up = Arc::new(Mutex::new(20.0));
+        let mut backend = Backend::empty();
+        backend.register_domain(Box::new(BluetoothDomain {
+            calls: calls.clone(),
+            down: down.clone(),
+            up: up.clone(),
+        }));
+        app.backend = backend;
+        let config = app.typed_config.clone();
+        app.models
+            .refresh_group(&mut app.backend, &config, "bluetooth", 0, None, None);
+        assert_eq!(app.models.bluetooth.down_ring, 10.0);
+        assert_eq!(app.models.bluetooth.up_ring, 20.0);
+        let sample = app.models.step_sample("bluetooth", &config, 0.0, 0.0, None);
+        match sample.icon {
+            crate::live::StepIcon::Bluetooth {
+                glyph,
+                down_ring,
+                up_ring,
+            } => {
+                assert_eq!(glyph, "bluetoothConnected");
+                assert_eq!(down_ring, 10.0);
+                assert_eq!(up_ring, 20.0);
+            }
+            other => panic!("unexpected bluetooth icon {other:?}"),
+        }
+        calls.lock().unwrap().clear();
+        *down.lock().unwrap() = 80.0;
+        *up.lock().unwrap() = 60.0;
+        app.models
+            .refresh_group(&mut app.backend, &config, "bluetooth.net", 1500, None, None);
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1, "only bluetoothRate refreshes");
+        assert_eq!(recorded[0].0, "bluetoothRate");
+        assert_eq!(
+            recorded[0].1["floor"],
+            serde_json::json!(tinshell_applets::domains::bluetooth::RATE_DEFAULT_FLOOR)
+        );
+        assert_eq!(
+            recorded[0].1["windowSeconds"],
+            serde_json::json!(tinshell_applets::domains::bluetooth::RATE_DEFAULT_WINDOW_SECONDS)
+        );
+        assert!(app.models.bluetooth.down_smoother.is_running());
+        assert_eq!(app.models.bluetooth.down_smoother.value(), 10.0);
+        let mut intermediate = 0usize;
+        while let Some(next) = app.models.bluetooth.down_smoother.next_deadline_ms() {
+            app.models
+                .bluetooth
+                .down_smoother
+                .tick(next, &config, 500.0, true);
+            if app.models.bluetooth.down_smoother.value() > 10.0
+                && app.models.bluetooth.down_smoother.value() < 80.0
+            {
+                intermediate += 1;
+            }
+        }
+        assert!(intermediate >= 3);
+        assert_eq!(app.models.bluetooth.down_smoother.value(), 80.0);
+    }
+
+    #[test]
+    fn bluetooth_net_hidden_applet_arms_no_easing_deadline() {
+        use std::sync::{Arc, Mutex};
+        struct RateDomain {
+            down: Arc<Mutex<f64>>,
+        }
+        impl tinshell_applets::domains::Domain for RateDomain {
+            fn name(&self) -> &'static str {
+                "bluetooth"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["bluetoothRate"]
+            }
+            fn call(
+                &mut self,
+                _member: &str,
+                _args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                Ok(serde_json::json!({
+                    "downRing": *self.down.lock().unwrap(),
+                    "upRing": 0.0
+                }))
+            }
+        }
+        let config = crate::config::DockConfig::default();
+        let down = Arc::new(Mutex::new(10.0));
+        let mut backend = Backend::empty();
+        backend.register_domain(Box::new(RateDomain {
+            down: Arc::clone(&down),
+        }));
+        let mut models = crate::applet_live::LiveModels::new();
+        models.bluetooth.hidden = false;
+        models.refresh_group(&mut backend, &config, "bluetooth.net", 0, None, None);
+        *down.lock().unwrap() = 80.0;
+        models.refresh_group(&mut backend, &config, "bluetooth.net", 1_500, None, None);
+        assert!(models.bluetooth.down_smoother.is_running());
+        assert!(models.next_deadline_ms(1_500.0, &config).is_some());
+        models.bluetooth.hidden = true;
+        assert!(
+            models.next_deadline_ms(1_500.0, &config).is_none(),
+            "hidden bluetooth must not arm smoother deadlines"
+        );
+        models.tick(&mut backend, &config, 1_500);
+        assert!(!models.bluetooth.down_smoother.is_running());
     }
 
     #[test]

@@ -1410,7 +1410,9 @@ Dock and applets:
   treats an upper-half to lower-half counter drop as 32-bit wrap, re-seeds the
   baseline on reset, scales rates against a 100 kbps floor and 30 s windowed
   maximum, and returns zero rates when the ioctl is unavailable without logging.
-  Counters cover aggregate controller traffic, not only audio payload.
+  Counters cover aggregate controller traffic, not only audio payload. The closed
+  Bluetooth icon draws blue download and violet upload overlap rings from
+  `appearance.ringColours.bluetoothRate`; zero throughput paints no filled ring.
 - Overflow mode changes end an active reveal session. Fan-out entries fade out
   in place and queue their appear at the new layout slot after staying entries
   and the overflow icon glide, so mode switches never cross painted applets or

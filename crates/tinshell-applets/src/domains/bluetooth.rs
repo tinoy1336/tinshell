@@ -2306,8 +2306,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&store_dir);
     }
 
+    type SharedRateCounters = std::sync::Arc<std::sync::Mutex<(Option<(u32, u32)>, f64)>>;
+
     struct FakeRateProvider {
-        shared: std::sync::Arc<std::sync::Mutex<(Option<(u32, u32)>, f64)>>,
+        shared: SharedRateCounters,
     }
 
     impl BluetoothRateProvider for FakeRateProvider {

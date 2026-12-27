@@ -908,6 +908,13 @@ pub struct BluetoothLive {
     pub enabled: bool,
     pub connected: bool,
     pub discovering: bool,
+    pub down_ring: f64,
+    pub up_ring: f64,
+    pub down_smoother: RingSmoother,
+    pub up_smoother: RingSmoother,
+    pub net_visible: bool,
+    pub last_net_down: Option<f64>,
+    pub last_net_up: Option<f64>,
     pub glyph_fade: ElementFade<String>,
     pub step: StepLive,
     pub hidden: bool,
@@ -930,6 +937,13 @@ impl Default for BluetoothLive {
             enabled: false,
             connected: false,
             discovering: false,
+            down_ring: 0.0,
+            up_ring: 0.0,
+            down_smoother: RingSmoother::new(),
+            up_smoother: RingSmoother::new(),
+            net_visible: false,
+            last_net_down: None,
+            last_net_up: None,
             glyph_fade: ElementFade::new(),
             step: StepLive::new(0),
             hidden: true,
@@ -1469,6 +1483,8 @@ impl LiveModels {
             },
             "bluetooth" => StepIcon::Bluetooth {
                 glyph: self.bluetooth.glyph_name().to_string(),
+                down_ring: self.bluetooth.down_ring,
+                up_ring: self.bluetooth.up_ring,
             },
             "screengrab" => {
                 let start = self.screengrab.start_ms.unwrap_or(now_ms);
@@ -1542,6 +1558,7 @@ impl LiveModels {
             "media" => self.refresh_media(backend, config, now),
             "wifi" => self.refresh_wifi(backend, config, now),
             "bluetooth" => self.refresh_bluetooth(backend, config, now),
+            "bluetooth.net" => self.refresh_bluetooth_net(backend, config, now),
             "screengrab" => self.refresh_screengrab(backend, config, now),
             "power" => self.refresh_power(backend, now),
             "keyboard" => self.refresh_keyboard(backend, config, now),
@@ -1610,13 +1627,15 @@ impl LiveModels {
                 self.wifi.up_ring
             )),
             "bluetooth" => Some(format!(
-                "bluetooth enabled={} connected={} discovering={} glyph={} hidden={} step={:.1}",
+                "bluetooth enabled={} connected={} discovering={} glyph={} hidden={} step={:.1} downRing={:.1} upRing={:.1}",
                 self.bluetooth.enabled,
                 self.bluetooth.connected,
                 self.bluetooth.discovering,
                 self.bluetooth.glyph_name(),
                 self.bluetooth.hidden,
-                self.bluetooth.step.display
+                self.bluetooth.step.display,
+                self.bluetooth.down_ring,
+                self.bluetooth.up_ring
             )),
             "screengrab" => Some(format!(
                 "screengrab recording={} blinkMs={:.0} hidden={} attention={} step={:.1}",
@@ -1716,6 +1735,14 @@ impl LiveModels {
             .tick(now, config, WIFI_RING_SMOOTH_MS, wifi_visible);
         self.wifi.down_ring = self.wifi.down_smoother.value();
         self.wifi.up_ring = self.wifi.up_smoother.value();
+        self.bluetooth
+            .down_smoother
+            .tick(now, config, BLUETOOTH_RING_SMOOTH_MS, bluetooth_visible);
+        self.bluetooth
+            .up_smoother
+            .tick(now, config, BLUETOOTH_RING_SMOOTH_MS, bluetooth_visible);
+        self.bluetooth.down_ring = self.bluetooth.down_smoother.value();
+        self.bluetooth.up_ring = self.bluetooth.up_smoother.value();
         self.performance.temp_tick.set_visible(performance_visible);
         self.performance.temp_tick.advance(now, config);
         self.battery.wattage_tick.set_visible(battery_visible);
@@ -1860,6 +1887,8 @@ impl LiveModels {
         }
         if self.applet_visible("bluetooth") {
             consider(self.bluetooth.glyph_fade.next_frame_ms(now, framerate));
+            consider(self.bluetooth.down_smoother.next_deadline_ms());
+            consider(self.bluetooth.up_smoother.next_deadline_ms());
         }
         if self.applet_visible("media") {
             consider(self.media.progress_next_ms);
@@ -2611,6 +2640,7 @@ impl LiveModels {
             }
         }
         self.finish_bluetooth_refresh(config, now);
+        self.refresh_bluetooth_net(backend, config, now);
     }
 
     fn finish_bluetooth_refresh(&mut self, config: &DockConfig, now: f64) {
@@ -2648,6 +2678,54 @@ impl LiveModels {
             self.applet_visible("bluetooth") && self.bluetooth.discovering,
             now,
         );
+    }
+
+    fn refresh_bluetooth_net(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
+        let visible = self.applet_visible("bluetooth");
+        if !visible {
+            self.bluetooth.net_visible = false;
+            self.bluetooth.down_smoother.stop();
+            self.bluetooth.up_smoother.stop();
+            return;
+        }
+        let visibility_changed = !self.bluetooth.net_visible;
+        self.bluetooth.net_visible = true;
+        let args = serde_json::json!({
+            "floor": tinshell_applets::domains::bluetooth::RATE_DEFAULT_FLOOR,
+            "windowSeconds": tinshell_applets::domains::bluetooth::RATE_DEFAULT_WINDOW_SECONDS,
+        });
+        if let AppletEnvelope::Ok(value) = backend.call("bluetooth", "bluetoothRate", &[args]) {
+            if let Some(down) = value.get("downRing").and_then(Value::as_f64) {
+                let changed = option_f64_changed(self.bluetooth.last_net_down, Some(down));
+                self.bluetooth.last_net_down = Some(down);
+                if changed || visibility_changed {
+                    self.bluetooth.down_smoother.kick(
+                        down,
+                        now,
+                        config,
+                        BLUETOOTH_RING_SMOOTH_MS,
+                        RING_DEADBAND,
+                        true,
+                    );
+                }
+            }
+            if let Some(up) = value.get("upRing").and_then(Value::as_f64) {
+                let changed = option_f64_changed(self.bluetooth.last_net_up, Some(up));
+                self.bluetooth.last_net_up = Some(up);
+                if changed || visibility_changed {
+                    self.bluetooth.up_smoother.kick(
+                        up,
+                        now,
+                        config,
+                        BLUETOOTH_RING_SMOOTH_MS,
+                        RING_DEADBAND,
+                        true,
+                    );
+                }
+            }
+            self.bluetooth.down_ring = self.bluetooth.down_smoother.value();
+            self.bluetooth.up_ring = self.bluetooth.up_smoother.value();
+        }
     }
 
     /// Apply a pushed Bluetooth status without another backend query.
@@ -3350,6 +3428,8 @@ pub fn panel_value_coord(geometry: &DockGeometry, x: f64, y: f64) -> f64 {
 
 /// WiFi rate rings glide over this fixed span between 1.5 s net samples.
 pub const WIFI_RING_SMOOTH_MS: f64 = 500.0;
+/// Bluetooth rate rings glide over this fixed span between 1.5 s rate samples.
+pub const BLUETOOTH_RING_SMOOTH_MS: f64 = 500.0;
 const RING_DEADBAND: f64 = 2.0;
 
 fn wall_epoch_seconds() -> i64 {

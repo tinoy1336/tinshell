@@ -658,6 +658,9 @@
             "wifiRate": {
               "type": "object"
             },
+            "bluetoothRate": {
+              "type": "object"
+            },
             "media": {
               "type": "object",
               "properties": {

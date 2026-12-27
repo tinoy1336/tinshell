@@ -854,6 +854,8 @@ pub enum StepIcon {
     },
     Bluetooth {
         glyph: String,
+        down_ring: f64,
+        up_ring: f64,
     },
     Screengrab {
         recording: bool,
