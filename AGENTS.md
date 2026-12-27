@@ -385,30 +385,37 @@ paths, names or machine state.
   The shared confirmation popup uses
   the glass panel fill, promptd-style outset shadows and compact padding with
   content-sized wrapped text and glyph-only glowing cancel and confirm actions.
-  It focuses Confirm by default; a held Enter arms the focused action glow
+  `ConfirmPopup` and `FooterFlash` normalize messages through
+  `footer_flash::house_message` to lowercase first letter and no trailing
+  sentence punctuation. It focuses Confirm by default; a held Enter arms the focused action glow
   without committing, and release commits only while that same popup still has
   the press armed. Pointer press, pointer leave, cancel, focus loss and popup
   close clear hover and armed press glow.
 - `file_browser` owns the shared file-browser presentation components used
   directly by Files and the portal chooser: card window shadow/outline chrome,
   column header cells with centered titles, hover glow and sort caret,
-  column separators, row highlight/selection-blue and hover-white text glow,
-  places-rail geometry and painting with hit rectangles, rounded action
-  buttons and single-line text fields. Files keeps its page and text-layout
-  caches around the shared painters; Portal uses the same components for its
-  chooser card, header buttons, places rail, column headers, row selection
-  glow, status line, save-name/path fields and Cancel/Confirm actions so it
-  reads as a sister app to Files. Places-rail row hover paints white text and
-  glyph glow with no rectangular fill, and an active/current place paints
-  selection-blue ink and glow. `text_input::draw_text_input` is the shared
-  single-line input paint path (text/placeholder/scroll/selection/caret through
-  `TextCaretSpec`, `TextCaretPulse` and `tinshell_draw::caret`) used by Files
-  path edit, inline rename and Portal path/save-name fields; carets pulse on
-  the shared GTK blink timeline and TextInput Up/Down move to line start/end
-  with Shift selection. `footer_flash` owns the shared footer error and timed
-  flash state (`FooterFlash`, `FooterMessageKind`, `format_status`); Files and
-  Portal render error/warning messages through it instead of validation
-  modals. `tooltip` owns lowercase tooltip wording
+  column separators, shared column-resize boundaries/widths/hit geometry
+  (`ColumnResizeBoundary`, `ColumnResize`, `ColumnWidths`, `column_min_widths`,
+  `resolve_column_widths`, `column_separator_hits`) with bounded drag resize
+  and persisted widths, row highlight/selection-blue and hover-white text
+  glow, places-rail geometry and painting with hit rectangles, rounded action
+  buttons and borderless single-line text fields (`draw_text_field`). Files
+  keeps its page and text-layout caches around the shared painters; Portal
+  uses the same components for its chooser card, header buttons, places rail,
+  column headers/separators, row selection glow, status line,
+  save-name/path fields and Cancel/Confirm actions so it reads as a sister app
+  to Files. Places-rail row hover paints white text and glyph glow with no
+  rectangular fill, and an active/current place paints selection-blue ink and
+  glow. `text_input::draw_text_input` is the shared single-line input paint
+  path (text/placeholder/scroll/selection/caret through `TextCaretSpec`,
+  `TextCaretPulse` and `tinshell_draw::caret`) used by Files path edit, inline
+  rename and Portal path/save-name fields; carets pulse on the shared GTK
+  blink timeline with re-armed deadlines, host fingerprints include caret
+  opacity, and TextInput Up/Down move to line start/end with Shift selection.
+  `footer_flash` owns the shared footer error and timed flash state
+  (`FooterFlash`, `FooterMessageKind`, `format_status`) and normalizes
+  messages to the lowercase no-punctuation house convention; Files and Portal
+  render error/warning messages through it instead of validation modals. `tooltip` owns lowercase tooltip wording
   (`tooltip_label`), the 350 ms `TooltipState` delay, placement and paint;
   every app renders tooltips through it. `path_navigator` owns the shared
   breadcrumb path strip used by Files and Portal: root and segment geometry,
@@ -634,6 +641,9 @@ State rules:
   note path. Prune to 300 files by mtime; a live owner pid makes the chain
   read-only. Bounds: 400 steps, 256 KiB log, 3000 chars per step and 256 KiB
   note snapshot.
+- `~/.local/state/tinshell/apps/portal/state.json`: `columnWidths` with
+  optional positive `size` and `modified` widths persisted from chooser column
+  separator drags.
 - `~/.local/state/tinshell/apps/notifications/state.json`: `dndEnabled`.
   Legacy `dnd.enabled` migrates here and is pruned.
 - `~/.local/state/tinshell/apps/emoji/state.json`: glyph to
@@ -1160,19 +1170,29 @@ Portal:
   footer strip with glyph-only cancel/accept actions, shared text input fields
   and lowercase tooltips. Validation warnings and errors (no file selected, missing
   name, slash in name, directory errors) render in the footer status strip
-  through the shared `FooterFlash` instead of opening a modal; the only
-  remaining chooser modal is the overwrite confirmation, rendered with the
-  shared `ConfirmPopup` frosted glass panel, fade and glyph-only actions, and
-  it closes when its target disappears, the chooser navigates or the window
-  closes. Duplicate portal chooser requests for the same shell window focus
-  and raise the existing chooser window (including switching workspace) rather
-  than opening another; `FileChooserPrompt::focus_existing` and
-  `focus_existing_file_chooser` expose the same focus path for trigger
-  clients. Files path edit and inline rename, Portal path/save-name fields and
-  dock menu entries paint their caret through the shared text-input/caret
-  components. The SaveFile/SaveFiles name field is the shared borderless text
-  input; quick-access place labels match actual directory basenames and omit a
-  synthetic Home entry.
+  through the shared `FooterFlash` instead of opening a modal, always lowercase
+  and without trailing punctuation; the only remaining chooser modal is the
+  overwrite confirmation, rendered with the shared `ConfirmPopup` frosted glass
+  panel, fade and glyph-only actions, and it closes when its target disappears
+  (polled on a 100 ms modal deadline), the chooser navigates, the window
+  closes, or a portal `Request.Close` arrives. `FileChooserPrompt::cancel`
+  sends portal `Request.Close` for the open request before returning, so
+  closing a Media or Annotate window tears down its portal chooser and modal.
+  Duplicate portal chooser requests focus and raise the existing chooser
+  window rather than opening another, matching any active request for the
+  same app and parent; `FileChooserPrompt::focus_existing`,
+  `focus_existing_in_class` and `focus_existing_file_chooser` expose the same
+  focus path for trigger clients, dispatching Hyprland Lua focus
+  (`hl.dsp.focus`) and switching workspace only when the chooser sits on
+  another workspace. Files path edit and inline rename, Portal path/save-name
+  fields and dock menu entries paint their caret through the shared
+  text-input/caret components, including the borderless path editor. The
+  SaveFile/SaveFiles name field is the shared borderless text input. Quick
+  access places start with the real home directory basename (for example
+  `tinoy`) followed by actual directory names in lowercase, and an
+  active/current place paints blue ink/glow with no rectangular fill. Portal
+  column separators use the shared Files resize component with ew-resize
+  cursor, bounded minimum widths and persisted `columnWidths` in portal state.
 - Chooser pointer input routes hover, row and place selection, double-click
   accept, navigation, path edit, name focus, modal buttons, listing scroll,
   preview divider drag, filter dropdown open and option select, and the
@@ -1535,8 +1555,8 @@ Notes, files, annotate and media:
   Files header controls and the bottom status bar render and hit-test through
   the shared `tinshell_ui::chrome` header and status primitives while keeping
   the exact current visuals and interactions. Path edit and inline status
-  rename paint through the shared `tinshell_ui::draw_text_input` caret/input
-  component. Audio previews call the shared `tinshell_media::load_cover_art`
+  rename use the shared borderless text-field painter and caret pulse, and
+  column separators use the shared resizable header/separator component. Audio previews call the shared `tinshell_media::load_cover_art`
   helper off the UI thread (embedded artwork first, then folder cover files)
   and cache the decoded RGBA cover per path/size/mtime; the cover renders in
   the preview pane while the entry's details keep the media-open note.
