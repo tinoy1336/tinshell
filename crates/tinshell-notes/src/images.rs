@@ -10,8 +10,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use cairo::{Format, ImageSurface};
+use tinshell_draw::{Canvas, Rect};
 use tinshell_media::animated::{AnimatedPlayer, AnimationFrame, decode_gif};
-use tinshell_ui::image::{ImageError as UiImageError, load_still, load_still_capped};
+use tinshell_ui::image::{
+    ImageError as UiImageError, load_still, load_still_capped, paint_image, try_paint_rgba_gpu,
+};
 
 /// Maximum clipboard image payload accepted for paste.
 pub const MAX_PASTE_BYTES: usize = 16 * 1024 * 1024;
@@ -99,7 +102,7 @@ pub(crate) struct ResolvedImageMeta {
 
 struct AnimatedImage {
     player: AnimatedPlayer,
-    surfaces: Vec<Option<ImageSurface>>,
+    frame_surface: Option<(usize, ImageSurface)>,
     next_due_ms: u64,
 }
 
@@ -168,17 +171,58 @@ impl ImageAnimations {
             .min()
     }
 
-    pub(crate) fn surface(&mut self, path: &Path) -> Option<ImageSurface> {
-        let image = self.images.get_mut(path)?.as_mut()?;
-        let index = image.player.current_index();
-        if index >= image.surfaces.len() {
+    pub(crate) fn deadline_for(&self, paths: &[PathBuf]) -> Option<u64> {
+        if paths.is_empty() {
             return None;
         }
-        if image.surfaces[index].is_none() {
-            let surface = animated_frame_surface(image.player.current())?;
-            image.surfaces[index] = Some(surface);
+        self.images
+            .iter()
+            .filter(|(path, _)| paths.contains(path))
+            .filter_map(|(_, image)| image.as_ref())
+            .map(|image| image.next_due_ms)
+            .min()
+    }
+
+    pub(crate) fn paint_frame(&mut self, canvas: &Canvas, path: &Path, dest: Rect) -> bool {
+        let Some(image) = self.images.get_mut(path).and_then(|image| image.as_mut()) else {
+            return false;
+        };
+        let current = image.player.current();
+        if try_paint_rgba_gpu(
+            canvas,
+            current.width,
+            current.height,
+            &current.rgba,
+            dest,
+            1.0,
+        ) {
+            return true;
         }
-        image.surfaces[index].clone()
+        let index = image.player.current_index();
+        let needs_surface = image
+            .frame_surface
+            .as_ref()
+            .is_none_or(|(cached, _)| *cached != index);
+        if needs_surface {
+            let Some(surface) = animated_frame_surface(image.player.current()) else {
+                return false;
+            };
+            image.frame_surface = Some((index, surface));
+        }
+        let Some((_, surface)) = image.frame_surface.as_ref() else {
+            return false;
+        };
+        paint_image(canvas, surface, dest, 1.0);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_surface_count(&self) -> usize {
+        self.images
+            .values()
+            .filter_map(|image| image.as_ref())
+            .filter(|image| image.frame_surface.is_some())
+            .count()
     }
 }
 
@@ -188,13 +232,28 @@ pub(crate) fn is_gif_path(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("gif"))
 }
 
+fn image_line_destination(line: &str) -> Option<&str> {
+    let left_trimmed = line.trim_start();
+    if !left_trimmed.starts_with("![") {
+        return None;
+    }
+    let trimmed = left_trimmed.trim_end();
+    let inner = trimmed.strip_prefix("![")?;
+    let (_, rest) = inner.split_once("](")?;
+    let destination = rest.strip_suffix(')')?.trim();
+    (!destination.is_empty() && !destination.contains(')')).then_some(destination)
+}
+
 fn animated_image_paths(note_path: &Path, text: &str) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for line in text.lines() {
-        let Some(parsed) = parse_image_line(line) else {
+        let Some(destination) = image_line_destination(line) else {
             continue;
         };
-        let Some(path) = resolve_image_path(note_path, &parsed.destination) else {
+        if !destination.to_ascii_lowercase().ends_with(".gif") && !destination.contains('%') {
+            continue;
+        }
+        let Some(path) = resolve_image_path(note_path, destination) else {
             continue;
         };
         if is_gif_path(&path) && path.is_file() && !paths.contains(&path) {
@@ -210,15 +269,18 @@ fn load_animated_image(path: &Path, now_ms: u64) -> Option<AnimatedImage> {
     if decoded.frames.len() <= 1 {
         return None;
     }
-    let surfaces = (0..decoded.frames.len()).map(|_| None).collect();
     let mut player = AnimatedPlayer::from_frames(decoded.frames, u32::MAX).ok()?;
     player.start();
     let next_due_ms = now_ms.saturating_add(player.delay_ms().max(1));
     Some(AnimatedImage {
         player,
-        surfaces,
+        frame_surface: None,
         next_due_ms,
     })
+}
+
+fn premultiply_channel(channel: u8, alpha: u8) -> u8 {
+    ((u32::from(channel) * u32::from(alpha) + 127) / 255) as u8
 }
 
 fn animated_frame_surface(frame: &AnimationFrame) -> Option<ImageSurface> {
@@ -227,29 +289,37 @@ fn animated_frame_surface(frame: &AnimationFrame) -> Option<ImageSurface> {
     }
     let stride = Format::ARgb32.stride_for_width(frame.width).ok()?;
     let mut data = vec![0u8; stride as usize * frame.height as usize];
-    for index in 0..(frame.width * frame.height) as usize {
-        let source = index * 4;
-        if source + 3 >= frame.rgba.len() {
-            break;
-        }
-        let alpha = frame.rgba[source + 3];
-        let premultiply = |channel: u8| ((u32::from(channel) * u32::from(alpha) + 127) / 255) as u8;
-        let (red, green, blue) = (
-            premultiply(frame.rgba[source]),
-            premultiply(frame.rgba[source + 1]),
-            premultiply(frame.rgba[source + 2]),
-        );
-        let offset = index * 4;
-        if cfg!(target_endian = "little") {
-            data[offset] = blue;
-            data[offset + 1] = green;
-            data[offset + 2] = red;
-            data[offset + 3] = alpha;
+    let pixel_count = (frame.width as usize)
+        .saturating_mul(frame.height as usize)
+        .min(frame.rgba.len() / 4);
+    for (source, target) in frame
+        .rgba
+        .chunks_exact(4)
+        .take(pixel_count)
+        .zip(data.chunks_exact_mut(4))
+    {
+        let alpha = source[3];
+        let (red, green, blue) = if alpha == 255 {
+            (source[0], source[1], source[2])
+        } else if alpha == 0 {
+            (0, 0, 0)
         } else {
-            data[offset] = alpha;
-            data[offset + 1] = red;
-            data[offset + 2] = green;
-            data[offset + 3] = blue;
+            (
+                premultiply_channel(source[0], alpha),
+                premultiply_channel(source[1], alpha),
+                premultiply_channel(source[2], alpha),
+            )
+        };
+        if cfg!(target_endian = "little") {
+            target[0] = blue;
+            target[1] = green;
+            target[2] = red;
+            target[3] = alpha;
+        } else {
+            target[0] = alpha;
+            target[1] = red;
+            target[2] = green;
+            target[3] = blue;
         }
     }
     ImageSurface::create_for_data(
@@ -274,22 +344,15 @@ pub(crate) struct StoredAsset {
 /// Parse a single line as `![alt](relative-path)` with optional surrounding
 /// whitespace. Anything else is literal text.
 pub(crate) fn parse_image_line(line: &str) -> Option<ParsedImageLine> {
+    let destination = image_line_destination(line)?;
     let left_trimmed = line.trim_start();
-    if !left_trimmed.starts_with("![") {
-        return None;
-    }
     let start = line.len() - left_trimmed.len();
     let trimmed = left_trimmed.trim_end();
     let end = start + trimmed.len();
     let leading = line[..start].to_string();
     let trailing = line[end..].to_string();
     let inner = trimmed.strip_prefix("![")?;
-    let (alt, rest) = inner.split_once("](")?;
-    let destination = rest.strip_suffix(')')?;
-    let destination = destination.trim();
-    if destination.is_empty() || destination.contains(')') {
-        return None;
-    }
+    let (alt, _) = inner.split_once("](")?;
     Some(ParsedImageLine {
         alt: alt.to_string(),
         destination: destination.to_string(),
@@ -1187,5 +1250,29 @@ mod tests {
             })
             .unwrap();
         assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn animated_frame_surface_premultiplies_opaque_transparent_and_mid_alpha_pixels() {
+        let frame = AnimationFrame {
+            delay_ms: 0,
+            width: 3,
+            height: 1,
+            rgba: vec![255, 128, 64, 255, 255, 128, 64, 0, 255, 128, 64, 128],
+        };
+        let surface = animated_frame_surface(&frame).unwrap();
+        surface.flush();
+        let mut pixels = [0u32; 3];
+        surface
+            .with_data(|data| {
+                for (index, pixel) in pixels.iter_mut().enumerate() {
+                    let offset = index * 4;
+                    *pixel = u32::from_ne_bytes(data[offset..offset + 4].try_into().unwrap());
+                }
+            })
+            .unwrap();
+        assert_eq!(pixels[0], 0xFF_FF_80_40);
+        assert_eq!(pixels[1], 0x00_00_00_00);
+        assert_eq!(pixels[2], 0x80_80_40_20);
     }
 }

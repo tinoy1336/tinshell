@@ -7,7 +7,6 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
-use cairo::ImageSurface;
 use serde::Serialize;
 use tinshell_config::ConfigStore;
 use tinshell_paths::Paths;
@@ -1716,6 +1715,31 @@ impl NoteEditor {
         animations.deadline(now_ms)
     }
 
+    /// Next frame deadline for animated image blocks visible in the current
+    /// window; offscreen GIFs do not arm redraw deadlines.
+    pub fn image_animation_deadline_in_view(
+        &self,
+        now_ms: u64,
+        style: &crate::style::NotesStyle,
+        width: f64,
+        height: f64,
+    ) -> Option<u64> {
+        if self.torn || self.restoring || !self.focused || self.pad_opacity(now_ms) <= 0.001 {
+            return None;
+        }
+        let mut animations = self.image_animations.borrow_mut();
+        animations.refresh(
+            Path::new(&self.path),
+            self.buffer.text(),
+            self.text_revision,
+            now_ms,
+        );
+        match crate::render::editor_visible_animated_paths(self, style, width, height) {
+            Some(paths) => animations.deadline_for(&paths),
+            None => animations.deadline(now_ms),
+        }
+    }
+
     fn advance_image_animations(&mut self, now_ms: u64) {
         let active =
             !self.torn && !self.restoring && self.focused && self.pad_opacity(now_ms) > 0.001;
@@ -1731,8 +1755,20 @@ impl NoteEditor {
         animations.advance(now_ms, active);
     }
 
-    pub(crate) fn animated_image_surface(&self, path: &Path) -> Option<ImageSurface> {
-        self.image_animations.borrow_mut().surface(path)
+    pub(crate) fn paint_animated_image(
+        &self,
+        canvas: &tinshell_draw::Canvas,
+        path: &Path,
+        dest: tinshell_draw::Rect,
+    ) -> bool {
+        self.image_animations
+            .borrow_mut()
+            .paint_frame(canvas, path, dest)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn animation_cached_surface_count(&self) -> usize {
+        self.image_animations.borrow().cached_surface_count()
     }
 
     /// Advance the shared scrollbar, GIF animations and the throttled auto-save timer.

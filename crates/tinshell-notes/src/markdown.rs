@@ -197,8 +197,8 @@ pub struct LinkHit {
 pub struct DisplayLine {
     pub text: String,
     pub spans: Vec<DisplaySpan>,
-    pub raw_to_disp: Vec<usize>,
-    pub disp_to_raw: Vec<usize>,
+    raw_to_disp: Option<Vec<usize>>,
+    disp_to_raw: Option<Vec<usize>>,
     pub raw_char_len: usize,
     pub block: BlockKind,
     pub marker_hidden: bool,
@@ -208,19 +208,19 @@ pub struct DisplayLine {
 
 impl DisplayLine {
     pub fn raw_to_display(&self, raw_char: usize) -> usize {
+        let clamped = raw_char.min(self.raw_char_len);
         self.raw_to_disp
-            .get(raw_char.min(self.raw_char_len))
-            .copied()
-            .unwrap_or(0)
+            .as_ref()
+            .and_then(|map| map.get(clamped).copied())
+            .unwrap_or(clamped)
     }
 
     pub fn display_to_raw(&self, display_char: usize) -> usize {
-        let len = self.raw_to_disp.len().saturating_sub(1);
-        let _ = len;
+        let clamped = display_char.min(self.text.chars().count());
         self.disp_to_raw
-            .get(display_char.min(self.text.chars().count()))
-            .copied()
-            .unwrap_or(self.raw_char_len)
+            .as_ref()
+            .and_then(|map| map.get(clamped).copied())
+            .unwrap_or(clamped.min(self.raw_char_len))
     }
 
     pub fn display_char_len(&self) -> usize {
@@ -229,6 +229,9 @@ impl DisplayLine {
 
     /// Byte ranges for styled spans suitable for Pango attributes.
     pub fn byte_spans(&self) -> Vec<(usize, usize, InlineStyle)> {
+        if self.spans.is_empty() {
+            return Vec::new();
+        }
         let mut boundaries: Vec<usize> = self.text.char_indices().map(|(index, _)| index).collect();
         boundaries.push(self.text.len());
         self.spans
@@ -668,22 +671,36 @@ fn parse_inline(
     }
 }
 
+fn simple_plain_line(raw_line: &str) -> bool {
+    let mut first_non_space = None;
+    for ch in raw_line.chars() {
+        if first_non_space.is_none() && !ch.is_whitespace() {
+            first_non_space = Some(ch);
+        }
+        if matches!(
+            ch,
+            '\\' | '`' | '*' | '_' | '~' | '[' | ']' | '#' | '>' | '-' | '+' | '!'
+        ) {
+            return false;
+        }
+    }
+    !matches!(first_non_space, Some(ch) if ch.is_ascii_digit())
+}
+
 impl ParsedLine {
     /// Parse one raw logical line with its incoming fenced-code context.
     pub fn parse(raw_line: &str, ctx: BlockContext) -> Self {
-        let chars: Vec<char> = raw_line.chars().collect();
-        let len = chars.len();
-        let mut cells = blank_cells(len);
+        let trimmed_start = raw_line.trim_start();
+        let len = raw_line.chars().count();
         let mut tokens = Vec::new();
         let mut checkbox = None;
         let mut context_after = ctx;
 
-        let trimmed_start = raw_line.trim_start();
         if ctx.in_code {
             if trimmed_start.starts_with("```") {
+                let mut cells = blank_cells(len);
                 for cell in &mut cells {
                     cell.hide = Some(HideKind::BlockMarker);
-                    cell.style.code = true;
                 }
                 context_after.in_code = false;
                 return Self {
@@ -697,15 +714,12 @@ impl ParsedLine {
                     context_after,
                 };
             }
-            for cell in &mut cells {
-                cell.style.code = true;
-            }
             return Self {
                 raw_char_len: len,
                 block: BlockKind::CodeBlockLine,
                 content_start: 0,
                 has_block_marker: false,
-                cells,
+                cells: Vec::new(),
                 tokens,
                 checkbox,
                 context_after: BlockContext { in_code: true },
@@ -713,9 +727,9 @@ impl ParsedLine {
         }
 
         if trimmed_start.starts_with("```") {
+            let mut cells = blank_cells(len);
             for cell in &mut cells {
                 cell.hide = Some(HideKind::BlockMarker);
-                cell.style.code = true;
             }
             context_after.in_code = true;
             return Self {
@@ -736,13 +750,28 @@ impl ParsedLine {
                 block: BlockKind::Image,
                 content_start: 0,
                 has_block_marker: false,
-                cells,
+                cells: Vec::new(),
                 tokens,
                 checkbox,
                 context_after,
             };
         }
 
+        if simple_plain_line(raw_line) {
+            return Self {
+                raw_char_len: len,
+                block: BlockKind::Paragraph,
+                content_start: 0,
+                has_block_marker: false,
+                cells: Vec::new(),
+                tokens,
+                checkbox,
+                context_after,
+            };
+        }
+
+        let chars: Vec<char> = raw_line.chars().collect();
+        let mut cells = blank_cells(len);
         let leading_spaces = chars.iter().take_while(|ch| **ch == ' ').count();
         // Blockquote prefix, supporting repeated `>` nesting.
         let mut quote_index = leading_spaces;
@@ -957,17 +986,32 @@ impl ParsedLine {
 
     /// Project the parsed line into displayed characters and mappings.
     pub fn project(&self, raw_line: &str, reveal: &LineReveal) -> DisplayLine {
+        if self.cells.is_empty() {
+            return DisplayLine {
+                text: raw_line.to_string(),
+                spans: Vec::new(),
+                raw_to_disp: None,
+                disp_to_raw: None,
+                raw_char_len: self.raw_char_len,
+                block: self.block,
+                marker_hidden: false,
+                links: Vec::new(),
+                checkbox: None,
+            };
+        }
         let chars: Vec<char> = raw_line.chars().collect();
         let raw_len = chars.len().min(self.raw_char_len);
-        let mut raw_to_disp = Vec::with_capacity(raw_len + 1);
-        let mut disp_to_raw = Vec::with_capacity(raw_len + 1);
-        let mut text = String::new();
-        let mut display_chars: Vec<char> = Vec::new();
-        let mut display_styles: Vec<InlineStyle> = Vec::new();
+        let has_hidden = self.cells.iter().any(|cell| cell.hide.is_some());
+        let mut raw_to_disp = has_hidden.then(|| Vec::with_capacity(raw_len + 1));
+        let mut disp_to_raw = has_hidden.then(|| Vec::with_capacity(raw_len + 1));
+        let mut text = String::with_capacity(raw_line.len());
+        let mut spans: Vec<DisplaySpan> = Vec::new();
         let mut hidden_marker = false;
         let mut visible_count = 0usize;
         for (raw_index, &raw_char) in chars.iter().take(raw_len).enumerate() {
-            raw_to_disp.push(visible_count);
+            if let Some(map) = raw_to_disp.as_mut() {
+                map.push(visible_count);
+            }
             let cell = &self.cells[raw_index];
             let visible = match cell.hide {
                 None => true,
@@ -983,51 +1027,52 @@ impl ParsedLine {
             };
             if visible {
                 text.push(raw_char);
-                display_chars.push(raw_char);
-                display_styles.push(cell.style);
-                disp_to_raw.push(raw_index);
+                if let Some(last) = spans.last_mut()
+                    && last.style == cell.style
+                    && last.end == visible_count
+                {
+                    last.end = visible_count + 1;
+                } else {
+                    spans.push(DisplaySpan {
+                        start: visible_count,
+                        end: visible_count + 1,
+                        style: cell.style,
+                    });
+                }
+                if let Some(map) = disp_to_raw.as_mut() {
+                    map.push(raw_index);
+                }
                 visible_count += 1;
             }
         }
-        raw_to_disp.push(visible_count);
-        disp_to_raw.push(raw_len);
-
-        let mut spans: Vec<DisplaySpan> = Vec::new();
-        for (index, style) in display_styles.into_iter().enumerate() {
-            if let Some(last) = spans.last_mut()
-                && last.style == style
-                && last.end == index
-            {
-                last.end = index + 1;
-            } else {
-                spans.push(DisplaySpan {
-                    start: index,
-                    end: index + 1,
-                    style,
-                });
-            }
+        if let Some(map) = raw_to_disp.as_mut() {
+            map.push(visible_count);
+        }
+        if let Some(map) = disp_to_raw.as_mut() {
+            map.push(raw_len);
         }
 
         let mut links = Vec::new();
-        for token in &self.tokens {
-            let Some(link) = &token.link else {
-                continue;
-            };
-            let mut start = None;
-            let mut end = None;
-            for (disp_index, raw_index) in disp_to_raw.iter().enumerate().take(display_chars.len())
-            {
-                if *raw_index >= link.label_start && *raw_index < link.label_end {
-                    start.get_or_insert(disp_index);
-                    end = Some(disp_index + 1);
+        if let Some(map) = disp_to_raw.as_ref() {
+            for token in &self.tokens {
+                let Some(link) = &token.link else {
+                    continue;
+                };
+                let mut start = None;
+                let mut end = None;
+                for (disp_index, raw_index) in map.iter().enumerate().take(visible_count) {
+                    if *raw_index >= link.label_start && *raw_index < link.label_end {
+                        start.get_or_insert(disp_index);
+                        end = Some(disp_index + 1);
+                    }
                 }
-            }
-            if let (Some(disp_start), Some(disp_end)) = (start, end) {
-                links.push(LinkHit {
-                    disp_start,
-                    disp_end,
-                    destination: link.destination.clone(),
-                });
+                if let (Some(disp_start), Some(disp_end)) = (start, end) {
+                    links.push(LinkHit {
+                        disp_start,
+                        disp_end,
+                        destination: link.destination.clone(),
+                    });
+                }
             }
         }
 
@@ -1056,24 +1101,12 @@ impl ParsedLine {
 
     /// Literal display projection used when image resolution falls back.
     pub fn literal_projection(raw_line: &str) -> DisplayLine {
-        let chars: Vec<char> = raw_line.chars().collect();
-        let len = chars.len();
-        let raw_to_disp: Vec<usize> = (0..=len).collect();
-        let disp_to_raw: Vec<usize> = (0..=len).collect();
-        let spans = if len == 0 {
-            Vec::new()
-        } else {
-            vec![DisplaySpan {
-                start: 0,
-                end: len,
-                style: InlineStyle::default(),
-            }]
-        };
+        let len = raw_line.chars().count();
         DisplayLine {
             text: raw_line.to_string(),
-            spans,
-            raw_to_disp,
-            disp_to_raw,
+            spans: Vec::new(),
+            raw_to_disp: None,
+            disp_to_raw: None,
             raw_char_len: len,
             block: BlockKind::Image,
             marker_hidden: false,
@@ -1321,5 +1354,21 @@ mod tests {
         assert_eq!(parsed.block, BlockKind::Image);
         let code = ParsedLine::parse("![pic](pic.png)", BlockContext { in_code: true });
         assert_eq!(code.block, BlockKind::CodeBlockLine);
+    }
+
+    #[test]
+    fn plain_line_fast_path_omits_cells_spans_and_mapping_vectors() {
+        let line = "plain words 123 and more";
+        let parsed = ParsedLine::parse(line, BlockContext::default());
+        assert!(parsed.cells.is_empty());
+        assert!(parsed.tokens.is_empty());
+        let display = parsed.project(line, &LineReveal::default());
+        assert_eq!(display.text, line);
+        assert!(display.spans.is_empty());
+        assert!(display.raw_to_disp.is_none());
+        assert!(display.disp_to_raw.is_none());
+        assert_eq!(display.raw_to_display(5), 5);
+        assert_eq!(display.display_to_raw(5), 5);
+        assert_eq!(display.byte_spans(), Vec::new());
     }
 }

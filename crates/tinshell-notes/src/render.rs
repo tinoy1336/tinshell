@@ -18,7 +18,9 @@ use tinshell_ui::{HeadlessSurface, RenderTarget, TextEditMenu, TextEditMenuState
 
 use crate::editor::NoteEditor;
 use crate::images::{self, IMAGE_BLOCK_MARGIN};
-use crate::markdown::{BlockContext, BlockKind, DisplayLine, FenceKind, LineReveal, ParsedLine};
+use crate::markdown::{
+    BlockContext, BlockKind, DisplayLine, FenceKind, InlineStyle, LineReveal, ParsedLine,
+};
 use crate::style::NotesStyle;
 
 /// Scrollbar track width in logical pixels.
@@ -195,7 +197,7 @@ struct ImageLine {
     animated: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum LineMarker {
     None,
     Bullet,
@@ -461,8 +463,39 @@ struct LayoutKey {
 #[derive(Default)]
 struct LayoutLru {
     entries: VecDeque<(usize, u64, tinshell_ui::pango::Layout)>,
+    markers: HashMap<LineMarker, tinshell_ui::pango::Layout>,
     #[cfg(test)]
     builds: u64,
+    #[cfg(test)]
+    marker_builds: u64,
+}
+
+impl LayoutLru {
+    fn marker_layout(
+        &mut self,
+        canvas: &Canvas,
+        marker: LineMarker,
+        style: &NotesStyle,
+    ) -> tinshell_ui::pango::Layout {
+        if let Some(layout) = self.markers.get(&marker) {
+            return layout.clone();
+        }
+        let (text, scale) = match marker {
+            LineMarker::Bullet => ("•".to_string(), 0.9),
+            LineMarker::Ordered(number) => (format!("{number}."), 0.85),
+            _ => return canvas.pango_layout_logical("", &marker_text_style(style, 1.0)),
+        };
+        let layout = canvas.pango_layout_logical(&text, &marker_text_style(style, scale));
+        if self.markers.len() >= 256 {
+            self.markers.clear();
+        }
+        self.markers.insert(marker, layout.clone());
+        #[cfg(test)]
+        {
+            self.marker_builds += 1;
+        }
+        layout
+    }
 }
 
 /// Bounded per-note layout cache: compact line metrics for the whole buffer
@@ -495,7 +528,14 @@ fn layout_capacity(viewport_height: f64, line_height: f64) -> usize {
 }
 
 fn line_text_style(style: &NotesStyle, spec: &LineSpec) -> TextStyle {
-    let mut text_style = TextStyle::new(style.font_size * spec.scale, style.text);
+    let colour = if spec.code {
+        code_colour(style)
+    } else if spec.quote {
+        quote_colour(style)
+    } else {
+        style.text
+    };
+    let mut text_style = TextStyle::new(style.font_size * spec.scale, colour);
     text_style.family = if spec.code {
         "monospace".to_string()
     } else {
@@ -523,8 +563,22 @@ fn quote_colour(style: &NotesStyle) -> Paint {
 }
 
 fn line_text_spans(display: &DisplayLine, style: &NotesStyle, spec: &LineSpec) -> Vec<TextSpan> {
+    let needs_attrs = |inline: InlineStyle| {
+        inline.bold
+            || inline.italic
+            || inline.strike
+            || inline.link
+            || spec.quote
+            || (inline.code && !spec.code)
+    };
+    if !display.spans.iter().any(|span| needs_attrs(span.style)) {
+        return Vec::new();
+    }
     let mut spans = Vec::new();
     for (start, end, inline) in display.byte_spans() {
+        if !needs_attrs(inline) {
+            continue;
+        }
         let mut span = TextSpan::new(start, end);
         if inline.bold {
             span.weight = Some(TextStyleWeight::Bold);
@@ -532,7 +586,7 @@ fn line_text_spans(display: &DisplayLine, style: &NotesStyle, spec: &LineSpec) -
         if inline.italic || spec.quote {
             span.italic = true;
         }
-        if inline.code || spec.code {
+        if inline.code && !spec.code {
             span.family = Some("monospace".to_string());
         }
         if inline.strike {
@@ -540,13 +594,9 @@ fn line_text_spans(display: &DisplayLine, style: &NotesStyle, spec: &LineSpec) -
         }
         if inline.link {
             span.underline = true;
-        }
-        if inline.link {
             span.colour = Some(link_colour(style));
-        } else if inline.code || spec.code {
+        } else if inline.code && !spec.code {
             span.colour = Some(code_colour(style));
-        } else if spec.quote {
-            span.colour = Some(quote_colour(style));
         }
         spans.push(span);
     }
@@ -828,101 +878,91 @@ fn patch_model(
     };
     let old_end_context = model.lines[end_idx].context_after;
     let region_text = &text[old_start_byte..new_end_byte];
-    let (new_lines, new_measures, region_height, region_wrapped, misses) =
-        measure_canvas(|canvas| {
-            let mut new_lines: Vec<LineMetric> = Vec::new();
-            let mut new_measures = Vec::new();
-            let mut misses = 0usize;
-            let mut start_byte = old_start_byte;
-            let mut start_char = old_start_char;
-            let mut top = old_start_top;
-            let mut wrapped_total = 0usize;
-            let mut block_context = start_block_context;
-            loop {
-                let relative = start_byte.saturating_sub(old_start_byte);
-                let end_byte = region_text[relative..]
-                    .find('\n')
-                    .map(|offset| start_byte + offset)
-                    .unwrap_or(new_end_byte);
-                let line = &text[start_byte..end_byte];
-                let end_char = start_char + char_len(line);
-                let bounded = bounded_layout_line(line);
-                let parsed = ParsedLine::parse(&bounded, block_context);
-                let context_after = parsed.context_after;
-                if parsed.block == BlockKind::Image
-                    && let Some(meta) = images::resolve_image_line(note_path, line, start_char)
-                {
-                    let metric = image_line_metric(
-                        meta,
-                        start_byte,
-                        end_byte,
-                        start_char,
-                        end_char,
-                        top,
-                        wrap_width,
-                        context_after,
-                    );
-                    top += metric.height.round();
-                    wrapped_total += 1;
-                    new_lines.push(metric);
-                    block_context = context_after;
-                    if end_byte == new_end_byte {
-                        break;
-                    }
-                    start_byte = end_byte + 1;
-                    start_char = end_char + 1;
-                    continue;
-                }
-                let reveal = parsed.reveal_for(start_char, cursor, selection);
-                let display = parsed.project(&bounded, &reveal);
-                let spec = line_spec(Some(&display), parsed.block, wrap_width);
-                let (measure, layout_hash) = measure_display_line(
-                    canvas,
-                    &display,
-                    &reveal,
-                    &spec,
-                    style,
-                    line_height,
-                    measures,
-                    &mut misses,
-                    None,
-                );
-                let key = line_projection_key(&display, &reveal, &spec);
-                new_measures.push((key, measure));
-                new_lines.push(LineMetric {
+    let (new_lines, region_height, region_wrapped, misses) = measure_canvas(|canvas| {
+        let mut new_lines: Vec<LineMetric> = Vec::new();
+        let mut misses = 0usize;
+        let mut start_byte = old_start_byte;
+        let mut start_char = old_start_char;
+        let mut top = old_start_top;
+        let mut wrapped_total = 0usize;
+        let mut block_context = start_block_context;
+        loop {
+            let relative = start_byte.saturating_sub(old_start_byte);
+            let end_byte = region_text[relative..]
+                .find('\n')
+                .map(|offset| start_byte + offset)
+                .unwrap_or(new_end_byte);
+            let line = &text[start_byte..end_byte];
+            let end_char = start_char + char_len(line);
+            let bounded = bounded_layout_line(line);
+            let parsed = ParsedLine::parse(&bounded, block_context);
+            let context_after = parsed.context_after;
+            if parsed.block == BlockKind::Image
+                && let Some(meta) = images::resolve_image_line(note_path, line, start_char)
+            {
+                let metric = image_line_metric(
+                    meta,
                     start_byte,
                     end_byte,
                     start_char,
                     end_char,
                     top,
-                    height: measure.height,
-                    render_raw_len: display.raw_char_len,
-                    wrapped_lines: measure.wrapped_lines,
-                    image: None,
-                    parsed: Some(parsed),
-                    reveal,
-                    display: Some(display),
-                    spec,
-                    layout_hash,
+                    wrap_width,
                     context_after,
-                });
-                top += measure.height.round();
-                wrapped_total += measure.wrapped_lines;
+                );
+                top += metric.height.round();
+                wrapped_total += 1;
+                new_lines.push(metric);
                 block_context = context_after;
                 if end_byte == new_end_byte {
                     break;
                 }
                 start_byte = end_byte + 1;
                 start_char = end_char + 1;
+                continue;
             }
-            (
-                new_lines,
-                new_measures,
-                top - old_start_top,
-                wrapped_total,
-                misses,
-            )
-        });
+            let reveal = parsed.reveal_for(start_char, cursor, selection);
+            let display = parsed.project(&bounded, &reveal);
+            let spec = line_spec(Some(&display), parsed.block, wrap_width);
+            let (measure, layout_hash) = measure_display_line(
+                canvas,
+                &display,
+                &reveal,
+                &spec,
+                style,
+                line_height,
+                measures,
+                &mut misses,
+                None,
+            );
+            new_lines.push(LineMetric {
+                start_byte,
+                end_byte,
+                start_char,
+                end_char,
+                top,
+                height: measure.height,
+                render_raw_len: display.raw_char_len,
+                wrapped_lines: measure.wrapped_lines,
+                image: None,
+                parsed: Some(parsed),
+                reveal,
+                display: Some(display),
+                spec,
+                layout_hash,
+                context_after,
+            });
+            top += measure.height.round();
+            wrapped_total += measure.wrapped_lines;
+            block_context = context_after;
+            if end_byte == new_end_byte {
+                break;
+            }
+            start_byte = end_byte + 1;
+            start_char = end_char + 1;
+        }
+        (new_lines, top - old_start_top, wrapped_total, misses)
+    });
     let last_new = new_lines.last()?;
     if last_new.end_byte != new_end_byte {
         return None;
@@ -956,9 +996,6 @@ fn patch_model(
         .last()
         .map(|line| line.top + line.height)
         .unwrap_or(model.line_height);
-    for (key, measure) in new_measures {
-        measures.insert(key, measure);
-    }
     let bound = model.lines.len().saturating_mul(2).saturating_add(1024);
     if measures.len() > bound {
         measures.clear();
@@ -998,38 +1035,44 @@ fn update_reveals(
             }
         }
     }
-    let mut updates = Vec::new();
-    let mut misses = 0usize;
-    measure_canvas(|canvas| {
-        let line_height = model.line_height;
-        for index in candidates {
-            let Some(line) = model.lines.get(index) else {
-                continue;
-            };
-            let Some(parsed) = &line.parsed else {
-                continue;
-            };
-            let reveal = parsed.reveal_for(line.start_char, cursor, selection);
-            if reveal == line.reveal {
-                continue;
-            }
-            let bounded = bounded_layout_line(&text[line.start_byte..line.end_byte]);
-            let display = parsed.project(&bounded, &reveal);
-            let spec = line_spec(Some(&display), parsed.block, wrap_width);
-            let (measure, layout_hash) = measure_display_line(
-                canvas,
-                &display,
-                &reveal,
-                &spec,
-                style,
-                line_height,
-                measures,
-                &mut misses,
-                None,
-            );
-            updates.push((index, reveal, display, spec, measure, layout_hash));
+    let mut pending = Vec::new();
+    for index in candidates {
+        let Some(line) = model.lines.get(index) else {
+            continue;
+        };
+        let Some(parsed) = &line.parsed else {
+            continue;
+        };
+        let reveal = parsed.reveal_for(line.start_char, cursor, selection);
+        if reveal == line.reveal {
+            continue;
         }
-    });
+        let bounded = bounded_layout_line(&text[line.start_byte..line.end_byte]);
+        let display = parsed.project(&bounded, &reveal);
+        let spec = line_spec(Some(&display), parsed.block, wrap_width);
+        pending.push((index, reveal, display, spec));
+    }
+    let mut updates = Vec::with_capacity(pending.len());
+    let mut misses = 0usize;
+    if !pending.is_empty() {
+        measure_canvas(|canvas| {
+            let line_height = model.line_height;
+            for (index, reveal, display, spec) in pending {
+                let (measure, layout_hash) = measure_display_line(
+                    canvas,
+                    &display,
+                    &reveal,
+                    &spec,
+                    style,
+                    line_height,
+                    measures,
+                    &mut misses,
+                    None,
+                );
+                updates.push((index, reveal, display, spec, measure, layout_hash));
+            }
+        });
+    }
     let mut height_changed = false;
     let mut any_changed = false;
     for (index, reveal, display, spec, measure, layout_hash) in updates {
@@ -1085,33 +1128,40 @@ impl NoteLayoutCache {
         let revision = frame.revision;
         let text = frame.text;
         let note_path = frame.note_path;
-        let key = LayoutKey {
-            revision,
-            content_len: text.len(),
-            content_hash: if revision.is_some() {
-                0
-            } else {
-                fnv1a_str(text)
-            },
-            wrap_bits: wrap_width.to_bits(),
-            style: style.clone(),
-            note_path: note_path.map(Path::to_path_buf),
+        let content_hash = if revision.is_some() {
+            0
+        } else {
+            fnv1a_str(text)
         };
-        if self.key.as_ref() != Some(&key) {
-            let geometry_changed = self.key.as_ref().is_none_or(|old| {
-                old.wrap_bits != key.wrap_bits
-                    || old.style != key.style
-                    || old.note_path != key.note_path
+        let wrap_bits = wrap_width.to_bits();
+        let key_matches = self.key.as_ref().is_some_and(|old| {
+            old.revision == revision
+                && old.content_len == text.len()
+                && old.content_hash == content_hash
+                && old.wrap_bits == wrap_bits
+                && &old.style == style
+                && old.note_path.as_deref() == note_path
+        });
+        if !key_matches {
+            let old_key = self.key.take();
+            let old_revision = old_key.as_ref().and_then(|old| old.revision);
+            let old_content_len = old_key
+                .as_ref()
+                .map(|old| old.content_len)
+                .unwrap_or(text.len());
+            let geometry_changed = old_key.as_ref().is_none_or(|old| {
+                old.wrap_bits != wrap_bits
+                    || &old.style != style
+                    || old.note_path.as_deref() != note_path
             });
             let mut patched = None;
             if !geometry_changed
-                && let (Some(old), Some(edit)) = (self.key.as_ref(), frame.edit)
-                && old
-                    .revision
-                    .is_some_and(|revision| revision.wrapping_add(1) == key.revision.unwrap_or(0))
+                && let Some(edit) = frame.edit
+                && old_revision.is_some_and(|old_revision| {
+                    old_revision.wrapping_add(1) == revision.unwrap_or(0)
+                })
                 && let Some(model) = self.model.as_mut()
             {
-                let old_len = old.content_len;
                 patched = patch_model(
                     model,
                     &mut self.measures,
@@ -1119,7 +1169,7 @@ impl NoteLayoutCache {
                     style,
                     wrap_width,
                     note_path,
-                    old_len,
+                    old_content_len,
                     edit,
                     frame.cursor,
                     frame.selection,
@@ -1154,7 +1204,15 @@ impl NoteLayoutCache {
                 let _ = misses;
             }
             self.layouts.entries.clear();
-            self.key = Some(key);
+            self.layouts.markers.clear();
+            self.key = Some(LayoutKey {
+                revision,
+                content_len: text.len(),
+                content_hash,
+                wrap_bits,
+                style: style.clone(),
+                note_path: note_path.map(Path::to_path_buf),
+            });
         }
         if let Some(model) = self.model.as_mut() {
             let misses = update_reveals(
@@ -1199,6 +1257,11 @@ impl NoteLayoutCache {
     #[cfg(test)]
     pub(crate) fn test_full_builds(&self) -> u64 {
         self.full_builds
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_marker_builds(&self) -> u64 {
+        self.layouts.marker_builds
     }
 
     #[cfg(test)]
@@ -2372,6 +2435,37 @@ pub(crate) fn editor_visual_caret_move(
 }
 
 /// True unless the current revision's cached model proves no image lines.
+pub(crate) fn editor_visible_animated_paths(
+    editor: &NoteEditor,
+    style: &NotesStyle,
+    width: f64,
+    height: f64,
+) -> Option<Vec<PathBuf>> {
+    let (_, viewport) = viewport_rects(width, height, style.padding);
+    let cache = editor.layout_cache().borrow();
+    let key = cache.key.as_ref()?;
+    if key.revision != Some(editor.text_revision())
+        || key.wrap_bits != viewport.width.max(1.0).to_bits()
+        || &key.style != style
+    {
+        return None;
+    }
+    let model = cache.model.as_ref()?;
+    let max_scroll = (model.content_height - viewport.height).max(0.0);
+    let scroll = editor.scroll_offset().clamp(0.0, max_scroll);
+    let visible = model.visible_range(scroll, viewport.height, 0.0);
+    let mut paths = Vec::new();
+    for line in &model.lines[visible] {
+        if let Some(image) = &line.image
+            && image.animated
+            && !paths.contains(&image.path)
+        {
+            paths.push(image.path.clone());
+        }
+    }
+    Some(paths)
+}
+
 pub(crate) fn editor_may_have_images(editor: &NoteEditor) -> bool {
     let cache = editor.layout_cache().borrow();
     match cache.key.as_ref() {
@@ -2447,17 +2541,17 @@ fn paint_line_decoration(
     style: &NotesStyle,
     viewport: Rect,
     scroll: f64,
+    layouts: &mut LayoutLru,
 ) {
     let top = viewport.y + line.top - scroll;
     match line.spec.marker {
         LineMarker::None => {}
         LineMarker::Bullet => {
-            let layout = canvas.pango_layout_logical("•", &marker_text_style(style, 0.9));
+            let layout = layouts.marker_layout(canvas, LineMarker::Bullet, style);
             canvas.draw_layout(viewport.x + line.spec.marker_x, top, &layout);
         }
-        LineMarker::Ordered(number) => {
-            let text = format!("{number}.");
-            let layout = canvas.pango_layout_logical(&text, &marker_text_style(style, 0.85));
+        LineMarker::Ordered(_) => {
+            let layout = layouts.marker_layout(canvas, line.spec.marker, style);
             canvas.draw_layout(viewport.x + line.spec.marker_x, top, &layout);
         }
         LineMarker::Checkbox { checked } => {
@@ -2554,21 +2648,17 @@ fn render_with_cache(
         for index in visible {
             let line = &model.lines[index];
             if let Some(image) = &line.image {
-                let surface = if image.animated {
-                    frame
-                        .editor
-                        .and_then(|editor| editor.animated_image_surface(&image.path))
-                } else {
-                    None
-                }
-                .or_else(|| images::load_image(&image.path).ok());
-                if let Some(surface) = surface {
-                    let dest = Rect::new(
-                        viewport.x + image.rect.x,
-                        viewport.y + image.rect.y - geometry.scroll,
-                        image.rect.width,
-                        image.rect.height,
-                    );
+                let dest = Rect::new(
+                    viewport.x + image.rect.x,
+                    viewport.y + image.rect.y - geometry.scroll,
+                    image.rect.width,
+                    image.rect.height,
+                );
+                let painted_animated = image.animated
+                    && frame.editor.is_some_and(|editor| {
+                        editor.paint_animated_image(group, &image.path, dest)
+                    });
+                if !painted_animated && let Ok(surface) = images::load_image(&image.path) {
                     paint_image(group, &surface, dest, 1.0);
                 }
             } else {
@@ -2582,7 +2672,7 @@ fn render_with_cache(
                     model,
                     index,
                 );
-                paint_line_decoration(group, line, style, viewport, geometry.scroll);
+                paint_line_decoration(group, line, style, viewport, geometry.scroll, layouts);
                 group.draw_layout(
                     viewport.x + line.spec.indent,
                     viewport.y + line.top - geometry.scroll,
@@ -4071,6 +4161,44 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .tokens
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn repeated_frames_reuse_marker_layouts_and_plain_cursor_moves_do_not_remeasure() {
+        let style = style();
+        let target = RenderTarget::new(250.0, 250.0, 1.0);
+        let mut cache = NoteLayoutCache::default();
+        let list_frame = render_frame("- one\n- two\n1. three", 0.0, 1);
+        let render = |cache: &mut NoteLayoutCache, frame: &RenderFrame<'_>| {
+            HeadlessSurface::render(target, |canvas| {
+                render_with_cache(canvas, cache, frame, &style, 250.0, 250.0);
+            })
+            .unwrap();
+        };
+        render(&mut cache, &list_frame);
+        assert_eq!(cache.test_marker_builds(), 2, "bullet and ordered marker");
+        render(&mut cache, &list_frame);
+        render(&mut cache, &list_frame);
+        assert_eq!(cache.test_marker_builds(), 2, "marker layouts rebuilt");
+
+        let mut plain_cache = NoteLayoutCache::default();
+        let plain = render_frame("plain words here\nanother plain line", 0.0, 1);
+        let _ = geometry_with_cache(&mut plain_cache, &plain, &style, 250.0, 250.0);
+        assert_eq!(plain_cache.test_full_builds(), 1);
+        let misses_before = plain_cache.test_stats().3;
+        let mut moved = render_frame("plain words here\nanother plain line", 0.0, 1);
+        moved.cursor = 5;
+        let _ = geometry_with_cache(&mut plain_cache, &moved, &style, 250.0, 250.0);
+        assert_eq!(plain_cache.test_full_builds(), 1);
+        assert_eq!(plain_cache.test_stats().3, misses_before);
+        assert!(
+            plain_cache.model.as_ref().unwrap().lines[0]
+                .parsed
+                .as_ref()
+                .unwrap()
+                .cells
                 .is_empty()
         );
     }

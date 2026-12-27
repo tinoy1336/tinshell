@@ -1198,12 +1198,14 @@ Notes, files, annotate and media:
   image block selection; mixed or text selections copy markdown text. Save-as
   and Ctrl+S to a named target copy referenced assets beside the target and
   rewrite links. Multi-frame GIF image blocks render animated through the
-  shared `tinshell-media` GIF decoder and `AnimatedPlayer`, using premultiplied
-  Cairo frame surfaces cached per note. GIF clipboard bytes and dropped GIF
+  shared `tinshell-media` GIF decoder and `AnimatedPlayer`, painting frames
+  through the GPU straight-RGBA path with one premultiplied Cairo fallback
+  surface per animated image. GIF clipboard bytes and dropped GIF
   files stay `.gif` assets under the existing content-hash `<stem>.assets/`
   writer and markdown links. Animation advances only on per-note frame
-  deadlines for focused, revealed notes; unfocused, restoring, hidden,
-  text-only and static-PNG notes arm no animation deadline. Single-frame GIFs,
+  deadlines for focused, revealed notes with a visible animated block;
+  unfocused, restoring, hidden, offscreen, text-only and static-PNG notes arm
+  no animation deadline. Single-frame GIFs,
   corrupt GIFs, missing files and static PNGs keep the existing static
   first-frame or literal-markdown fallback, and save-as asset rewrite
   behaviour is unchanged.

@@ -250,6 +250,7 @@ impl NotesApp {
     /// does not repaint when a placement poll or debounced write fires.
     pub fn next_deadline(&self) -> Option<u64> {
         let mut next = self.cold_start.deadline();
+        let style = crate::style::NotesStyle::from_store(&self.config);
         for window in &self.windows {
             if let Some(deadline) = window.editor.save_deadline() {
                 next = Some(next.map_or(deadline, |current| current.min(deadline)));
@@ -269,7 +270,12 @@ impl NotesApp {
             if let Some(deadline) = window.editor.drag_scroll_deadline() {
                 next = Some(next.map_or(deadline, |current| current.min(deadline)));
             }
-            if let Some(deadline) = window.editor.image_animation_deadline(self.now) {
+            if let Some(deadline) = window.editor.image_animation_deadline_in_view(
+                self.now,
+                &style,
+                window.width,
+                window.height,
+            ) {
                 next = Some(next.map_or(deadline, |current| current.min(deadline)));
             }
         }
@@ -3496,6 +3502,13 @@ mod tests {
         .unwrap();
         let (red_second, blue_second) = image_colour_pixels(&mut second);
         assert!(blue_second > 0 && red_second == 0, "second frame blue");
+        assert!(
+            app.editor_for(&path)
+                .unwrap()
+                .animation_cached_surface_count()
+                <= 1,
+            "animated frame surfaces must stay bounded to the current frame"
+        );
         assert_eq!(
             app.editor_for(&path)
                 .unwrap()
@@ -3529,6 +3542,59 @@ mod tests {
                 .image_animation_deadline(1100)
                 .is_some(),
             "refocused note resumes animation deadlines"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn offscreen_gif_does_not_schedule_animation_deadline_in_view() {
+        let dir = scratch("gif-offscreen-deadline");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        let gif = fixture_gif(20, 20);
+        let asset = crate::images::save_image_asset(Path::new(&path), &gif).unwrap();
+        let markdown = crate::images::image_markdown("gif", &asset.relative_link);
+        let text = format!("{markdown}\n{}", "line\n".repeat(80));
+        app.type_note_text(&path, &text, 1);
+        app.flush_all(1000);
+        app.set_now_ms(1000);
+        app.focus_note(&path);
+        app.editor_for_mut(&path).unwrap().set_scroll_offset(0.0);
+        let (width, height) = config::window_size(&app.config);
+        let style = crate::style::NotesStyle::from_store(&app.config);
+        let _ = <NotesApp as WindowApplication>::render_window(
+            &mut app,
+            &path,
+            width as u32,
+            height as u32,
+            1.0,
+        )
+        .unwrap();
+        assert!(
+            app.editor_for(&path)
+                .unwrap()
+                .image_animation_deadline_in_view(1000, &style, width, height)
+                .is_some(),
+            "visible gif must arm a deadline"
+        );
+        app.editor_for_mut(&path)
+            .unwrap()
+            .set_scroll_offset(100_000.0);
+        assert!(
+            app.editor_for(&path)
+                .unwrap()
+                .image_animation_deadline_in_view(1000, &style, width, height)
+                .is_none(),
+            "offscreen gif must not arm a deadline"
+        );
+        app.editor_for_mut(&path).unwrap().set_scroll_offset(0.0);
+        assert!(
+            app.editor_for(&path)
+                .unwrap()
+                .image_animation_deadline_in_view(1000, &style, width, height)
+                .is_some(),
+            "scrolling gif back into view rearms the deadline"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
