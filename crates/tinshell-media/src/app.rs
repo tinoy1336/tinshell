@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -16,8 +17,8 @@ use tinshell_app::session::{
     STATE_WRITE_DEBOUNCE_MS, WindowGeometry, WindowRecord, WindowSession,
 };
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, HyprlandBridge, OutputEvent, OutputInfo,
-    PointerKind, Service, ServiceError, ServiceHooks, SystemHyprland, TouchPhase,
+    AppEnv, AppError, CommandRegistry, ConfigApp, DragStartRequest, HyprlandBridge, OutputEvent,
+    OutputInfo, PointerKind, Service, ServiceError, ServiceHooks, SystemHyprland, TouchPhase,
     WindowApplication, WindowBinding, WindowEvent, register_config_commands,
 };
 use tinshell_config::ConfigStore;
@@ -26,12 +27,15 @@ use tinshell_window::WindowAppId;
 
 use crate::active::ActiveMedia;
 use crate::cache::StillCache;
+use crate::classify::media_kind;
 use crate::commands;
 use crate::config;
 use crate::gstreamer::default_backend;
 use crate::mpris::{MprisCommand, MprisServer};
 use crate::picker;
-use crate::pipeline::{MediaEvent, Pipeline, PipelineConfig, PlaybackBackend, title_from_path};
+use crate::pipeline::{
+    MediaEvent, Pipeline, PipelineConfig, PlaybackBackend, is_stream_url, title_from_path,
+};
 use crate::state::{
     MediaState, MediaWindowPayload, MediaZoomPayload, ring_target_exists, target_is_restorable,
 };
@@ -54,6 +58,18 @@ use crate::style::MediaStyle;
 /// Factory for one window's playback backend. A window owns its backend from
 /// creation until close.
 pub type BackendFactory = Box<dyn FnMut() -> Box<dyn PlaybackBackend>>;
+
+const MEDIA_DRAG_THRESHOLD_PX: f64 = 8.0;
+
+#[derive(Debug, Clone)]
+struct MediaDrag {
+    window_id: usize,
+    start_x: f64,
+    start_y: f64,
+    path: String,
+    serial: u32,
+    requested: bool,
+}
 
 /// One open media window: state, pipeline and the pipeline event queue.
 pub struct MediaWindow {
@@ -94,6 +110,13 @@ fn title_index_from_title(title: &str) -> Option<usize> {
     }
     let number = title.strip_prefix("media-")?.parse::<usize>().ok()?;
     (number >= 2).then_some(number - 1)
+}
+
+fn file_backed_path(path: &str) -> Option<String> {
+    if path.is_empty() || is_stream_url(path) || !Path::new(path).is_absolute() {
+        return None;
+    }
+    Some(path.to_string())
 }
 
 fn restored_transport_playlist(
@@ -160,6 +183,8 @@ pub struct MediaApp {
     preloads: VecDeque<(usize, String, f64)>,
     pickers: Vec<PickerTask>,
     picker_bus_address: Option<String>,
+    pending_drag_start: Option<DragStartRequest>,
+    media_drag: Option<MediaDrag>,
     poll_interval_ms: f64,
     next_poll_ms: f64,
     pending_mpris_state: bool,
@@ -211,6 +236,8 @@ impl MediaApp {
             preloads: VecDeque::new(),
             pickers: Vec::new(),
             picker_bus_address: None,
+            pending_drag_start: None,
+            media_drag: None,
             poll_interval_ms: poll,
             next_poll_ms: poll,
             pending_mpris_state: false,
@@ -988,12 +1015,69 @@ impl MediaApp {
             if transport {
                 window.pipeline.open(path);
                 window.state.show_controls(now, auto_hide);
+            } else {
+                window.pipeline.clear_playlist();
+                window.state.time_pos = None;
+                window.state.duration = None;
             }
         }
         self.refresh_preload_schedule(id);
         self.refresh_active();
         self.pump();
         self.mark_state_changed();
+    }
+
+    /// Current file backing a window, if it is a local path rather than a stream URL.
+    fn current_media_path(&self, id: usize) -> Option<String> {
+        let window = self.window(id)?;
+        if window.state.empty {
+            return None;
+        }
+        let path = if window.state.mode == MediaWindowMode::Transport {
+            window.pipeline.current_path().unwrap_or(&window.state.path)
+        } else {
+            &window.state.path
+        };
+        file_backed_path(path)
+    }
+
+    /// First local media file in a dropped URI-list path set.
+    fn dropped_media_path(&self, paths: &[String]) -> Option<String> {
+        for raw in paths {
+            if is_stream_url(raw) || media_kind(raw) == crate::classify::MediaKind::Other {
+                continue;
+            }
+            if let Target::Resolved(path) = resolve_target(raw, &self.env.paths.home)
+                && media_kind(&path) != crate::classify::MediaKind::Other
+            {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    /// Replace the target window's media with a dropped file, or open a window
+    /// when the media app has none. Non-media drops leave state unchanged.
+    pub fn drop_paths(&mut self, target: Option<usize>, paths: &[String]) -> bool {
+        let Some(path) = self.dropped_media_path(paths) else {
+            return false;
+        };
+        let window_id = target
+            .filter(|id| self.index_of(*id).is_some())
+            .or_else(|| self.active_index().map(|index| self.windows[index].id));
+        if let Some(id) = window_id {
+            self.cancel_picker(id);
+            if let Some(window) = self.window_mut(id) {
+                let _ = window.state.end_edit(false);
+                window.state.scrubbing = false;
+            }
+            self.focus_id(id);
+            self.load_into(id, &path);
+        } else {
+            let id = self.create_window(Some(path), None);
+            self.focus_id(id);
+        }
+        true
     }
 
     pub fn new_surface(&mut self, path: Option<&str>) -> Result<(), String> {
@@ -1185,7 +1269,15 @@ impl MediaApp {
         outcome
     }
 
-    fn handle_media_pointer(&mut self, id: usize, kind: PointerKind, x: f64, y: f64) -> bool {
+    fn handle_media_pointer(
+        &mut self,
+        id: usize,
+        kind: PointerKind,
+        x: f64,
+        y: f64,
+        serial: Option<u32>,
+        allow_drag: bool,
+    ) -> bool {
         let Some(layout) = self.layout_for(id) else {
             return false;
         };
@@ -1240,6 +1332,7 @@ impl MediaApp {
                 if seek_seconds.is_some() || rate.is_some() {
                     self.mark_state_changed();
                 }
+                self.update_media_drag(id, x, y);
                 true
             }
             PointerKind::Leave => {
@@ -1298,6 +1391,9 @@ impl MediaApp {
                 if let Some(window) = self.window_mut(id) {
                     window.state.on_motion(now, auto_hide);
                 }
+                if allow_drag {
+                    self.begin_media_drag(id, x, y, serial);
+                }
                 true
             }
             PointerKind::Release(0x110) => {
@@ -1317,6 +1413,14 @@ impl MediaApp {
                 }
                 if rate.is_some() {
                     self.mark_state_changed();
+                }
+                if self
+                    .media_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.window_id == id)
+                {
+                    self.media_drag = None;
+                    self.pending_drag_start = None;
                 }
                 true
             }
@@ -1578,11 +1682,71 @@ impl MediaApp {
         self.preloads.retain(|(window_id, _, _)| *window_id != id);
     }
 
+    fn begin_media_drag(&mut self, id: usize, x: f64, y: f64, serial: Option<u32>) {
+        if self.window(id).is_some_and(|window| window.state.editing) {
+            return;
+        }
+        let Some(path) = self.current_media_path(id) else {
+            return;
+        };
+        self.media_drag = Some(MediaDrag {
+            window_id: id,
+            start_x: x,
+            start_y: y,
+            path,
+            serial: serial.unwrap_or(0),
+            requested: false,
+        });
+    }
+
+    fn update_media_drag(&mut self, id: usize, x: f64, y: f64) {
+        let request = {
+            let Some(drag) = self.media_drag.as_mut() else {
+                return;
+            };
+            if drag.window_id != id || drag.requested {
+                return;
+            }
+            let dx = x - drag.start_x;
+            let dy = y - drag.start_y;
+            if dx * dx + dy * dy < MEDIA_DRAG_THRESHOLD_PX * MEDIA_DRAG_THRESHOLD_PX {
+                return;
+            }
+            drag.requested = true;
+            Some((drag.serial, drag.path.clone()))
+        };
+        let Some((serial, path)) = request else {
+            return;
+        };
+        let style = MediaStyle::from_store(&self.config);
+        match crate::render::render_drag_icon(&style) {
+            Ok(icon) => {
+                self.pending_drag_start = Some(DragStartRequest {
+                    serial,
+                    paths: vec![path],
+                    text: None,
+                    icon,
+                });
+            }
+            Err(_) => {
+                if let Some(drag) = self.media_drag.as_mut() {
+                    drag.requested = false;
+                }
+            }
+        }
+    }
+
     fn handle_media_touch(&mut self, id: usize, phase: TouchPhase, x: f64, y: f64) -> bool {
         match phase {
-            TouchPhase::Down => self.handle_media_pointer(id, PointerKind::Press(0x110), x, y),
-            TouchPhase::Motion => self.handle_media_pointer(id, PointerKind::Motion, x, y),
-            TouchPhase::Up => self.handle_media_pointer(id, PointerKind::Release(0x110), x, y),
+            TouchPhase::Down => {
+                self.handle_media_pointer(id, PointerKind::Press(0x110), x, y, None, false)
+            }
+            TouchPhase::Motion => {
+                self.handle_media_pointer(id, PointerKind::Motion, x, y, None, false)
+            }
+            TouchPhase::Up => {
+                self.handle_media_pointer(id, PointerKind::Release(0x110), x, y, None, false)
+            }
             TouchPhase::Cancel => {
                 let mut rate = None;
                 if let Some(window) = self.window_mut(id) {
@@ -1902,10 +2066,14 @@ impl WindowApplication for MediaApp {
     }
 
     fn window_event(&mut self, key: &str, event: &WindowEvent) {
-        let Some(id) = key
-            .strip_prefix("media-")
-            .and_then(|value| value.parse::<usize>().ok())
-        else {
+        let target = media_id_from_key(key);
+        if let WindowEvent::DndDrop { paths, .. } = event {
+            self.media_drag = None;
+            self.pending_drag_start = None;
+            self.drop_paths(target, paths);
+            return;
+        }
+        let Some(id) = target else {
             return;
         };
         if self.index_of(id).is_none() {
@@ -2069,15 +2237,30 @@ impl WindowApplication for MediaApp {
                     _ => {}
                 }
             }
-            WindowEvent::Pointer { kind, x, y, .. } => {
-                self.handle_media_pointer(id, *kind, *x, *y);
+            WindowEvent::Pointer {
+                kind, x, y, serial, ..
+            } => {
+                self.handle_media_pointer(id, *kind, *x, *y, *serial, true);
             }
             WindowEvent::Touch { phase, x, y, .. } => {
                 self.handle_media_touch(id, *phase, *x, *y);
             }
+            WindowEvent::DragSourceFinished { .. } => {
+                self.media_drag = None;
+                self.pending_drag_start = None;
+            }
             WindowEvent::Key { .. } => {}
             _ => {}
         }
+    }
+
+    fn take_drag_start(&mut self) -> Option<DragStartRequest> {
+        self.pending_drag_start.take()
+    }
+
+    fn drag_start_failed(&mut self) {
+        self.media_drag = None;
+        self.pending_drag_start = None;
     }
 
     fn render_window(
@@ -2360,6 +2543,28 @@ mod tests {
             y,
             modifiers: Default::default(),
             serial: None,
+        }
+    }
+
+    fn window_pointer_serial(kind: PointerKind, x: f64, y: f64, serial: u32) -> WindowEvent {
+        WindowEvent::Pointer {
+            window: tinshell_app::WindowId(1),
+            kind,
+            source: tinshell_app::InputSource::Pointer,
+            x,
+            y,
+            modifiers: Default::default(),
+            serial: Some(serial),
+        }
+    }
+
+    fn window_drop(paths: Vec<String>) -> WindowEvent {
+        WindowEvent::DndDrop {
+            window: tinshell_app::WindowId(1),
+            x: 0.0,
+            y: 0.0,
+            paths,
+            action: tinshell_app::DragAction::Copy,
         }
     }
 
@@ -3406,6 +3611,179 @@ mod tests {
             state.pointer_cursor(&key, name.x + name.width / 2.0, name.y + name.height / 2.0),
             tinshell_ui::CursorRole::Default
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dropping_media_replaces_the_target_window_file_and_playlist() {
+        let dir = scratch("drop-replace");
+        let a = audio(&dir, "a.mp3");
+        let b = audio(&dir, "b.mp3");
+        let image = photo(&dir);
+        let mut state = app(&dir);
+        state.open_path(Some(&a)).unwrap();
+        let transport_id = state.active_window_id().unwrap();
+        let transport_key = format!("media-{transport_id}");
+        state.new_surface(Some(&image)).unwrap();
+        let viewer_id = state.active_window_id().unwrap();
+        assert_ne!(transport_id, viewer_id);
+        assert!(state.window_state_mut(transport_id).unwrap().begin_edit());
+
+        state.window_event(&transport_key, &window_drop(vec![b.clone()]));
+
+        assert_eq!(state.window_count(), 2);
+        let replaced = state.window_state(transport_id).unwrap();
+        assert!(!replaced.editing);
+        assert_eq!(replaced.path, b);
+        assert_eq!(replaced.mode, MediaWindowMode::Transport);
+        assert_eq!(state.window_state(viewer_id).unwrap().path, image);
+        let playlist = state.window(transport_id).unwrap().pipeline.playlist();
+        assert_eq!(playlist.len(), 1);
+        assert_eq!(playlist[0].filename, b);
+        assert!(playlist[0].current);
+        assert_eq!(state.active_status().unwrap().title, "b");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dropping_a_still_clears_the_replaced_transport_playlist() {
+        let dir = scratch("drop-still");
+        let track = audio(&dir, "a.mp3");
+        let image = photo(&dir);
+        let mut state = app(&dir);
+        state.open_path(Some(&track)).unwrap();
+        let id = state.active_window_id().unwrap();
+        let key = format!("media-{id}");
+        state.window_event(&key, &window_drop(vec![image.clone()]));
+
+        let replaced = state.window_state(id).unwrap();
+        assert_eq!(replaced.path, image);
+        assert_eq!(replaced.mode, MediaWindowMode::Viewer);
+        let window = state.window(id).unwrap();
+        assert!(window.pipeline.playlist().is_empty());
+        assert_eq!(window.pipeline.title(), "");
+        assert_eq!(state.window_count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn non_media_drops_are_refused_without_changing_state() {
+        let dir = scratch("drop-refuse");
+        let track = audio(&dir, "a.mp3");
+        let notes = dir.join("notes.txt");
+        std::fs::write(&notes, b"plain text").unwrap();
+        let notes = notes.to_string_lossy().into_owned();
+        let missing = dir.join("missing.png").to_string_lossy().into_owned();
+        let mut state = app(&dir);
+        state.open_path(Some(&track)).unwrap();
+        let id = state.active_window_id().unwrap();
+        let key = format!("media-{id}");
+        let before = state.window_state(id).unwrap().path.clone();
+
+        state.window_event(&key, &window_drop(vec![notes.clone()]));
+        state.window_event(&key, &window_drop(vec![missing]));
+        state.window_event(&key, &window_drop(vec![dir.to_string_lossy().into_owned()]));
+        state.window_event(&key, &window_drop(Vec::new()));
+
+        assert_eq!(state.window_state(id).unwrap().path, before);
+        assert_eq!(state.window_count(), 1);
+        assert_eq!(state.active_status().unwrap().title, "a");
+        assert!(!state.drop_paths(None, &[notes]));
+        assert_eq!(state.window_count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dropping_media_with_no_open_window_opens_one() {
+        let dir = scratch("drop-open");
+        let track = audio(&dir, "dropped.mp3");
+        let mut state = app(&dir);
+        assert_eq!(state.window_count(), 0);
+
+        state.window_event("media-1", &window_drop(vec![track.clone()]));
+
+        assert_eq!(state.window_count(), 1);
+        let id = state.active_window_id().unwrap();
+        assert_eq!(state.window_state(id).unwrap().path, track);
+        assert_eq!(
+            state.window_state(id).unwrap().mode,
+            MediaWindowMode::Transport
+        );
+        assert_eq!(state.active_status().unwrap().title, "dropped");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dragging_out_offers_current_file_uri_and_skips_stream_urls() {
+        let dir = scratch("drag-source");
+        let image = photo(&dir);
+        let mut state = app(&dir);
+        state.open_path(Some(&image)).unwrap();
+        let id = state.active_window_id().unwrap();
+        let key = format!("media-{id}");
+        let x = 10.0;
+        let y = 10.0;
+        state.window_event(
+            &key,
+            &window_pointer_serial(PointerKind::Press(0x110), x, y, 42),
+        );
+        state.window_event(
+            &key,
+            &window_pointer_serial(PointerKind::Motion, x + 16.0, y + 16.0, 42),
+        );
+        let request = state.take_drag_start().expect("local media starts drag");
+        assert_eq!(request.serial, 42);
+        assert_eq!(request.paths, vec![image.clone()]);
+        assert_eq!((request.icon.width(), request.icon.height()), (42, 42));
+        assert_eq!(
+            tinshell_app::clipboard::uri_list_payload(&request.paths),
+            format!("{}\r\n", tinshell_app::clipboard::file_uri(&image))
+        );
+        state.window_event(
+            &key,
+            &WindowEvent::DragSourceFinished {
+                window: tinshell_app::WindowId(1),
+                action: tinshell_app::DragAction::Copy,
+                dropped: true,
+            },
+        );
+
+        let url = "https://example.com/clip.mp4".to_string();
+        state.open_path(Some(&url)).unwrap();
+        assert_eq!(state.window_state(id).unwrap().path, url);
+        state.window_event(
+            &key,
+            &window_pointer_serial(PointerKind::Press(0x110), x, y, 43),
+        );
+        state.window_event(
+            &key,
+            &window_pointer_serial(PointerKind::Motion, x + 16.0, y + 16.0, 43),
+        );
+        assert!(state.take_drag_start().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dragging_out_transport_offers_the_current_playlist_entry() {
+        let dir = scratch("drag-transport");
+        let a = audio(&dir, "a.mp3");
+        let b = audio(&dir, "b.mp3");
+        let mut state = app(&dir);
+        state.open_path(Some(&a)).unwrap();
+        state.append_to_active(&b).unwrap();
+        let id = state.active_window_id().unwrap();
+        let key = format!("media-{id}");
+        state.window_event(
+            &key,
+            &window_pointer_serial(PointerKind::Press(0x110), 10.0, 10.0, 7),
+        );
+        state.window_event(
+            &key,
+            &window_pointer_serial(PointerKind::Motion, 26.0, 26.0, 7),
+        );
+        let request = state.take_drag_start().expect("transport starts drag");
+        assert_eq!(request.serial, 7);
+        assert_eq!(request.paths, vec![b]);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

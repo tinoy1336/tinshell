@@ -591,6 +591,14 @@ impl Pipeline {
         self.playlist_pos
     }
 
+    /// Current playlist entry path, if any.
+    pub fn current_path(&self) -> Option<&str> {
+        let index = usize::try_from(self.playlist_pos).ok()?;
+        self.playlist
+            .get(index)
+            .map(|entry| entry.filename.as_str())
+    }
+
     /// Restore a saved transport paused at its saved position and rate.
     #[allow(clippy::too_many_arguments)]
     pub fn restore(

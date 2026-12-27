@@ -402,6 +402,29 @@ pub fn render_media_png(
     })
 }
 
+/// Render the 42 px Wayland drag icon for a file dragged out of Media.
+pub fn render_drag_icon(style: &MediaStyle) -> Result<ImageSurface, UiError> {
+    HeadlessSurface::render(RenderTarget::new(42.0, 42.0, 1.0), |canvas| {
+        canvas.fill_rounded_rect(
+            Rect::new(3.0, 3.0, 36.0, 36.0),
+            CornerRadii::uniform(10.0),
+            style.card.with_alpha(1.0),
+        );
+        let cr = canvas.context();
+        cr.set_source_rgba(
+            style.accent.r,
+            style.accent.g,
+            style.accent.b,
+            style.accent.a,
+        );
+        cr.move_to(17.0, 12.0);
+        cr.line_to(30.0, 21.0);
+        cr.line_to(17.0, 30.0);
+        cr.close_path();
+        let _ = cr.fill();
+    })
+}
+
 /// Paint one media window frame and return its layout.
 pub fn draw_media_window(canvas: &Canvas, input: &MediaRenderInput<'_>) -> MediaLayout {
     let mut layout = compute_media_layout(canvas, input);
