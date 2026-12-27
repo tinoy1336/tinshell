@@ -1845,8 +1845,12 @@ Dock and applets:
   resting width on the first reveal. The allocation band excludes currently
   deactivated tablet-only entries; growth applies immediately while shrink is
   deferred until reveal or collapse/hide animations settle, then refreshes
-  layer extents, router band, bindings revision and scene fingerprints so the
-  pill shrinks to the settled row width after deferred tablet applets leave. Closed menu and corner layers carry explicit empty
+  layer extents, router band, bindings revision and scene fingerprints. The
+  painted pill backdrop (`live_strip_span`) and input `strip_span` skip
+  suppressed zero-appearance entries and collapse completion applies compact
+  offsets before pending-visible restore, so the painted backdrop, caps and
+  input region shrink to the settled remaining applet row while the layer
+  keeps its preallocated reveal envelope. Closed menu and corner layers carry explicit empty
   input regions. The pill input region is the union of the painted pill strip
   band with its rounded caps and the open panel stadiums; gaps, disc corners
   and band caps inside the painted strip absorb pointer and touch events as
@@ -1869,9 +1873,10 @@ Dock and applets:
   is revealed defers its removal so currently visible entries keep their
   existing slots and the pill extent stays stable until overflow collapses;
   the existing collapse/fade/glide timeline then removes them with the rest of
-  the fan. Laptop-to-tablet still restores them through the shared reveal
-  animation into distinct overflow slots without stacking, and collapsed
-  tablet toggles still hide and show normally. Live step panels fade option glyphs in with
+  the fan. Laptop-to-tablet keeps the original deferred reveal behaviour:
+  restoring entries while overflow stays revealed defers pending-visible
+  entries until collapse or collapsed mode instead of adding a reveal-reconcile
+  animation, and collapsed tablet toggles still hide and show normally. Live step panels fade option glyphs in with
   panel growth under a clip shaped to the rounded leading pill cap, so the
   leading option crossfades with the applet's own fading glyph while the legacy
   reference path keeps the flat reveal edge. Live panel rings retract
