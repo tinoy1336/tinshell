@@ -356,6 +356,7 @@ pub struct Pipeline {
     has_pipeline: bool,
     restore_pending: bool,
     restore_time_pos: Option<f64>,
+    restore_target_sec: Option<f64>,
     shutting_down: bool,
     last_art: Option<Frame>,
     frame: Option<Frame>,
@@ -380,6 +381,7 @@ impl Pipeline {
             has_pipeline: false,
             restore_pending: false,
             restore_time_pos: None,
+            restore_target_sec: None,
             shutting_down: false,
             last_art: None,
             frame: None,
@@ -405,6 +407,7 @@ impl Pipeline {
     }
 
     fn teardown(&mut self) {
+        self.restore_target_sec = None;
         if self.has_pipeline {
             self.backend.stop();
             self.has_pipeline = false;
@@ -521,8 +524,18 @@ impl Pipeline {
                 self.advance_or_stop();
             }
             BackendEvent::AsyncDone => {
-                let time_pos = self.current_position_sec();
+                let position = self.current_position_sec();
                 let duration = self.duration_sec();
+                let time_pos = if let Some(target) = self.restore_target_sec {
+                    if position.is_some_and(|value| (value - target).abs() <= 0.5) {
+                        self.restore_target_sec = None;
+                        position
+                    } else {
+                        Some(target)
+                    }
+                } else {
+                    position
+                };
                 self.emit(MediaEvent::Position { time_pos, duration });
             }
             BackendEvent::Tags(tags) => {
@@ -641,6 +654,7 @@ impl Pipeline {
             .filter(|value| value.is_finite())
             .map(|value| value.max(0.0));
         self.restore_time_pos = wanted;
+        self.restore_target_sec = wanted;
         self.restore_pending = !self.playlist.is_empty();
         if self.playlist.is_empty() {
             self.playlist_pos = -1;
@@ -711,6 +725,7 @@ impl Pipeline {
                     (Some(value), _) => value,
                     _ => 0.0,
                 };
+                self.restore_target_sec = wanted.map(|_| clamped);
                 if wanted.is_some() {
                     let target_ns = (clamped * NS_PER_SEC).round() as u64;
                     self.backend.seek(target_ns, self.rate);
@@ -722,6 +737,7 @@ impl Pipeline {
             }
             Err(message) => {
                 self.playing = false;
+                self.restore_target_sec = wanted;
                 self.emit(MediaEvent::Error(message));
                 self.emit(MediaEvent::State { playing: false });
                 self.emit(MediaEvent::Position {
@@ -864,6 +880,7 @@ impl MediaTransport for Pipeline {
             return;
         }
         self.ended = false;
+        self.restore_target_sec = None;
         let target = (seconds.max(0.0) * NS_PER_SEC).round() as u64;
         self.backend.seek(target, self.rate);
     }
@@ -954,6 +971,7 @@ impl MediaTransport for Pipeline {
         self.playlist_pos = -1;
         self.restore_pending = false;
         self.restore_time_pos = None;
+        self.restore_target_sec = None;
         self.ended = false;
         self.playing = false;
         if self.has_pipeline {
@@ -994,6 +1012,8 @@ impl MediaTransport for Pipeline {
         };
         let position = if self.ended {
             Some(0.0)
+        } else if let Some(target) = self.restore_target_sec {
+            Some(target)
         } else if self.has_pipeline {
             self.backend.query_position_ns().and_then(|value| {
                 let seconds = value as f64 / NS_PER_SEC;
@@ -1030,6 +1050,7 @@ impl MediaTransport for Pipeline {
         self.has_pipeline = false;
         self.restore_pending = false;
         self.restore_time_pos = None;
+        self.restore_target_sec = None;
         self.playlist.clear();
         self.playlist_pos = -1;
         self.playing = false;

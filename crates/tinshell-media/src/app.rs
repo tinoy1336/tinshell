@@ -523,6 +523,7 @@ impl MediaApp {
     fn build_payload(&self, window: &MediaWindow) -> MediaWindowPayload {
         if let Some(saved) = &window.restore_payload {
             let mut payload = saved.clone();
+            payload.paused = true;
             payload.width = window.state.view_w.max(1.0);
             payload.height = window.state.view_h.max(1.0);
             return payload;
@@ -1720,6 +1721,7 @@ impl MediaApp {
         };
         let key = media_window_key(id);
         if mode.removes_record() {
+            self.snapshot_live_position(index);
             let payload = self.build_payload(&self.windows[index]);
             let view_w = self.windows[index].state.view_w.max(1.0);
             let view_h = self.windows[index].state.view_h.max(1.0);
@@ -1760,6 +1762,19 @@ impl MediaApp {
         if mode.removes_record() {
             self.write_state_now();
         }
+    }
+
+    /// Refresh a transport window's live playback position from its backend
+    /// before a snapshot so an explicit close records the point actually
+    /// reached rather than the last polled value.
+    fn snapshot_live_position(&mut self, index: usize) {
+        if let Some(window) = self.windows.get_mut(index)
+            && window.state.mode == MediaWindowMode::Transport
+            && !window.state.loading
+        {
+            window.pipeline.poll_position();
+        }
+        self.pump_events();
     }
 
     /// Focus one media window as the active window.
@@ -4234,6 +4249,103 @@ mod tests {
         assert_eq!(placed.workspace_id, Some(4.0));
         assert_eq!(placed.x, 200.0);
         assert_eq!(placed.y, 100.0);
+        settle_media_loads(&mut state);
+        let status = state.active_status().unwrap();
+        assert!(status.pause);
+        assert!((status.time_pos.unwrap() - 8.0).abs() < 1e-6);
+        assert!(!state.window(reopened).unwrap().pipeline.is_playing());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reopen_last_restores_playing_window_paused_at_live_saved_position() {
+        let dir = scratch("closed-playing");
+        let a = audio(&dir, "a.mp3");
+        let b = audio(&dir, "b.mp3");
+        let mut state = app(&dir);
+        state.open_path(Some(&a)).unwrap();
+        state.append_to_active(&b).unwrap();
+        state.pipeline_set_volume(44.0);
+        state.active_pipeline_mut().unwrap().toggle_mute();
+        state.active_pipeline_mut().unwrap().set_speed(1.25);
+        state.active_pipeline_mut().unwrap().seek_seconds(33.5);
+        assert!(
+            state
+                .window(state.active_window_id().unwrap())
+                .unwrap()
+                .pipeline
+                .is_playing()
+        );
+        state.set_active_zoom(crate::zoom::ZoomAction::Actual);
+        let id = state.active_window_id().unwrap();
+        let key = format!("media-{id}");
+        state.window_event(&key, &WindowEvent::Close(tinshell_app::WindowId(1)));
+        assert_eq!(state.window_count(), 0);
+        let stack = state.state.closed();
+        assert_eq!(stack.len(), 1);
+        let payload = &stack[0].payload;
+        assert_eq!(payload.mode, MediaWindowMode::Transport);
+        assert_eq!(payload.path, b);
+        assert_eq!(payload.playlist, vec![a.clone(), b.clone()]);
+        assert_eq!(payload.playlist_pos, 1);
+        assert!((payload.time_pos.unwrap() - 33.5).abs() < 1e-6);
+        assert!(!payload.paused, "closed window was playing");
+        assert!((payload.volume - 44.0).abs() < 1e-6);
+        assert!(payload.muted);
+        assert!((payload.speed - 1.25).abs() < 1e-6);
+        assert_eq!(payload.zoom, MediaZoomPayload::Scaled { scale: 1.0 });
+
+        assert!(state.reopen_last_closed(750));
+        let reopened = state.active_window_id().unwrap();
+        assert!(state.window_state(reopened).unwrap().loading);
+        settle_media_loads(&mut state);
+        let window_state = state.window_state(reopened).unwrap();
+        assert!(!window_state.loading);
+        assert_eq!(window_state.mode, MediaWindowMode::Transport);
+        assert_eq!(window_state.path, b);
+        assert_eq!(window_state.zoom, crate::zoom::Zoom::Scaled(1.0));
+        assert!((window_state.time_pos.unwrap() - 33.5).abs() < 1e-6);
+        let window = state.window(reopened).unwrap();
+        let status = window.pipeline.status();
+        assert!(!window.pipeline.is_playing(), "reopen must not autoplay");
+        assert!(status.pause);
+        assert!((status.time_pos.unwrap() - 33.5).abs() < 1e-6);
+        assert!((status.volume - 44.0).abs() < 1e-6);
+        assert!(status.mute);
+        assert!((status.speed - 1.25).abs() < 1e-6);
+        assert_eq!(window.pipeline.playlist_position(), 1);
+        let playlist = window.pipeline.playlist();
+        assert_eq!(
+            playlist
+                .iter()
+                .map(|entry| entry.filename.as_str())
+                .collect::<Vec<_>>(),
+            vec![a.as_str(), b.as_str()]
+        );
+        assert!(playlist[1].current);
+
+        state.tick(1500.0);
+        let status = state.active_status().unwrap();
+        assert!(status.pause);
+        assert!((status.time_pos.unwrap() - 33.5).abs() < 1e-6);
+        assert!(!state.window(reopened).unwrap().pipeline.is_playing());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn playing_position_refreshes_in_session_snapshot() {
+        let dir = scratch("playing-session-position");
+        let a = audio(&dir, "a.mp3");
+        let mut state = app(&dir);
+        state.open_path(Some(&a)).unwrap();
+        state.active_pipeline_mut().unwrap().seek_seconds(27.25);
+        state.poll_positions();
+        state.write_state_now();
+        let session = state.state.session();
+        let payload = MediaWindowPayload::from_value(&session.windows[0].state).unwrap();
+        assert!((payload.time_pos.unwrap() - 27.25).abs() < 1e-6);
+        assert!(!payload.paused);
+        assert_eq!(payload.playlist, vec![a]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

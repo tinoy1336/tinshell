@@ -754,6 +754,8 @@ mod sys {
         muted: bool,
         pending: Vec<BackendEvent>,
         preroll_needed: bool,
+        prerolled: bool,
+        pending_seek: Option<(u64, f64)>,
         shutdown: bool,
     }
 
@@ -770,6 +772,8 @@ mod sys {
                 muted: false,
                 pending: Vec::new(),
                 preroll_needed: true,
+                prerolled: false,
+                pending_seek: None,
                 shutdown: false,
             })
         }
@@ -810,10 +814,41 @@ mod sys {
             self.pending.clear();
             self.reported_playing = false;
             self.preroll_needed = true;
+            self.prerolled = false;
+            self.pending_seek = None;
             self.playing = playing;
             let pipeline = create_pipeline(&self.options, uri, self.volume, self.muted, playing)?;
             self.pipeline = Some(pipeline);
             self.uri = Some(uri.to_string());
+            Ok(())
+        }
+
+        fn seek_pipeline(&mut self, position_ns: u64, rate: f64) -> Result<(), String> {
+            let Some(pipeline) = self.pipeline.as_ref() else {
+                return Ok(());
+            };
+            let rate = if rate.is_finite() && rate != 0.0 {
+                rate
+            } else {
+                1.0
+            };
+            let position = i64::try_from(position_ns).unwrap_or(i64::MAX);
+            self.preroll_needed = true;
+            let ok = unsafe {
+                gst_element_seek(
+                    pipeline.element.as_ptr(),
+                    rate,
+                    GST_FORMAT_TIME,
+                    GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE,
+                    GST_SEEK_TYPE_SET,
+                    position,
+                    GST_SEEK_TYPE_NONE,
+                    -1,
+                )
+            };
+            if ok == 0 {
+                return Err("GStreamer seek failed".to_string());
+            }
             Ok(())
         }
 
@@ -873,7 +908,19 @@ mod sys {
                             events.push(BackendEvent::StateChanged { playing });
                         }
                     }
-                    ParsedMessage::AsyncDone => events.push(BackendEvent::AsyncDone),
+                    ParsedMessage::AsyncDone => {
+                        if !self.prerolled {
+                            self.prerolled = true;
+                            if let Some((position_ns, rate)) = self.pending_seek.take() {
+                                if let Err(message) = self.seek_pipeline(position_ns, rate) {
+                                    events.push(BackendEvent::Error(message));
+                                    events.push(BackendEvent::AsyncDone);
+                                }
+                                continue;
+                            }
+                        }
+                        events.push(BackendEvent::AsyncDone);
+                    }
                     ParsedMessage::Ignore => {}
                 }
             }
@@ -914,35 +961,18 @@ mod sys {
             self.playing = false;
             self.reported_playing = false;
             self.preroll_needed = true;
+            self.prerolled = false;
+            self.pending_seek = None;
             self.uri = None;
         }
 
         fn seek(&mut self, position_ns: u64, rate: f64) {
-            let Some(pipeline) = self.pipeline.as_ref() else {
+            if !self.prerolled {
+                self.pending_seek = Some((position_ns, rate));
                 return;
-            };
-            let rate = if rate.is_finite() && rate != 0.0 {
-                rate
-            } else {
-                1.0
-            };
-            let position = i64::try_from(position_ns).unwrap_or(i64::MAX);
-            self.preroll_needed = true;
-            let ok = unsafe {
-                gst_element_seek(
-                    pipeline.element.as_ptr(),
-                    rate,
-                    GST_FORMAT_TIME,
-                    GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE,
-                    GST_SEEK_TYPE_SET,
-                    position,
-                    GST_SEEK_TYPE_NONE,
-                    -1,
-                )
-            };
-            if ok == 0 {
-                self.pending
-                    .push(BackendEvent::Error("GStreamer seek failed".to_string()));
+            }
+            if let Err(message) = self.seek_pipeline(position_ns, rate) {
+                self.pending.push(BackendEvent::Error(message));
             }
         }
 
@@ -1000,6 +1030,8 @@ mod sys {
             self.pipeline = None;
             self.playing = false;
             self.reported_playing = false;
+            self.prerolled = false;
+            self.pending_seek = None;
             self.uri = None;
             self.pending.clear();
             self.shutdown = true;
@@ -1314,6 +1346,36 @@ mod sys {
             backend.load(&uri).unwrap();
             backend.shutdown();
             assert!(backend.poll().is_empty());
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn paused_load_seeks_after_preroll_to_saved_position() {
+            let dir = scratch("paused-seek");
+            let path = dir.join("tone.wav");
+            fs::write(&path, wav_bytes(500)).unwrap();
+            let uri = file_uri(&path.to_string_lossy());
+            let mut backend = GStreamerBackend::new(headless_audio()).unwrap();
+            backend.load_paused(&uri).unwrap();
+            assert!(!backend.is_playing());
+            backend.seek(250_000_000, 1.0);
+            let events = wait_for(&mut backend, Duration::from_secs(3), |events| {
+                events
+                    .iter()
+                    .any(|event| matches!(event, BackendEvent::AsyncDone))
+            });
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, BackendEvent::Error(_)))
+            );
+            assert!(!backend.is_playing());
+            let position = backend.query_position_ns().unwrap_or(0);
+            assert!(
+                (150_000_000..=350_000_000).contains(&position),
+                "position was {position}"
+            );
+            backend.shutdown();
             let _ = fs::remove_dir_all(dir);
         }
 
