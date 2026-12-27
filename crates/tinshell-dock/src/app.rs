@@ -2739,8 +2739,13 @@ impl DockApp {
     }
 
     pub(crate) fn pin_allocation_band(&mut self, now_ms: f64) {
+        self.refresh_allocation_band(now_ms, true);
+    }
+
+    pub(crate) fn refresh_allocation_band(&mut self, now_ms: f64, allow_shrink: bool) {
         if let Some((start, end)) = self.row.allocation_band(self.typed_config.layout.icon_size) {
-            self.router.pin_allocation(start, end, now_ms);
+            self.router
+                .refresh_allocation(start, end, now_ms, allow_shrink);
         }
     }
 

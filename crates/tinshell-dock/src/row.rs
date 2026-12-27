@@ -311,15 +311,18 @@ impl DockRow {
     }
 
     /// Row span for the allocated pill layer: the union of every mode's full
-    /// reveal envelope over all configured entries, including entries that are
-    /// hidden, deactivated or shown only in tablet mode right now. The layer
-    /// keeps this extent so a reveal or mode switch never resizes or moves it.
+    /// reveal envelope over the entries active in the current tablet state.
+    /// Deactivated tablet-only entries are excluded so the settled allocation
+    /// can shrink after they leave.
     pub fn allocation_band(&self, icon_size: f64) -> Option<(f64, f64)> {
         let mut start = f64::INFINITY;
         let mut end = f64::NEG_INFINITY;
         for mode in [OverflowMode::Auto, OverflowMode::Show, OverflowMode::Hide] {
-            let offsets = self.compute_offsets_for_with(&self.geometry, true, mode, true);
+            let offsets = self.compute_offsets_for_with(&self.geometry, true, mode, false);
             for entry in &self.entries {
+                if self.deactivated.contains(&entry.name) {
+                    continue;
+                }
                 let slot = offsets.get(&entry.name).copied().unwrap_or(entry.slot);
                 start = start.min(slot);
                 end = end.max(slot + icon_size);

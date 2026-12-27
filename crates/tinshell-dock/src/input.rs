@@ -549,11 +549,33 @@ impl SurfaceRouter {
 
     /// Pin the full overflow reveal envelope as the layer band floor.
     pub fn pin_allocation(&mut self, start: f64, end: f64, now_ms: f64) {
+        self.update_allocation(start, end, now_ms, true);
+    }
+
+    /// Refresh the allocation envelope; growth applies immediately while
+    /// shrinkage can wait until the row settles.
+    pub fn refresh_allocation(&mut self, start: f64, end: f64, now_ms: f64, allow_shrink: bool) {
+        self.update_allocation(start, end, now_ms, allow_shrink);
+    }
+
+    fn update_allocation(&mut self, start: f64, end: f64, now_ms: f64, allow_shrink: bool) {
         if end <= start {
             return;
         }
+        let (start, end) = match self.band_allocation {
+            Some((old_start, old_end)) if !allow_shrink => {
+                if start >= old_start && end <= old_end {
+                    (old_start, old_end)
+                } else {
+                    (start.min(old_start), end.max(old_end))
+                }
+            }
+            _ => (start, end),
+        };
+        if self.band_allocation == Some((start, end)) {
+            return;
+        }
         self.band_allocation = Some((start, end));
-        let (start, end) = self.with_allocation(start, end);
         if start != self.band_applied_start || end - start != self.band_applied_len {
             self.apply_band_exact(start, end - start, now_ms);
         }

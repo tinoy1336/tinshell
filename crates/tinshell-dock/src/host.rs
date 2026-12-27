@@ -1041,6 +1041,11 @@ impl DockApp {
             .set_applet_attention("screengrab", models.screengrab.attention);
         let now = self.host_now_ms as f64;
         self.sync_applet_visibility();
+        let allow_shrink = !self.row.is_revealed()
+            && !self.row.is_revealing()
+            && !self.row.is_animating()
+            && !self.row.is_move_mode();
+        self.refresh_allocation_band(now, allow_shrink);
         if self.row.is_revealing() || self.row.is_animating() {
             self.router
                 .recompute_band(&self.row, &self.typed_config, now);
@@ -2804,12 +2809,14 @@ impl DockApp {
             RowAction::None => {}
             RowAction::Collapse => {
                 self.row.complete_session(now_ms);
+                self.refresh_allocation_band(now_ms, true);
                 let events = self
                     .router
                     .settle_band(&self.row, &self.typed_config, now_ms);
                 self.apply_route_events(events, now_ms);
             }
             RowAction::SettleBand => {
+                self.refresh_allocation_band(now_ms, true);
                 let events = self
                     .router
                     .settle_band(&self.row, &self.typed_config, now_ms);
@@ -8144,6 +8151,7 @@ mod tests {
             app.models.tablet = true;
             app.sync_model_visibility();
             let mut t = settle_row_animations(&mut app, 1_000);
+            app.router.note_geometry_commit(-1_000.0);
             if expanded {
                 pointer_enter(&mut app, "overflow", t + 100);
                 t = settle_row_animations(&mut app, t + 200);
@@ -8162,6 +8170,13 @@ mod tests {
                 .map(|entry| (entry.name.clone(), entry.slot))
                 .collect();
             let before_spec = app.layer_specs()[0].clone();
+            let before_alloc = app
+                .row
+                .allocation_band(app.typed_config.layout.icon_size)
+                .unwrap();
+            let before_width = (before_alloc.1 - before_alloc.0).round() as u32;
+            let before_revision = app.bindings_revision;
+            let before_fingerprints = app.scene_window_fingerprints();
             app.models.tablet = false;
             app.sync_model_visibility();
             t = settle_row_animations(&mut app, t + 100);
@@ -8266,10 +8281,47 @@ mod tests {
                 }
                 t = now;
             }
+            let shrunk_alloc = app
+                .row
+                .allocation_band(app.typed_config.layout.icon_size)
+                .unwrap();
+            let shrunk_width = (shrunk_alloc.1 - shrunk_alloc.0).round() as u32;
+            let min_delta = (2.0
+                * (app.typed_config.layout.icon_size + app.typed_config.layout.spacing))
+                .round() as u32;
+            assert!(
+                before_width >= shrunk_width + min_delta,
+                "{label}: allocation width {before_width} -> {shrunk_width}, expected at least {min_delta} shrink"
+            );
+            assert_eq!(
+                app.layer_specs()[0].wire_size().0,
+                shrunk_width,
+                "{label}: pill layer did not shrink to the new allocation"
+            );
+            assert_eq!(
+                app.router.band_len.round() as u32,
+                shrunk_width,
+                "{label}: router band did not shrink to the new allocation"
+            );
+            assert_ne!(
+                app.bindings_revision, before_revision,
+                "{label}: bindings revision did not change after band shrink"
+            );
+            assert_ne!(
+                app.scene_window_fingerprints(),
+                before_fingerprints,
+                "{label}: window fingerprints did not recompute after band shrink"
+            );
+            assert!(
+                app.layer_specs()[0].margins != before_spec.margins
+                    || app.layer_specs()[0].wire_size() != before_spec.wire_size(),
+                "{label}: layer geometry did not recompute after shrink"
+            );
 
             app.models.tablet = true;
             app.sync_model_visibility();
             t = settle_row_animations(&mut app, t + 100);
+            app.router.note_geometry_commit(-1_000.0);
             if expanded {
                 pointer_enter(&mut app, "overflow", t + 100);
                 t = settle_row_animations(&mut app, t + 200);
@@ -8304,6 +8356,15 @@ mod tests {
                 }
                 seen.push((entry.slot, entry.name.clone()));
             }
+            let restored_alloc = app
+                .row
+                .allocation_band(app.typed_config.layout.icon_size)
+                .unwrap();
+            assert_eq!(
+                (restored_alloc.1 - restored_alloc.0).round() as u32,
+                before_width,
+                "{label}: tablet mode did not restore the allocation width"
+            );
             let _ = t;
         }
     }
@@ -8315,6 +8376,7 @@ mod tests {
         app.models.tablet = true;
         app.sync_model_visibility();
         let mut now = settle_row_animations(&mut app, 1_000);
+        app.router.note_geometry_commit(-1_000.0);
         pointer_enter(&mut app, "overflow", now + 100);
         now = settle_row_animations(&mut app, now + 200);
         assert!(app.row.is_revealed());
@@ -8325,6 +8387,13 @@ mod tests {
             .map(|entry| (entry.name.clone(), entry.slot))
             .collect();
         let before_spec = app.layer_specs()[0].clone();
+        let before_alloc = app
+            .row
+            .allocation_band(app.typed_config.layout.icon_size)
+            .unwrap();
+        let before_width = (before_alloc.1 - before_alloc.0).round() as u32;
+        let before_revision = app.bindings_revision;
+        let before_fingerprints = app.scene_window_fingerprints();
         app.models.tablet = false;
         app.sync_model_visibility();
         now = settle_row_animations(&mut app, now + 100);
@@ -8399,6 +8468,192 @@ mod tests {
             app.row.entry("keyboard").is_some_and(|entry| entry.hidden),
             "keyboard applet did not finish hidden after collapse"
         );
+        let after_alloc = app
+            .row
+            .allocation_band(app.typed_config.layout.icon_size)
+            .unwrap();
+        let after_width = (after_alloc.1 - after_alloc.0).round() as u32;
+        let min_delta = (2.0
+            * (app.typed_config.layout.icon_size + app.typed_config.layout.spacing))
+            .round() as u32;
+        assert!(
+            before_width >= after_width + min_delta,
+            "pill allocation did not shrink after tablet applets collapsed: {before_width} -> {after_width}"
+        );
+        assert_eq!(app.layer_specs()[0].wire_size().0, after_width);
+        assert_eq!(app.router.band_len.round() as u32, after_width);
+        assert_ne!(app.bindings_revision, before_revision);
+        assert_ne!(app.scene_window_fingerprints(), before_fingerprints);
+        assert!(
+            app.layer_specs()[0].wire_size() != before_spec.wire_size()
+                || app.layer_specs()[0].margins != before_spec.margins,
+            "pill layer geometry did not recompute after shrink"
+        );
+    }
+
+    #[test]
+    fn touch_tablet_deferred_overflow_collapses_and_shrinks_band() {
+        for mode in [OverflowMode::Auto, OverflowMode::Hide] {
+            let label = format!("touch {mode:?}");
+            let mode_step = match mode {
+                OverflowMode::Hide => 0.0,
+                OverflowMode::Show => 1.0,
+                OverflowMode::Auto => 2.0,
+            };
+            let mut app = overflow_dock_app("touch-tablet-shrink", "top-middle", mode);
+            app.models.tablet_seeded = true;
+            app.models.tablet = true;
+            app.sync_model_visibility();
+            let mut now = settle_row_animations(&mut app, 1_000);
+            let (ox, oy) = point_for(&app, "overflow");
+            send_touch(&mut app, TouchPhase::Down, ox, oy, now + 100);
+            send_touch(&mut app, TouchPhase::Up, ox, oy, now + 110);
+            assert!(
+                app.row.is_overflow_panel_open(),
+                "{label}: touch did not open overflow"
+            );
+            now = settle_row_animations(&mut app, now + 200);
+            assert!(app.row.is_revealed(), "{label}: overflow not revealed");
+            let before_spec = app.layer_specs()[0].clone();
+            let before_alloc = app
+                .row
+                .allocation_band(app.typed_config.layout.icon_size)
+                .unwrap();
+            let before_width = (before_alloc.1 - before_alloc.0).round() as u32;
+            let before_revision = app.bindings_revision;
+            let before_fingerprints = app.scene_window_fingerprints();
+
+            app.models.tablet = false;
+            app.sync_model_visibility();
+            now += 100;
+            app.tick(now);
+            assert!(
+                app.row.is_revealed(),
+                "{label}: tablet change collapsed reveal"
+            );
+            for name in ["workspaces", "keyboard"] {
+                assert!(
+                    app.row.entry(name).is_some_and(|entry| !entry.hidden),
+                    "{label}: {name} vanished before overflow collapse"
+                );
+            }
+            assert_eq!(app.layer_specs()[0].wire_size(), before_spec.wire_size());
+            assert_eq!(app.layer_specs()[0].margins, before_spec.margins);
+
+            let (sx, sy) = step_point(&app, "overflow", mode_step);
+            let tap_ms = now + 100;
+            send_touch(&mut app, TouchPhase::Down, sx, sy, tap_ms);
+            send_touch(&mut app, TouchPhase::Motion, sx + 1.0, sy, tap_ms + 5);
+            send_touch(&mut app, TouchPhase::Up, sx + 1.0, sy, tap_ms + 10);
+            assert!(
+                app.row.is_overflow_panel_open(),
+                "{label}: tap closed panel"
+            );
+            let touch_close_ms = app.typed_config.timing.touch_close_ms as u64;
+            assert_eq!(
+                app.panel_auto_close.deadline_ms(),
+                Some((tap_ms + 10 + touch_close_ms) as f64),
+                "{label}: touch tap did not rearm the close timeout"
+            );
+            assert!(!app.panel_auto_close.touch_held());
+            now = tap_ms + 10;
+            let timer_ms = now + touch_close_ms;
+            app.tick(timer_ms - 1);
+            assert!(
+                app.row.is_overflow_panel_open(),
+                "{label}: closed before touch timeout"
+            );
+            app.tick(timer_ms);
+            let grace = app.typed_config.timing.leave_grace.ceil() as u64;
+            now = timer_ms + grace;
+            app.tick(now);
+            assert!(
+                app.live.panel.closing,
+                "{label}: touch timeout did not start panel close"
+            );
+            assert_eq!(
+                app.row.entry("workspaces").map(|entry| entry.hidden),
+                Some(false)
+            );
+            // Touch motion while the panel is closing must not reopen it as a
+            // pointer-origin panel without an auto-close timer.
+            let (cx, cy) = step_point(&app, "overflow", mode_step);
+            app.handle_window_event(
+                &WindowEvent::Touch {
+                    window: WindowId(1),
+                    phase: TouchPhase::Motion,
+                    id: 1,
+                    x: cx,
+                    y: cy,
+                },
+                now + 10,
+            );
+            now += 10;
+            let mut collapsed = false;
+            for _ in 0..2000 {
+                if !app.row.is_revealed()
+                    && !app.row.is_revealing()
+                    && !app.row.is_animating()
+                    && !app.row.is_overflow_panel_open()
+                    && !app.live.panel_open("overflow")
+                    && app.live.panel.name.is_none()
+                {
+                    collapsed = true;
+                    break;
+                }
+                let Some(deadline) = app.next_deadline_ms() else {
+                    break;
+                };
+                now = deadline.max(now + 1);
+                app.tick(now);
+                if now > timer_ms + 20_000 {
+                    break;
+                }
+            }
+            assert!(
+                collapsed,
+                "{label}: touch overflow stuck expanded revealed={} panel_open={} live={:?} auto_dl={:?} holds={:?} cursor={:?}",
+                app.row.is_revealed(),
+                app.row.is_overflow_panel_open(),
+                app.live.panel.name,
+                app.panel_auto_close.deadline_ms(),
+                app.touch_holds,
+                app.row.cursor_inside()
+            );
+            assert!(!app.row.is_revealed(), "{label}: row stayed expanded");
+            for name in ["workspaces", "keyboard"] {
+                assert!(
+                    app.row.entry(name).is_some_and(|entry| entry.hidden),
+                    "{label}: {name} not removed after collapse"
+                );
+            }
+            let after_alloc = app
+                .row
+                .allocation_band(app.typed_config.layout.icon_size)
+                .unwrap();
+            let after_width = (after_alloc.1 - after_alloc.0).round() as u32;
+            let min_delta = (2.0
+                * (app.typed_config.layout.icon_size + app.typed_config.layout.spacing))
+                .round() as u32;
+            assert!(
+                before_width >= after_width + min_delta,
+                "{label}: allocation width {before_width} -> {after_width}, expected at least {min_delta} shrink"
+            );
+            assert_eq!(app.layer_specs()[0].wire_size().0, after_width);
+            assert_eq!(app.router.band_len.round() as u32, after_width);
+            assert_ne!(app.bindings_revision, before_revision);
+            assert_ne!(
+                app.scene_window_fingerprints(),
+                before_fingerprints,
+                "{label}: window fingerprints did not recompute after shrink"
+            );
+            assert!(
+                app.layer_specs()[0].wire_size() != before_spec.wire_size()
+                    || app.layer_specs()[0].margins != before_spec.margins,
+                "{label}: layer geometry did not recompute after shrink"
+            );
+            assert!(app.touch_holds.is_empty());
+        }
     }
 
     fn overflow_dock_app(name: &str, position: &str, mode: OverflowMode) -> DockApp {
