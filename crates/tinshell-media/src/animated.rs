@@ -118,6 +118,8 @@ pub struct DecodedAnimation {
     pub width: u32,
     pub height: u32,
     pub frames: Vec<AnimationFrame>,
+    /// Netscape/ANIMEXTS loop count stored in a GIF, `None` when absent.
+    pub loop_count: Option<u32>,
 }
 
 /// Decode a GIF or WebP animation into composed RGBA frames.
@@ -167,6 +169,7 @@ pub fn decode_webp(bytes: &[u8]) -> Result<DecodedAnimation, String> {
         width,
         height,
         frames,
+        loop_count: None,
     })
 }
 
@@ -199,6 +202,7 @@ pub fn decode_gif(bytes: &[u8]) -> Result<DecodedAnimation, String> {
     let mut delay_ms = 0u64;
     let mut disposal = 0u8;
     let mut transparent: Option<u8> = None;
+    let mut loop_count: Option<u32> = None;
 
     while let Some(&block) = bytes.get(pos) {
         pos += 1;
@@ -226,6 +230,39 @@ pub fn decode_gif(bytes: &[u8]) -> Result<DecodedAnimation, String> {
                         pos += size as usize;
                         if bytes.get(pos) == Some(&0) {
                             pos += 1;
+                        }
+                    }
+                    0xff => {
+                        let Some(&size) = bytes.get(pos) else {
+                            break;
+                        };
+                        pos += 1;
+                        let id_len = size as usize;
+                        if pos + id_len > bytes.len() {
+                            break;
+                        }
+                        let id = &bytes[pos..pos + id_len];
+                        pos += id_len;
+                        if id == b"NETSCAPE2.0" || id == b"ANIMEXTS1.0" {
+                            while let Some(&sub_size) = bytes.get(pos) {
+                                pos += 1;
+                                if sub_size == 0 {
+                                    break;
+                                }
+                                let len = sub_size as usize;
+                                if pos + len > bytes.len() {
+                                    break;
+                                }
+                                if len >= 3 && bytes[pos] == 1 {
+                                    loop_count = Some(u32::from(u16::from_le_bytes([
+                                        bytes[pos + 1],
+                                        bytes[pos + 2],
+                                    ])));
+                                }
+                                pos += len;
+                            }
+                        } else {
+                            skip_sub_blocks(bytes, &mut pos);
                         }
                     }
                     _ => skip_sub_blocks(bytes, &mut pos),
@@ -328,6 +365,7 @@ pub fn decode_gif(bytes: &[u8]) -> Result<DecodedAnimation, String> {
         width: width as u32,
         height: height as u32,
         frames,
+        loop_count,
     })
 }
 
@@ -728,6 +766,27 @@ pub(crate) mod tests {
         assert_eq!(player.scaled_size(192, 96), (96, 48));
         assert_eq!(player.scaled_size(0, 96), (0, 0));
         assert_eq!(player.max_px(), 96);
+    }
+
+    fn with_loop_count(mut bytes: Vec<u8>, loops: u16) -> Vec<u8> {
+        let mut extension = vec![0x21, 0xff, 0x0b];
+        extension.extend_from_slice(b"NETSCAPE2.0");
+        extension.extend_from_slice(&[0x03, 0x01]);
+        extension.extend_from_slice(&loops.to_le_bytes());
+        extension.push(0);
+        bytes.splice(19..19, extension);
+        bytes
+    }
+
+    #[test]
+    fn gif_netscape_loop_count_is_decoded() {
+        let plain = decode_gif(&two_frame_gif()).unwrap();
+        assert_eq!(plain.loop_count, None);
+        let looping = decode_gif(&with_loop_count(two_frame_gif(), 0)).unwrap();
+        assert_eq!(looping.loop_count, Some(0));
+        assert_eq!(looping.frames.len(), 2);
+        let finite = decode_gif(&with_loop_count(two_frame_gif(), 3)).unwrap();
+        assert_eq!(finite.loop_count, Some(3));
     }
 
     #[test]

@@ -1018,8 +1018,16 @@ impl AnnotateApp {
                 return;
             }
         };
-        let surface = match tinshell_ui::decode_still(&pasted.bytes) {
-            Ok(surface) => surface,
+        let decoded = if crate::animation::is_gif_bytes(&pasted.bytes) {
+            crate::animation::decode_gif_document(&pasted.bytes)
+                .map(|(surface, animation)| (surface, Some(animation)))
+        } else {
+            tinshell_ui::decode_still(&pasted.bytes)
+                .map(|surface| (surface, None))
+                .map_err(|error| error.to_string())
+        };
+        let (surface, animation) = match decoded {
+            Ok(decoded) => decoded,
             Err(error) => {
                 self.logger.log(&format!("paste refused — {error}"));
                 self.editors[index].set_flash("cannot paste image");
@@ -1027,7 +1035,7 @@ impl AnnotateApp {
             }
         };
         self.loads.remove(&editor_id);
-        self.editors[index].load_pasted_image(surface, &pasted.name);
+        self.editors[index].load_pasted_animation(surface, animation, &pasted.name);
         if !self.editors.iter().any(|editor| editor.loading) {
             self.load_frame_ms = None;
         }
@@ -1057,6 +1065,11 @@ impl AnnotateApp {
                 self.logger.log(&format!("drop refused — {error}"));
                 let flash = if error.starts_with("file not found") {
                     "file not found"
+                } else if error.contains("frame limit")
+                    || error.contains("edge limit")
+                    || error.contains("pixel limit")
+                {
+                    "animation refused"
                 } else {
                     "not an image"
                 };
@@ -1917,6 +1930,35 @@ mod tests {
             },
         )
         .unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn gif_bytes_with(width: u32, height: u32, frames: &[([u8; 4], u32)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+            encoder
+                .set_repeat(image::codecs::gif::Repeat::Infinite)
+                .unwrap();
+            for (colour, delay_ms) in frames {
+                let image = image::RgbaImage::from_pixel(width, height, image::Rgba(*colour));
+                encoder
+                    .encode_frame(image::Frame::from_parts(
+                        image,
+                        0,
+                        0,
+                        image::Delay::from_numer_denom_ms(*delay_ms, 1),
+                    ))
+                    .unwrap();
+            }
+        }
+        bytes
+    }
+
+    fn fixture_gif(dir: &Path, name: &str) -> PathBuf {
+        let bytes = gif_bytes_with(4, 4, &[([255, 0, 0, 255], 100), ([0, 0, 255, 255], 200)]);
         let path = dir.join(name);
         std::fs::write(&path, bytes).unwrap();
         path
@@ -3949,6 +3991,102 @@ mod tests {
             &key,
             &plain(PointerKind::Release(0x110), cx + 12.0, cy, None),
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gif_open_decodes_animation_off_thread_and_defaults_save_as_to_gif() {
+        let dir = scratch("gif-open");
+        let mut app = test_app(&dir);
+        let gif = fixture_gif(&dir, "loop.gif");
+        let id = app
+            .open_editor(Some(&gif.to_string_lossy()), Some(&dir))
+            .unwrap();
+        settle_loading(&mut app);
+        let editor = app.editor(id).unwrap();
+        assert_eq!(editor.title(), "loop.gif");
+        let animation = editor.image.as_ref().unwrap().animation.as_ref().unwrap();
+        assert_eq!(animation.frames.len(), 2);
+        assert_eq!(animation.loop_count, Some(0));
+        assert_eq!((animation.width, animation.height), (4, 4));
+        assert!(app.open_save_as_dialog(id));
+        assert_eq!(app.save_dialogs[0].name.text(), "loop-annotated.gif");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn paste_gif_keeps_animation_in_memory_and_offers_gif_default() {
+        let dir = scratch("gif-paste");
+        let mut app = test_app(&dir);
+        let id = app.open_empty();
+        app.clipboard = Box::new(FakeImageClipboard {
+            result: Some(Ok(Some(PastedImage {
+                bytes: gif_bytes_with(4, 4, &[([255, 0, 0, 255], 100), ([0, 0, 255, 255], 200)]),
+                name: "pasted-image.gif".into(),
+            }))),
+        });
+        let key = format!("annotate-{id}");
+        app.window_event(&key, &ctrl_key("v"));
+        let editor = app.editor(id).unwrap();
+        assert!(editor.in_memory);
+        assert_eq!(editor.title(), "pasted-image.gif");
+        assert!(editor.source_path.is_none());
+        assert!(editor.working_path.is_none());
+        assert!(!editor.dirty);
+        let animation = editor.image.as_ref().unwrap().animation.as_ref().unwrap();
+        assert_eq!(animation.frames.len(), 2);
+        assert_eq!(animation.loop_count, Some(0));
+        assert!(app.build_session().windows.is_empty());
+        assert!(app.open_save_as_dialog(id));
+        assert_eq!(
+            app.save_dialogs[0].name.text(),
+            "pasted-image-annotated.gif"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dropping_a_gif_keeps_animation_and_refuses_an_oversized_gif() {
+        let dir = scratch("gif-app-drop");
+        let mut app = test_app(&dir);
+        let png = fixture(&dir, "shot.png");
+        let gif = fixture_gif(&dir, "loop.gif");
+        let big = dir.join("big.gif");
+        std::fs::write(&big, gif_bytes_with(4097, 1, &[([10, 20, 30, 255], 100)])).unwrap();
+        let id = app.open_resolved(&png);
+        let key = format!("annotate-{id}");
+        app.editor_mut(id)
+            .unwrap()
+            .push_stroke(crate::tools::Stroke::Arrow {
+                colour: "#ffffff".into(),
+                width: 2.0,
+                from: [0.0, 0.0],
+                to: [4.0, 4.0],
+            });
+        let drop = |paths: Vec<String>| WindowEvent::DndDrop {
+            window: tinshell_app::WindowId(1),
+            x: 10.0,
+            y: 70.0,
+            paths,
+            action: tinshell_app::DragAction::Copy,
+        };
+        app.window_event(&key, &drop(vec![gif.to_string_lossy().into_owned()]));
+        let editor = app.editor(id).unwrap();
+        assert_eq!(editor.image.as_ref().unwrap().path, gif);
+        let animation = editor.image.as_ref().unwrap().animation.as_ref().unwrap();
+        assert_eq!(animation.frames.len(), 2);
+        assert!(editor.strokes.is_empty());
+        assert!(!editor.dirty);
+        app.editor_mut(id).unwrap().undo();
+        let editor = app.editor(id).unwrap();
+        assert_eq!(editor.image.as_ref().unwrap().path, png);
+        assert!(editor.image.as_ref().unwrap().animation.is_none());
+        assert_eq!(editor.strokes.len(), 1);
+        assert!(editor.dirty);
+        app.window_event(&key, &drop(vec![big.to_string_lossy().into_owned()]));
+        let editor = app.editor(id).unwrap();
+        assert_eq!(editor.flash.as_deref(), Some("animation refused"));
+        assert_eq!(editor.image.as_ref().unwrap().path, png);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -12,12 +12,19 @@ use crate::tools::{Stroke, render_stroke};
 
 /// Append `suffix` to the source file's stem and use the `.png` extension.
 pub fn export_path(source: &Path, suffix: &str) -> PathBuf {
+    export_path_for(source, suffix, false)
+}
+
+/// Append `suffix` to the source file's stem, using `.gif` for an animated
+/// GIF document and `.png` otherwise.
+pub fn export_path_for(source: &Path, suffix: &str, animated: bool) -> PathBuf {
     let base = source
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let stem = strip_extension(&base);
-    let name = format!("{stem}{suffix}.png");
+    let extension = if animated { "gif" } else { "png" };
+    let name = format!("{stem}{suffix}.{extension}");
     match source.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
         _ => PathBuf::from(name),
@@ -106,6 +113,18 @@ mod tests {
     use super::*;
     use tinshell_draw::{Paint, Rect};
     use tinshell_ui::{HeadlessSurface, RenderTarget};
+
+    #[test]
+    fn export_path_for_uses_gif_for_animated_documents() {
+        assert_eq!(
+            export_path_for(Path::new("/tmp/loop.gif"), "-annotated", true),
+            PathBuf::from("/tmp/loop-annotated.gif")
+        );
+        assert_eq!(
+            export_path_for(Path::new("/tmp/shot.png"), "-annotated", false),
+            PathBuf::from("/tmp/shot-annotated.png")
+        );
+    }
 
     #[test]
     fn export_path_replaces_extension_with_annotated_png() {

@@ -8,18 +8,20 @@ use std::thread;
 
 use cairo::{Format, ImageSurface};
 
-use crate::export::load_image;
+use crate::animation::{Animation, decode_document_file};
 
-/// Pixel buffer moved from the decode worker to the UI thread.
+/// Pixel buffer and optional GIF animation moved from the decode worker to the
+/// UI thread.
 struct DecodedImage {
     width: i32,
     height: i32,
     stride: i32,
     data: Vec<u8>,
+    animation: Option<Animation>,
 }
 
 impl DecodedImage {
-    fn from_surface(surface: ImageSurface) -> Result<Self, String> {
+    fn from_document(surface: ImageSurface, animation: Option<Animation>) -> Result<Self, String> {
         surface.flush();
         let width = surface.width();
         let height = surface.height();
@@ -40,18 +42,20 @@ impl DecodedImage {
             height,
             stride,
             data,
+            animation,
         })
     }
 
-    fn into_surface(self) -> Result<ImageSurface, String> {
-        ImageSurface::create_for_data(
+    fn into_parts(self) -> Result<(ImageSurface, Option<Animation>), String> {
+        let surface = ImageSurface::create_for_data(
             self.data,
             Format::ARgb32,
             self.width,
             self.height,
             self.stride,
         )
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        Ok((surface, self.animation))
     }
 }
 
@@ -72,9 +76,9 @@ impl PendingImageLoad {
         thread::Builder::new()
             .name("tinshell-annotate-load".to_string())
             .spawn(move || {
-                let result = load_image(&worker_path)
-                    .map_err(|error| error.to_string())
-                    .and_then(DecodedImage::from_surface);
+                let result = decode_document_file(&worker_path).and_then(|(surface, animation)| {
+                    DecodedImage::from_document(surface, animation)
+                });
                 if !worker_cancel.load(Ordering::Relaxed) {
                     let _ = sender.send(result);
                 }
@@ -97,11 +101,11 @@ impl PendingImageLoad {
     }
 
     /// Non-blocking poll: `None` while the worker runs, `Some` once finished.
-    pub fn poll(&self) -> Option<Result<ImageSurface, String>> {
+    pub fn poll(&self) -> Option<Result<(ImageSurface, Option<Animation>), String>> {
         match self.receiver.try_recv() {
             Ok(result) => Some(
                 result
-                    .and_then(DecodedImage::into_surface)
+                    .and_then(DecodedImage::into_parts)
                     .map_err(|error| error.to_string()),
             ),
             Err(TryRecvError::Empty) => None,

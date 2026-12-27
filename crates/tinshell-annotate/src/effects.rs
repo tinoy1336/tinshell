@@ -8,6 +8,10 @@ use std::process::{Command, Stdio};
 pub trait SideEffects {
     fn notify_saved(&self, path: &Path);
     fn copy_image_file(&self, path: &Path);
+    /// Copy an image with its MIME type; defaults to the PNG path for mocks.
+    fn copy_image_file_mime(&self, path: &Path, _mime: &str) {
+        self.copy_image_file(path);
+    }
     fn copy_text(&self, text: &str);
 }
 
@@ -29,7 +33,16 @@ impl SideEffects for SystemEffects {
     }
 
     fn copy_image_file(&self, path: &Path) {
-        let command_line = format!("wl-copy -t image/png < {}", shell_quote(path));
+        self.copy_image_file_mime(path, "image/png");
+    }
+
+    fn copy_image_file_mime(&self, path: &Path, mime: &str) {
+        let mime = if mime == "image/gif" {
+            "image/gif"
+        } else {
+            "image/png"
+        };
+        let command_line = format!("wl-copy -t {mime} < {}", shell_quote(path));
         let mut command = Command::new("/bin/sh");
         command.arg("-c").arg(command_line);
         spawn_and_reap(command);

@@ -12,10 +12,11 @@ use tinshell_ui::scroll::{FlickScroll, ScrollSource};
 use tinshell_ui::{Key, Modifiers, TextInput, WidgetId};
 use tinshell_window::{WindowAppId, WindowIdentity, WindowSpec};
 
+use crate::animation::{Animation, decode_document_file, encode_gif};
 use crate::canvas::{LoadedImage, fit_transform, window_to_image};
 use crate::config::AnnotateConfig;
 use crate::effects::SideEffects;
-use crate::export::{export_path, load_image, render_composite, write_png};
+use crate::export::{export_path_for, render_composite, write_png};
 use crate::layout::{
     CARD_MIN_HEIGHT, CARD_MIN_WIDTH, POPOVER_BORDER, POPOVER_PAD, PopoverLayout, hit_map,
     layout as compute_layout, layout_popovers, slider_x_for_width, width_from_slider_x,
@@ -169,14 +170,18 @@ fn snapshot_from_payload(snapshot: &AnnotateDocumentSnapshot) -> Option<Document
         .as_deref()
         .or(snapshot.source_path.as_deref())?;
     let path = PathBuf::from(path_text);
-    let surface = load_image(&path).ok()?;
+    let (surface, animation) = decode_document_file(&path).ok()?;
     let source_path = snapshot
         .source_path
         .as_ref()
         .map(PathBuf::from)
         .or_else(|| Some(path.clone()));
     Some(DocumentSnapshot {
-        image: Some(LoadedImage { path, surface }),
+        image: Some(LoadedImage {
+            path,
+            surface,
+            animation,
+        }),
         strokes: snapshot.strokes.clone(),
         working_path: snapshot.working_path.as_ref().map(PathBuf::from),
         source_path,
@@ -534,8 +539,8 @@ impl EditorWindow {
             self.sync_status();
             return;
         }
-        match load_image(path) {
-            Ok(surface) => self.adopt_image(path, surface),
+        match decode_document_file(path) {
+            Ok((surface, animation)) => self.adopt_image(path, surface, animation),
             Err(error) => {
                 self.error = Some(format!("cannot load image: {error}"));
                 self.image = None;
@@ -547,7 +552,7 @@ impl EditorWindow {
         self.sync_status();
     }
 
-    fn adopt_image(&mut self, path: &Path, surface: ImageSurface) {
+    fn adopt_image(&mut self, path: &Path, surface: ImageSurface, animation: Option<Animation>) {
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -555,6 +560,7 @@ impl EditorWindow {
         self.image = Some(LoadedImage {
             path: path.to_path_buf(),
             surface,
+            animation,
         });
         self.source_path = Some(path.to_path_buf());
         self.title_base = name.clone();
@@ -583,9 +589,13 @@ impl EditorWindow {
     }
 
     /// Apply a finished background load or surface its failure cleanly.
-    pub fn finish_loading(&mut self, path: &Path, result: Result<ImageSurface, String>) {
+    pub fn finish_loading(
+        &mut self,
+        path: &Path,
+        result: Result<(ImageSurface, Option<Animation>), String>,
+    ) {
         match result {
-            Ok(surface) => self.adopt_image(path, surface),
+            Ok((surface, animation)) => self.adopt_image(path, surface, animation),
             Err(error) => {
                 self.loading = false;
                 self.loading_frame = 0;
@@ -658,7 +668,8 @@ impl EditorWindow {
         if !path.is_file() {
             return Err(format!("file not found: {}", path.display()));
         }
-        let surface = load_image(path).map_err(|error| format!("not an image: {error}"))?;
+        let (surface, animation) =
+            decode_document_file(path).map_err(|error| format!("not an image: {error}"))?;
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -668,6 +679,7 @@ impl EditorWindow {
             image: Some(LoadedImage {
                 path: path.to_path_buf(),
                 surface,
+                animation,
             }),
             strokes: Vec::new(),
             working_path: None,
@@ -687,6 +699,17 @@ impl EditorWindow {
 
     /// Replace the document with an in-memory pasted image surface.
     pub fn load_pasted_image(&mut self, surface: ImageSurface, name: &str) {
+        self.load_pasted_animation(surface, None, name);
+    }
+
+    /// Replace the document with an in-memory pasted image and its GIF
+    /// animation, when present.
+    pub fn load_pasted_animation(
+        &mut self,
+        surface: ImageSurface,
+        animation: Option<Animation>,
+        name: &str,
+    ) {
         self.error = None;
         self.working_path = None;
         self.source_path = None;
@@ -695,6 +718,7 @@ impl EditorWindow {
         self.image = Some(LoadedImage {
             path: PathBuf::from(name),
             surface,
+            animation,
         });
         self.title_base = name.to_string();
         self.frame.set_title(name);
@@ -1617,9 +1641,11 @@ impl EditorWindow {
         let Some(image) = &self.image else {
             return SaveResult::error("no image loaded");
         };
-        let path = self.working_path.clone().unwrap_or_else(|| {
-            export_path(&image.path, &AnnotateConfig::from_store(config).suffix)
-        });
+        let suffix = AnnotateConfig::from_store(config).suffix;
+        let path = self
+            .working_path
+            .clone()
+            .unwrap_or_else(|| export_path_for(&image.path, &suffix, image.animation.is_some()));
         self.write_composite(&path, config, effects)
     }
 
@@ -1651,12 +1677,26 @@ impl EditorWindow {
         let Some(image) = &self.image else {
             return SaveResult::error("no image loaded");
         };
-        let composite = match render_composite(&image.surface, &self.strokes) {
-            Ok(surface) => surface,
-            Err(error) => return SaveResult::error(error.to_string()),
-        };
-        if let Err(error) = write_png(&composite, path) {
-            return SaveResult::error(error.to_string());
+        let is_gif = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("gif"));
+        if is_gif {
+            let bytes = match encode_gif(&image.surface, image.animation.as_ref(), &self.strokes) {
+                Ok(bytes) => bytes,
+                Err(error) => return SaveResult::error(error),
+            };
+            if let Err(error) = std::fs::write(path, bytes) {
+                return SaveResult::error(format!("io failed: {error}"));
+            }
+        } else {
+            let composite = match render_composite(&image.surface, &self.strokes) {
+                Ok(surface) => surface,
+                Err(error) => return SaveResult::error(error.to_string()),
+            };
+            if let Err(error) = write_png(&composite, path) {
+                return SaveResult::error(error.to_string());
+            }
         }
         self.working_path = Some(path.to_path_buf());
         self.dirty = false;
@@ -1668,11 +1708,30 @@ impl EditorWindow {
         SaveResult::ok(Some(path.to_path_buf()))
     }
 
-    /// Put the annotated image on the clipboard through a scratch PNG.
+    /// Put the annotated image on the clipboard through a scratch file in
+    /// its natural format: animated GIF when the document carries frames,
+    /// otherwise PNG.
     pub fn copy_image(&mut self, paths: &Paths, effects: &dyn SideEffects) -> SaveResult {
         let Some(image) = &self.image else {
             return SaveResult::error("no image loaded");
         };
+        if image.animation.is_some() {
+            let bytes = match encode_gif(&image.surface, image.animation.as_ref(), &self.strokes) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    self.set_flash("copy failed");
+                    return SaveResult::error(error);
+                }
+            };
+            let scratch = paths.runtime_home.join("annotate-copy.gif");
+            if let Err(error) = std::fs::write(&scratch, bytes) {
+                self.set_flash("copy failed");
+                return SaveResult::error(format!("io failed: {error}"));
+            }
+            effects.copy_image_file_mime(&scratch, "image/gif");
+            self.set_flash("copied");
+            return SaveResult::ok(None);
+        }
         let composite = match render_composite(&image.surface, &self.strokes) {
             Ok(surface) => surface,
             Err(error) => {
@@ -1685,7 +1744,7 @@ impl EditorWindow {
             self.set_flash("copy failed");
             return SaveResult::error(error.to_string());
         }
-        effects.copy_image_file(&scratch);
+        effects.copy_image_file_mime(&scratch, "image/png");
         self.set_flash("copied");
         SaveResult::ok(None)
     }
@@ -1736,6 +1795,7 @@ mod tests {
     struct Recorded {
         notified: Vec<PathBuf>,
         copied_images: Vec<PathBuf>,
+        copied_mimes: Vec<String>,
         copied_texts: Vec<String>,
     }
 
@@ -1748,6 +1808,11 @@ mod tests {
 
         fn copy_image_file(&self, path: &Path) {
             self.0.borrow_mut().copied_images.push(path.to_path_buf());
+        }
+
+        fn copy_image_file_mime(&self, path: &Path, mime: &str) {
+            self.0.borrow_mut().copied_mimes.push(mime.to_string());
+            self.copy_image_file(path);
         }
 
         fn copy_text(&self, text: &str) {
@@ -1797,6 +1862,41 @@ mod tests {
             );
         })
         .unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn fixture_gif(
+        dir: &Path,
+        name: &str,
+        frames: &[([u8; 4], u32)],
+        loop_count: Option<u16>,
+    ) -> PathBuf {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+            match loop_count {
+                Some(0) => encoder
+                    .set_repeat(image::codecs::gif::Repeat::Infinite)
+                    .unwrap(),
+                Some(count) => encoder
+                    .set_repeat(image::codecs::gif::Repeat::Finite(count))
+                    .unwrap(),
+                None => {}
+            }
+            for (colour, delay_ms) in frames {
+                let image = image::RgbaImage::from_pixel(4, 4, image::Rgba(*colour));
+                encoder
+                    .encode_frame(image::Frame::from_parts(
+                        image,
+                        0,
+                        0,
+                        image::Delay::from_numer_denom_ms(*delay_ms, 1),
+                    ))
+                    .unwrap();
+            }
+        }
         let path = dir.join(name);
         std::fs::write(&path, bytes).unwrap();
         path
@@ -2543,6 +2643,150 @@ mod tests {
         assert!(editor.strokes.is_empty());
         assert!(!editor.dirty);
         assert!(!editor.can_undo());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn blue_arrow() -> Stroke {
+        Stroke::Arrow {
+            colour: "#0000ff".into(),
+            width: 20.0,
+            from: [0.0, 2.0],
+            to: [4.0, 2.0],
+        }
+    }
+
+    #[test]
+    fn gif_document_saves_animated_gif_with_strokes_on_every_frame() {
+        let (dir, _paths, config, mut state) = set_up("gif-save");
+        let gif = fixture_gif(
+            &dir,
+            "loop.gif",
+            &[([255, 0, 0, 255], 100), ([0, 0, 255, 255], 200)],
+            Some(0),
+        );
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.load(Some(&gif));
+        let animation = editor.image.as_ref().unwrap().animation.as_ref().unwrap();
+        assert_eq!(animation.frames.len(), 2);
+        assert_eq!(animation.loop_count, Some(0));
+        assert_eq!(editor.title(), "loop.gif");
+        editor.push_stroke(blue_arrow());
+        assert!(editor.dirty);
+
+        let recorded = Rc::new(RefCell::new(Recorded::default()));
+        let effects = FakeEffects(Rc::clone(&recorded));
+        let saved = editor.save(&config, &effects);
+        assert!(saved.ok, "{:?}", saved.error);
+        let out = dir.join("loop-annotated.gif");
+        assert_eq!(saved.path.as_deref(), Some(out.as_path()));
+        assert_eq!(editor.working_path.as_deref(), Some(out.as_path()));
+        assert!(!editor.dirty);
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(crate::animation::is_gif_bytes(&bytes));
+        let decoded = tinshell_media::animated::decode_gif(&bytes).unwrap();
+        assert_eq!(decoded.frames.len(), 2);
+        assert_eq!(decoded.loop_count, Some(0));
+        assert_eq!(decoded.frames[0].delay_ms, 100);
+        assert_eq!(decoded.frames[1].delay_ms, 200);
+        for frame in &decoded.frames {
+            let [r, g, b, a] = frame.pixel(2, 2);
+            assert!(b > 180 && r < 80 && g < 80 && a == 255, "{r},{g},{b},{a}");
+        }
+        assert_eq!(recorded.borrow().notified, vec![out.clone()]);
+
+        // Save-as .png produces a static first-frame PNG.
+        let png_path = dir.join("still.png");
+        let saved_png = editor.save_as(png_path.clone(), &config, &effects);
+        assert!(saved_png.ok, "{:?}", saved_png.error);
+        let png = std::fs::read(&png_path).unwrap();
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+        assert_eq!(editor.working_path.as_deref(), Some(png_path.as_path()));
+        assert_eq!(editor.title(), "still.png");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gif_copy_writes_an_animated_gif_with_image_gif_mime() {
+        let (dir, paths, config, mut state) = set_up("gif-copy");
+        let gif = fixture_gif(
+            &dir,
+            "loop.gif",
+            &[([255, 0, 0, 255], 100), ([0, 0, 255, 255], 200)],
+            Some(0),
+        );
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.load(Some(&gif));
+        editor.push_stroke(blue_arrow());
+        let recorded = Rc::new(RefCell::new(Recorded::default()));
+        let effects = FakeEffects(Rc::clone(&recorded));
+        let copied = editor.copy_image(&paths, &effects);
+        assert!(copied.ok, "{:?}", copied.error);
+        let scratch = paths.runtime_home.join("annotate-copy.gif");
+        assert_eq!(recorded.borrow().copied_images, vec![scratch.clone()]);
+        assert_eq!(recorded.borrow().copied_mimes, vec!["image/gif"]);
+        let bytes = std::fs::read(&scratch).unwrap();
+        let decoded = tinshell_media::animated::decode_gif(&bytes).unwrap();
+        assert_eq!(decoded.frames.len(), 2);
+        assert_eq!(decoded.loop_count, Some(0));
+        for frame in &decoded.frames {
+            let [r, g, b, _] = frame.pixel(2, 2);
+            assert!(b > 180 && r < 80 && g < 80, "{r},{g},{b}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gif_drop_history_undo_redo_keeps_animation_with_the_image() {
+        let (dir, _paths, config, mut state) = set_up("gif-drop");
+        let png = fixture_png(&dir, "shot.png", 40.0, 20.0);
+        let gif = fixture_gif(
+            &dir,
+            "loop.gif",
+            &[([255, 0, 0, 255], 100), ([0, 0, 255, 255], 200)],
+            Some(0),
+        );
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.load(Some(&png));
+        editor.push_stroke(arrow_stroke());
+        assert!(editor.image.as_ref().unwrap().animation.is_none());
+        editor
+            .replace_image_from_paths(&[gif.to_string_lossy().into_owned()])
+            .unwrap();
+        let animation = editor.image.as_ref().unwrap().animation.as_ref().unwrap();
+        assert_eq!(animation.frames.len(), 2);
+        assert_eq!(animation.loop_count, Some(0));
+        editor.undo();
+        assert_eq!(editor.image.as_ref().unwrap().path, png);
+        assert!(editor.image.as_ref().unwrap().animation.is_none());
+        assert_eq!(editor.strokes.len(), 1);
+        assert!(editor.dirty);
+        editor.redo();
+        assert_eq!(editor.image.as_ref().unwrap().path, gif);
+        let animation = editor.image.as_ref().unwrap().animation.as_ref().unwrap();
+        assert_eq!(animation.frames.len(), 2);
+        assert!(editor.strokes.is_empty());
+        assert!(!editor.dirty);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_as_gif_from_a_still_source_writes_a_valid_single_frame_gif() {
+        let (dir, _paths, config, mut state) = set_up("gif-from-png");
+        let png = fixture_png(&dir, "shot.png", 40.0, 20.0);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.load(Some(&png));
+        editor.push_stroke(arrow_stroke());
+        let recorded = Rc::new(RefCell::new(Recorded::default()));
+        let effects = FakeEffects(recorded);
+        let out = dir.join("converted.gif");
+        let saved = editor.save_as(out.clone(), &config, &effects);
+        assert!(saved.ok, "{:?}", saved.error);
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(crate::animation::is_gif_bytes(&bytes));
+        let decoded = tinshell_media::animated::decode_gif(&bytes).unwrap();
+        assert_eq!(decoded.frames.len(), 1);
+        assert_eq!(decoded.loop_count, None);
+        assert_eq!((decoded.width, decoded.height), (40, 20));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

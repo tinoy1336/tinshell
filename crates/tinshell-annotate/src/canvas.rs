@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use cairo::{ImageSurface, Matrix, SurfacePattern};
 use tinshell_draw::{Canvas, Rect};
 
+use crate::animation::Animation;
 use crate::tools::Stroke;
 
 /// A decoded source image bound to its file path.
@@ -12,6 +13,8 @@ use crate::tools::Stroke;
 pub struct LoadedImage {
     pub path: PathBuf,
     pub surface: ImageSurface,
+    /// Decoded GIF frames when the source is an animated GIF.
+    pub animation: Option<Animation>,
 }
 
 impl LoadedImage {
@@ -305,6 +308,7 @@ mod tests {
         let image = LoadedImage {
             path: PathBuf::from("/tmp/fixture.png"),
             surface,
+            animation: None,
         };
         let stroke = Stroke::Freehand {
             colour: "#ff0000".into(),
@@ -343,7 +347,11 @@ mod tests {
         let path = dir.join("fixture.png");
         std::fs::write(&path, bytes).unwrap();
         let surface = load_image(&path).unwrap();
-        let image = LoadedImage { path, surface };
+        let image = LoadedImage {
+            path,
+            surface,
+            animation: None,
+        };
         assert_eq!(image.width(), 3.0);
         assert_eq!(image.height(), 2.0);
         let _ = std::fs::remove_dir_all(dir);

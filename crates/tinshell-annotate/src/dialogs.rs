@@ -22,7 +22,7 @@ use tinshell_window::{WindowAppId, WindowIdentity, WindowSpec};
 use crate::canvas::paint_swatch;
 use crate::config::AnnotateConfig;
 use crate::editor::EditorWindow;
-use crate::export::export_path;
+use crate::export::export_path_for;
 use crate::style::AnnotateStyle;
 
 const SAVE_AS_WIDTH: f64 = 600.0;
@@ -394,7 +394,7 @@ impl SaveAsDialog {
         let initial_target = editor
             .working_path
             .clone()
-            .unwrap_or_else(|| export_path(&image.path, &suffix));
+            .unwrap_or_else(|| export_path_for(&image.path, &suffix, image.animation.is_some()));
         let initial_name = initial_target
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
