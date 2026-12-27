@@ -1283,6 +1283,73 @@ mod integration_tests {
     }
 
     #[test]
+    fn typing_non_conversion_queries_without_enter_records_nothing() {
+        let fixture = Fixture::new("typed-no-record");
+        let (mut app, calls) = fixture.app("typed-no-record");
+        let directory = fixture.dir.to_string_lossy().into_owned();
+        app.show();
+        app.set_query("https://example.com");
+        assert!(!app.window.results.is_empty());
+        app.tick(1_000);
+        assert!(app.window.history.is_empty());
+        app.set_query(&directory);
+        assert!(!app.window.results.is_empty());
+        app.tick(2_000);
+        assert!(app.window.history.is_empty());
+        app.hide();
+        assert!(app.window.history.is_empty());
+
+        app.show();
+        assert!(
+            app.window
+                .results
+                .iter()
+                .all(|row| row.category != RowCategory::History)
+        );
+        app.set_query("https://example.com");
+        app.handle_window_event(&key_event(0xff0d, "\r", true));
+        assert_eq!(calls.borrow().opens, vec!["https://example.com"]);
+        assert_eq!(app.window.history, vec!["https://example.com"]);
+
+        app.show();
+        app.set_query(&directory);
+        app.handle_window_event(&key_event(0xff0d, "\r", true));
+        assert_eq!(
+            calls.borrow().opens,
+            vec!["https://example.com", directory.as_str()]
+        );
+        assert_eq!(app.window.history[0], directory);
+    }
+
+    #[test]
+    fn enter_on_typed_conversion_records_it_immediately() {
+        let fixture = Fixture::new("typed-conversion-enter");
+        let (mut app, calls) = fixture.app("typed-conversion-enter");
+        app.show();
+        app.set_query("1 cup to ml");
+        assert!(app.window.history.is_empty());
+        app.handle_window_event(&key_event(0xff0d, "\r", true));
+        assert_eq!(calls.borrow().copies, vec!["1 cup = 250 mL"]);
+        assert_eq!(app.window.history, vec!["1 cup to ml"]);
+        assert!(!app.window.visible);
+    }
+
+    #[test]
+    fn conversion_chain_edited_before_settle_records_only_final_query() {
+        let fixture = Fixture::new("conversion-chain");
+        let (mut app, _) = fixture.app("conversion-chain");
+        app.show();
+        app.set_query("50 cup to ml");
+        app.tick(60);
+        assert!(app.window.history.is_empty());
+        app.set_query("500 cup to ml");
+        app.tick(100);
+        assert!(app.window.history.is_empty());
+        app.tick(1_000);
+        assert_eq!(app.window.history, vec!["500 cup to ml"]);
+    }
+
+    #[test]
     fn noninteractive_sync_edit_chain_settles_only_final_query() {
         let fixture = Fixture::new("history-sync-chain");
         let (mut app, _) = fixture.app("history-sync-chain");

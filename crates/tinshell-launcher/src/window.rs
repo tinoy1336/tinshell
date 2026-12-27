@@ -253,6 +253,17 @@ fn row_executes(action: &RowAction) -> bool {
     )
 }
 
+/// Calculator, unit and currency rows settle into history without Enter;
+/// shapes share the calculator category but require explicit activation.
+fn row_auto_commits(row: &LauncherRow) -> bool {
+    row.category == RowCategory::Calc && !row.id.starts_with("shape:")
+}
+
+fn rows_settle_history(rows: &[LauncherRow]) -> bool {
+    rows.iter()
+        .any(|row| row_auto_commits(row) && row_executes(&row.action))
+}
+
 /// Launcher window state.
 pub struct LauncherWindow {
     pub visible: bool,
@@ -441,7 +452,7 @@ impl LauncherWindow {
             let query = self.input.text().trim().to_string();
             if !query.is_empty()
                 && self.combiner.query().trim() == query
-                && self.results.iter().any(|row| row_executes(&row.action))
+                && rows_settle_history(&self.results)
             {
                 self.record_noninteractive_history(&query);
             }
@@ -532,8 +543,8 @@ impl LauncherWindow {
         self.retarget_height(store);
         if fresh {
             let query = self.input.text().trim().to_string();
-            let executable = self.results.iter().any(|row| row_executes(&row.action));
-            if !self.visible || emoji_mode || query.is_empty() || !executable {
+            let settles = rows_settle_history(&self.results);
+            if !self.visible || emoji_mode || query.is_empty() || !settles {
                 self.noninteractive_deadline_ms = None;
             } else {
                 self.suppress_noninteractive_hide = false;
@@ -811,7 +822,7 @@ impl LauncherWindow {
                 let query = self.input.text().trim().to_string();
                 if !query.is_empty()
                     && self.combiner.query().trim() == query
-                    && self.results.iter().any(|row| row_executes(&row.action))
+                    && rows_settle_history(&self.results)
                 {
                     self.record_noninteractive_history(&query);
                 }
@@ -1727,7 +1738,7 @@ impl LauncherWindow {
         if query.is_empty() || self.input.text().trim() != query {
             return;
         }
-        if !self.results.iter().any(|row| row_executes(&row.action)) {
+        if !rows_settle_history(&self.results) {
             return;
         }
         self.noninteractive_deadline_ms = None;
