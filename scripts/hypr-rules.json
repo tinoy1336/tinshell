@@ -180,6 +180,18 @@
       "owner": "media",
       "identity": "crates/tinshell-window/src/lib.rs",
       "note": "The cascade positions media instances 2 through 6 by window title.",
+      "bind": [
+        {
+          "keys": "SUPER + M",
+          "cmd": "tinshell-route media new",
+          "note": "Open a media window."
+        },
+        {
+          "keys": "SUPER + SHIFT + M",
+          "cmd": "tinshell-route media reopen-last",
+          "note": "Reopen the newest closed media window, or open a blank media window."
+        }
+      ],
       "window": [
         {
           "name": "media-float",
@@ -229,6 +241,18 @@
     {
       "owner": "annotate",
       "identity": "crates/tinshell-window/src/lib.rs",
+      "bind": [
+        {
+          "keys": "SUPER + A",
+          "cmd": "tinshell-route annotate open",
+          "note": "Open an annotate window."
+        },
+        {
+          "keys": "SUPER + SHIFT + A",
+          "cmd": "tinshell-route annotate reopen-last",
+          "note": "Reopen the newest closed annotate window, or open a blank annotate window."
+        }
+      ],
       "window": [
         {
           "name": "annotate-float",
