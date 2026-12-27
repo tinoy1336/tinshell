@@ -1509,6 +1509,11 @@ impl MediaApp {
         };
         let now = self.now_ms;
         let auto_hide = self.auto_hide_ms();
+        let prepared_art = if mode == MediaWindowMode::Transport {
+            art
+        } else {
+            None
+        };
         if let Some(window) = self.window_mut(id) {
             match restore {
                 Some(RestoreSpec::Viewer {
@@ -1532,7 +1537,6 @@ impl MediaApp {
                 }
                 Some(RestoreSpec::Transport) => {
                     window.state.end_loading();
-                    window.state.apply_art_frame(art);
                     window.pipeline.finish_restore();
                     window.state.show_controls(now, auto_hide);
                     window.still_surface = None;
@@ -1548,7 +1552,6 @@ impl MediaApp {
                 }
                 None => {
                     window.state.apply_prepared_transport(&path);
-                    window.state.apply_art_frame(art);
                     window.pipeline.open(&path);
                     window.state.show_controls(now, auto_hide);
                     window.still_surface = None;
@@ -1559,6 +1562,11 @@ impl MediaApp {
         self.refresh_preload_schedule(id);
         self.refresh_active();
         self.pump();
+        if let Some(art) = prepared_art
+            && let Some(window) = self.window_mut(id)
+        {
+            window.state.apply_art_frame(Some(art));
+        }
         self.mark_state_changed();
     }
 
@@ -4891,6 +4899,25 @@ mod tests {
             tinshell_ui::chrome::STATUS_HEIGHT
         );
         assert!(state_now.animation_frames() > 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deferred_audio_load_shows_folder_cover_art() {
+        let dir = scratch("deferred-cover");
+        let cover = dir.join("cover.png");
+        std::fs::write(&cover, png_bytes()).unwrap();
+        let track = dir.join("track.mp3");
+        std::fs::write(&track, b"no embedded tags").unwrap();
+        let track_s = track.to_string_lossy().into_owned();
+        let mut state = app(&dir);
+        state.new_surface_deferred(Some(&track_s)).unwrap();
+        settle_media_loads(&mut state);
+        let id = state.active_window_id().unwrap();
+        let window_state = state.window_state(id).unwrap();
+        assert_eq!(window_state.mode, MediaWindowMode::Transport);
+        let art = window_state.art_frame.as_ref().expect("folder cover art");
+        assert_eq!((art.width, art.height), (4, 2));
         let _ = std::fs::remove_dir_all(dir);
     }
 

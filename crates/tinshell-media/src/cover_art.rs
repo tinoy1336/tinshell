@@ -252,16 +252,15 @@ fn find_flac_picture(data: &[u8]) -> Option<&[u8]> {
             | (data[pos + 3] as usize);
         let payload_start = pos + 4;
         let payload_end = (payload_start + length).min(data.len());
-        if block_type == 6 {
-            if let Some((picture_type, image)) =
+        if block_type == 6
+            && let Some((picture_type, image)) =
                 parse_flac_picture(&data[payload_start..payload_end])
-            {
-                if picture_type == 3 && front.is_none() {
-                    front = Some(image);
-                }
-                if first.is_none() {
-                    first = Some(image);
-                }
+        {
+            if picture_type == 3 && front.is_none() {
+                front = Some(image);
+            }
+            if first.is_none() {
+                first = Some(image);
             }
         }
         pos = payload_start + length;
@@ -372,12 +371,12 @@ fn load_folder_cover(audio_path: &Path) -> Option<CoverArt> {
 /// named after the folder) when no embedded artwork decodes.
 pub fn load_cover_art(audio_path: &Path) -> Option<CoverArt> {
     let metadata = std::fs::metadata(audio_path).ok()?;
-    if metadata.is_file() && metadata.len() <= MAX_SCAN_BYTES {
-        if let Ok(data) = std::fs::read(audio_path)
-            && let Some(art) = decode_embedded(&data)
-        {
-            return Some(art);
-        }
+    if metadata.is_file()
+        && metadata.len() <= MAX_SCAN_BYTES
+        && let Ok(data) = std::fs::read(audio_path)
+        && let Some(art) = decode_embedded(&data)
+    {
+        return Some(art);
     }
     load_folder_cover(audio_path)
 }
