@@ -1228,7 +1228,7 @@ mod integration_tests {
     }
 
     #[test]
-    fn enter_once_on_recent_async_conversion_runs_when_result_merges() {
+    fn enter_on_recent_pending_conversion_is_a_noop_without_starting_work() {
         let fixture = Fixture::new("recent-async");
         let (app, calls) = fixture.app("recent-async");
         let mut app = app.with_async_runner(Arc::new(StubCalcRunner));
@@ -1239,15 +1239,82 @@ mod integration_tests {
             app.window.results[0].action,
             RowAction::CommitQuery("50 cad to usd".into())
         );
+        let before = app.window.results.clone();
         app.handle_window_event(&key_event(0xff0d, "\r", true));
+        for _ in 0..20 {
+            app.tick(1_000);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(app.window.visible, "pending recent Enter stays open");
+        assert!(!app.window.busy);
+        assert!(app.window.input.text().is_empty());
+        assert_eq!(app.window.selected, 0);
+        assert_eq!(app.window.results, before);
+        assert_eq!(app.window.history, vec!["50 cad to usd"]);
+        assert!(calls.borrow().copies.is_empty());
+        assert!(calls.borrow().opens.is_empty());
+        assert!(calls.borrow().launches.is_empty());
+    }
+
+    #[test]
+    fn enter_during_pending_conversion_waits_for_settled_result_row() {
+        let fixture = Fixture::new("typed-async-enter");
+        let (app, calls) = fixture.app("typed-async-enter");
+        let mut app = app.with_async_runner(Arc::new(StubCalcRunner));
+        app.show();
+        for ch in "50 cad to usd".chars() {
+            app.handle_window_event(&key_event(0x35, &ch.to_string(), true));
+        }
+        app.tick(0);
+        app.tick(175);
+        assert!(app.window.busy, "calculator job is pending");
+        app.handle_window_event(&key_event(0xff0d, "\r", true));
+        assert!(app.window.visible, "pending conversion Enter stays open");
+        assert_eq!(app.window.input.text(), "50 cad to usd");
         let deadline = Instant::now() + Duration::from_secs(2);
-        while calls.borrow().copies.is_empty() && Instant::now() < deadline {
-            app.tick(0);
+        while app.window.busy && Instant::now() < deadline {
+            app.tick(200);
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert!(!app.window.busy);
+        assert!(app.window.visible, "settling does not hide the launcher");
+        assert!(calls.borrow().copies.is_empty());
+        let row = app
+            .window
+            .results
+            .iter()
+            .position(|row| matches!(row.action, RowAction::Copy(_)))
+            .expect("settled result row");
+        app.window.selected = row;
+        app.handle_window_event(&key_event(0xff0d, "\r", true));
         assert_eq!(calls.borrow().copies, vec!["answer"]);
         assert!(!app.window.visible);
-        assert_eq!(app.window.history, vec!["50 cad to usd"]);
+    }
+
+    #[test]
+    fn enter_on_refuse_and_set_query_rows_leaves_state_unchanged() {
+        let fixture = Fixture::new("nonexec-rows");
+        let (mut app, calls) = fixture.app("nonexec-rows");
+        app.show();
+        app.window.results = vec![
+            LauncherRow::new("refuse", "Nothing to open", RowCategory::Bang)
+                .action(RowAction::Refuse),
+            LauncherRow::new("set-query", "Fill query", RowCategory::History)
+                .action(RowAction::SetQuery("fill me".into())),
+        ];
+        app.window.selected = 0;
+        for index in 0..2 {
+            app.window.selected = index;
+            let before = app.window.results.clone();
+            app.handle_window_event(&key_event(0xff0d, "\r", true));
+            assert!(app.window.visible);
+            assert!(app.window.input.text().is_empty());
+            assert_eq!(app.window.selected, index);
+            assert_eq!(app.window.results, before);
+        }
+        assert!(calls.borrow().copies.is_empty());
+        assert!(calls.borrow().opens.is_empty());
+        assert!(calls.borrow().launches.is_empty());
     }
 
     #[test]

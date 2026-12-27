@@ -1728,8 +1728,7 @@ impl LauncherWindow {
             .results
             .first()
             .is_some_and(|row| row_executes(&row.action));
-        let pending = probe.pending_work().is_some();
-        if !executable && !pending {
+        if !executable {
             return Some(Activation {
                 action: RowAction::Refuse,
                 hide: false,
@@ -1738,19 +1737,17 @@ impl LauncherWindow {
                 ran: false,
             });
         }
-        if pending {
-            self.recent_commit_snapshot = Some(RecentCommitSnapshot {
-                query: query.to_string(),
-                input_text: self.input.text().to_string(),
-                cursor: self.input.cursor(),
-                selection: self.input.selection(),
-                selection_start: self.selection_start,
-                selection_end: self.selection_end,
-                results: self.results.clone(),
-                selected: self.selected,
-                noninteractive_deadline_ms: self.noninteractive_deadline_ms,
-            });
-        }
+        self.recent_commit_snapshot = Some(RecentCommitSnapshot {
+            query: query.to_string(),
+            input_text: self.input.text().to_string(),
+            cursor: self.input.cursor(),
+            selection: self.input.selection(),
+            selection_start: self.selection_start,
+            selection_end: self.selection_end,
+            results: self.results.clone(),
+            selected: self.selected,
+            noninteractive_deadline_ms: self.noninteractive_deadline_ms,
+        });
         self.set_query(query, ctx);
         if self
             .results
@@ -1760,22 +1757,13 @@ impl LauncherWindow {
             self.recent_commit_snapshot = None;
             return self.activate_index(0, ctx);
         }
-        if self.combiner.pending_work().is_none() {
-            self.restore_recent_commit_snapshot(ctx);
-            return Some(Activation {
-                action: RowAction::Refuse,
-                hide: false,
-                selected: self.selected,
-                count: self.results.len(),
-                ran: false,
-            });
-        }
+        self.restore_recent_commit_snapshot(ctx);
         Some(Activation {
-            action: RowAction::CommitQuery(query.to_string()),
+            action: RowAction::Refuse,
             hide: false,
             selected: self.selected,
             count: self.results.len(),
-            ran: true,
+            ran: false,
         })
     }
 
@@ -3540,6 +3528,51 @@ mod tests {
         );
         assert_eq!(window.history[0], "annotate");
         assert_eq!(window.history, vec!["annotate", "other"]);
+    }
+
+    #[test]
+    fn enter_on_pending_recent_and_non_executable_rows_is_handled_without_mutation() {
+        let fixture = Fixture::new("window-enter-noop-states");
+        let history = vec!["50 cad to usd".to_string(), "plain lookup".to_string()];
+        let ctx = fixture.context(&history);
+        let mut window = LauncherWindow::new();
+        window.history = history.clone();
+        window.show(&ctx);
+        let before = window.results.clone();
+        let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
+        assert!(matches!(outcome, KeyOutcome::Handled));
+        assert!(window.visible);
+        assert!(window.input.text().is_empty());
+        assert_eq!(window.selected, 0);
+        assert_eq!(window.results, before);
+        assert_eq!(window.history, history);
+
+        window.set_query("zzzz qqqq", &ctx);
+        assert!(window.results.is_empty());
+        let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
+        assert!(matches!(outcome, KeyOutcome::Handled));
+        assert!(window.visible);
+        assert_eq!(window.input.text(), "zzzz qqqq");
+        assert_eq!(window.selected, 0);
+
+        window.results = vec![
+            LauncherRow::new("refuse", "Nothing to run", RowCategory::Bang)
+                .action(RowAction::Refuse),
+            LauncherRow::new("set-query", "Fill query", RowCategory::History)
+                .action(RowAction::SetQuery("fill me".into())),
+        ];
+        window.selected = 0;
+        let rows = window.results.clone();
+        let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
+        assert!(matches!(outcome, KeyOutcome::Handled));
+        assert_eq!(window.results, rows);
+        assert_eq!(window.selected, 0);
+        window.selected = 1;
+        let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
+        assert!(matches!(outcome, KeyOutcome::Handled));
+        assert_eq!(window.results, rows);
+        assert_eq!(window.selected, 1);
+        assert_eq!(window.input.text(), "zzzz qqqq");
     }
 
     #[test]
