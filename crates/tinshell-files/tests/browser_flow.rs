@@ -400,7 +400,7 @@ fn shortcuts_selection_pointer_actions_and_open_fallbacks_work() {
     assert!(app.registry.get(id).unwrap().path_bar.is_editing());
     assert_eq!(
         app.registry.get(id).unwrap().error.as_deref(),
-        Some("No such file or directory")
+        Some("no such file or directory")
     );
     app.handle_key(id, Key::Escape, no_mods());
 
@@ -614,7 +614,7 @@ fn async_listing_discards_stale_results_and_reports_errors_and_monitor_reloads()
     assert!(window.status_text().starts_with("0 items"));
 
     window.set_error(Some("No such file or directory".into()));
-    assert_eq!(window.status_text(), "error: No such file or directory");
+    assert_eq!(window.status_text(), "error: no such file or directory");
     assert_eq!(window.empty_text(), "cannot read this folder");
     window.set_error(None);
 
@@ -635,7 +635,7 @@ fn async_listing_discards_stale_results_and_reports_errors_and_monitor_reloads()
     let window = app.registry.get(id).unwrap();
     assert_eq!(window.rows.len(), 0);
     let expected: String = format!(
-        "Error opening directory '{}': No such file or directory",
+        "error opening directory '{}': no such file or directory",
         missing.to_string_lossy()
     )
     .chars()

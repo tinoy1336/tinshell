@@ -153,24 +153,24 @@ impl PromptRequest {
                 };
                 if *use_trash {
                     json!({
-                        "title": "Move to trash?",
+                        "title": "move to trash",
                         "body": body,
-                        "okLabel": "Trash",
-                        "cancelLabel": "Cancel",
+                        "okLabel": "trash",
+                        "cancelLabel": "cancel",
                     })
                 } else {
                     json!({
-                        "title": "Delete permanently?",
+                        "title": "delete permanently",
                         "body": body,
-                        "okLabel": "Delete",
-                        "cancelLabel": "Cancel",
+                        "okLabel": "delete",
+                        "cancelLabel": "cancel",
                     })
                 }
             }
             PromptRequest::NewFolder { dir, .. } => json!({
                 "mode": "text",
                 "title": "new folder",
-                "body": format!("Create a folder in {dir}"),
+                "body": format!("create a folder in {dir}"),
                 "placeholder": "untitled folder",
             }),
         };
@@ -411,7 +411,7 @@ mod tests {
         };
         assert_eq!(
             trash.payload_b64(),
-            "eyJ0aXRsZSI6Ik1vdmUgdG8gdHJhc2g/IiwiYm9keSI6ImRyYWZ0LnR4dCIsIm9rTGFiZWwiOiJUcmFzaCIsImNhbmNlbExhYmVsIjoiQ2FuY2VsIn0="
+            "eyJ0aXRsZSI6Im1vdmUgdG8gdHJhc2giLCJib2R5IjoiZHJhZnQudHh0Iiwib2tMYWJlbCI6InRyYXNoIiwiY2FuY2VsTGFiZWwiOiJjYW5jZWwifQ=="
         );
         let router = "/tmp/t/.local/bin/tinshell-route";
         assert_eq!(
@@ -433,7 +433,7 @@ mod tests {
         };
         assert_eq!(
             delete.payload_b64(),
-            "eyJ0aXRsZSI6IkRlbGV0ZSBwZXJtYW5lbnRseT8iLCJib2R5IjoiZm9sZGVyLyIsIm9rTGFiZWwiOiJEZWxldGUiLCJjYW5jZWxMYWJlbCI6IkNhbmNlbCJ9"
+            "eyJ0aXRsZSI6ImRlbGV0ZSBwZXJtYW5lbnRseSIsImJvZHkiOiJmb2xkZXIvIiwib2tMYWJlbCI6ImRlbGV0ZSIsImNhbmNlbExhYmVsIjoiY2FuY2VsIn0="
         );
         let folder = PromptRequest::NewFolder {
             window_id: 2,
@@ -441,7 +441,7 @@ mod tests {
         };
         assert_eq!(
             folder.payload_b64(),
-            "eyJtb2RlIjoidGV4dCIsInRpdGxlIjoibmV3IGZvbGRlciIsImJvZHkiOiJDcmVhdGUgYSBmb2xkZXIgaW4gL3RtcC93b3JrIiwicGxhY2Vob2xkZXIiOiJ1bnRpdGxlZCBmb2xkZXIifQ=="
+            "eyJtb2RlIjoidGV4dCIsInRpdGxlIjoibmV3IGZvbGRlciIsImJvZHkiOiJjcmVhdGUgYSBmb2xkZXIgaW4gL3RtcC93b3JrIiwicGxhY2Vob2xkZXIiOiJ1bnRpdGxlZCBmb2xkZXIifQ=="
         );
         assert_eq!(folder.argv("/r")[2], "input");
         assert_eq!(

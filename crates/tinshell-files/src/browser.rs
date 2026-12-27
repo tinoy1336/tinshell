@@ -167,13 +167,8 @@ pub enum ControlOutcome {
     NewWindow(String),
 }
 
-/// Explicit widths for the resizable listing columns. The name column takes
-/// whatever remains after the fixed size and modified widths.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct ColumnWidths {
-    pub size: Option<f64>,
-    pub modified: Option<f64>,
-}
+/// Explicit widths for the resizable listing columns, shared with Portal.
+pub use tinshell_ui::file_browser::ColumnWidths;
 
 /// Inline rename editor shown in the status bar for the selected entry.
 #[derive(Debug, Clone, PartialEq)]
@@ -586,6 +581,11 @@ impl BrowserWindow {
             })
     }
 
+    /// True when one of the inline text fields owns the caret.
+    pub fn caret_focused(&self) -> bool {
+        self.path_bar.is_editing() || self.status_rename.is_some()
+    }
+
     pub fn popup_deadline_ms(&self, now_ms: u64) -> Option<u64> {
         [
             tinshell_ui::path_navigator::breadcrumb_popup_deadline_ms(
@@ -599,7 +599,9 @@ impl BrowserWindow {
                 .as_ref()
                 .and_then(|closing| closing.fade.next_deadline_ms(now_ms)),
             self.footer_flash.next_deadline_ms(now_ms),
-            self.caret_pulse.next_deadline_ms(now_ms),
+            self.caret_focused()
+                .then(|| self.caret_pulse.next_deadline_ms(now_ms))
+                .flatten(),
         ]
         .into_iter()
         .flatten()
@@ -1686,14 +1688,14 @@ impl BrowserWindow {
         if let Some(target_path) = rename_target_conflict(&selected.path, new_name)? {
             let clean = new_name.trim().to_string();
             let body = format!(
-                "\"{}\" already exists. Overwrite it with \"{}\"?",
+                "\"{}\" already exists, overwrite it with \"{}\"",
                 clean, selected.display_name
             );
             self.confirm_fade = Some(PopupFade::opening(self.now_ms));
             self.closing_confirmation = None;
             self.confirm_frost_cache.borrow_mut().take();
             self.pending_confirmation = Some(PendingConfirmation {
-                popup: ConfirmPopup::new("File already exists", Some(body)),
+                popup: ConfirmPopup::new("file already exists", Some(body)),
                 kind: PendingConfirmationKind::RenameOverwrite {
                     source_path: selected.path,
                     new_name: clean,
@@ -1723,18 +1725,18 @@ impl BrowserWindow {
         let (title, body) = if selected.len() == 1 {
             (
                 if use_trash {
-                    "Move to trash?".to_string()
+                    "move to trash".to_string()
                 } else {
-                    "Delete permanently?".to_string()
+                    "delete permanently".to_string()
                 },
                 label(&selected[0]),
             )
         } else {
             let count = selected.len();
             let title = if use_trash {
-                format!("Move {count} items to trash?")
+                format!("move {count} items to trash")
             } else {
-                format!("Delete {count} items permanently?")
+                format!("delete {count} items permanently")
             };
             let mut names: Vec<String> = selected.iter().take(3).map(label).collect();
             if count > names.len() {
@@ -1886,10 +1888,10 @@ impl BrowserWindow {
             return self.perform_paste(sources, &self.path.clone(), &[], hub);
         }
         let body = if names.len() == 1 {
-            format!("\"{}\" already exists. Overwrite it?", names[0])
+            format!("\"{}\" already exists, overwrite it", names[0])
         } else {
             format!(
-                "{} items already exist ({}). Overwrite them?",
+                "{} items already exist ({}), overwrite them",
                 names.len(),
                 names.join(", ")
             )
@@ -1898,7 +1900,7 @@ impl BrowserWindow {
         self.closing_confirmation = None;
         self.confirm_frost_cache.borrow_mut().take();
         self.pending_confirmation = Some(PendingConfirmation {
-            popup: ConfirmPopup::new("File already exists", Some(body)),
+            popup: ConfirmPopup::new("file already exists", Some(body)),
             kind: PendingConfirmationKind::PasteOverwrite {
                 sources: sources.to_vec(),
                 dest_dir: self.path.clone(),
@@ -1974,10 +1976,10 @@ impl BrowserWindow {
             return self.perform_drop(sources, dest_dir, &[], action, hub);
         }
         let body = if names.len() == 1 {
-            format!("\"{}\" already exists. Overwrite it?", names[0])
+            format!("\"{}\" already exists, overwrite it", names[0])
         } else {
             format!(
-                "{} items already exist ({}). Overwrite them?",
+                "{} items already exist ({}), overwrite them",
                 names.len(),
                 names.join(", ")
             )
@@ -1986,7 +1988,7 @@ impl BrowserWindow {
         self.closing_confirmation = None;
         self.confirm_frost_cache.borrow_mut().take();
         self.pending_confirmation = Some(PendingConfirmation {
-            popup: ConfirmPopup::new("File already exists", Some(body)),
+            popup: ConfirmPopup::new("file already exists", Some(body)),
             kind: PendingConfirmationKind::DropOverwrite {
                 sources: sources.to_vec(),
                 dest_dir: dest_dir.to_string(),

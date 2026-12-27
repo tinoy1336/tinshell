@@ -15,8 +15,9 @@ use tinshell_media::animated::AnimationFrame;
 use tinshell_ui::confirm_popup::ConfirmPopupLayout;
 use tinshell_ui::file_browser::{
     ColumnHeaderCell, ColumnHeaderState, ColumnKey, column_header_title_width,
-    column_indicator_rect, draw_card_window_chrome, draw_card_window_outline, draw_column_headers,
-    draw_column_separators, draw_row_glow,
+    column_indicator_rect, column_min_widths, column_separator_hits, draw_card_window_chrome,
+    draw_card_window_outline, draw_column_headers, draw_column_separators, draw_row_glow,
+    draw_text_field, resolve_column_widths,
 };
 use tinshell_ui::glow::{self, HOVER_GLOW_BLUR, HOVER_GLOW_COLOUR};
 use tinshell_ui::headless::{HeadlessSurface, RenderTarget, UiError};
@@ -63,16 +64,15 @@ const PATH_CONTENT_HEIGHT: f64 = 28.0;
 const PATH_EDIT_PAD: f64 = 4.0;
 const ENTRY_PAD_X: f64 = 8.0;
 const ENTRY_PAD_Y: f64 = 3.0;
+#[cfg(test)]
 const HEADER_TITLE_FONT_SIZE: f64 = LIVE_INHERITED_FONT_SIZE * 0.9;
 const FILES_CARET_INK: Paint = Paint::new(166.0 / 255.0, 166.0 / 255.0, 166.0 / 255.0, 1.0);
-const HEADER_BUTTON_EXTRA: f64 = 35.0;
 const META_CELL_PAD_LEFT: f64 = 7.0;
 const META_CELL_PAD_RIGHT: f64 = 18.0;
 const META_CELL_EXTRA: f64 = META_CELL_PAD_LEFT + META_CELL_PAD_RIGHT;
 const CELL_PAD_X: f64 = 6.0;
 const CELL_PAD_Y: f64 = 8.0;
 const GRAB_RESERVE: f64 = 8.0;
-const COLUMN_SEPARATOR_HIT_WIDTH: f64 = 10.0;
 pub const BREADCRUMB_MENU_ROW_HEIGHT: f64 = path_navigator::BREADCRUMB_MENU_ROW_HEIGHT;
 pub const BREADCRUMB_MENU_FONT_SIZE: f64 = path_navigator::BREADCRUMB_MENU_FONT_SIZE;
 pub const BREADCRUMB_MENU_PAD_X: f64 = path_navigator::BREADCRUMB_MENU_PAD_X;
@@ -739,25 +739,13 @@ impl BrowserLayout {
                     map.push(HitRegion::new(WidgetId(200), header).focusable());
                 }
             }
-            let mut push_separator = |id: u64, x: f64| {
-                let top = columns.header.y + 4.0;
-                let bottom = columns.header.bottom() + columns.name_column.height - 4.0;
-                let rect = Rect::new(
-                    x - COLUMN_SEPARATOR_HIT_WIDTH / 2.0,
-                    top,
-                    COLUMN_SEPARATOR_HIT_WIDTH,
-                    (bottom - top).max(COLUMN_HEADER_HEIGHT),
-                );
+            for (id, _, rect) in column_separator_hits(
+                columns.header,
+                columns.name_column.height,
+                columns.size_column.map(|column| column.x),
+                columns.modified_column.map(|column| column.x),
+            ) {
                 map.push(HitRegion::new(WidgetId(id), rect).cursor(CursorRole::EwResize));
-            };
-            match (columns.size_column, columns.modified_column) {
-                (Some(size), Some(modified)) => {
-                    push_separator(500, size.x);
-                    push_separator(501, modified.x);
-                }
-                (Some(size), None) => push_separator(500, size.x),
-                (None, Some(modified)) => push_separator(502, modified.x),
-                (None, None) => {}
             }
         }
         if let Some(menu) = &self.breadcrumb_menu
@@ -1072,37 +1060,17 @@ pub fn window_width(window: &BrowserWindow) -> f64 {
     window.width.max(window.frame.spec().min_width)
 }
 
-fn header_title_width(style: &UiStyle, title: &str) -> f64 {
-    // Live Gtk column header buttons measure 34 px beyond the sorted title
-    // and 35 px beyond the unsorted ones.
-    let extra = if title == "name" {
-        34.0
-    } else {
-        HEADER_BUTTON_EXTRA
-    };
-    text_width(style, HEADER_TITLE_FONT_SIZE, title, TextStyleWeight::Bold) + extra
-}
-
 /// Minimum widths that still show each column's title.
 pub(crate) fn column_title_widths(window: &BrowserWindow) -> (f64, f64, f64) {
-    let style = UiStyle::builtin();
     let visible = if window.rows.is_empty() {
         Vec::new()
     } else {
         window.policy.visible_columns()
     };
-    let name = header_title_width(&style, "name");
-    let size = if visible.contains(&SortKey::Size) {
-        header_title_width(&style, "size")
-    } else {
-        0.0
-    };
-    let modified = if visible.contains(&SortKey::Modified) {
-        header_title_width(&style, "modified")
-    } else {
-        0.0
-    };
-    (name, size, modified)
+    column_min_widths(
+        visible.contains(&SortKey::Size),
+        visible.contains(&SortKey::Modified),
+    )
 }
 
 fn meta_column_widths(window: &BrowserWindow) -> (f64, f64, f64) {
@@ -1185,45 +1153,12 @@ pub fn preview_max_width(window: &BrowserWindow) -> f64 {
 }
 
 fn resolved_column_widths(listing_width: f64, window: &BrowserWindow) -> (f64, f64, f64) {
-    let (name_min, size_default, modified_default) = meta_column_widths(window);
-    let (_, size_floor, modified_floor) = column_title_widths(window);
-    let has_size = size_default > 0.0;
-    let has_modified = modified_default > 0.0;
-    let size_overridden = has_size && window.column_widths.size.is_some();
-    let modified_overridden = has_modified && window.column_widths.modified.is_some();
-    let mut size = if has_size {
-        window
-            .column_widths
-            .size
-            .map(|width| width.max(size_floor))
-            .unwrap_or(size_default)
-    } else {
-        0.0
-    };
-    let mut modified = if has_modified {
-        window
-            .column_widths
-            .modified
-            .map(|width| width.max(modified_floor))
-            .unwrap_or(modified_default)
-    } else {
-        0.0
-    };
-    if size_overridden || modified_overridden {
-        let available = (listing_width - name_min).max(0.0);
-        let mut excess = size + modified - available;
-        if excess > 0.0 && modified_overridden {
-            let cut = excess.min((modified - modified_floor).max(0.0));
-            modified -= cut;
-            excess -= cut;
-        }
-        if excess > 0.0 && size_overridden {
-            let cut = excess.min((size - size_floor).max(0.0));
-            size -= cut;
-        }
-    }
-    let name = (listing_width - size - modified).max(name_min);
-    (name, size, modified)
+    resolve_column_widths(
+        listing_width,
+        meta_column_widths(window),
+        column_title_widths(window),
+        window.column_widths,
+    )
 }
 
 /// Compute frame geometry for one browser window.
@@ -2235,29 +2170,18 @@ fn draw_path_entry(
     layout: &BrowserLayout,
     ui_style: &UiStyle,
 ) {
-    let outline = path_edit_box_rect(layout);
-    canvas.stroke_rounded_rect(
-        outline,
-        CornerRadii::uniform(6.0),
-        window.style.accent.with_alpha(0.55),
-        1.0,
-    );
     let content = path_edit_text_rect(layout);
     let text_style = entry_text_style(ui_style, PATH_FONT_SIZE, window.style.ink);
-    let _ = tinshell_ui::draw_text_input(
+    let _ = draw_text_field(
         canvas,
+        content,
         window.path_bar.input(),
-        &tinshell_ui::TextFieldPaint {
-            text_style: &text_style,
-            inner: content,
-            placeholder: None,
-            placeholder_colour: window.style.ink.with_alpha(0.55),
-            focused: true,
-            caret_visible: true,
-            caret_opacity: window.caret_pulse.opacity(window.now_ms),
-            caret_colour: FILES_CARET_INK,
-            selection_colour: Paint::new(53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.3),
-        },
+        &text_style,
+        None,
+        true,
+        window.caret_pulse.opacity(window.now_ms),
+        FILES_CARET_INK,
+        Paint::new(53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.3),
     );
 }
 
@@ -3427,20 +3351,16 @@ fn draw_status_rename(
     };
     let area = status_rename_area(layout);
     let text_style = entry_text_style(ui_style, STATUS_FONT_SIZE, window.style.ink);
-    let _ = tinshell_ui::draw_text_input(
+    let _ = draw_text_field(
         canvas,
+        area,
         &rename.input,
-        &tinshell_ui::TextFieldPaint {
-            text_style: &text_style,
-            inner: area,
-            placeholder: None,
-            placeholder_colour: window.style.ink.with_alpha(0.55),
-            focused: true,
-            caret_visible: true,
-            caret_opacity: window.caret_pulse.opacity(window.now_ms),
-            caret_colour: FILES_CARET_INK,
-            selection_colour: Paint::new(53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.3),
-        },
+        &text_style,
+        None,
+        true,
+        window.caret_pulse.opacity(window.now_ms),
+        FILES_CARET_INK,
+        Paint::new(53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.3),
     );
 }
 
@@ -4579,7 +4499,7 @@ mod tests {
         let mut window = sample_window(false, 620.0, 390.0);
         let mut blank = BrowserWindow::new(2, "/tmp/demo", sample_options());
         blank.set_error(Some("No such file or directory".into()));
-        assert_eq!(blank.status_text(), "error: No such file or directory");
+        assert_eq!(blank.status_text(), "error: no such file or directory");
         assert_eq!(blank.empty_text(), "cannot read this folder");
         let hidden_window = sample_window(true, 620.0, 390.0);
         let rows = window.rows.len();
@@ -5015,7 +4935,7 @@ mod tests {
         let mut errored = sample_window(false, 620.0, 390.0);
         errored.set_error(Some(
             format!(
-                "Error opening directory '/tmp/{}/missing-directory-does-not-exist': No such file or directory",
+                "error opening directory '/tmp/{}/missing-directory-does-not-exist': no such file or directory",
                 "example-long-parent-folder/".repeat(3)
             ),
         ));
@@ -8402,6 +8322,17 @@ mod tests {
             (text_y - centered_y).abs() <= 1.0,
             "path input text is vertically centered in its inner rect"
         );
+        let border = pixel(
+            &render_rgba(&window, 1.0),
+            outline.x as i32,
+            (outline.y + 1.0) as i32,
+        );
+        let inner = pixel(
+            &render_rgba(&window, 1.0),
+            (outline.x + 1.0) as i32,
+            (outline.y + 1.0) as i32,
+        );
+        assert_eq!(border, inner, "path input is borderless");
         let caret_x = path_edit_caret_x(&window, &layout, 4).unwrap();
         let image = render_rgba(&window, 1.0);
         let y = (content.y + content.height / 2.0) as i32;
@@ -8867,8 +8798,16 @@ mod tests {
         window.caret_pulse.touch(0);
         window.now_ms = 0;
         let visible = render_rgba(&window, 1.0);
+        window.now_ms = 1050;
+        let half = render_rgba(&window, 1.0);
+        assert_ne!(visible.3, half.3, "path caret fades at midpoint");
         window.now_ms = 1200;
         let hidden = render_rgba(&window, 1.0);
         assert_ne!(visible.3, hidden.3, "path caret uses shared pulse");
+        window.now_ms = 1800;
+        let back = render_rgba(&window, 1.0);
+        assert_eq!(visible.3, back.3, "path caret returns on the blink cycle");
+        assert_eq!(window.caret_pulse.opacity(1050), 0.5);
+        assert_eq!(window.caret_pulse.next_deadline_ms(900), Some(916));
     }
 }

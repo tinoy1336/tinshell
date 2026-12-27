@@ -46,36 +46,12 @@ use crate::session::{FILES_PLACEMENT_POLL_MS, FilesSession, FilesWindowPayload};
 use crate::state::{FilesState, migrate_legacy_view_keys};
 use crate::style::FilesStyle;
 
-/// One column separator that can be dragged to resize listing columns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ColumnBoundary {
-    NameSize,
-    SizeModified,
-    NameModified,
-}
-
-impl ColumnBoundary {
-    fn from_id(id: u64) -> Option<Self> {
-        match id {
-            500 => Some(Self::NameSize),
-            501 => Some(Self::SizeModified),
-            502 => Some(Self::NameModified),
-            _ => None,
-        }
-    }
-}
+use tinshell_ui::file_browser::{ColumnResize, ColumnResizeBoundary};
 
 #[derive(Debug, Clone, Copy)]
 struct ColumnDrag {
     window_id: u64,
-    boundary: ColumnBoundary,
-    start_x: f64,
-    start_name: f64,
-    start_size: f64,
-    start_modified: f64,
-    min_name: f64,
-    min_size: f64,
-    min_modified: f64,
+    resize: ColumnResize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -946,6 +922,11 @@ impl FilesApp {
             window.error.hash(&mut hasher);
             window.footer_flash.hash(&mut hasher);
             window.caret_pulse.hash(&mut hasher);
+            window
+                .caret_pulse
+                .opacity(window.now_ms)
+                .to_bits()
+                .hash(&mut hasher);
             window.rows.len().hash(&mut hasher);
             window.selection.hash(&mut hasher);
             window.selection_revision.hash(&mut hasher);
@@ -1502,39 +1483,27 @@ impl FilesApp {
         self.refresh_all();
     }
 
-    fn begin_column_drag(&mut self, window_id: u64, boundary: ColumnBoundary, x: f64) {
+    fn begin_column_drag(&mut self, window_id: u64, boundary: ColumnResizeBoundary, x: f64) {
         let Some(window) = self.registry.get(window_id) else {
             return;
         };
         let Some(columns) = crate::render::compute_layout(window).columns else {
             return;
         };
-        let start_name = columns.name_column.width;
-        let start_size = columns.size_column.map(|rect| rect.width).unwrap_or(0.0);
-        let start_modified = columns
-            .modified_column
-            .map(|rect| rect.width)
-            .unwrap_or(0.0);
-        let valid = match boundary {
-            ColumnBoundary::NameSize => start_size > 0.0,
-            ColumnBoundary::SizeModified => start_size > 0.0 && start_modified > 0.0,
-            ColumnBoundary::NameModified => start_size == 0.0 && start_modified > 0.0,
-        };
-        if !valid {
-            return;
-        }
-        let (min_name, min_size, min_modified) = crate::render::column_title_widths(window);
-        self.column_drag = Some(ColumnDrag {
-            window_id,
+        let Some(resize) = ColumnResize::begin(
             boundary,
-            start_x: x,
-            start_name,
-            start_size,
-            start_modified,
-            min_name,
-            min_size,
-            min_modified,
-        });
+            x,
+            columns.name_column.width,
+            columns.size_column.map(|rect| rect.width).unwrap_or(0.0),
+            columns
+                .modified_column
+                .map(|rect| rect.width)
+                .unwrap_or(0.0),
+            crate::render::column_title_widths(window),
+        ) else {
+            return;
+        };
+        self.column_drag = Some(ColumnDrag { window_id, resize });
     }
 
     fn update_column_drag(&mut self, x: f64) {
@@ -1545,43 +1514,7 @@ impl FilesApp {
             self.column_drag = None;
             return;
         };
-        let split = |left: f64, right: f64, min_left: f64, min_right: f64| {
-            let sum = left + right;
-            let lower = min_left.min(sum);
-            let upper = (sum - min_right).max(lower);
-            let new_left = (left + (x - drag.start_x)).clamp(lower, upper);
-            (new_left, (sum - new_left).max(0.0))
-        };
-        match drag.boundary {
-            ColumnBoundary::NameSize => {
-                let (_, new_size) = split(
-                    drag.start_name,
-                    drag.start_size,
-                    drag.min_name,
-                    drag.min_size,
-                );
-                window.column_widths.size = Some(new_size);
-            }
-            ColumnBoundary::SizeModified => {
-                let (new_size, new_modified) = split(
-                    drag.start_size,
-                    drag.start_modified,
-                    drag.min_size,
-                    drag.min_modified,
-                );
-                window.column_widths.size = Some(new_size);
-                window.column_widths.modified = Some(new_modified);
-            }
-            ColumnBoundary::NameModified => {
-                let (_, new_modified) = split(
-                    drag.start_name,
-                    drag.start_modified,
-                    drag.min_name,
-                    drag.min_modified,
-                );
-                window.column_widths.modified = Some(new_modified);
-            }
-        }
+        let _ = drag.resize.update(x, &mut window.column_widths);
         window.hover_column = None;
     }
 
@@ -1977,7 +1910,7 @@ impl FilesApp {
                 if id.0 == HIT_PREVIEW_DETAILS || id.0 == HIT_HEADER_ABSORB {
                     return true;
                 }
-                if let Some(boundary) = ColumnBoundary::from_id(id.0) {
+                if let Some(boundary) = ColumnResizeBoundary::from_hit_id(id.0) {
                     self.begin_column_drag(window_id, boundary, x);
                     return true;
                 }
@@ -3849,7 +3782,7 @@ mod tests {
         let id = app.create_window(&work.to_string_lossy());
         assert!(app.wait_for_listings(Duration::from_secs(2)));
         app.registry.get_mut(id).unwrap().set_error(Some(
-            "Error opening directory '/tmp/example-long-parent-folder/missing': No such file or directory"
+            "error opening directory '/tmp/example-long-parent-folder/missing': no such file or directory"
                 .to_string(),
         ));
         let key = format!("files-{id}");
@@ -4582,6 +4515,23 @@ mod tests {
         );
         app.registry.get_mut(id).unwrap().debounce.schedule(1234);
         assert_eq!(app.next_deadline_ms(), Some(1234 + 300));
+        let window = app.registry.get_mut(id).unwrap();
+        window.path_bar.begin_edit();
+        window.caret_pulse.touch(0);
+        app.tick(0);
+        let full = app.render_fingerprint();
+        assert_eq!(app.next_deadline_ms(), Some(900));
+        app.tick(1050);
+        let half = app.render_fingerprint();
+        assert_ne!(full, half, "caret fade changes files host fingerprint");
+        assert_eq!(app.next_deadline_ms(), Some(1066));
+        app.tick(1800);
+        assert_ne!(
+            app.render_fingerprint(),
+            half,
+            "caret returns after the blink cycle"
+        );
+        assert_eq!(app.registry.get(id).unwrap().caret_pulse.opacity(1800), 1.0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -9311,7 +9261,7 @@ mod tests {
             let window = app.registry.get_mut(id).unwrap();
             window.request_trash_selected(true).unwrap();
             let pending = window.pending_confirmation.as_ref().unwrap();
-            assert_eq!(pending.popup.title, "Move 3 items to trash?");
+            assert_eq!(pending.popup.title, "move 3 items to trash");
             let body = pending.popup.body.as_deref().unwrap();
             assert!(body.contains("alpha.txt"), "{body}");
             assert!(body.contains("beta.txt"), "{body}");
@@ -9326,7 +9276,7 @@ mod tests {
         {
             let window = app.registry.get(id).unwrap();
             let pending = window.pending_confirmation.as_ref().unwrap();
-            assert_eq!(pending.popup.title, "Delete 3 items permanently?");
+            assert_eq!(pending.popup.title, "delete 3 items permanently");
         }
         {
             let hub = &app.hub;

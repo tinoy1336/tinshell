@@ -182,7 +182,7 @@ pub fn list_dir(dir: &str) -> Result<Vec<DirEntry>, String> {
 pub fn list_dir_cancellable(dir: &str, cancel: &AtomicBool) -> Result<Vec<DirEntry>, ListError> {
     let read = fs::read_dir(dir).map_err(|error| {
         ListError::Failed(friendly_error(&format!(
-            "Error opening directory '{dir}': {}",
+            "error opening directory '{dir}': {}",
             io_error_message(&error)
         )))
     })?;
@@ -827,15 +827,15 @@ pub fn friendly_error(message: &str) -> String {
     if short.is_empty() {
         "operation failed".to_string()
     } else {
-        short
+        tinshell_ui::footer_flash::house_message(short)
     }
 }
 
 fn io_error_message(error: &std::io::Error) -> String {
     match error.kind() {
-        std::io::ErrorKind::NotFound => "No such file or directory".to_string(),
-        std::io::ErrorKind::PermissionDenied => "Permission denied".to_string(),
-        std::io::ErrorKind::AlreadyExists => "File exists".to_string(),
+        std::io::ErrorKind::NotFound => "no such file or directory".to_string(),
+        std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
+        std::io::ErrorKind::AlreadyExists => "file exists".to_string(),
         _ => error.to_string(),
     }
 }
@@ -1039,7 +1039,7 @@ pub fn rename_target_conflict(from: &str, new_name: &str) -> Result<Option<Strin
 /// Rename one entry inside its parent directory; existing targets are refused.
 pub fn rename_path(from: &str, new_name: &str) -> Result<(), String> {
     if rename_target_conflict(from, new_name)?.is_some() {
-        return Err("File exists".to_string());
+        return Err("file exists".to_string());
     }
     let clean = new_name.trim();
     let target = join(&dirname(from), clean);
@@ -1064,7 +1064,7 @@ pub fn rename_path_overwrite(from: &str, new_name: &str) -> Result<(), String> {
         Err(_) => {
             if let Ok(meta) = fs::symlink_metadata(&target) {
                 if meta.is_dir() {
-                    return Err("File exists".to_string());
+                    return Err("file exists".to_string());
                 }
                 fs::remove_file(&target).map_err(|error| friendly_error_for(&error))?;
             }
@@ -1122,7 +1122,7 @@ pub fn trash_path(path: &str, data_home: &str) -> Result<(), String> {
     if let Some(mount_type) = mount_type_for(path)
         && INTERNAL_MOUNT_TYPES.contains(&mount_type.as_str())
     {
-        return Err("Trashing on system internal mounts is not supported".to_string());
+        return Err("trashing on system internal mounts is not supported".to_string());
     }
     trash_into(path, &join(data_home, "Trash"))
 }
@@ -1174,13 +1174,13 @@ pub fn copy_path(from: &str, target: &str, overwrite: bool) -> Result<(), String
     let existing = fs::symlink_metadata(target).ok();
     if let Some(existing) = &existing {
         if !overwrite {
-            return Err("File exists".to_string());
+            return Err("file exists".to_string());
         }
         if existing.is_dir() && !file_type.is_dir() {
-            return Err("File exists".to_string());
+            return Err("file exists".to_string());
         }
         if !existing.is_dir() && file_type.is_dir() {
-            return Err("File exists".to_string());
+            return Err("file exists".to_string());
         }
         if !existing.is_dir() {
             fs::remove_file(target).map_err(|error| friendly_error_for(&error))?;
@@ -1397,7 +1397,7 @@ mod tests {
         );
         let missing = list_dir(&format!("{path}/missing")).unwrap_err();
         let expected: String =
-            format!("Error opening directory '{path}/missing': No such file or directory")
+            format!("error opening directory '{path}/missing': no such file or directory")
                 .chars()
                 .take(140)
                 .collect();
@@ -1535,7 +1535,7 @@ mod tests {
         assert!(mkdir_path(&join(&root, "made")).is_err());
         assert_eq!(
             mkdir_path(&join(&root, "missing/x")).unwrap_err(),
-            "No such file or directory"
+            "no such file or directory"
         );
         fs::write(join(&root, "a.txt"), b"one").unwrap();
         fs::write(join(&root, "b.txt"), b"two").unwrap();
@@ -1556,7 +1556,7 @@ mod tests {
         );
         assert_eq!(
             rename_path(&join(&root, "renamed.txt"), "b.txt").unwrap_err(),
-            "File exists"
+            "file exists"
         );
         assert_eq!(fs::read(join(&root, "b.txt")).unwrap(), b"two");
         rename_path_overwrite(&join(&root, "renamed.txt"), "b.txt").unwrap();
@@ -1611,7 +1611,7 @@ mod tests {
         );
         assert_eq!(
             copy_path(&join(&root, "missing"), &join(&root, "x"), false).unwrap_err(),
-            "No such file or directory"
+            "no such file or directory"
         );
         let _ = fs::remove_dir_all(dir);
     }
@@ -1653,7 +1653,7 @@ mod tests {
         if mount_type_for(&file.to_string_lossy()).as_deref() == Some("tmpfs") {
             assert_eq!(
                 result.unwrap_err(),
-                "Trashing on system internal mounts is not supported"
+                "trashing on system internal mounts is not supported"
             );
             assert!(file.exists());
         }
