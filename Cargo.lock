@@ -1460,6 +1460,7 @@ dependencies = [
  "tinshell-config",
  "tinshell-draw",
  "tinshell-ipc",
+ "tinshell-media",
  "tinshell-paths",
  "tinshell-state",
  "tinshell-ui",

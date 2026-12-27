@@ -263,6 +263,9 @@ impl NotesApp {
             if let Some(deadline) = window.editor.drag_scroll_deadline() {
                 next = Some(next.map_or(deadline, |current| current.min(deadline)));
             }
+            if let Some(deadline) = window.editor.image_animation_deadline(self.now) {
+                next = Some(next.map_or(deadline, |current| current.min(deadline)));
+            }
         }
         if !self.save_as_inflight.is_empty() {
             let poll = self.now.saturating_add(16);
@@ -2792,6 +2795,91 @@ mod tests {
         bytes
     }
 
+    fn gif_lzw(indices: &[u8], min_code_size: u8) -> Vec<u8> {
+        let clear = 1u16 << min_code_size;
+        let end = clear + 1;
+        let code_size = min_code_size + 1;
+        let mut bits = Vec::new();
+        let emit = |code: u16, bits: &mut Vec<u8>| {
+            for bit in 0..code_size {
+                bits.push(((code >> bit) & 1) as u8);
+            }
+        };
+        for index in indices {
+            emit(clear, &mut bits);
+            emit(u16::from(*index), &mut bits);
+        }
+        emit(clear, &mut bits);
+        emit(end, &mut bits);
+        let mut out = Vec::new();
+        for chunk in bits.chunks(8) {
+            let mut byte = 0u8;
+            for (bit, value) in chunk.iter().enumerate() {
+                byte |= value << bit;
+            }
+            out.push(byte);
+        }
+        out
+    }
+
+    fn gif_sub_blocks(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for chunk in data.chunks(255) {
+            out.push(chunk.len() as u8);
+            out.extend_from_slice(chunk);
+        }
+        out.push(0);
+        out
+    }
+
+    fn fixture_gif(width: u16, height: u16) -> Vec<u8> {
+        let mut gif = Vec::new();
+        gif.extend_from_slice(b"GIF89a");
+        gif.extend_from_slice(&width.to_le_bytes());
+        gif.extend_from_slice(&height.to_le_bytes());
+        gif.push(0x80);
+        gif.extend_from_slice(&[0, 0]);
+        gif.extend_from_slice(&[255, 0, 0, 0, 0, 255]);
+        for (index, delay_cs) in [(0u8, 10u16), (1u8, 20u16)] {
+            gif.extend_from_slice(&[0x21, 0xf9, 0x04, 0x00]);
+            gif.extend_from_slice(&delay_cs.to_le_bytes());
+            gif.extend_from_slice(&[0x00, 0x00]);
+            gif.extend_from_slice(&[0x2c, 0, 0, 0, 0]);
+            gif.extend_from_slice(&width.to_le_bytes());
+            gif.extend_from_slice(&height.to_le_bytes());
+            gif.push(0);
+            gif.push(2);
+            let pixels = vec![index; usize::from(width) * usize::from(height)];
+            gif.extend_from_slice(&gif_sub_blocks(&gif_lzw(&pixels, 2)));
+        }
+        gif.push(0x3b);
+        gif
+    }
+
+    fn image_colour_pixels(surface: &mut cairo::ImageSurface) -> (usize, usize) {
+        surface.flush();
+        let mut red = 0usize;
+        let mut blue = 0usize;
+        surface
+            .with_data(|data| {
+                for pixel in data.chunks_exact(4) {
+                    if pixel[3] < 200 {
+                        continue;
+                    }
+                    let blue_channel = u16::from(pixel[0]);
+                    let green_channel = u16::from(pixel[1]);
+                    let red_channel = u16::from(pixel[2]);
+                    if red_channel > 200 && green_channel < 60 && blue_channel < 60 {
+                        red += 1;
+                    } else if blue_channel > 200 && red_channel < 60 && green_channel < 60 {
+                        blue += 1;
+                    }
+                }
+            })
+            .unwrap();
+        (red, blue)
+    }
+
     #[test]
     fn image_paste_copy_cut_delete_and_text_precedence_use_injected_clipboard() {
         use crate::clipboard::FakeImageClipboard;
@@ -3291,6 +3379,190 @@ mod tests {
         assert_eq!(request.text.as_deref(), Some("hello"));
         assert_eq!((request.icon.width(), request.icon.height()), (42, 42));
         assert_eq!(note_drag_payload(&path, ""), (vec![path.clone()], None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gif_paste_and_drop_preserve_gif_assets_and_markdown_blocks() {
+        use crate::clipboard::FakeImageClipboard;
+        use crate::images::{ClipboardImage, ImageFormat};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let dir = scratch("gif-paste-drop");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        let gif = fixture_gif(20, 20);
+        let state = Rc::new(RefCell::new(FakeImageClipboard {
+            available: Some(ClipboardImage {
+                bytes: gif.clone(),
+                format: ImageFormat::Gif,
+            }),
+            writes: Vec::new(),
+            allow_writes: true,
+        }));
+        app.set_image_clipboard(Box::new(SharedImageClipboard(Rc::clone(&state))));
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        assert!(app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Paste, 10));
+        let pasted = app.editor_for(&path).unwrap().text().to_string();
+        assert!(pasted.contains(".gif)"), "{pasted:?}");
+        let parsed = crate::images::parse_image_line(pasted.lines().next().unwrap()).unwrap();
+        let asset = crate::images::resolve_image_path(Path::new(&path), &parsed.destination)
+            .expect("gif asset resolves");
+        assert_eq!(asset.extension().and_then(|ext| ext.to_str()), Some("gif"));
+        assert_eq!(std::fs::read(&asset).unwrap(), gif);
+
+        let dropped_gif = fixture_gif(20, 20);
+        let dropped = Path::new(&path).parent().unwrap().join("dropped.gif");
+        std::fs::write(&dropped, &dropped_gif).unwrap();
+        app.window_event(
+            &path,
+            &WindowEvent::DndDrop {
+                window: tinshell_app::WindowId(1),
+                x: 20.0,
+                y: 20.0,
+                paths: vec![dropped.to_string_lossy().into_owned()],
+                action: tinshell_app::DragAction::Copy,
+            },
+        );
+        let dropped_text = app.editor_for(&path).unwrap().text().to_string();
+        let gif_lines: Vec<&str> = dropped_text
+            .lines()
+            .filter(|line| line.starts_with("![image](") && line.ends_with(".gif)"))
+            .collect();
+        assert_eq!(
+            gif_lines.len(),
+            2,
+            "both GIF embeds present: {dropped_text:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn animated_gif_advances_on_note_deadline_and_pauses_unfocused() {
+        let dir = scratch("gif-animation");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        let gif = fixture_gif(20, 20);
+        let asset = crate::images::save_image_asset(Path::new(&path), &gif).unwrap();
+        let markdown = crate::images::image_markdown("gif", &asset.relative_link);
+        app.type_note_text(&path, &markdown, 1);
+        app.flush_all(1000);
+        app.set_now_ms(1000);
+        app.focus_note(&path);
+        assert_eq!(
+            app.editor_for(&path)
+                .unwrap()
+                .image_animation_deadline(1000),
+            Some(1100)
+        );
+        let (width, height) = config::window_size(&app.config);
+        let mut first = <NotesApp as WindowApplication>::render_window(
+            &mut app,
+            &path,
+            width as u32,
+            height as u32,
+            1.0,
+        )
+        .unwrap();
+        let (red_first, blue_first) = image_colour_pixels(&mut first);
+        assert!(red_first > 0 && blue_first == 0, "first frame red");
+        app.tick(1100);
+        let mut second = <NotesApp as WindowApplication>::render_window(
+            &mut app,
+            &path,
+            width as u32,
+            height as u32,
+            1.0,
+        )
+        .unwrap();
+        let (red_second, blue_second) = image_colour_pixels(&mut second);
+        assert!(blue_second > 0 && red_second == 0, "second frame blue");
+        assert_eq!(
+            app.editor_for(&path)
+                .unwrap()
+                .image_animation_deadline(1100),
+            Some(1300)
+        );
+        app.window_event(
+            &path,
+            &WindowEvent::Focus {
+                window: tinshell_app::WindowId(1),
+                focused: false,
+            },
+        );
+        assert!(
+            app.editor_for(&path)
+                .unwrap()
+                .image_animation_deadline(1100)
+                .is_none(),
+            "unfocused note must pause animation deadlines"
+        );
+        app.window_event(
+            &path,
+            &WindowEvent::Focus {
+                window: tinshell_app::WindowId(1),
+                focused: true,
+            },
+        );
+        assert!(
+            app.editor_for(&path)
+                .unwrap()
+                .image_animation_deadline(1100)
+                .is_some(),
+            "refocused note resumes animation deadlines"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn static_png_and_corrupt_gif_do_not_schedule_animation_deadlines() {
+        let dir = scratch("gif-static-corrupt");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        let png_asset =
+            crate::images::save_image_asset(Path::new(&path), &fixture_png(20, 20)).unwrap();
+        let png_markdown = crate::images::image_markdown("png", &png_asset.relative_link);
+        app.type_note_text(&path, &png_markdown, 1);
+        app.flush_all(1000);
+        app.set_now_ms(1000);
+        app.focus_note(&path);
+        assert!(
+            app.editor_for(&path)
+                .unwrap()
+                .image_animation_deadline(1000)
+                .is_none(),
+            "static PNG must not arm animation deadlines"
+        );
+
+        let corrupt = Path::new(&path).parent().unwrap().join("corrupt.gif");
+        std::fs::write(&corrupt, b"GIF89a\x01\x00").unwrap();
+        assert!(
+            crate::images::resolve_image_line(Some(Path::new(&path)), "![bad](corrupt.gif)", 0)
+                .is_none(),
+            "corrupt GIF falls back to literal markdown"
+        );
+        app.type_note_text(&path, "\n![bad](corrupt.gif)", 2);
+        assert!(
+            app.editor_for(&path)
+                .unwrap()
+                .image_animation_deadline(1000)
+                .is_none(),
+            "corrupt GIF must not arm animation deadlines"
+        );
+        let (width, height) = config::window_size(&app.config);
+        assert!(
+            <NotesApp as WindowApplication>::render_window(
+                &mut app,
+                &path,
+                width as u32,
+                height as u32,
+                1.0,
+            )
+            .is_ok()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

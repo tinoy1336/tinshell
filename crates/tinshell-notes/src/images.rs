@@ -2,14 +2,15 @@
 //! bounded decoded-image cache.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
-use cairo::ImageSurface;
+use cairo::{Format, ImageSurface};
+use tinshell_media::animated::{AnimatedPlayer, AnimationFrame, decode_gif};
 use tinshell_ui::image::{ImageError as UiImageError, load_still, load_still_capped};
 
 /// Maximum clipboard image payload accepted for paste.
@@ -93,6 +94,172 @@ pub(crate) struct ResolvedImageMeta {
     pub path: PathBuf,
     pub width: i32,
     pub height: i32,
+    pub animated: bool,
+}
+
+struct AnimatedImage {
+    player: AnimatedPlayer,
+    surfaces: Vec<Option<ImageSurface>>,
+    next_due_ms: u64,
+}
+
+/// Per-note animated image players and their frame surfaces.
+#[derive(Default)]
+pub(crate) struct ImageAnimations {
+    note_path: Option<PathBuf>,
+    revision: Option<u64>,
+    images: HashMap<PathBuf, Option<AnimatedImage>>,
+    last_tick_ms: Option<u64>,
+}
+
+impl ImageAnimations {
+    pub(crate) fn refresh(&mut self, note_path: &Path, text: &str, revision: u64, now_ms: u64) {
+        if self.note_path.as_deref() == Some(note_path) && self.revision == Some(revision) {
+            return;
+        }
+        let paths = animated_image_paths(note_path, text);
+        self.images.retain(|path, _| paths.contains(path));
+        for path in &paths {
+            if !self.images.contains_key(path) {
+                self.images
+                    .insert(path.clone(), load_animated_image(path, now_ms));
+            }
+        }
+        self.note_path = Some(note_path.to_path_buf());
+        self.revision = Some(revision);
+        if self.last_tick_ms.is_none() {
+            self.last_tick_ms = Some(now_ms);
+        }
+    }
+
+    pub(crate) fn pause(&mut self) {
+        self.last_tick_ms = None;
+    }
+
+    pub(crate) fn advance(&mut self, now_ms: u64, active: bool) -> bool {
+        if !active {
+            self.pause();
+            return false;
+        }
+        let Some(last) = self.last_tick_ms else {
+            self.last_tick_ms = Some(now_ms);
+            for image in self.images.values_mut().flatten() {
+                image.next_due_ms = now_ms.saturating_add(image.player.delay_ms().max(1));
+            }
+            return false;
+        };
+        let elapsed = now_ms.saturating_sub(last);
+        self.last_tick_ms = Some(now_ms);
+        let mut changed = false;
+        for image in self.images.values_mut().flatten() {
+            if image.player.tick(elapsed).is_some() {
+                image.next_due_ms = now_ms.saturating_add(image.player.delay_ms().max(1));
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn deadline(&self, _now_ms: u64) -> Option<u64> {
+        self.images
+            .values()
+            .filter_map(|image| image.as_ref())
+            .map(|image| image.next_due_ms)
+            .min()
+    }
+
+    pub(crate) fn surface(&mut self, path: &Path) -> Option<ImageSurface> {
+        let image = self.images.get_mut(path)?.as_mut()?;
+        let index = image.player.current_index();
+        if index >= image.surfaces.len() {
+            return None;
+        }
+        if image.surfaces[index].is_none() {
+            let surface = animated_frame_surface(image.player.current())?;
+            image.surfaces[index] = Some(surface);
+        }
+        image.surfaces[index].clone()
+    }
+}
+
+pub(crate) fn is_gif_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("gif"))
+}
+
+fn animated_image_paths(note_path: &Path, text: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        let Some(parsed) = parse_image_line(line) else {
+            continue;
+        };
+        let Some(path) = resolve_image_path(note_path, &parsed.destination) else {
+            continue;
+        };
+        if is_gif_path(&path) && path.is_file() && !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+fn load_animated_image(path: &Path, now_ms: u64) -> Option<AnimatedImage> {
+    let bytes = fs::read(path).ok()?;
+    let decoded = decode_gif(&bytes).ok()?;
+    if decoded.frames.len() <= 1 {
+        return None;
+    }
+    let surfaces = (0..decoded.frames.len()).map(|_| None).collect();
+    let mut player = AnimatedPlayer::from_frames(decoded.frames, u32::MAX).ok()?;
+    player.start();
+    let next_due_ms = now_ms.saturating_add(player.delay_ms().max(1));
+    Some(AnimatedImage {
+        player,
+        surfaces,
+        next_due_ms,
+    })
+}
+
+fn animated_frame_surface(frame: &AnimationFrame) -> Option<ImageSurface> {
+    if frame.width == 0 || frame.height == 0 {
+        return None;
+    }
+    let stride = Format::ARgb32.stride_for_width(frame.width).ok()?;
+    let mut data = vec![0u8; stride as usize * frame.height as usize];
+    for index in 0..(frame.width * frame.height) as usize {
+        let source = index * 4;
+        if source + 3 >= frame.rgba.len() {
+            break;
+        }
+        let alpha = frame.rgba[source + 3];
+        let premultiply = |channel: u8| ((u32::from(channel) * u32::from(alpha) + 127) / 255) as u8;
+        let (red, green, blue) = (
+            premultiply(frame.rgba[source]),
+            premultiply(frame.rgba[source + 1]),
+            premultiply(frame.rgba[source + 2]),
+        );
+        let offset = index * 4;
+        if cfg!(target_endian = "little") {
+            data[offset] = blue;
+            data[offset + 1] = green;
+            data[offset + 2] = red;
+            data[offset + 3] = alpha;
+        } else {
+            data[offset] = alpha;
+            data[offset + 1] = red;
+            data[offset + 2] = green;
+            data[offset + 3] = blue;
+        }
+    }
+    ImageSurface::create_for_data(
+        data,
+        Format::ARgb32,
+        frame.width as i32,
+        frame.height as i32,
+        stride,
+    )
+    .ok()
 }
 
 /// Stored asset metadata returned after saving clipboard bytes.
@@ -450,6 +617,7 @@ pub(crate) fn resolve_image_line(
     Some(ResolvedImageMeta {
         token_start: start_char,
         token_end: start_char + line_chars,
+        animated: is_gif_path(&path),
         path,
         width: surface.width(),
         height: surface.height(),
@@ -487,6 +655,7 @@ pub(crate) fn resolved_image_metas(note_path: Option<&Path>, text: &str) -> Vec<
             images.push(ResolvedImageMeta {
                 token_start: start_char,
                 token_end: end_char,
+                animated: is_gif_path(&path),
                 path,
                 width: surface.width(),
                 height: surface.height(),

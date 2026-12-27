@@ -200,6 +200,7 @@ fn bounded_layout_line(line: &str) -> Cow<'_, str> {
 struct ImageLine {
     path: PathBuf,
     rect: Rect,
+    animated: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -374,6 +375,7 @@ fn build_model(
                     image: Some(ImageLine {
                         path: meta.path,
                         rect,
+                        animated: meta.animated,
                     }),
                 });
                 top += height.round();
@@ -533,6 +535,7 @@ fn patch_model(
                         image: Some(ImageLine {
                             path: meta.path,
                             rect,
+                            animated: meta.animated,
                         }),
                     });
                     top += height.round();
@@ -828,6 +831,7 @@ struct RenderFrame<'a> {
     note_path: Option<&'a Path>,
     revision: Option<u64>,
     edit: Option<NoteEdit>,
+    editor: Option<&'a NoteEditor>,
 }
 
 impl<'a> RenderFrame<'a> {
@@ -853,6 +857,7 @@ impl<'a> RenderFrame<'a> {
             note_path: input.note_path.as_deref(),
             revision: None,
             edit: None,
+            editor: None,
         }
     }
 
@@ -872,6 +877,7 @@ impl<'a> RenderFrame<'a> {
             note_path: Some(Path::new(editor.path())),
             revision: Some(editor.text_revision()),
             edit: editor.take_layout_edit(),
+            editor: Some(editor),
         }
     }
 }
@@ -1547,6 +1553,7 @@ pub(crate) fn clamp_scroll_offset_in(
         note_path,
         revision: None,
         edit: None,
+        editor: None,
     };
     with_scratch_cache(|cache| {
         clamp_scroll_offset_with_cache(cache, &frame, style, width, height, scroll_offset)
@@ -1589,6 +1596,7 @@ pub(crate) fn reveal_caret_offset_in(
         note_path,
         revision: None,
         edit: None,
+        editor: None,
     };
     with_scratch_cache(|cache| {
         reveal_caret_offset_with_cache(cache, &frame, style, width, height, scroll_offset)
@@ -1632,6 +1640,7 @@ pub(crate) fn visual_caret_move_in(
         note_path,
         revision: None,
         edit: None,
+        editor: None,
     };
     with_scratch_cache(|cache| visual_move_with_cache(cache, &frame, style, width, height, up))
 }
@@ -1661,6 +1670,7 @@ pub fn caret_index_for_point(
         note_path: None,
         revision: None,
         edit: None,
+        editor: None,
     };
     with_scratch_cache(|cache| {
         match hit_test_with_cache(cache, &frame, style, width, height, scroll_offset, x, y) {
@@ -1699,6 +1709,7 @@ pub(crate) fn hit_test_point_in(
         note_path,
         revision: None,
         edit: None,
+        editor: None,
     };
     with_scratch_cache(|cache| {
         hit_test_with_cache(cache, &frame, style, width, height, scroll_offset, x, y)
@@ -1896,7 +1907,15 @@ fn render_with_cache(
         for index in visible {
             let line = &model.lines[index];
             if let Some(image) = &line.image {
-                if let Ok(surface) = images::load_image(&image.path) {
+                let surface = if image.animated {
+                    frame
+                        .editor
+                        .and_then(|editor| editor.animated_image_surface(&image.path))
+                } else {
+                    None
+                }
+                .or_else(|| images::load_image(&image.path).ok());
+                if let Some(surface) = surface {
                     let dest = Rect::new(
                         viewport.x + image.rect.x,
                         viewport.y + image.rect.y - geometry.scroll,
@@ -2067,6 +2086,7 @@ mod tests {
             note_path: None,
             revision: Some(revision),
             edit: None,
+            editor: None,
         }
     }
 

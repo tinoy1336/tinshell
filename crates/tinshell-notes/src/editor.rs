@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
+use cairo::ImageSurface;
 use serde::Serialize;
 use tinshell_config::ConfigStore;
 use tinshell_paths::Paths;
@@ -268,6 +269,7 @@ pub struct NoteEditor {
     text_revision: u64,
     history_base_deferred: bool,
     layout_cache: RefCell<crate::render::NoteLayoutCache>,
+    image_animations: RefCell<images::ImageAnimations>,
     pending_layout_edit: Cell<Option<(u64, crate::render::NoteEdit)>>,
 }
 
@@ -350,6 +352,7 @@ impl NoteEditor {
             text_revision: 0,
             history_base_deferred,
             layout_cache: RefCell::new(crate::render::NoteLayoutCache::default()),
+            image_animations: RefCell::new(images::ImageAnimations::default()),
             pending_layout_edit: Cell::new(None),
         }
     }
@@ -1601,12 +1604,48 @@ impl NoteEditor {
         );
     }
 
-    /// Advance the shared scrollbar and the throttled auto-save timer.
+    /// Next frame deadline for visible GIF image blocks while this note can
+    /// animate; paused while restoring, unfocused or hidden.
+    pub fn image_animation_deadline(&self, now_ms: u64) -> Option<u64> {
+        if self.torn || self.restoring || !self.focused || self.pad_opacity(now_ms) <= 0.001 {
+            return None;
+        }
+        let mut animations = self.image_animations.borrow_mut();
+        animations.refresh(
+            Path::new(&self.path),
+            self.buffer.text(),
+            self.text_revision,
+            now_ms,
+        );
+        animations.deadline(now_ms)
+    }
+
+    fn advance_image_animations(&mut self, now_ms: u64) {
+        let active =
+            !self.torn && !self.restoring && self.focused && self.pad_opacity(now_ms) > 0.001;
+        let mut animations = self.image_animations.borrow_mut();
+        if active {
+            animations.refresh(
+                Path::new(&self.path),
+                self.buffer.text(),
+                self.text_revision,
+                now_ms,
+            );
+        }
+        animations.advance(now_ms, active);
+    }
+
+    pub(crate) fn animated_image_surface(&self, path: &Path) -> Option<ImageSurface> {
+        self.image_animations.borrow_mut().surface(path)
+    }
+
+    /// Advance the shared scrollbar, GIF animations and the throttled auto-save timer.
     pub fn tick(&mut self, now_ms: u64, state: &mut NotesState, store: &ConfigStore) -> bool {
         if self.torn {
             return false;
         }
         self.scrollbar.tick(now_ms as f64);
+        self.advance_image_animations(now_ms);
         let Some(deadline) = self.save_deadline else {
             return false;
         };
