@@ -37,17 +37,14 @@ use crate::fs::{
 use crate::preview::{PreviewContent, PreviewMode, PreviewView};
 use crate::style::FilesStyle;
 
-const HEADER_PAD_SIDE: f64 = 6.0;
-const HEADER_PAD_TOP: f64 = 6.0;
-const HEADER_CONTENT_HEIGHT: f64 = 34.0;
-const CONTROL_WIDTH: f64 = 32.0;
-const CONTROL_HEIGHT: f64 = 34.0;
-const CONTROL_PAD_X: f64 = 6.0;
-const CONTROL_PAD_Y: f64 = 3.0;
-const CONTROL_CONTENT_WIDTH: f64 = 20.0;
-const CONTROL_CONTENT_HEIGHT: f64 = 28.0;
-const CONTROL_GAP: f64 = 2.0;
-const CONTROL_GLYPH_SIZE: f64 = 14.0;
+use tinshell_ui::chrome::{
+    CONTROL_GAP, CONTROL_WIDTH, HEADER_CONTENT_HEIGHT, HEADER_PAD_SIDE, HEADER_PAD_TOP,
+    HeaderButtonState, STATUS_CONTENT_HEIGHT, STATUS_FONT_SIZE, STATUS_PAD_SIDE, STATUS_PAD_TOP,
+    StatusBarLayout, StatusBarState, StatusSpan, draw_header_button, draw_header_hairline,
+    draw_status_bar, draw_status_fallback_line, header_absorb_hit, header_control_hit,
+    layout_header as shared_header_layout, layout_status, status_bar_hit, status_bar_rect,
+    status_name_hit,
+};
 const PATH_FONT_SIZE: f64 = 13.0;
 const PATH_PAD_X: f64 = 8.0;
 const PATH_PAD_Y: f64 = 3.0;
@@ -80,10 +77,6 @@ const PANED_HANDLE_STRIP: f64 = 9.0;
 const DIVIDER_HIT_WIDTH: f64 = 12.0;
 const COLUMN_SEPARATOR_HIT_WIDTH: f64 = 10.0;
 const COLUMN_SEPARATOR_INK: Paint = Paint::new(1.0, 1.0, 1.0, 0.12);
-const STATUS_FONT_SIZE: f64 = 12.0;
-const STATUS_PAD_SIDE: f64 = 10.0;
-const STATUS_PAD_TOP: f64 = 4.0;
-const STATUS_CONTENT_HEIGHT: f64 = 16.0;
 const TOOLTIP_FONT_SIZE: f64 = 11.0;
 const TOOLTIP_PAD_X: f64 = 6.0;
 const TOOLTIP_PAD_Y: f64 = 3.0;
@@ -691,9 +684,9 @@ impl BrowserLayout {
         {
             map.push(HitRegion::new(WidgetId(300), button).focusable());
         }
-        map.push(HitRegion::new(WidgetId(11), self.status));
+        map.push(status_bar_hit(WidgetId(11), self.status));
         if let Some(name) = self.status_name {
-            map.push(HitRegion::new(WidgetId(12), name).focusable());
+            map.push(status_name_hit(WidgetId(12), name));
         }
         if window.status_rename.is_some() {
             map.push(
@@ -702,9 +695,9 @@ impl BrowserLayout {
             );
         }
 
-        map.push(HitRegion::new(
+        map.push(header_absorb_hit(
             WidgetId(HEADER_ABSORB_HIT_ID),
-            Rect::new(0.0, 0.0, self.surface.width, HEADER_HEIGHT),
+            self.surface.width,
         ));
         if let Some(list) = self.list {
             map.push(HitRegion::new(
@@ -714,7 +707,10 @@ impl BrowserLayout {
         }
 
         for placement in &self.controls {
-            map.push(HitRegion::new(WidgetId(placement.control.id()), placement.rect).focusable());
+            map.push(header_control_hit(
+                WidgetId(placement.control.id()),
+                placement.rect,
+            ));
         }
         if !window.path_bar.is_editing() {
             let tail_start = self
@@ -1293,13 +1289,6 @@ pub fn compute_layout(window: &BrowserWindow) -> BrowserLayout {
     let width = window_width(window);
     let height = window.height.max(360.0);
     let surface = Rect::new(0.0, 0.0, width, height);
-    let header = Rect::new(0.0, 0.0, width, HEADER_HEIGHT);
-    let header_content = Rect::new(
-        HEADER_PAD_SIDE,
-        HEADER_PAD_TOP,
-        (width - 2.0 * HEADER_PAD_SIDE).max(0.0),
-        HEADER_CONTENT_HEIGHT,
-    );
     let leading = [
         BrowserControl::Back,
         BrowserControl::Forward,
@@ -1312,36 +1301,26 @@ pub fn compute_layout(window: &BrowserWindow) -> BrowserLayout {
         BrowserControl::Preview,
         BrowserControl::Reload,
     ];
-    let mut controls = Vec::new();
-    let mut x = header_content.x;
-    for control in leading {
-        controls.push(ControlPlacement {
-            control,
-            rect: Rect::new(x, header_content.y, CONTROL_WIDTH, CONTROL_HEIGHT),
-        });
-        x += CONTROL_WIDTH + CONTROL_GAP;
-    }
-    let mut right = header_content.right();
-    let mut trailing_placements = Vec::new();
-    for control in trailing.iter().rev() {
-        let left = right - CONTROL_WIDTH;
-        trailing_placements.push(ControlPlacement {
+    let slots = shared_header_layout(width, leading.len(), trailing.len(), 0.0);
+    let header = slots.bar.rect;
+    let header_content = slots.bar.content;
+    let mut controls: Vec<ControlPlacement> = leading
+        .iter()
+        .zip(slots.leading.iter())
+        .map(|(control, rect)| ControlPlacement {
             control: *control,
-            rect: Rect::new(left, header_content.y, CONTROL_WIDTH, CONTROL_HEIGHT),
-        });
-        right = left - CONTROL_GAP;
-    }
-    trailing_placements.reverse();
-    let trailing_start = trailing_placements
-        .first()
-        .map(|placement| placement.rect.x)
-        .unwrap_or(header_content.right());
-    let path_area = Rect::new(
-        x,
-        header_content.y,
-        (trailing_start - CONTROL_GAP - x).max(0.0),
-        HEADER_CONTENT_HEIGHT,
-    );
+            rect: *rect,
+        })
+        .collect();
+    let trailing_placements: Vec<ControlPlacement> = trailing
+        .iter()
+        .zip(slots.trailing.iter())
+        .map(|(control, rect)| ControlPlacement {
+            control: *control,
+            rect: *rect,
+        })
+        .collect();
+    let path_area = slots.middle;
     controls.extend(trailing_placements);
 
     let (segments, path_scroll) = if window.path_bar.is_editing() {
@@ -1415,38 +1394,29 @@ pub fn compute_layout(window: &BrowserWindow) -> BrowserLayout {
         }
     }
     let columns = list.map(|rect| compute_columns(rect, window));
-    let status = Rect::new(0.0, height - STATUS_HEIGHT, width, STATUS_HEIGHT);
+    let status = status_bar_rect(width, height);
     let (status_name, status_separator, status_counts) = match window.status_name_label() {
         Some(label) => {
-            let name_width = text_width(&style, STATUS_FONT_SIZE, &label, TextStyleWeight::Normal)
-                .ceil()
-                .max(1.0);
+            let name_width = text_width(&style, STATUS_FONT_SIZE, &label, TextStyleWeight::Normal);
             let separator_width = text_width(
                 &style,
                 STATUS_FONT_SIZE,
                 STATUS_SEPARATOR,
                 TextStyleWeight::Normal,
-            )
-            .ceil()
-            .max(1.0);
+            );
             let counts_width = text_width(
                 &style,
                 STATUS_FONT_SIZE,
                 &window.status_counts_text(),
                 TextStyleWeight::Normal,
-            )
-            .ceil()
-            .max(1.0);
-            let y = status.y + STATUS_PAD_TOP;
-            let name = Rect::new(
-                status.x + STATUS_PAD_SIDE,
-                y,
-                name_width,
-                STATUS_CONTENT_HEIGHT,
             );
-            let separator = Rect::new(name.right(), y, separator_width, STATUS_CONTENT_HEIGHT);
-            let counts = Rect::new(separator.right(), y, counts_width, STATUS_CONTENT_HEIGHT);
-            (Some(name), Some(separator), Some(counts))
+            let details = [(window.status_counts_text(), counts_width)];
+            let slots = layout_status(status, Some((label, name_width)), separator_width, &details);
+            (
+                slots.name.map(|span| span.rect),
+                slots.separators.first().copied(),
+                slots.details.first().map(|span| span.rect),
+            )
         }
         None => (None, None, None),
     };
@@ -2658,10 +2628,7 @@ fn draw_header(
     layout: &BrowserLayout,
     ui_style: &UiStyle,
 ) {
-    canvas.fill_rect(
-        Rect::new(0.0, HEADER_HEIGHT - 1.0, layout.surface.width, 1.0),
-        window.style.hairline,
-    );
+    draw_header_hairline(canvas, layout.surface.width, window.style.hairline);
     for placement in &layout.controls {
         let control = placement.control;
         let enabled = control_enabled(window, control);
@@ -2674,79 +2641,26 @@ fn draw_header(
             BrowserControl::Forward => window.swipe_glow == Some(SwipeDirection::Forward),
             _ => false,
         };
-        if pressed && enabled {
-            canvas.fill_rounded_rect_masked(
-                placement.rect,
-                CornerRadii::uniform(8.0),
-                window.style.selection,
-            );
-        }
-        let glyph = control_glyph(window, control);
-        if enabled {
-            draw_control_glyph(
-                canvas,
-                ui_style,
-                placement.rect,
-                glyph,
-                window.style.ink,
-                hovered || swipe_glow,
-            );
-        } else {
-            canvas.paint_group(0.5, |group| {
-                draw_control_glyph(
-                    group,
-                    ui_style,
-                    placement.rect,
-                    glyph,
-                    window.style.dim,
-                    false,
-                );
-            });
-        }
+        draw_header_button(
+            canvas,
+            &ui_style.font_family,
+            placement.rect,
+            control_glyph(window, control),
+            window.style.ink,
+            window.style.dim,
+            window.style.selection,
+            HeaderButtonState {
+                enabled,
+                hovered: hovered || swipe_glow,
+                pressed,
+                ..HeaderButtonState::default()
+            },
+        );
     }
     if window.path_bar.is_editing() {
         draw_path_entry(canvas, window, layout, ui_style);
     } else {
         draw_path_segments(canvas, window, layout, ui_style);
-    }
-}
-
-fn draw_control_glyph(
-    canvas: &Canvas,
-    ui_style: &UiStyle,
-    rect: Rect,
-    glyph: &str,
-    colour: Paint,
-    glow: bool,
-) {
-    let (layout, metrics) = text_layout(
-        canvas,
-        ui_style,
-        CONTROL_GLYPH_SIZE,
-        colour,
-        TextStyleWeight::Bold,
-        glyph,
-    );
-    let dx = metrics.ink_center_offset_x();
-    let margin_end = if dx > 0.0 { dx * 2.0 } else { 0.0 };
-    let label = Rect::new(
-        rect.x + CONTROL_PAD_X,
-        rect.y + CONTROL_PAD_Y,
-        (CONTROL_CONTENT_WIDTH - margin_end).max(0.0),
-        CONTROL_CONTENT_HEIGHT,
-    );
-    if glow {
-        draw_aligned_with_glow(
-            canvas,
-            label,
-            &layout,
-            &metrics,
-            0.5,
-            0.5,
-            Some((&layout, &metrics)),
-        );
-    } else {
-        draw_aligned(canvas, label, &layout, &metrics, 0.5, 0.5);
     }
 }
 
@@ -4021,88 +3935,37 @@ fn draw_status(
         layout.status_counts,
         window.status_name_label(),
     ) {
-        let colour = if window.hover_status_name {
-            window.style.ink
-        } else {
-            window.style.muted
+        let bar = StatusBarLayout {
+            rect: layout.status,
+            name: Some(StatusSpan {
+                rect: name_rect,
+                text: name,
+            }),
+            separators: vec![separator_rect],
+            details: vec![StatusSpan {
+                rect: counts_rect,
+                text: window.status_counts_text(),
+            }],
         };
-        let (name_layout, name_metrics) = text_layout(
+        draw_status_bar(
             canvas,
-            ui_style,
-            STATUS_FONT_SIZE,
-            colour,
-            TextStyleWeight::Normal,
-            &name,
-        );
-        let glow = window.hover_status_name.then(|| {
-            text_layout(
-                canvas,
-                ui_style,
-                STATUS_FONT_SIZE,
-                HOVER_GLOW_COLOUR,
-                TextStyleWeight::Normal,
-                &name,
-            )
-        });
-        draw_aligned_with_glow(
-            canvas,
-            name_rect,
-            &name_layout,
-            &name_metrics,
-            0.0,
-            0.5,
-            glow.as_ref().map(|(layout, metrics)| (layout, metrics)),
-        );
-        let (separator_layout, separator_metrics) = text_layout(
-            canvas,
-            ui_style,
-            STATUS_FONT_SIZE,
+            &ui_style.font_family,
+            &bar,
             window.style.muted,
-            TextStyleWeight::Normal,
-            STATUS_SEPARATOR,
-        );
-        draw_aligned(
-            canvas,
-            separator_rect,
-            &separator_layout,
-            &separator_metrics,
-            0.0,
-            0.5,
-        );
-        let counts = window.status_counts_text();
-        let (counts_layout, counts_metrics) = text_layout(
-            canvas,
-            ui_style,
-            STATUS_FONT_SIZE,
-            window.style.muted,
-            TextStyleWeight::Normal,
-            &counts,
-        );
-        draw_aligned(
-            canvas,
-            counts_rect,
-            &counts_layout,
-            &counts_metrics,
-            0.0,
-            0.5,
+            window.style.ink,
+            StatusBarState {
+                name_hovered: window.hover_status_name,
+            },
         );
         return;
     }
-    let (status_layout, metrics) = text_layout(
+    draw_status_fallback_line(
         canvas,
-        ui_style,
-        STATUS_FONT_SIZE,
-        window.style.muted,
-        TextStyleWeight::Normal,
+        &ui_style.font_family,
+        layout.status,
         &window.status_text(),
+        window.style.muted,
     );
-    let label = Rect::new(
-        layout.status.x + STATUS_PAD_SIDE,
-        layout.status.y + STATUS_PAD_TOP,
-        natural_width(&metrics),
-        STATUS_CONTENT_HEIGHT,
-    );
-    draw_aligned(canvas, label, &status_layout, &metrics, 0.0, 0.5);
 }
 
 /// Painted text entry area for the inline status-bar rename.
@@ -4623,6 +4486,35 @@ mod tests {
             data[offset],
             data[offset + 3],
         )
+    }
+
+    #[test]
+    fn header_and_status_match_shared_chrome_geometry() {
+        let window = sample_window(false, 620.0, 390.0);
+        let layout = compute_layout(&window);
+        let slots = tinshell_ui::chrome::layout_header(620.0, 3, 5, 0.0);
+        assert_eq!(layout.header, slots.bar.rect);
+        assert_eq!(layout.header_content, slots.bar.content);
+        assert_eq!(layout.path_area, slots.middle);
+        assert_eq!(layout.controls.len(), 8);
+        assert_eq!(layout.controls[0].rect, slots.leading[0]);
+        assert_eq!(layout.controls[2].rect, slots.leading[2]);
+        assert_eq!(layout.controls[3].rect, slots.trailing[0]);
+        assert_eq!(layout.controls[7].rect, slots.trailing[4]);
+        let name = layout.status_name.unwrap();
+        let separator = layout.status_separator.unwrap();
+        let counts = layout.status_counts.unwrap();
+        assert_eq!(
+            name.x,
+            layout.status.x + tinshell_ui::chrome::STATUS_PAD_SIDE
+        );
+        assert_eq!(
+            name.y,
+            layout.status.y + tinshell_ui::chrome::STATUS_PAD_TOP
+        );
+        assert_eq!(name.height, tinshell_ui::chrome::STATUS_CONTENT_HEIGHT);
+        assert_eq!(separator.x, name.right());
+        assert_eq!(counts.x, separator.right());
     }
 
     #[test]

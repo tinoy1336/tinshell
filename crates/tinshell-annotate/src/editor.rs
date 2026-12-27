@@ -8,6 +8,7 @@ use serde_json::json;
 use tinshell_config::ConfigStore;
 use tinshell_paths::Paths;
 use tinshell_ui::card::{CardFrame, CardFrameSpec};
+use tinshell_ui::chrome as shared_chrome;
 use tinshell_ui::scroll::{FlickScroll, ScrollSource};
 use tinshell_ui::{Key, Modifiers, TextInput, WidgetId};
 use tinshell_window::{WindowAppId, WindowIdentity, WindowSpec};
@@ -18,8 +19,9 @@ use crate::config::AnnotateConfig;
 use crate::effects::SideEffects;
 use crate::export::{export_path_for, render_composite, write_png};
 use crate::layout::{
-    CARD_MIN_HEIGHT, CARD_MIN_WIDTH, POPOVER_BORDER, POPOVER_PAD, PopoverLayout, hit_map,
-    layout as compute_layout, layout_popovers, slider_x_for_width, width_from_slider_x,
+    CARD_MIN_HEIGHT, CARD_MIN_WIDTH, POPOVER_BORDER, POPOVER_PAD, PopoverLayout,
+    hit_map_with_status, layout as compute_layout, layout_popovers, slider_x_for_width,
+    width_from_slider_x,
 };
 use crate::state::{
     AnnotateDocumentSnapshot, AnnotateHistoryEntry, AnnotateState, AnnotateWindowPayload,
@@ -800,6 +802,72 @@ impl EditorWindow {
         parts.join("  ·  ")
     }
 
+    /// Segments for the shared status bar: the current file name plus
+    /// dimensions, zoom, dirty state and any active flash.
+    pub fn status_segments(&self) -> (Option<String>, Vec<String>) {
+        let file_name = |path: &Path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned())
+        };
+        if let Some(error) = &self.error {
+            return (Some(format!("error: {error}")), Vec::new());
+        }
+        if self.loading {
+            return match self.source_path.as_deref() {
+                Some(path) => (Some(file_name(path)), vec!["loading".to_string()]),
+                None => (Some("loading".to_string()), Vec::new()),
+            };
+        }
+        let Some(image) = &self.image else {
+            return (Some("no image".to_string()), Vec::new());
+        };
+        let path = self.working_path.as_deref().unwrap_or(&image.path);
+        let mut details = vec![format!("{}%", (self.status_scale * 100.0).round() as i64)];
+        if self.dirty {
+            details.push("unsaved".to_string());
+        }
+        if let Some(flash) = &self.flash
+            && self
+                .flash_until
+                .is_none_or(|deadline| Instant::now() < deadline)
+        {
+            details.push(flash.clone());
+        }
+        (Some(file_name(path)), details)
+    }
+
+    /// Shared status bar layout for the current editor state: file name first,
+    /// then zoom and any dirty/flash state segments.
+    pub fn status_bar_layout(&self, width: f64, height: f64) -> shared_chrome::StatusBarLayout {
+        let layout = compute_layout(width, height, self.tools_scroll);
+        let font_family = tinshell_ui::UiStyle::builtin().font_family;
+        let (name, details) = self.status_segments();
+        let separator_width = shared_chrome::measure_status_text_cached(
+            &font_family,
+            shared_chrome::STATUS_SEPARATOR,
+        );
+        let name = name.map(|text| {
+            let text_width = shared_chrome::measure_status_text_cached(&font_family, &text);
+            (text, text_width)
+        });
+        let detail_pairs: Vec<(String, f64)> = details
+            .into_iter()
+            .map(|text| {
+                let text_width = shared_chrome::measure_status_text_cached(&font_family, &text);
+                (text, text_width)
+            })
+            .collect();
+        shared_chrome::layout_status(layout.status, name, separator_width, &detail_pairs)
+    }
+
+    /// Rect of the interactive file-name segment in the status bar.
+    pub fn status_name_rect(&self, width: f64, height: f64) -> Option<tinshell_draw::Rect> {
+        self.status_bar_layout(width, height)
+            .name
+            .map(|span| span.rect)
+    }
+
     fn sync_status(&mut self) {
         self.status_scale = self.last_scale;
     }
@@ -918,7 +986,7 @@ impl EditorWindow {
 
     /// Hit map for the current frame.
     pub fn hit_map(&self, width: f64, height: f64) -> tinshell_ui::HitMap {
-        hit_map(
+        hit_map_with_status(
             width,
             height,
             self.tools_scroll,
@@ -929,6 +997,7 @@ impl EditorWindow {
             self.text_popover
                 .as_ref()
                 .map(|popover| [popover.anchor.0, popover.anchor.1]),
+            self.status_name_rect(width, height),
         )
     }
 
@@ -1332,6 +1401,14 @@ impl EditorWindow {
                 self.close_popovers(config);
                 return EditorAction::Save;
             }
+            ids::STATUS_NAME => {
+                if self.image.is_none() {
+                    return EditorAction::None;
+                }
+                self.close_popovers(config);
+                return EditorAction::SaveAs;
+            }
+            ids::STATUS => return EditorAction::None,
             _ => {}
         }
         EditorAction::None
@@ -2294,9 +2371,9 @@ mod tests {
         let image = fixture_png(&dir, "shot.png", 30.0, 20.0);
         let mut editor = EditorWindow::new(1, &config, &mut state);
         editor.scroll_tools(15.0, 520.0);
-        assert_eq!(editor.tools_scroll, 15.0);
+        assert_eq!(editor.tools_scroll, 0.0);
         editor.scroll_tools(15.0, 520.0);
-        assert_eq!(editor.tools_scroll, 19.0);
+        assert_eq!(editor.tools_scroll, 0.0);
         editor.scroll_tools(-30.0, 520.0);
         assert_eq!(editor.tools_scroll, 0.0);
         editor.scroll_tools(15.0, 630.0);
@@ -2627,6 +2704,62 @@ mod tests {
         let payload = editor.snapshot_payload(&config);
         assert_eq!(payload.mode, "cursor");
         assert_eq!(ToolMode::parse(&payload.mode), Some(ToolMode::Cursor));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn status_segments_put_the_filename_first_then_zoom_and_state() {
+        use crate::layout::ids;
+
+        let (dir, _paths, mut config, mut state) = set_up("status-segments");
+        let image = fixture_png(&dir, "shot.png", 40.0, 20.0);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.load(Some(&image));
+        let (name, details) = editor.status_segments();
+        assert_eq!(name.as_deref(), Some("shot.png"));
+        assert_eq!(details, vec!["100%".to_string()]);
+        editor.push_stroke(arrow_stroke());
+        let (_, details) = editor.status_segments();
+        assert_eq!(details, vec!["100%".to_string(), "unsaved".to_string()]);
+        editor.set_flash("copied");
+        let (_, details) = editor.status_segments();
+        assert_eq!(
+            details,
+            vec![
+                "100%".to_string(),
+                "unsaved".to_string(),
+                "copied".to_string()
+            ]
+        );
+        editor.clear_flash();
+
+        let bar = editor.status_bar_layout(630.0, 450.0);
+        let name_span = bar.name.as_ref().unwrap();
+        assert_eq!(name_span.text, "shot.png");
+        assert_eq!(
+            name_span.rect,
+            tinshell_draw::Rect::new(10.0, 428.0, name_span.rect.width, 16.0)
+        );
+        assert_eq!(bar.separators[0].x, name_span.rect.right());
+        assert_eq!(bar.details[0].rect.x, bar.separators[0].right());
+        assert_eq!(bar.details[0].text, "100%");
+
+        let name_rect = editor.status_name_rect(630.0, 450.0).unwrap();
+        let point = tinshell_draw::Point::new(name_rect.x + 1.0, name_rect.y + 2.0);
+        let map = editor.hit_map(630.0, 450.0);
+        assert_eq!(map.hit(point), Some(ids::STATUS_NAME));
+        let status_point = tinshell_draw::Point::new(620.0, name_rect.y + 2.0);
+        assert_eq!(map.hit(status_point), Some(ids::STATUS));
+        editor.pointer_move(point.x, point.y, 630.0, 450.0);
+        assert_eq!(editor.hovered, Some(ids::STATUS_NAME));
+        assert_eq!(
+            editor.click_control(ids::STATUS_NAME, &mut config, &mut state),
+            EditorAction::SaveAs
+        );
+        assert_eq!(
+            editor.click_control(ids::STATUS, &mut config, &mut state),
+            EditorAction::None
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

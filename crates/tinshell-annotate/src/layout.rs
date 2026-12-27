@@ -1,6 +1,7 @@
 //! Editor window geometry, tool palette data and hit regions.
 
 use tinshell_draw::{Point, Rect};
+use tinshell_ui::chrome as shared_header;
 use tinshell_ui::{HitMap, HitRegion, WidgetId};
 
 use crate::tools::ToolMode;
@@ -10,59 +11,20 @@ pub const CARD_MIN_WIDTH: f64 = 520.0;
 /// Minimum card window height.
 pub const CARD_MIN_HEIGHT: f64 = 360.0;
 /// Header bar height with its hairline.
-pub const HEADER_HEIGHT: f64 = 52.0;
-/// Header top padding.
-pub const HEADER_PAD_TOP: f64 = 6.0;
-/// Header side padding.
-pub const HEADER_PAD_SIDE: f64 = 6.0;
-/// Header bottom padding.
-pub const HEADER_PAD_BOTTOM: f64 = 4.0;
-/// Header content height.
-pub const HEADER_CONTENT_HEIGHT: f64 = 41.0;
+pub const HEADER_HEIGHT: f64 = shared_header::HEADER_HEIGHT;
 /// Header hairline y.
-pub const HEADER_HAIRLINE_Y: f64 = 51.0;
+pub const HEADER_HAIRLINE_Y: f64 = HEADER_HEIGHT - 1.0;
 
 /// Status bar height.
-pub const STATUS_HEIGHT: f64 = 26.0;
+pub const STATUS_HEIGHT: f64 = shared_header::STATUS_HEIGHT;
 /// Status bar top padding.
-pub const STATUS_PAD_TOP: f64 = 4.0;
+pub const STATUS_PAD_TOP: f64 = shared_header::STATUS_PAD_TOP;
 /// Status bar bottom padding.
 pub const STATUS_PAD_BOTTOM: f64 = 6.0;
 /// Status bar side padding.
-pub const STATUS_PAD_SIDE: f64 = 10.0;
+pub const STATUS_PAD_SIDE: f64 = shared_header::STATUS_PAD_SIDE;
 /// Status bar font size.
-pub const STATUS_FONT_SIZE: f64 = 12.0;
-
-/// Dense tool control width.
-pub const DENSE_WIDTH: f64 = 32.0;
-/// Dense tool control height.
-pub const DENSE_HEIGHT: f64 = 41.0;
-/// Dense control gap.
-pub const DENSE_GAP: f64 = 1.0;
-/// Dense control horizontal padding.
-pub const DENSE_PAD_X: f64 = 6.0;
-/// Dense control vertical padding.
-pub const DENSE_PAD_Y: f64 = 3.0;
-/// Header glyph size.
-pub const GLYPH_SIZE: f64 = 14.0;
-/// Save glyph size: the primary control has no card-btn font size and inherits
-/// GTK's 10pt default at the pinned 168 dpi.
-pub const PRIMARY_GLYPH_SIZE: f64 = 23.333333333333332;
-
-/// Trailing action control width.
-pub const TRAILING_WIDTH: f64 = 54.0;
-/// Trailing action control height.
-pub const TRAILING_HEIGHT: f64 = 41.0;
-/// Trailing action gap.
-pub const TRAILING_GAP: f64 = 1.0;
-/// Trailing action horizontal padding.
-pub const TRAILING_PAD_X: f64 = 10.0;
-/// Trailing action vertical padding.
-pub const TRAILING_PAD_Y: f64 = 3.0;
-/// Primary action horizontal padding.
-pub const PRIMARY_PAD_X: f64 = 10.0;
-/// Primary action vertical padding.
-pub const PRIMARY_PAD_Y: f64 = 5.0;
+pub const STATUS_FONT_SIZE: f64 = shared_header::STATUS_FONT_SIZE;
 
 /// Popover content width (six 20px chips with 4px gaps).
 pub const POPOVER_WIDTH: f64 = 140.0;
@@ -108,6 +70,10 @@ pub mod ids {
     pub const SAVE_AS: WidgetId = WidgetId(13);
     pub const SAVE: WidgetId = WidgetId(14);
     pub const CANVAS: WidgetId = WidgetId(20);
+    /// Absorbing hit region over the bottom status bar.
+    pub const STATUS: WidgetId = WidgetId(140);
+    /// Interactive file-name segment in the status bar.
+    pub const STATUS_NAME: WidgetId = WidgetId(141);
     pub const POPOVER_BLOCK: WidgetId = WidgetId(90);
     pub const CUSTOM_COLOUR: WidgetId = WidgetId(110);
     pub const WIDTH_SLIDER: WidgetId = WidgetId(120);
@@ -258,24 +224,17 @@ pub struct PopoverLayout {
 
 /// Clamp the tool row scroll to the overflow range.
 pub fn clamp_tools_scroll(scroll: f64, window_width: f64) -> (f64, f64) {
-    let viewport_width = (window_width - 177.0).max(0.0);
-    let tools_width = LEADING_COUNT as f64 * DENSE_WIDTH + (LEADING_COUNT - 1) as f64 * DENSE_GAP;
-    let max = (tools_width - viewport_width).max(0.0);
-    (scroll.clamp(0.0, max), max)
+    shared_header::clamp_header_scroll(scroll, window_width, LEADING_COUNT, 3)
 }
 
 /// Lay out the header controls across `width`.
 pub fn layout_header(width: f64, scroll: f64) -> HeaderLayout {
-    let (scroll, scroll_max) = clamp_tools_scroll(scroll, width);
-    let content_y = HEADER_PAD_TOP;
-    let trailing_start = width - HEADER_PAD_SIDE - (3.0 * TRAILING_WIDTH + 2.0 * TRAILING_GAP);
-    let leading_viewport = Rect::new(
-        HEADER_PAD_SIDE,
-        content_y,
-        (trailing_start - TRAILING_GAP - HEADER_PAD_SIDE).max(0.0),
-        HEADER_CONTENT_HEIGHT,
-    );
-    let tools_width = LEADING_COUNT as f64 * DENSE_WIDTH + (LEADING_COUNT - 1) as f64 * DENSE_GAP;
+    let slots = shared_header::layout_header(width, LEADING_COUNT, 3, scroll);
+    let content_y = slots.bar.content.y;
+    let scroll = slots.scroll;
+    let scroll_max = slots.scroll_max;
+    let leading_viewport = slots.leading_viewport;
+    let tools_width = slots.leading_width;
     let mut leading = Vec::with_capacity(LEADING_COUNT);
     let entries: [(&'static str, &'static str, ControlKind); LEADING_COUNT] = [
         (
@@ -330,13 +289,18 @@ pub fn layout_header(width: f64, scroll: f64) -> HeaderLayout {
             ControlKind::SaveAs => ids::SAVE_AS,
             ControlKind::Save => ids::SAVE,
         };
-        let x = HEADER_PAD_SIDE + index as f64 * (DENSE_WIDTH + DENSE_GAP) - scroll;
+        let rect = slots.leading.get(index).copied().unwrap_or(Rect::new(
+            shared_header::HEADER_PAD_SIDE,
+            content_y,
+            shared_header::CONTROL_WIDTH,
+            shared_header::CONTROL_HEIGHT,
+        ));
         leading.push(ControlPlacement {
             id,
             kind,
             glyph,
             tip,
-            rect: Rect::new(x, content_y, DENSE_WIDTH, DENSE_HEIGHT),
+            rect,
         });
     }
     let trailing_entries: [(&'static str, &'static str, ControlKind, WidgetId); 3] = [
@@ -351,18 +315,20 @@ pub fn layout_header(width: f64, scroll: f64) -> HeaderLayout {
     ];
     let mut trailing = Vec::with_capacity(3);
     for (index, (glyph, tip, kind, id)) in trailing_entries.into_iter().enumerate() {
-        let x = trailing_start + index as f64 * (TRAILING_WIDTH + TRAILING_GAP);
+        let Some(rect) = slots.trailing.get(index).copied() else {
+            continue;
+        };
         trailing.push(ControlPlacement {
             id,
             kind,
             glyph,
             tip,
-            rect: Rect::new(x, content_y, TRAILING_WIDTH, TRAILING_HEIGHT),
+            rect,
         });
     }
     HeaderLayout {
-        rect: Rect::new(0.0, 0.0, width, HEADER_HEIGHT),
-        hairline_y: HEADER_HAIRLINE_Y,
+        rect: slots.bar.rect,
+        hairline_y: slots.bar.hairline_y,
         leading_viewport,
         leading,
         trailing,
@@ -491,6 +457,33 @@ pub fn hit_map(
     text_open: bool,
     text_anchor: Option<[f64; 2]>,
 ) -> HitMap {
+    hit_map_with_status(
+        width,
+        height,
+        scroll,
+        colour_open,
+        recent_count,
+        width_open,
+        text_open,
+        text_anchor,
+        None,
+    )
+}
+
+/// Build the frame hit map including the shared status bar and optional
+/// interactive status name segment.
+#[allow(clippy::too_many_arguments)]
+pub fn hit_map_with_status(
+    width: f64,
+    height: f64,
+    scroll: f64,
+    colour_open: bool,
+    recent_count: usize,
+    width_open: bool,
+    text_open: bool,
+    text_anchor: Option<[f64; 2]>,
+    status_name: Option<Rect>,
+) -> HitMap {
     let layout = layout(width, height, scroll);
     let mut map = HitMap::new();
     map.push(HitRegion::new(ids::CANVAS, layout.body).focusable());
@@ -499,17 +492,24 @@ pub fn hit_map(
         let left = placement.rect.x.max(viewport.x);
         let right = placement.rect.right().min(viewport.right());
         if right > left {
-            map.push(
-                HitRegion::new(
-                    placement.id,
-                    Rect::new(left, placement.rect.y, right - left, placement.rect.height),
-                )
-                .focusable(),
-            );
+            map.push(shared_header::header_control_hit(
+                placement.id,
+                Rect::new(left, placement.rect.y, right - left, placement.rect.height),
+            ));
         }
     }
     for placement in &layout.header.trailing {
-        map.push(HitRegion::new(placement.id, placement.rect).focusable());
+        map.push(shared_header::header_control_hit(
+            placement.id,
+            placement.rect,
+        ));
+    }
+    map.push(shared_header::status_bar_hit(ids::STATUS, layout.status));
+    if let Some(status_name) = status_name {
+        map.push(shared_header::status_name_hit(
+            ids::STATUS_NAME,
+            status_name,
+        ));
     }
     let popovers = layout_popovers(
         width,
@@ -598,34 +598,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn header_places_eleven_dense_controls_and_three_trailing_controls() {
+    fn header_places_eleven_shared_controls_and_three_trailing_controls() {
         let header = layout_header(630.0, 0.0);
         assert_eq!(header.leading.len(), 11);
         assert_eq!(header.trailing.len(), 3);
-        assert_eq!(header.leading_viewport, Rect::new(6.0, 6.0, 453.0, 41.0));
-        assert_eq!(header.leading[0].rect, Rect::new(6.0, 6.0, 32.0, 41.0));
-        assert_eq!(header.leading[10].rect, Rect::new(336.0, 6.0, 32.0, 41.0));
-        assert_eq!(header.trailing[0].rect, Rect::new(460.0, 6.0, 54.0, 41.0));
-        assert_eq!(header.trailing[1].rect, Rect::new(515.0, 6.0, 54.0, 41.0));
-        assert_eq!(header.trailing[2].rect, Rect::new(570.0, 6.0, 54.0, 41.0));
-        assert_eq!(header.hairline_y, 51.0);
-        assert_eq!(header.tools_width, 362.0);
+        assert_eq!(header.leading_viewport, Rect::new(6.0, 6.0, 516.0, 34.0));
+        assert_eq!(header.leading[0].rect, Rect::new(6.0, 6.0, 32.0, 34.0));
+        assert_eq!(header.leading[10].rect, Rect::new(346.0, 6.0, 32.0, 34.0));
+        assert_eq!(header.trailing[0].rect, Rect::new(524.0, 6.0, 32.0, 34.0));
+        assert_eq!(header.trailing[1].rect, Rect::new(558.0, 6.0, 32.0, 34.0));
+        assert_eq!(header.trailing[2].rect, Rect::new(592.0, 6.0, 32.0, 34.0));
+        assert_eq!(header.hairline_y, 44.0);
+        assert_eq!(header.tools_width, 372.0);
         assert_eq!(header.scroll_max, 0.0);
     }
 
     #[test]
-    fn narrow_window_scrolls_the_leading_tool_row() {
+    fn narrow_window_keeps_every_tool_visible_without_scrolling() {
         let header = layout_header(520.0, 100.0);
-        assert_eq!(header.leading_viewport.width, 343.0);
-        assert_eq!(header.scroll_max, 19.0);
-        assert_eq!(header.scroll, 19.0);
-        assert_eq!(header.leading[0].rect.x, -13.0);
+        assert_eq!(header.leading_viewport.width, 406.0);
+        assert_eq!(header.scroll_max, 0.0);
+        assert_eq!(header.scroll, 0.0);
+        assert_eq!(header.leading[0].rect.x, 6.0);
     }
 
     #[test]
     fn layout_stacks_header_body_and_status() {
         let layout = layout(630.0, 450.0, 0.0);
-        assert_eq!(layout.body, Rect::new(0.0, 52.0, 630.0, 372.0));
+        assert_eq!(layout.body, Rect::new(0.0, 45.0, 630.0, 379.0));
         assert_eq!(layout.status, Rect::new(0.0, 424.0, 630.0, 26.0));
     }
 
@@ -648,7 +648,7 @@ mod tests {
     fn hit_map_orders_popovers_above_header_and_canvas() {
         let map = hit_map(630.0, 450.0, 0.0, true, 6, false, false, None);
         assert_eq!(map.hit(Point::new(10.0, 20.0)), Some(ids::FREEHAND));
-        assert_eq!(map.hit(Point::new(480.0, 20.0)), Some(ids::COPY));
+        assert_eq!(map.hit(Point::new(530.0, 20.0)), Some(ids::COPY));
         assert_eq!(map.hit(Point::new(300.0, 200.0)), Some(ids::CANVAS));
         let pops = layout_popovers(630.0, 450.0, 0.0, true, 6, false, None);
         let box_ = pops.colour.unwrap();

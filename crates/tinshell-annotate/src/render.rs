@@ -2,18 +2,20 @@
 
 use cairo::ImageSurface;
 use tinshell_config::ConfigStore;
-use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight};
+use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle};
 use tinshell_ui::card::{CARD_BTN_RADIUS, parse_colour};
+use tinshell_ui::chrome::{
+    self as shared_header, CONTROL_CONTENT_HEIGHT, CONTROL_CONTENT_WIDTH, CONTROL_GLYPH_SIZE,
+    CONTROL_PAD_X, CONTROL_PAD_Y, HeaderButtonState, StatusBarState,
+};
 use tinshell_ui::{HeadlessSurface, RenderTarget, TextAlign, UiError, draw_text};
 
 use crate::canvas::{paint_inset_ring, paint_swatch, render_canvas};
 use crate::editor::EditorWindow;
 use crate::layout::{
     CHIP_BOX, CHIP_GAP, CHIP_SWATCH, CUSTOM_BUTTON_HEIGHT, ControlKind, ControlPlacement,
-    DENSE_PAD_X, DENSE_PAD_Y, EditorLayout, GLYPH_SIZE, POPOVER_ARROW, POPOVER_BORDER, POPOVER_PAD,
-    POPOVER_RADIUS, POPOVER_WIDTH, PRIMARY_GLYPH_SIZE, PRIMARY_PAD_X, PRIMARY_PAD_Y, PopoverBox,
-    PopoverLayout, STATUS_FONT_SIZE, STATUS_HEIGHT, STATUS_PAD_SIDE, TRAILING_PAD_X,
-    TRAILING_PAD_Y, WELL_SWATCH, ids, slider_x_for_width,
+    EditorLayout, POPOVER_ARROW, POPOVER_BORDER, POPOVER_PAD, POPOVER_RADIUS, POPOVER_WIDTH,
+    PopoverBox, PopoverLayout, WELL_SWATCH, ids, slider_x_for_width,
 };
 use crate::style::AnnotateStyle;
 
@@ -25,11 +27,9 @@ struct Palette {
     ink_muted: Paint,
     ink_dim: Paint,
     accent: Paint,
-    accent_hover: Paint,
     selection: Paint,
     hover: Paint,
     hairline: Paint,
-    primary_ink: Paint,
 }
 
 impl Palette {
@@ -45,11 +45,9 @@ impl Palette {
             ink_muted: ink.with_alpha(0.5),
             ink_dim: ink.with_alpha(0.4),
             accent,
-            accent_hover: accent.with_alpha(0.85),
             selection: style.selection,
             hover: style.hover,
             hairline,
-            primary_ink: Paint::from_rgb8(26, 26, 26, 1.0),
         }
     }
 }
@@ -135,38 +133,12 @@ fn draw_header(
     font_family: &str,
 ) {
     let header = &layout.header;
-    canvas.fill_rect(
-        Rect::new(header.rect.x, header.hairline_y, header.rect.width, 1.0),
-        palette.hairline,
-    );
-    let viewport = header.leading_viewport;
-    let cr = canvas.context();
-    let _ = cr.save();
-    cr.new_path();
-    cr.rectangle(viewport.x, viewport.y, viewport.width, viewport.height);
-    cr.clip();
+    shared_header::draw_header_hairline(canvas, header.rect.width, palette.hairline);
     for placement in &header.leading {
-        draw_control(canvas, editor, placement, palette, font_family, true);
-    }
-    let _ = cr.restore();
-    if header.scroll_max > 0.0 {
-        let thumb_width =
-            (viewport.width * viewport.width / header.tools_width).clamp(2.0, viewport.width);
-        let travel = (viewport.width - thumb_width).max(0.0);
-        let fraction = if header.scroll_max > 0.0 {
-            header.scroll / header.scroll_max
-        } else {
-            0.0
-        };
-        let thumb_x = viewport.x + fraction * travel;
-        canvas.fill_rounded_rect(
-            Rect::new(thumb_x, viewport.bottom() - 2.0, thumb_width, 2.0),
-            CornerRadii::uniform(1.0),
-            Paint::from_rgb8(255, 255, 255, 0.22),
-        );
+        draw_control(canvas, editor, placement, palette, font_family);
     }
     for placement in &header.trailing {
-        draw_control(canvas, editor, placement, palette, font_family, false);
+        draw_control(canvas, editor, placement, palette, font_family);
     }
 }
 
@@ -176,7 +148,6 @@ fn draw_control(
     placement: &ControlPlacement,
     palette: &Palette,
     font_family: &str,
-    dense: bool,
 ) {
     let enabled = match placement.kind {
         ControlKind::Undo => editor.can_undo(),
@@ -189,34 +160,22 @@ fn draw_control(
     };
     let hovered = editor.hovered == Some(placement.id) && enabled;
     let pressed = editor.pressed == Some(placement.id) && enabled;
+    let state = HeaderButtonState {
+        enabled,
+        hovered,
+        pressed,
+        active,
+        focused: false,
+    };
     match placement.kind {
-        ControlKind::Save => {
-            let fill = if hovered {
-                palette.accent_hover
-            } else {
-                palette.accent
-            };
-            canvas.fill_rounded_rect(placement.rect, CornerRadii::uniform(CARD_BTN_RADIUS), fill);
-            draw_glyph(
+        ControlKind::ColourWell => {
+            shared_header::draw_header_button_background(
                 canvas,
                 placement.rect,
-                placement.glyph,
-                PRIMARY_GLYPH_SIZE,
-                palette.primary_ink,
-                TextStyleWeight::SemiBold,
-                PRIMARY_PAD_X,
-                PRIMARY_PAD_Y,
-                font_family,
+                palette.selection,
+                state,
             );
-        }
-        ControlKind::ColourWell => {
-            if pressed || active {
-                canvas.fill_rounded_rect(
-                    placement.rect,
-                    CornerRadii::uniform(CARD_BTN_RADIUS),
-                    palette.selection,
-                );
-            } else if hovered {
+            if hovered && !pressed && !active {
                 canvas.fill_rounded_rect(
                     placement.rect,
                     CornerRadii::uniform(CARD_BTN_RADIUS),
@@ -224,10 +183,10 @@ fn draw_control(
                 );
             }
             let content = Rect::new(
-                placement.rect.x + DENSE_PAD_X,
-                placement.rect.y + DENSE_PAD_Y,
-                (placement.rect.width - 2.0 * DENSE_PAD_X).max(0.0),
-                (placement.rect.height - 2.0 * DENSE_PAD_Y).max(0.0),
+                placement.rect.x + CONTROL_PAD_X,
+                placement.rect.y + CONTROL_PAD_Y,
+                CONTROL_CONTENT_WIDTH,
+                CONTROL_CONTENT_HEIGHT,
             );
             let swatch = Rect::new(
                 content.x + ((content.width - WELL_SWATCH) / 2.0).floor(),
@@ -237,96 +196,17 @@ fn draw_control(
             );
             paint_swatch(canvas, swatch, &editor.colour);
         }
-        _ => {
-            if active || pressed {
-                canvas.fill_rounded_rect(
-                    placement.rect,
-                    CornerRadii::uniform(CARD_BTN_RADIUS),
-                    palette.selection,
-                );
-            } else if hovered {
-                canvas.fill_rounded_rect(
-                    placement.rect,
-                    CornerRadii::uniform(CARD_BTN_RADIUS),
-                    palette.hover,
-                );
-            }
-            let (pad_x, pad_y) = if dense {
-                (DENSE_PAD_X, DENSE_PAD_Y)
-            } else {
-                (TRAILING_PAD_X, TRAILING_PAD_Y)
-            };
-            if enabled {
-                draw_glyph(
-                    canvas,
-                    placement.rect,
-                    placement.glyph,
-                    GLYPH_SIZE,
-                    palette.ink,
-                    TextStyleWeight::Normal,
-                    pad_x,
-                    pad_y,
-                    font_family,
-                );
-            } else {
-                // The GTK theme fades disabled buttons to half opacity on top
-                // of the dimmed ink.
-                let cr = canvas.context();
-                cr.push_group();
-                draw_glyph(
-                    canvas,
-                    placement.rect,
-                    placement.glyph,
-                    GLYPH_SIZE,
-                    palette.ink_dim,
-                    TextStyleWeight::Normal,
-                    pad_x,
-                    pad_y,
-                    font_family,
-                );
-                let _ = cr.pop_group_to_source();
-                let _ = cr.paint_with_alpha(0.5);
-            }
-        }
+        _ => shared_header::draw_header_button(
+            canvas,
+            font_family,
+            placement.rect,
+            placement.glyph,
+            palette.ink,
+            palette.ink_dim,
+            palette.selection,
+            state,
+        ),
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_glyph(
-    canvas: &Canvas,
-    rect: Rect,
-    glyph: &str,
-    size: f64,
-    colour: Paint,
-    weight: TextStyleWeight,
-    pad_x: f64,
-    pad_y: f64,
-    font_family: &str,
-) {
-    let mut style = TextStyle::new(size, colour);
-    style.family = font_family.to_string();
-    style.weight = weight;
-    let layout = canvas.pango_layout_logical(glyph, &style);
-    let metrics = canvas.layout_metrics(&layout);
-    let dx = ((metrics.ink_x + metrics.ink_width / 2.0)
-        - (metrics.logical_x + metrics.logical_width / 2.0))
-        .round();
-    let margin_end = if dx > 0.0 { dx * 2.0 } else { 0.0 };
-    let content = Rect::new(
-        rect.x + pad_x,
-        rect.y + pad_y,
-        (rect.width - 2.0 * pad_x).max(0.0),
-        (rect.height - 2.0 * pad_y).max(0.0),
-    );
-    let label = Rect::new(
-        content.x,
-        content.y,
-        (content.width - margin_end).max(0.0),
-        content.height,
-    );
-    let x = label.x + ((label.width - metrics.logical_width) / 2.0).floor();
-    let y = label.y + ((label.height - metrics.logical_height) / 2.0).floor();
-    canvas.draw_layout(x, y, &layout);
 }
 
 fn draw_status(
@@ -336,24 +216,17 @@ fn draw_status(
     palette: &Palette,
     font_family: &str,
 ) {
-    let text = editor.status_text();
-    if text.is_empty() {
-        return;
-    }
-    let rect = layout.status;
-    let inner = Rect::new(
-        rect.x + STATUS_PAD_SIDE,
-        rect.y + crate::layout::STATUS_PAD_TOP,
-        (rect.width - 2.0 * STATUS_PAD_SIDE).max(0.0),
-        (STATUS_HEIGHT - crate::layout::STATUS_PAD_TOP - crate::layout::STATUS_PAD_BOTTOM).max(0.0),
+    let bar = editor.status_bar_layout(layout.width, layout.height);
+    shared_header::draw_status_bar(
+        canvas,
+        font_family,
+        &bar,
+        palette.ink_muted,
+        palette.ink,
+        StatusBarState {
+            name_hovered: editor.hovered == Some(crate::layout::ids::STATUS_NAME),
+        },
     );
-    let mut style = TextStyle::new(STATUS_FONT_SIZE, palette.ink_muted);
-    style.family = font_family.to_string();
-    let layout = canvas.pango_layout_logical(&text, &style);
-    let metrics = canvas.layout_metrics(&layout);
-    let x = inner.x;
-    let y = inner.y + ((inner.height - metrics.logical_height) / 2.0).floor();
-    canvas.draw_layout(x, y, &layout);
 }
 
 fn draw_popovers(
@@ -411,7 +284,7 @@ fn draw_popovers(
         {
             canvas.fill_rounded_rect(custom, CornerRadii::uniform(CARD_BTN_RADIUS), palette.hover);
         }
-        let mut style = TextStyle::new(GLYPH_SIZE, palette.ink);
+        let mut style = TextStyle::new(CONTROL_GLYPH_SIZE, palette.ink);
         style.family = font_family.to_string();
         let _ = draw_text(canvas, custom, "Custom…", &style, TextAlign::Center);
     }
@@ -437,7 +310,7 @@ fn draw_popovers(
         }
         canvas.fill_circle(slider_x, centre_y, 5.0, palette.ink);
         let label = Rect::new(inner_x + scale_width + POPOVER_PAD, inner_y, 24.0, 16.0);
-        let mut style = TextStyle::new(STATUS_FONT_SIZE, palette.ink_muted);
+        let mut style = TextStyle::new(shared_header::STATUS_FONT_SIZE, palette.ink_muted);
         style.family = font_family.to_string();
         let _ = draw_text(
             canvas,
@@ -663,14 +536,44 @@ mod tests {
         assert!(first.starts_with(&[0x89, b'P', b'N', b'G']));
         let surface = editor.render(630.0, 450.0, 1.0, &config).unwrap();
         assert_eq!((surface.width(), surface.height()), (630, 450));
-        // Save button fill sits on the primary accent at the trailing edge.
-        assert_eq!(pixel(&surface, 600, 8), (138, 181, 247, 255));
-        // The header hairline is visible across the window.
-        assert!(pixel(&surface, 300, 51).3 > pixel(&surface, 300, 52).3);
+        // Header buttons use the shared Files look: no accent fill on Save.
+        assert_eq!(pixel(&surface, 596, 8), pixel(&surface, 400, 8));
+        // The shared header hairline sits at HEADER_HEIGHT - 1 and separates
+        // the header from the body.
+        assert!(pixel(&surface, 300, 44).3 > pixel(&surface, 300, 45).3);
         // Active freehand tool carries the selection tint over the card fill.
         assert_ne!(pixel(&surface, 10, 10), pixel(&surface, 300, 46));
         let scaled = editor.render(630.0, 450.0, 2.0, &config).unwrap();
         assert_eq!((scaled.width(), scaled.height()), (1260, 900));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn status_bar_shows_filename_then_zoom_and_glows_the_name_on_hover() {
+        let dir = scratch("status-shared");
+        let paths = env_paths(&dir);
+        let config = crate::config::open(&paths);
+        let mut state = crate::state::AnnotateState::for_paths(&paths);
+        let path = write_fixture(&dir);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.load(Some(&path));
+        let bar = editor.status_bar_layout(630.0, 450.0);
+        let name = bar.name.as_ref().unwrap();
+        assert_eq!(name.text, "fixture.png");
+        assert_eq!(name.rect.x, 10.0);
+        assert_eq!(name.rect.y, 428.0);
+        assert_eq!(name.rect.height, 16.0);
+        assert_eq!(bar.separators.len(), 1);
+        assert_eq!(bar.details.len(), 1);
+        assert_eq!(bar.details[0].text, "100%");
+        assert_eq!(bar.separators[0].x, name.rect.right());
+        assert_eq!(bar.details[0].rect.x, bar.separators[0].right());
+        let mut plain = EditorWindow::new(2, &config, &mut state);
+        plain.load(Some(&path));
+        let before = plain.render_png(630.0, 450.0, 1.0, &config).unwrap();
+        plain.hovered = Some(crate::layout::ids::STATUS_NAME);
+        let hovered = plain.render_png(630.0, 450.0, 1.0, &config).unwrap();
+        assert_ne!(before, hovered, "hovering the status name paints its glow");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -2933,8 +2933,8 @@ mod tests {
     }
 
     #[test]
-    fn touchpad_flick_glides_annotate_tools_and_wheel_press_key_cancel() {
-        let dir = scratch("tools-flick");
+    fn annotate_tools_fit_without_scrolling_at_the_minimum_width() {
+        let dir = scratch("tools-fit");
         let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
         let id = app.open_empty();
         let key = format!("annotate-{id}");
@@ -2946,53 +2946,27 @@ mod tests {
                 height: 450,
             },
         );
-        assert_eq!(crate::layout::clamp_tools_scroll(0.0, 520.0), (0.0, 19.0));
+        assert_eq!(crate::layout::clamp_tools_scroll(0.0, 520.0), (0.0, 0.0));
         start_flick(&mut app, &key, 100, 10.0, 60.0, 3.0);
-        let immediate = app.editor(id).unwrap().tools_scroll;
-        assert!(immediate > 0.0 && immediate < 19.0);
-        assert!(app.next_deadline_ms().is_some());
-        app.tick(149);
-        let glided = app.editor(id).unwrap().tools_scroll;
-        assert!(glided > immediate, "flick glided {glided} from {immediate}");
-        let mut now = 149;
-        for _ in 0..200 {
-            now += 16;
-            app.tick(now);
-        }
-        let settled = app.editor(id).unwrap().tools_scroll;
-        assert!(settled <= 19.0 + 1e-6);
-
-        app.editor_mut(id).unwrap().tools_scroll = 0.0;
+        assert_eq!(app.editor(id).unwrap().tools_scroll, 0.0);
         app.window_event(
             &key,
             &pointer(PointerKind::Axis { dx: 0.0, dy: 15.0 }, 10.0, 60.0),
         );
-        assert_eq!(app.editor(id).unwrap().tools_scroll, 15.0);
-
-        app.editor_mut(id).unwrap().tools_scroll = 0.0;
+        assert_eq!(app.editor(id).unwrap().tools_scroll, 0.0);
         start_flick(&mut app, &key, 300, 10.0, 60.0, 3.0);
         app.window_event(
             &key,
             &pointer(PointerKind::Axis { dx: 0.0, dy: 15.0 }, 10.0, 60.0),
         );
-        let wheeled = app.editor(id).unwrap().tools_scroll;
-        app.tick(500);
-        assert_eq!(app.editor(id).unwrap().tools_scroll, wheeled);
-
-        app.editor_mut(id).unwrap().tools_scroll = 0.0;
+        assert_eq!(app.editor(id).unwrap().tools_scroll, 0.0);
         start_flick(&mut app, &key, 700, 10.0, 60.0, 3.0);
         app.window_event(&key, &pointer(PointerKind::Press(0x110), 10.0, 60.0));
-        let pressed = app.editor(id).unwrap().tools_scroll;
-        app.tick(900);
-        assert_eq!(app.editor(id).unwrap().tools_scroll, pressed);
+        assert_eq!(app.editor(id).unwrap().tools_scroll, 0.0);
         app.window_event(&key, &pointer(PointerKind::Release(0x110), 10.0, 60.0));
-
-        app.editor_mut(id).unwrap().tools_scroll = 0.0;
         start_flick(&mut app, &key, 1_100, 10.0, 60.0, 3.0);
         app.window_event(&key, &key_event("", Some(0xfe63)));
-        let keyed = app.editor(id).unwrap().tools_scroll;
-        app.tick(1_300);
-        assert_eq!(app.editor(id).unwrap().tools_scroll, keyed);
+        assert_eq!(app.editor(id).unwrap().tools_scroll, 0.0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3299,7 +3273,7 @@ mod tests {
         let mut config = app.config.clone();
         app.editor_mut(id1).unwrap().set_width_live(16, &mut config);
         app.editor_mut(id1).unwrap().scroll_tools(15.0, 520.0);
-        assert_eq!(app.editor(id1).unwrap().tools_scroll, 15.0);
+        assert_eq!(app.editor(id1).unwrap().tools_scroll, 0.0);
 
         let body2 = app.editor(id2).unwrap().layout(630.0, 450.0).body;
         let (bx2, by2) = center(body2);
@@ -3338,7 +3312,7 @@ mod tests {
         assert_eq!(payload1.colour, "#123456");
         assert_eq!(payload1.line_width, 16.0);
         assert!(payload1.dirty);
-        assert_eq!(payload1.tools_scroll, 15.0);
+        assert_eq!(payload1.tools_scroll, 0.0);
         let payload2 = AnnotateWindowPayload::from_record(&session.windows[1]).unwrap();
         assert_eq!(payload2.strokes.len(), 1);
         assert!(payload2.redo_stack.is_empty());
@@ -3364,7 +3338,7 @@ mod tests {
         assert_eq!(restored1.mode.as_str(), "arrow");
         assert_eq!(restored1.colour, "#123456");
         assert_eq!(restored1.width_live, 16);
-        assert_eq!(restored1.tools_scroll, 15.0);
+        assert_eq!(restored1.tools_scroll, 0.0);
         assert_eq!(restored1.mapped_size(&restored.config), (520.0, 450.0));
         let restored2 = restored.editor(id2).unwrap();
         assert_eq!(restored2.strokes.len(), 1);
@@ -3991,6 +3965,42 @@ mod tests {
             &key,
             &plain(PointerKind::Release(0x110), cx + 12.0, cy, None),
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn status_name_hovers_and_click_opens_save_as_dialog() {
+        let dir = scratch("status-name");
+        let mut app = test_app(&dir);
+        let image = fixture(&dir, "shot.png");
+        let id = app.open_resolved(&image);
+        let key = format!("annotate-{id}");
+        let (width, height) = app.editor(id).unwrap().mapped_size(&app.config);
+        let name = app
+            .editor(id)
+            .unwrap()
+            .status_name_rect(width, height)
+            .unwrap();
+        let (x, y) = (name.x + 2.0, name.y + 2.0);
+        app.window_event(&key, &pointer(PointerKind::Motion, x, y));
+        assert_eq!(
+            app.editor(id).unwrap().hovered,
+            Some(crate::layout::ids::STATUS_NAME)
+        );
+        app.window_event(&key, &pointer(PointerKind::Press(0x110), x, y));
+        app.window_event(&key, &pointer(PointerKind::Release(0x110), x, y));
+        assert_eq!(app.save_dialogs.len(), 1);
+
+        let status = app.editor(id).unwrap().layout(width, height).status;
+        let blank_x = status.right() - 4.0;
+        app.window_event(&key, &pointer(PointerKind::Motion, blank_x, y));
+        assert_eq!(
+            app.editor(id).unwrap().hovered,
+            Some(crate::layout::ids::STATUS)
+        );
+        app.window_event(&key, &pointer(PointerKind::Press(0x110), blank_x, y));
+        app.window_event(&key, &pointer(PointerKind::Release(0x110), blank_x, y));
+        assert_eq!(app.save_dialogs.len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

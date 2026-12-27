@@ -9,6 +9,7 @@
 
 pub mod button;
 pub mod card;
+pub mod chrome;
 pub mod confirm_popup;
 pub mod geometry;
 pub mod glow;
@@ -40,6 +41,9 @@ pub use card::{
     CardAction, CardActionBarLayout, CardActionBarState, CardFrame, CardFrameSpec, CardGeometry,
     CardHeaderLayout, CardHeaderSpec, CardHeaderState, CardKeyBinding, CardKeys, CardPalette,
     CardStatusBar, GlyphButtonState, HeaderControl, PathBarItem, PathBarState, PathSegment,
+};
+pub use chrome::{
+    HeaderBarGeometry, HeaderButtonState, HeaderSlots, header_bar, layout_header as header_slots,
 };
 pub use geometry::{Insets, Size};
 pub use headless::{HeadlessSurface, RenderTarget, UiError};

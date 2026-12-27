@@ -29,11 +29,11 @@ pub const ROW_HEIGHT: f64 = 46.0;
 /// Column header height in logical pixels.
 pub const COLUMN_HEADER_HEIGHT: f64 = 30.0;
 /// Header height including its bottom hairline.
-pub const HEADER_HEIGHT: f64 = 45.0;
+pub const HEADER_HEIGHT: f64 = tinshell_ui::chrome::HEADER_HEIGHT;
 /// Status bar height.
-pub const STATUS_HEIGHT: f64 = 26.0;
+pub const STATUS_HEIGHT: f64 = tinshell_ui::chrome::STATUS_HEIGHT;
 /// Separator between status bar parts.
-pub(crate) const STATUS_SEPARATOR: &str = "  ·  ";
+pub(crate) const STATUS_SEPARATOR: &str = tinshell_ui::chrome::STATUS_SEPARATOR;
 
 /// Trash settings read from config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
