@@ -314,6 +314,51 @@ pub(crate) fn validate_clipboard_image(bytes: &[u8]) -> Result<ImageFormat, Imag
     Ok(format)
 }
 
+/// Read one dropped path when it carries a supported image payload.
+///
+/// Returns `Ok(None)` for a regular non-image file and refuses missing,
+/// non-file, oversized or corrupt image paths.
+pub(crate) fn read_dropped_image(path: &Path) -> Result<Option<ClipboardImage>, ImageError> {
+    let meta = fs::symlink_metadata(path).map_err(|error| ImageError::Io(error.to_string()))?;
+    if !meta.file_type().is_file() {
+        return Err(ImageError::Unsupported);
+    }
+    let mut file = fs::File::open(path).map_err(|error| ImageError::Io(error.to_string()))?;
+    let mut head = [0u8; 16];
+    let read = file
+        .read(&mut head)
+        .map_err(|error| ImageError::Io(error.to_string()))?;
+    let head = &head[..read];
+    let image_extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("png") || extension.eq_ignore_ascii_case("gif")
+        });
+    if format_from_bytes(head).is_none() && !image_extension {
+        return Ok(None);
+    }
+    if meta.len() > MAX_PASTE_BYTES as u64 {
+        return Err(ImageError::TooLarge);
+    }
+    let mut bytes = head.to_vec();
+    file.read_to_end(&mut bytes)
+        .map_err(|error| ImageError::Io(error.to_string()))?;
+    if bytes.len() > MAX_PASTE_BYTES {
+        return Err(ImageError::TooLarge);
+    }
+    let format = validate_clipboard_image(&bytes)?;
+    Ok(Some(ClipboardImage { bytes, format }))
+}
+
+/// Markdown destination for one dropped non-image path: relative to the note
+/// when inside its directory, otherwise the encoded absolute path.
+pub(crate) fn markdown_link_destination(note_path: &Path, dropped: &Path) -> String {
+    let parent = note_parent(note_path);
+    let target = dropped.strip_prefix(&parent).unwrap_or(dropped);
+    encode_relative_path(&target.to_string_lossy())
+}
+
 /// Build the markdown line for a stored asset.
 pub(crate) fn image_markdown(alt: &str, relative_link: &str) -> String {
     let alt = if alt.trim().is_empty() {

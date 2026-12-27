@@ -5,9 +5,9 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use cairo::ImageSurface;
 use tinshell_app::session::PlacementContext;
 use tinshell_app::{
-    AppEnv, AppError, AxisSource, CommandRegistry, ConfigApp, OutputEvent, OutputInfo, PointerKind,
-    Service, ServiceError, ServiceHooks, WindowApplication, WindowBinding, WindowEvent,
-    register_config_commands,
+    AppEnv, AppError, AxisSource, CommandRegistry, ConfigApp, DragStartRequest, OutputEvent,
+    OutputInfo, PointerKind, Service, ServiceError, ServiceHooks, WindowApplication, WindowBinding,
+    WindowEvent, register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_paths::{Deployment, Paths};
@@ -32,6 +32,8 @@ use crate::state::{NotesState, OpenNoteEntry};
 use crate::store;
 use crate::style::{NOTE_MIN_HEIGHT, NOTE_MIN_WIDTH};
 
+const NOTE_DRAG_THRESHOLD_PX: f64 = 8.0;
+
 /// How a note window is being closed.
 pub use tinshell_app::CloseMode;
 
@@ -48,6 +50,27 @@ struct SaveAsInflight {
     path: String,
     token: u64,
     receiver: Receiver<Option<String>>,
+}
+
+struct NoteDragState {
+    path: String,
+    start_x: f64,
+    start_y: f64,
+    serial: Option<u32>,
+    text: String,
+    started: bool,
+}
+
+struct PendingNoteDragStart {
+    paths: Vec<String>,
+    text: Option<String>,
+    icon: ImageSurface,
+    serial: u32,
+}
+
+enum NoteDropItem {
+    Image(crate::images::ClipboardImage),
+    Link { label: String, destination: String },
 }
 
 /// One notes instance: config, session state and open-note registry.
@@ -70,6 +93,8 @@ pub struct NotesApp {
     now: u64,
     save_as_inflight: Vec<SaveAsInflight>,
     outputs: Vec<OutputInfo>,
+    note_drag: Option<NoteDragState>,
+    pending_drag_start: Option<PendingNoteDragStart>,
 }
 
 impl NotesApp {
@@ -108,6 +133,8 @@ impl NotesApp {
             now: 0,
             save_as_inflight: Vec::new(),
             outputs: Vec::new(),
+            note_drag: None,
+            pending_drag_start: None,
         };
         let action = args.first().map(String::as_str);
         let name = args.get(1).map(String::as_str);
@@ -684,6 +711,52 @@ impl NotesApp {
         handled
     }
 
+    fn handle_note_drop(&mut self, path: &str, x: f64, y: f64, paths: &[String]) -> bool {
+        let items = match prepare_note_drop(path, paths) {
+            Ok(items) => items,
+            Err(error) => {
+                eprintln!("tinshell-notes: drop rejected: {error}");
+                return false;
+            }
+        };
+        let Some(index) = self.window_index(path) else {
+            return false;
+        };
+        if self.windows[index].editor.is_torn() {
+            return false;
+        }
+        let (width, height) = self.window_dimensions(path);
+        let style = crate::style::NotesStyle::from_store(&self.config);
+        if self.windows[index].editor.context_menu().is_some() {
+            self.windows[index].editor.close_context_menu();
+        }
+        let _ = self.windows[index]
+            .editor
+            .place_drop_caret(&style, width, height, x, y);
+        let mut changed = false;
+        for item in items {
+            let inserted = match item {
+                NoteDropItem::Image(image) => {
+                    self.windows[index].editor.paste_image(&image, self.now)
+                }
+                NoteDropItem::Link { label, destination } => {
+                    let markdown = format!("[{label}]({destination})");
+                    self.windows[index].editor.paste_text(&markdown, self.now)
+                }
+            };
+            changed = inserted || changed;
+        }
+        if changed {
+            let title = self.windows[index].editor.title().to_string();
+            if self.windows[index].frame.title() != title {
+                self.windows[index].frame.set_title(title.clone());
+                self.session.update_title(path, &title);
+            }
+            self.reveal_caret(path);
+        }
+        changed
+    }
+
     fn reveal_caret(&mut self, path: &str) {
         let (width, height) = self.window_dimensions(path);
         let style = crate::style::NotesStyle::from_store(&self.config);
@@ -1022,6 +1095,86 @@ impl NotesApp {
     }
 }
 
+fn note_uri_path(path: &str) -> String {
+    let path_ref = std::path::Path::new(path);
+    if path_ref.is_absolute() {
+        return path.to_string();
+    }
+    std::fs::canonicalize(path_ref)
+        .map(|canonical| canonical.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string())
+}
+
+fn note_drag_payload(path: &str, selection: &str) -> (Vec<String>, Option<String>) {
+    let paths = vec![note_uri_path(path)];
+    let text = (!selection.is_empty()).then(|| selection.to_string());
+    (paths, text)
+}
+
+fn render_note_drag_icon() -> Result<ImageSurface, String> {
+    let surface =
+        ImageSurface::create(cairo::Format::ARgb32, 42, 42).map_err(|error| error.to_string())?;
+    {
+        let context = cairo::Context::new(&surface).map_err(|error| error.to_string())?;
+        context.set_source_rgba(0.04, 0.05, 0.07, 0.85);
+        context.arc(21.0, 21.0, 18.0, 0.0, std::f64::consts::TAU);
+        let _ = context.fill();
+        context.set_source_rgba(0.94, 0.94, 0.94, 0.95);
+        context.rectangle(12.0, 9.0, 18.0, 24.0);
+        let _ = context.fill();
+        context.set_source_rgba(0.04, 0.05, 0.07, 0.85);
+        for y in [15.0, 20.0, 25.0] {
+            context.rectangle(15.0, y, 12.0, 2.0);
+            let _ = context.fill();
+        }
+    }
+    surface.flush();
+    Ok(surface)
+}
+
+fn prepare_note_drop(note_path: &str, paths: &[String]) -> Result<Vec<NoteDropItem>, String> {
+    if paths.is_empty() {
+        return Err("empty drop".to_string());
+    }
+    let note = std::path::Path::new(note_path);
+    let mut items = Vec::with_capacity(paths.len());
+    for raw in paths {
+        if raw.is_empty() || raw.contains('\0') {
+            return Err("invalid drop path".to_string());
+        }
+        let path = std::path::Path::new(raw);
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(format!("drop path refused: {raw}"));
+        }
+        let metadata = std::fs::symlink_metadata(path)
+            .map_err(|error| format!("missing drop path {raw}: {error}"))?;
+        if !metadata.file_type().is_file() {
+            return Err(format!("unsupported drop path: {raw}"));
+        }
+        match crate::images::read_dropped_image(path)
+            .map_err(|error| format!("drop image refused: {error}"))?
+        {
+            Some(image) => items.push(NoteDropItem::Image(image)),
+            None => {
+                let label = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("file")
+                    .replace('\\', "\\\\")
+                    .replace('[', "\\[")
+                    .replace(']', "\\]");
+                let destination = crate::images::markdown_link_destination(note, path);
+                items.push(NoteDropItem::Link { label, destination });
+            }
+        }
+    }
+    Ok(items)
+}
+
 impl WindowApplication for NotesApp {
     fn window_bindings(&self) -> Vec<WindowBinding> {
         self.windows
@@ -1103,7 +1256,9 @@ impl WindowApplication for NotesApp {
                 };
                 let _ = self.handle_note_key(path, key, mods, self.now);
             }
-            WindowEvent::Pointer { kind, x, y, .. } => {
+            WindowEvent::Pointer {
+                kind, x, y, serial, ..
+            } => {
                 let (width, height) = self.window_dimensions(path);
                 let menu_open = self
                     .editor_for(path)
@@ -1216,6 +1371,21 @@ impl WindowApplication for NotesApp {
                                 return;
                             }
                             let style = crate::style::NotesStyle::from_store(&self.config);
+                            if let Some(text) = self.windows[index]
+                                .editor
+                                .begin_selection_drag(&style, width, height, *x, *y, self.now)
+                            {
+                                self.note_drag = Some(NoteDragState {
+                                    path: path.to_string(),
+                                    start_x: *x,
+                                    start_y: *y,
+                                    serial: *serial,
+                                    text,
+                                    started: false,
+                                });
+                                self.focus_note(path);
+                                return;
+                            }
                             self.windows[index]
                                 .editor
                                 .begin_drag_select(&style, width, height, *x, *y, self.now);
@@ -1224,6 +1394,54 @@ impl WindowApplication for NotesApp {
                         }
                         PointerKind::Motion | PointerKind::Enter => {
                             let style = crate::style::NotesStyle::from_store(&self.config);
+                            let viewport = crate::render::notes_viewport(&style, width, height);
+                            let inside_viewport = *x >= viewport.x
+                                && *x < viewport.right()
+                                && *y >= viewport.y
+                                && *y < viewport.bottom();
+                            let mut pending = None;
+                            let mut fallback_selection = None;
+                            if let Some(drag) = self.note_drag.as_mut()
+                                && drag.path == path
+                                && !drag.started
+                            {
+                                let dx = *x - drag.start_x;
+                                let dy = *y - drag.start_y;
+                                if dx * dx + dy * dy
+                                    >= NOTE_DRAG_THRESHOLD_PX * NOTE_DRAG_THRESHOLD_PX
+                                {
+                                    if inside_viewport {
+                                        drag.started = true;
+                                        let (paths, text) = note_drag_payload(path, &drag.text);
+                                        if let Ok(icon) = render_note_drag_icon() {
+                                            pending = Some(PendingNoteDragStart {
+                                                paths,
+                                                text,
+                                                icon,
+                                                serial: drag.serial.unwrap_or(0),
+                                            });
+                                        }
+                                    } else {
+                                        fallback_selection = Some((drag.start_x, drag.start_y));
+                                    }
+                                }
+                            }
+                            if let Some((sx, sy)) = fallback_selection {
+                                self.note_drag = None;
+                                let _ = self.windows[index]
+                                    .editor
+                                    .begin_drag_select(&style, width, height, sx, sy, self.now);
+                            }
+                            if let Some(pending) = pending {
+                                self.pending_drag_start = Some(pending);
+                            }
+                            if self
+                                .note_drag
+                                .as_ref()
+                                .is_some_and(|drag| drag.path == path && drag.started)
+                            {
+                                return;
+                            }
                             self.windows[index]
                                 .editor
                                 .scrollbar_pointer_at(&style, width, height, *x, *y, self.now);
@@ -1235,12 +1453,29 @@ impl WindowApplication for NotesApp {
                             }
                         }
                         PointerKind::Leave => {
+                            if self
+                                .note_drag
+                                .as_ref()
+                                .is_some_and(|drag| drag.path == path)
+                            {
+                                self.note_drag = None;
+                            }
                             self.windows[index]
                                 .editor
                                 .set_scrollbar_pointer(false, self.now);
                             self.windows[index].editor.end_drag_select();
                         }
                         PointerKind::Release(button) if *button == 0x110 => {
+                            if let Some(drag) = self.note_drag.take_if(|drag| drag.path == path) {
+                                if !drag.started {
+                                    let style = crate::style::NotesStyle::from_store(&self.config);
+                                    let _ = self.windows[index]
+                                        .editor
+                                        .place_drop_caret(&style, width, height, *x, *y);
+                                }
+                                self.windows[index].editor.end_drag_select();
+                                return;
+                            }
                             self.windows[index].editor.end_drag_select();
                         }
                         PointerKind::Axis { dx, dy } => {
@@ -1278,8 +1513,22 @@ impl WindowApplication for NotesApp {
                     }
                 }
             }
+            WindowEvent::DndDrop { x, y, paths, .. } => {
+                let _ = self.handle_note_drop(path, *x, *y, paths);
+            }
+            WindowEvent::DragSourceFinished { .. } => {
+                if self
+                    .note_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.path == path)
+                {
+                    self.note_drag = None;
+                }
+            }
+            WindowEvent::DndEnter { .. }
+            | WindowEvent::DndMotion { .. }
+            | WindowEvent::DndLeave { .. } => {}
             WindowEvent::Touch { .. } | WindowEvent::Key { .. } => {}
-            _ => {}
         }
     }
 
@@ -1321,6 +1570,21 @@ impl WindowApplication for NotesApp {
         let target = RenderTarget::new(f64::from(width.max(1)), f64::from(height.max(1)), scale);
         crate::render::render_editor_surface(editor, &style, target, self.now)
             .map_err(|error| error.to_string())
+    }
+
+    fn take_drag_start(&mut self) -> Option<DragStartRequest> {
+        let pending = self.pending_drag_start.take()?;
+        Some(DragStartRequest {
+            serial: pending.serial,
+            paths: pending.paths,
+            text: pending.text,
+            icon: pending.icon,
+        })
+    }
+
+    fn drag_start_failed(&mut self) {
+        self.note_drag = None;
+        self.pending_drag_start = None;
     }
 
     fn output_event(&mut self, event: &OutputEvent) {
@@ -2886,6 +3150,147 @@ mod tests {
         let calls = std::fs::read_to_string(&programs.marker).unwrap();
         assert!(calls.contains("--type text/plain"), "calls: {calls}");
         assert!(!calls.contains("--type image/png"), "calls: {calls}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn drop_embeds_image_asset_and_inserts_markdown_link_for_plain_file() {
+        let dir = scratch("drop-embed-link");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        let note_parent = Path::new(&path).parent().unwrap().to_path_buf();
+        let image_path = note_parent.join("dropped image.png");
+        let image_bytes = fixture_png(11, 7);
+        std::fs::write(&image_path, &image_bytes).unwrap();
+        let text_path = note_parent.join("hello world.txt");
+        std::fs::write(&text_path, "plain").unwrap();
+
+        app.window_event(
+            &path,
+            &WindowEvent::DndDrop {
+                window: tinshell_app::WindowId(1),
+                x: 20.0,
+                y: 20.0,
+                paths: vec![
+                    image_path.to_string_lossy().into_owned(),
+                    text_path.to_string_lossy().into_owned(),
+                ],
+                action: tinshell_app::DragAction::Copy,
+            },
+        );
+        let text = app.editor_for(&path).unwrap().text().to_string();
+        let image_line = text
+            .lines()
+            .find(|line| line.starts_with("![image]("))
+            .expect("image markdown inserted");
+        let parsed = crate::images::parse_image_line(image_line).unwrap();
+        let asset = crate::images::resolve_image_path(Path::new(&path), &parsed.destination)
+            .expect("asset resolves");
+        assert_eq!(std::fs::read(asset).unwrap(), image_bytes);
+        assert!(
+            text.contains("[hello world.txt](hello%20world.txt)"),
+            "link markdown: {text:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn drop_rejects_missing_escaping_and_corrupt_image_paths_without_changing_note() {
+        let dir = scratch("drop-reject");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        app.type_note_text(&path, "keep", 1);
+        let note_parent = Path::new(&path).parent().unwrap().to_path_buf();
+        let corrupt = note_parent.join("corrupt.png");
+        std::fs::write(&corrupt, b"not a png").unwrap();
+        let escaping = format!("{}/../outside.txt", note_parent.to_string_lossy());
+        let directory = note_parent.join("folder");
+        std::fs::create_dir_all(&directory).unwrap();
+        for paths in [
+            Vec::new(),
+            vec![
+                note_parent
+                    .join("missing.txt")
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+            vec![escaping],
+            vec![corrupt.to_string_lossy().into_owned()],
+            vec![directory.to_string_lossy().into_owned()],
+        ] {
+            app.window_event(
+                &path,
+                &WindowEvent::DndDrop {
+                    window: tinshell_app::WindowId(1),
+                    x: 20.0,
+                    y: 20.0,
+                    paths,
+                    action: tinshell_app::DragAction::Copy,
+                },
+            );
+            assert_eq!(app.editor_for(&path).unwrap().text(), "keep");
+            assert!(
+                !crate::images::assets_dir_for_note(Path::new(&path)).exists(),
+                "rejected drop must not create assets"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn drag_source_offers_note_uri_and_selection_text_payload() {
+        let dir = scratch("drag-source-payload");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        app.type_note_text(&path, "hello world", 1);
+        let (width, height) = config::window_size(&app.config);
+        let style = crate::style::NotesStyle::from_store(&app.config);
+        let caret_point = |app: &mut NotesApp, index: usize| -> (f64, f64) {
+            let editor = app.editor_for_mut(&path).unwrap();
+            editor.buffer_mut().set_cursor(index);
+            let input = crate::render::NoteRenderInput::from_editor(editor, 1);
+            let geometry = crate::render::note_geometry(&style, &input, width, height);
+            let caret = geometry.caret.expect("caret geometry");
+            (caret.x + caret.width / 2.0, caret.y + caret.height / 2.0)
+        };
+        let (sx, sy) = caret_point(&mut app, 2);
+        app.editor_for_mut(&path)
+            .unwrap()
+            .buffer_mut()
+            .select_range(0, 5);
+        app.window_event(
+            &path,
+            &WindowEvent::Pointer {
+                window: tinshell_app::WindowId(1),
+                kind: PointerKind::Press(0x110),
+                source: tinshell_app::InputSource::Pointer,
+                x: sx,
+                y: sy,
+                modifiers: Default::default(),
+                serial: Some(7),
+            },
+        );
+        app.window_event(
+            &path,
+            &WindowEvent::Pointer {
+                window: tinshell_app::WindowId(1),
+                kind: PointerKind::Motion,
+                source: tinshell_app::InputSource::Pointer,
+                x: sx + 24.0,
+                y: sy + 12.0,
+                modifiers: Default::default(),
+                serial: None,
+            },
+        );
+        let request = WindowApplication::take_drag_start(&mut app).expect("drag start");
+        assert_eq!(request.serial, 7);
+        assert_eq!(request.paths, vec![path.clone()]);
+        assert_eq!(request.text.as_deref(), Some("hello"));
+        assert_eq!((request.icon.width(), request.icon.height()), (42, 42));
+        assert_eq!(note_drag_payload(&path, ""), (vec![path.clone()], None));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -1259,6 +1259,77 @@ impl NoteEditor {
         self.drag_anchor.is_some()
     }
 
+    /// Start a drag-out candidate when the pointer presses inside the current
+    /// non-empty selection; returns the selected text for `text/plain`.
+    pub fn begin_selection_drag(
+        &mut self,
+        style: &crate::style::NotesStyle,
+        width: f64,
+        height: f64,
+        x: f64,
+        y: f64,
+        now_ms: u64,
+    ) -> Option<String> {
+        if self.torn {
+            return None;
+        }
+        let (start, end) = self.buffer.selection()?;
+        if end <= start {
+            return None;
+        }
+        self.scroll_offset =
+            crate::render::editor_clamp_scroll(self, style, width, height, self.scroll_offset);
+        let hit =
+            crate::render::editor_hit_test(self, style, width, height, self.scroll_offset, x, y)?;
+        let inside = match hit {
+            crate::render::NoteHit::Caret(index) => index >= start && index <= end,
+            crate::render::NoteHit::Image {
+                start: hit_start,
+                end: hit_end,
+            } => hit_start >= start && hit_end <= end,
+        };
+        if !inside {
+            return None;
+        }
+        self.last_click = None;
+        self.drag_anchor = None;
+        self.cancel_drag_scroll();
+        self.focus_text();
+        self.reset_blink(now_ms);
+        Some(self.buffer.selected_text().unwrap_or_default())
+    }
+
+    /// Place the caret at a drop point when it hits the editor; otherwise keep
+    /// the existing caret.
+    pub fn place_drop_caret(
+        &mut self,
+        style: &crate::style::NotesStyle,
+        width: f64,
+        height: f64,
+        x: f64,
+        y: f64,
+    ) -> bool {
+        if self.torn {
+            return false;
+        }
+        self.scroll_offset =
+            crate::render::editor_clamp_scroll(self, style, width, height, self.scroll_offset);
+        let Some(hit) =
+            crate::render::editor_hit_test(self, style, width, height, self.scroll_offset, x, y)
+        else {
+            return false;
+        };
+        let index = match hit {
+            crate::render::NoteHit::Caret(index) => index,
+            crate::render::NoteHit::Image { end, .. } => end,
+        };
+        self.buffer.set_cursor(index);
+        self.buffer.clear_selection();
+        self.last_caret = index;
+        self.focus_text();
+        true
+    }
+
     /// Handle one key press with the current wrapped view for vertical navigation.
     pub fn handle_key_in_view(
         &mut self,
