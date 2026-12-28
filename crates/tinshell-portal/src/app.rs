@@ -552,12 +552,11 @@ mod tests {
     use crate::chooser::ChooserMode;
     use crate::dbus::DbusValue;
     use crate::render::{ChooserLayout, preview_open_box};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use tinshell_app::{
         HostError, InputSource, PointerKind, TouchPhase, WindowBridge, WindowId, WindowPresenter,
     };
     use tinshell_paths::Deployment;
-    use tinshell_paths::{MapEnv, Paths};
     use tinshell_window::{InputRegion, KeyboardInteractivity};
 
     #[derive(Default)]
@@ -664,12 +663,160 @@ mod tests {
         bytes
     }
 
+    fn seed_alpha_home(dir: &Path) -> PathBuf {
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("alpha.txt"), b"alpha").unwrap();
+        home
+    }
+
+    fn folder_options(home: &Path) -> BTreeMap<String, DbusValue> {
+        let mut options = BTreeMap::new();
+        options.insert(
+            "current_folder".to_string(),
+            DbusValue::Array(
+                home.to_string_lossy()
+                    .bytes()
+                    .chain(std::iter::once(0))
+                    .map(DbusValue::Byte)
+                    .collect(),
+            ),
+        );
+        options
+    }
+
+    fn alpha_folder_options(dir: &Path) -> BTreeMap<String, DbusValue> {
+        folder_options(&seed_alpha_home(dir))
+    }
+
+    fn name_options(name: &str) -> BTreeMap<String, DbusValue> {
+        let mut options = BTreeMap::new();
+        options.insert(
+            "current_name".to_string(),
+            DbusValue::String(name.to_string()),
+        );
+        options
+    }
+
     fn mount_request(
         fixture: &std::path::Path,
         name: &str,
         options: &BTreeMap<String, DbusValue>,
     ) -> (PortalApp, String) {
         mount_mode_request(fixture, name, ChooserMode::OpenFile, options)
+    }
+
+    fn attach_bridge(
+        app: &mut PortalApp,
+        handle: &str,
+        size: (u32, u32),
+    ) -> (FakePresenter, WindowBridge, WindowId) {
+        let mut presenter = FakePresenter::default();
+        let mut bridge = WindowBridge::new(1.0);
+        bridge.sync(&mut presenter, app).unwrap();
+        configure(&mut presenter, &mut bridge, app, handle, size.0, size.1);
+        let id = bridge.window_id(handle).unwrap();
+        (presenter, bridge, id)
+    }
+
+    fn mount_attached(
+        fixture: &Path,
+        name: &str,
+        options: &BTreeMap<String, DbusValue>,
+    ) -> (PortalApp, String, FakePresenter, WindowBridge, WindowId) {
+        let (mut app, handle) = mount_request(fixture, name, options);
+        let (presenter, bridge, id) = attach_bridge(&mut app, &handle, (630, 420));
+        (app, handle, presenter, bridge, id)
+    }
+
+    fn mount_mode_attached(
+        fixture: &Path,
+        name: &str,
+        mode: ChooserMode,
+        options: &BTreeMap<String, DbusValue>,
+    ) -> (PortalApp, String, FakePresenter, WindowBridge, WindowId) {
+        let (mut app, handle) = mount_mode_request(fixture, name, mode, options);
+        let (presenter, bridge, id) = attach_bridge(&mut app, &handle, (630, 420));
+        (app, handle, presenter, bridge, id)
+    }
+
+    fn row_and_toggle(app: &PortalApp, handle: &str) -> (tinshell_draw::Rect, tinshell_draw::Rect) {
+        let window = app.backend.window(handle).unwrap();
+        let layout = ChooserLayout::compute(window);
+        (layout.row_rect(0, 0.0), layout.preview_toggle)
+    }
+
+    fn key_event(
+        window: WindowId,
+        keysym: Option<u32>,
+        utf8: Option<&str>,
+        pressed: bool,
+        modifiers: KeyModifiers,
+    ) -> WindowEvent {
+        WindowEvent::Key {
+            window,
+            keycode: 0,
+            keysym,
+            utf8: utf8.map(str::to_string),
+            pressed,
+            modifiers,
+        }
+    }
+
+    fn clear_text_input(
+        bridge: &mut WindowBridge,
+        presenter: &mut FakePresenter,
+        app: &mut PortalApp,
+        id: WindowId,
+        ctrl: KeyModifiers,
+    ) {
+        for (keysym, utf8, modifiers) in [
+            (Some(u32::from('a')), Some("\u{1}"), ctrl),
+            (Some(0xff08), None, KeyModifiers::default()),
+        ] {
+            bridge
+                .handle_event(
+                    presenter,
+                    app,
+                    &key_event(id, keysym, utf8, true, modifiers),
+                )
+                .unwrap();
+        }
+    }
+
+    fn tap_points(
+        bridge: &mut WindowBridge,
+        presenter: &mut FakePresenter,
+        app: &mut PortalApp,
+        id: WindowId,
+        points: &[(f64, f64)],
+    ) {
+        for &(x, y) in points {
+            for phase in [TouchPhase::Down, TouchPhase::Up] {
+                bridge
+                    .handle_event(presenter, app, &touch_event(id, phase, x, y))
+                    .unwrap();
+            }
+        }
+    }
+
+    fn assert_accept_closes(
+        app: &mut PortalApp,
+        handle: &str,
+        presenter: &mut FakePresenter,
+        bridge: &mut WindowBridge,
+    ) {
+        let replies = app.backend.take_replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].code, 0);
+        assert!(
+            replies[0]
+                .uris
+                .as_ref()
+                .is_some_and(|uris| uris.iter().any(|uri| uri.ends_with("/alpha.txt")))
+        );
+        bridge.sync(presenter, app).unwrap();
+        assert!(bridge.window_id(handle).is_none());
     }
 
     fn mount_mode_request(
@@ -679,7 +826,7 @@ mod tests {
         options: &BTreeMap<String, DbusValue>,
     ) -> (PortalApp, String) {
         let mut app = PortalApp::mount_with_bus_address(
-            dev_env(fixture),
+            crate::test_support::dev_env(fixture),
             &[],
             Some(format!(
                 "unix:path={}",
@@ -713,37 +860,6 @@ mod tests {
         (app, handle)
     }
 
-    fn dev_env(dir: &Path) -> AppEnv {
-        let home = dir.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let paths = Paths::resolve(
-            &MapEnv::new()
-                .with("HOME", home.to_string_lossy())
-                .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
-                .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
-                .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
-                .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
-                .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
-                .with("TINSHELL_DEV", "1")
-                .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
-                .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
-                .with(
-                    "TINSHELL_GREETER_DIR",
-                    dir.join("greeter").to_string_lossy(),
-                )
-                .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
-                .with(
-                    "TINSHELL_CRASH_LOG",
-                    dir.join("crash.log").to_string_lossy(),
-                ),
-        )
-        .unwrap();
-        AppEnv {
-            identity: tinshell_app::AppIdentity::development("portal", "portal"),
-            paths,
-        }
-    }
-
     #[test]
     fn startup_rules_declare_an_eager_app() {
         let lazy = std::hint::black_box(LAZY_START);
@@ -751,7 +867,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("tinshell-portal-app-rules-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let app = PortalApp::mount(dev_env(&dir), &[]).unwrap();
+        let app = PortalApp::mount(crate::test_support::dev_env(&dir), &[]).unwrap();
         assert!(!app.dbus_connected());
         assert_eq!(app.env.paths.deployment, Deployment::Development);
         let _ = std::fs::remove_dir_all(&dir);
@@ -763,7 +879,12 @@ mod tests {
             std::env::temp_dir().join(format!("tinshell-portal-app-retry-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let address = format!("unix:path={}", dir.join("missing-bus.sock").display());
-        let app = PortalApp::mount_with_bus_address(dev_env(&dir), &[], Some(address)).unwrap();
+        let app = PortalApp::mount_with_bus_address(
+            crate::test_support::dev_env(&dir),
+            &[],
+            Some(address),
+        )
+        .unwrap();
         let mut service = app.service().unwrap();
         assert!(!service.state.dbus_connected());
         assert!(service.state.startup_error().is_some());
@@ -779,38 +900,9 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("tinshell-portal-app-keys-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let home = dir.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join("alpha.txt"), b"alpha").unwrap();
-        let mut options = BTreeMap::new();
-        options.insert(
-            "current_folder".to_string(),
-            DbusValue::Array(
-                home.to_string_lossy()
-                    .bytes()
-                    .chain(std::iter::once(0))
-                    .map(DbusValue::Byte)
-                    .collect(),
-            ),
-        );
-        let (mut app, handle) = mount_request(&dir, "keys", &options);
-        let mut presenter = FakePresenter::default();
-        let mut bridge = WindowBridge::new(1.0);
-        bridge.sync(&mut presenter, &app).unwrap();
-        configure(&mut presenter, &mut bridge, &mut app, &handle, 630, 420);
-        let id = bridge.window_id(&handle).unwrap();
-        let key = |window: WindowId,
-                   keysym: Option<u32>,
-                   utf8: Option<&str>,
-                   pressed: bool,
-                   modifiers: KeyModifiers| WindowEvent::Key {
-            window,
-            keycode: 0,
-            keysym,
-            utf8: utf8.map(str::to_string),
-            pressed,
-            modifiers,
-        };
+        let options = alpha_folder_options(&dir);
+        let (mut app, handle, mut presenter, mut bridge, id) =
+            mount_attached(&dir, "keys", &options);
         let ctrl = KeyModifiers {
             ctrl: true,
             ..KeyModifiers::default()
@@ -819,7 +911,7 @@ mod tests {
             .handle_event(
                 &mut presenter,
                 &mut app,
-                &key(id, Some(u32::from('l')), Some("\u{c}"), true, ctrl),
+                &key_event(id, Some(u32::from('l')), Some("\u{c}"), true, ctrl),
             )
             .unwrap();
         assert!(app.backend.window(&handle).unwrap().path_editing);
@@ -835,14 +927,14 @@ mod tests {
                 .handle_event(
                     &mut presenter,
                     &mut app,
-                    &key(id, Some(keysym), None, true, KeyModifiers::default()),
+                    &key_event(id, Some(keysym), None, true, KeyModifiers::default()),
                 )
                 .unwrap();
             bridge
                 .handle_event(
                     &mut presenter,
                     &mut app,
-                    &key(id, Some(keysym), None, false, KeyModifiers::default()),
+                    &key_event(id, Some(keysym), None, false, KeyModifiers::default()),
                 )
                 .unwrap();
         }
@@ -854,28 +946,28 @@ mod tests {
             .handle_event(
                 &mut presenter,
                 &mut app,
-                &key(id, Some(0xff51), None, true, KeyModifiers::default()),
+                &key_event(id, Some(0xff51), None, true, KeyModifiers::default()),
             )
             .unwrap();
         bridge
             .handle_event(
                 &mut presenter,
                 &mut app,
-                &key(id, Some(0xff53), None, true, KeyModifiers::default()),
+                &key_event(id, Some(0xff53), None, true, KeyModifiers::default()),
             )
             .unwrap();
         bridge
             .handle_event(
                 &mut presenter,
                 &mut app,
-                &key(id, Some(0xff57), None, true, KeyModifiers::default()),
+                &key_event(id, Some(0xff57), None, true, KeyModifiers::default()),
             )
             .unwrap();
         bridge
             .handle_event(
                 &mut presenter,
                 &mut app,
-                &key(
+                &key_event(
                     id,
                     Some(u32::from('z')),
                     Some("z"),
@@ -892,20 +984,7 @@ mod tests {
             .text()
             .to_string();
         assert!(path_text.ends_with('z'), "path text was {path_text:?}");
-        bridge
-            .handle_event(
-                &mut presenter,
-                &mut app,
-                &key(id, Some(u32::from('a')), Some("\u{1}"), true, ctrl),
-            )
-            .unwrap();
-        bridge
-            .handle_event(
-                &mut presenter,
-                &mut app,
-                &key(id, Some(0xff08), None, true, KeyModifiers::default()),
-            )
-            .unwrap();
+        clear_text_input(&mut bridge, &mut presenter, &mut app, id, ctrl);
         assert!(
             app.backend
                 .window(&handle)
@@ -921,20 +1000,10 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let home = dir.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let mut save_options = BTreeMap::new();
-        save_options.insert(
-            "current_name".to_string(),
-            DbusValue::String("draft.txt".to_string()),
-        );
-        let (mut app, handle) =
-            mount_mode_request(&dir, "save_keys", ChooserMode::SaveFile, &save_options);
-        let mut presenter = FakePresenter::default();
-        let mut bridge = WindowBridge::new(1.0);
-        bridge.sync(&mut presenter, &app).unwrap();
-        configure(&mut presenter, &mut bridge, &mut app, &handle, 630, 420);
-        let id = bridge.window_id(&handle).unwrap();
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        let save_options = name_options("draft.txt");
+        let (mut app, handle, mut presenter, mut bridge, id) =
+            mount_mode_attached(&dir, "save_keys", ChooserMode::SaveFile, &save_options);
         let initial = app
             .backend
             .window(&handle)
@@ -947,7 +1016,7 @@ mod tests {
                 .handle_event(
                     &mut presenter,
                     &mut app,
-                    &key(id, Some(keysym), Some(""), true, KeyModifiers::default()),
+                    &key_event(id, Some(keysym), Some(""), true, KeyModifiers::default()),
                 )
                 .unwrap();
         }
@@ -955,26 +1024,13 @@ mod tests {
             app.backend.window(&handle).unwrap().name_input.text(),
             initial
         );
-        bridge
-            .handle_event(
-                &mut presenter,
-                &mut app,
-                &key(id, Some(u32::from('a')), Some("\u{1}"), true, ctrl),
-            )
-            .unwrap();
-        bridge
-            .handle_event(
-                &mut presenter,
-                &mut app,
-                &key(id, Some(0xff08), None, true, KeyModifiers::default()),
-            )
-            .unwrap();
+        clear_text_input(&mut bridge, &mut presenter, &mut app, id, ctrl);
         assert_eq!(app.backend.window(&handle).unwrap().name_input.text(), "");
         bridge
             .handle_event(
                 &mut presenter,
                 &mut app,
-                &key(
+                &key_event(
                     id,
                     Some(u32::from('n')),
                     Some("n"),
@@ -998,19 +1054,8 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let home = dir.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let mut options = BTreeMap::new();
-        options.insert(
-            "current_folder".to_string(),
-            DbusValue::Array(
-                home.to_string_lossy()
-                    .bytes()
-                    .chain(std::iter::once(0))
-                    .map(DbusValue::Byte)
-                    .collect(),
-            ),
-        );
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        let mut options = folder_options(&dir.join("home"));
         options.insert(
             "current_name".to_string(),
             DbusValue::String(
@@ -1030,11 +1075,7 @@ mod tests {
             .caret_pulse
             .touch(0);
         app.backend.window_mut(&handle).unwrap().now_ms = 0;
-        let mut presenter = FakePresenter::default();
-        let mut bridge = WindowBridge::new(1.0);
-        bridge.sync(&mut presenter, &app).unwrap();
-        configure(&mut presenter, &mut bridge, &mut app, &handle, 630, 420);
-        let id = bridge.window_id(&handle).unwrap();
+        let (mut presenter, mut bridge, id) = attach_bridge(&mut app, &handle, (630, 420));
         let layout = ChooserLayout::compute(app.backend.window(&handle).unwrap());
         let inner = crate::render::name_entry_inner_rect(layout.name_entry.unwrap());
         let mut draw_style =
@@ -1173,32 +1214,10 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let home = dir.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join("alpha.txt"), b"alpha").unwrap();
-        let mut options = BTreeMap::new();
-        options.insert(
-            "current_folder".to_string(),
-            DbusValue::Array(
-                home.to_string_lossy()
-                    .bytes()
-                    .chain(std::iter::once(0))
-                    .map(DbusValue::Byte)
-                    .collect(),
-            ),
-        );
-        let (mut app, handle) = mount_request(&dir, "preview", &options);
-        let mut presenter = FakePresenter::default();
-        let mut bridge = WindowBridge::new(1.0);
-        bridge.sync(&mut presenter, &app).unwrap();
-        configure(&mut presenter, &mut bridge, &mut app, &handle, 630, 420);
-        let id = bridge.window_id(&handle).unwrap();
-
-        let (row, toggle) = {
-            let window = app.backend.window(&handle).unwrap();
-            let layout = ChooserLayout::compute(window);
-            (layout.row_rect(0, 0.0), layout.preview_toggle)
-        };
+        let options = alpha_folder_options(&dir);
+        let (mut app, handle, mut presenter, mut bridge, id) =
+            mount_attached(&dir, "preview", &options);
+        let (row, toggle) = row_and_toggle(&app, &handle);
         bridge
             .handle_event(
                 &mut presenter,
@@ -1242,17 +1261,7 @@ mod tests {
                 ),
             )
             .unwrap();
-        let replies = app.backend.take_replies();
-        assert_eq!(replies.len(), 1);
-        assert_eq!(replies[0].code, 0);
-        assert!(
-            replies[0]
-                .uris
-                .as_ref()
-                .is_some_and(|uris| uris.iter().any(|uri| uri.ends_with("/alpha.txt")))
-        );
-        bridge.sync(&mut presenter, &app).unwrap();
-        assert!(bridge.window_id(&handle).is_none());
+        assert_accept_closes(&mut app, &handle, &mut presenter, &mut bridge);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1263,15 +1272,9 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let home = dir.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join("alpha.txt"), b"alpha").unwrap();
-        let (mut app, handle) = mount_request(&dir, "touch_tap", &BTreeMap::new());
-        let mut presenter = FakePresenter::default();
-        let mut bridge = WindowBridge::new(1.0);
-        bridge.sync(&mut presenter, &app).unwrap();
-        configure(&mut presenter, &mut bridge, &mut app, &handle, 630, 420);
-        let id = bridge.window_id(&handle).unwrap();
+        seed_alpha_home(&dir);
+        let (mut app, handle, mut presenter, mut bridge, id) =
+            mount_attached(&dir, "touch_tap", &BTreeMap::new());
         let row = {
             let window = app.backend.window(&handle).unwrap();
             ChooserLayout::compute(window).row_rect(0, 0.0)
@@ -1348,17 +1351,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let replies = app.backend.take_replies();
-        assert_eq!(replies.len(), 1);
-        assert_eq!(replies[0].code, 0);
-        assert!(
-            replies[0]
-                .uris
-                .as_ref()
-                .is_some_and(|uris| uris.iter().any(|uri| uri.ends_with("/alpha.txt")))
-        );
-        bridge.sync(&mut presenter, &app).unwrap();
-        assert!(bridge.window_id(&handle).is_none());
+        assert_accept_closes(&mut app, &handle, &mut presenter, &mut bridge);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1369,42 +1362,23 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let home = dir.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join("alpha.txt"), b"alpha").unwrap();
-        let (mut app, handle) = mount_request(&dir, "touch_drag", &BTreeMap::new());
-        let mut presenter = FakePresenter::default();
-        let mut bridge = WindowBridge::new(1.0);
-        bridge.sync(&mut presenter, &app).unwrap();
-        configure(&mut presenter, &mut bridge, &mut app, &handle, 630, 420);
-        let id = bridge.window_id(&handle).unwrap();
-        let (row, toggle) = {
-            let window = app.backend.window(&handle).unwrap();
-            let layout = ChooserLayout::compute(window);
-            (layout.row_rect(0, 0.0), layout.preview_toggle)
-        };
-        for (x, y) in [
-            (row.x + row.width / 2.0, row.y + row.height / 2.0),
-            (
-                toggle.x + toggle.width / 2.0,
-                toggle.y + toggle.height / 2.0,
-            ),
-        ] {
-            bridge
-                .handle_event(
-                    &mut presenter,
-                    &mut app,
-                    &touch_event(id, TouchPhase::Down, x, y),
-                )
-                .unwrap();
-            bridge
-                .handle_event(
-                    &mut presenter,
-                    &mut app,
-                    &touch_event(id, TouchPhase::Up, x, y),
-                )
-                .unwrap();
-        }
+        seed_alpha_home(&dir);
+        let (mut app, handle, mut presenter, mut bridge, id) =
+            mount_attached(&dir, "touch_drag", &BTreeMap::new());
+        let (row, toggle) = row_and_toggle(&app, &handle);
+        tap_points(
+            &mut bridge,
+            &mut presenter,
+            &mut app,
+            id,
+            &[
+                (row.x + row.width / 2.0, row.y + row.height / 2.0),
+                (
+                    toggle.x + toggle.width / 2.0,
+                    toggle.y + toggle.height / 2.0,
+                ),
+            ],
+        );
         let (divider_x, divider_y, target_x, other_x) = {
             let window = app.backend.window(&handle).unwrap();
             let layout = ChooserLayout::compute(window);
@@ -1469,9 +1443,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let home = dir.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join("alpha.txt"), b"alpha").unwrap();
+        seed_alpha_home(&dir);
         let (mut app, handle) = mount_request(&dir, "configure_resize", &BTreeMap::new());
         let mut presenter = FakePresenter::default();
         let mut bridge = WindowBridge::new(1.0);
@@ -1522,20 +1494,10 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let home = dir.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join("alpha.txt"), b"alpha").unwrap();
-        let (mut app, handle) = mount_request(&dir, "divider_cursor", &BTreeMap::new());
-        let mut presenter = FakePresenter::default();
-        let mut bridge = WindowBridge::new(1.0);
-        bridge.sync(&mut presenter, &app).unwrap();
-        configure(&mut presenter, &mut bridge, &mut app, &handle, 630, 420);
-        let id = bridge.window_id(&handle).unwrap();
-        let (row, toggle) = {
-            let window = app.backend.window(&handle).unwrap();
-            let layout = ChooserLayout::compute(window);
-            (layout.row_rect(0, 0.0), layout.preview_toggle)
-        };
+        seed_alpha_home(&dir);
+        let (mut app, handle, mut presenter, mut bridge, id) =
+            mount_attached(&dir, "divider_cursor", &BTreeMap::new());
+        let (row, toggle) = row_and_toggle(&app, &handle);
         for (x, y) in [
             (row.x + row.width / 2.0, row.y + row.height / 2.0),
             (
@@ -1697,13 +1659,9 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let home = dir.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let (mut app, handle) = mount_request(&dir, "text_cursor", &BTreeMap::new());
-        let mut presenter = FakePresenter::default();
-        let mut bridge = WindowBridge::new(1.0);
-        bridge.sync(&mut presenter, &app).unwrap();
-        configure(&mut presenter, &mut bridge, &mut app, &handle, 630, 420);
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        let (mut app, handle, _presenter, _bridge, _id) =
+            mount_attached(&dir, "text_cursor", &BTreeMap::new());
         {
             let window = app.backend.window_mut(&handle).unwrap();
             window.begin_path_edit();
@@ -1733,11 +1691,7 @@ mod tests {
 
         let save_dir = dir.join("save");
         std::fs::create_dir_all(save_dir.join("home")).unwrap();
-        let mut save_options = BTreeMap::new();
-        save_options.insert(
-            "current_name".to_string(),
-            DbusValue::String("draft.txt".to_string()),
-        );
+        let save_options = name_options("draft.txt");
         let (save_app, save_handle) = mount_mode_request(
             &save_dir,
             "text_cursor_save",

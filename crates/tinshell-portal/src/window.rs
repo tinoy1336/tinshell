@@ -20,13 +20,14 @@ use tinshell_ui::{Key, Modifiers, PopupFade, TextCaretPulse};
 use crate::chooser::{ChooserMode, ChooserOptions};
 use crate::config::PortalSettings;
 use crate::fs::{
-    DirEntry, Place, SortKey, SortOrder, absolute_path, basename, build_places, check_dir, dirname,
-    guess_mime, join, list_dir, path_to_uri, sort_entries,
+    DirEntry, Place, absolute_path, basename, build_places, check_dir, dirname, guess_mime, join,
+    list_dir, path_to_uri, sort_entries,
 };
 use crate::preview::PortalPreview;
 use tinshell_services::media_preview::{
     PREVIEW_MIN_WIDTH, PreviewSession, PreviewSettings, PreviewStore, divider_drag,
 };
+use tinshell_ui::file_browser::{SortKey, SortOrder};
 
 mod breadcrumb;
 mod keys;

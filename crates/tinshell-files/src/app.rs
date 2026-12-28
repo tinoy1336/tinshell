@@ -47,12 +47,13 @@ use crate::browser::{
 };
 use crate::commands;
 use crate::config;
-use crate::fs::{SortKey, SortPolicy, absolute_path};
+use crate::fs::{SortPolicy, absolute_path};
 use crate::listing::ListingHub;
-use crate::preview::{PreviewMode, PreviewSettings, PreviewStore};
+use crate::preview::{PreviewSettings, PreviewStore};
 use crate::session::{FILES_PLACEMENT_POLL_MS, FilesSession, FilesWindowPayload};
 use crate::state::{FilesState, migrate_legacy_view_keys};
 use crate::style::FilesStyle;
+use tinshell_ui::file_browser::SortKey;
 
 use tinshell_ui::file_browser::{ColumnResize, ColumnResizeBoundary};
 

@@ -555,7 +555,7 @@ mod tests {
                 .unwrap()
                 .policy
                 .visible_columns()
-                .contains(&crate::fs::SortKey::Size)
+                .contains(&tinshell_ui::file_browser::SortKey::Size)
         );
         assert_eq!(
             invoke(
@@ -570,7 +570,7 @@ mod tests {
                 .unwrap()
                 .policy
                 .visible_columns()
-                .contains(&crate::fs::SortKey::Size)
+                .contains(&tinshell_ui::file_browser::SortKey::Size)
         );
         let refused = invoke(
             &mut app,

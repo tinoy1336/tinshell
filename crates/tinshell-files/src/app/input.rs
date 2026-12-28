@@ -342,16 +342,29 @@ impl FilesApp {
         let Some(id) = hit else {
             return self.in_listing_scrollbar_gutter(window_id, x, y);
         };
+        if self.press_chrome_hit(window_id, id, x) {
+            return true;
+        }
+        if self.handle_row_pointer_press(window_id, id, x, y, modifiers, serial) {
+            return true;
+        }
+        if id.0 == HIT_COLUMN_HEADER {
+            return self.press_column_header(window_id, x, y);
+        }
+        if id.0 == HIT_PATH_ENTRY || (HIT_SEGMENT_BASE..=HIT_SEGMENT_END).contains(&id.0) {
+            return self.handle_path_hit_press(window_id, id, x);
+        }
+        id.0 == HIT_LIST
+    }
+
+    fn press_chrome_hit(&mut self, window_id: u64, id: WidgetId, x: f64) -> bool {
         if id.0 == HIT_STATUS_NAME {
             if let Some(window) = self.registry.get_mut(window_id) {
                 window.begin_status_rename();
             }
             return true;
         }
-        if id.0 == HIT_STATUS {
-            return true;
-        }
-        if id.0 == HIT_PREVIEW_DETAILS || id.0 == HIT_HEADER_ABSORB {
+        if id.0 == HIT_STATUS || id.0 == HIT_PREVIEW_DETAILS || id.0 == HIT_HEADER_ABSORB {
             return true;
         }
         if let Some(boundary) = ColumnResizeBoundary::from_hit_id(id.0) {
@@ -373,17 +386,15 @@ impl FilesApp {
             self.pointer_pressed_control = Some((window_id, id.0));
             return true;
         }
-        if self.handle_row_pointer_press(window_id, id, x, y, modifiers, serial) {
-            return true;
-        }
-        if id.0 == HIT_COLUMN_HEADER {
-            return self.press_column_header(window_id, x, y);
-        }
-        if (id.0 == HIT_PATH_ENTRY || (HIT_SEGMENT_BASE..=HIT_SEGMENT_END).contains(&id.0))
-            && !self
-                .registry
-                .get(window_id)
-                .is_some_and(|window| window.path_bar.is_editing())
+        false
+    }
+
+    fn handle_path_hit_press(&mut self, window_id: u64, id: WidgetId, x: f64) -> bool {
+        let editing = self
+            .registry
+            .get(window_id)
+            .is_some_and(|window| window.path_bar.is_editing());
+        if !editing
             && let Some(start_offset) = self.registry.get(window_id).and_then(|window| {
                 let (_, offset, max_offset) = crate::render::path_bar_scroll_bounds(window);
                 (max_offset > 0.0).then_some(offset)
@@ -398,10 +409,6 @@ impl FilesApp {
             return true;
         }
         if id.0 == HIT_PATH_ENTRY {
-            let editing = self
-                .registry
-                .get(window_id)
-                .is_some_and(|window| window.path_bar.is_editing());
             if editing {
                 let layout = self
                     .registry
@@ -429,9 +436,8 @@ impl FilesApp {
                 window.click_path_tail();
                 window.hover_segment = None;
             }
-            return true;
         }
-        id.0 == HIT_LIST || (HIT_SEGMENT_BASE..=HIT_SEGMENT_END).contains(&id.0)
+        true
     }
 
     pub(super) fn press_column_header(&mut self, window_id: u64, x: f64, y: f64) -> bool {
@@ -703,58 +709,87 @@ impl FilesApp {
     pub(super) fn handle_pointer_release(&mut self, window_id: u64, x: f64, y: f64) -> bool {
         if let Some((press_window, press_index)) = self.pressed_path_caret.take()
             && press_window == window_id
+            && self.release_path_caret(window_id, x, y, press_index)
         {
-            {
-                let release_caret = self.pointer_hit(window_id, x, y).and_then(|id| {
-                    if !(HIT_SEGMENT_BASE..=HIT_SEGMENT_END).contains(&id.0) {
-                        return None;
-                    }
-                    let index = (id.0 - HIT_SEGMENT_BASE) as usize;
-                    self.registry.get(window_id).and_then(|window| {
-                        crate::render::compute_layout(window)
-                            .segments
-                            .get(index)
-                            .filter(|segment| segment.target.is_empty())
-                            .map(|_| index)
-                    })
-                });
-                if release_caret == Some(press_index) {
-                    let already_open = self
-                        .registry
-                        .get(window_id)
-                        .and_then(|window| window.breadcrumb_menu.as_ref())
-                        .is_some_and(|menu| menu.arrow_index == press_index);
-                    if already_open {
-                        if let Some(window) = self.registry.get_mut(window_id) {
-                            window.close_breadcrumb_menu();
-                        }
-                    } else {
-                        self.open_breadcrumb_menu(window_id, press_index);
-                    }
-                    return true;
-                }
-            }
-        }
-        if let Some(drag) = self.path_drag
-            && drag.window_id == window_id
-        {
-            self.path_drag = None;
-            if !drag.moved {
-                let hit = self.pointer_hit(window_id, x, y);
-                if let Some(id) = hit {
-                    if id.0 == HIT_PATH_ENTRY {
-                        if let Some(window) = self.registry.get_mut(window_id) {
-                            window.click_path_tail();
-                            window.hover_segment = None;
-                        }
-                    } else if (HIT_SEGMENT_BASE..=HIT_SEGMENT_END).contains(&id.0) {
-                        let index = (id.0 - HIT_SEGMENT_BASE) as usize;
-                        self.activate_segment_hit(window_id, index);
-                    }
-                }
-            }
             return true;
         }
+        if self.release_path_drag(window_id, x, y) || self.release_drag_state(window_id, x) {
+            return true;
+        }
+        let hit = self.pointer_hit(window_id, x, y);
+        let pressed = self.pointer_pressed_control.take();
+        if let Some(window) = self.registry.get_mut(window_id) {
+            window.pressed_control = None;
+        }
+        if self.release_pressed_control(window_id, pressed, hit) {
+            return true;
+        }
+        let Some(id) = hit else {
+            return self.in_listing_scrollbar_gutter(window_id, x, y);
+        };
+        self.release_hit_action(window_id, id);
+        true
+    }
+
+    fn release_path_caret(&mut self, window_id: u64, x: f64, y: f64, press_index: usize) -> bool {
+        let release_caret = self.pointer_hit(window_id, x, y).and_then(|id| {
+            if !(HIT_SEGMENT_BASE..=HIT_SEGMENT_END).contains(&id.0) {
+                return None;
+            }
+            let index = (id.0 - HIT_SEGMENT_BASE) as usize;
+            self.registry.get(window_id).and_then(|window| {
+                crate::render::compute_layout(window)
+                    .segments
+                    .get(index)
+                    .filter(|segment| segment.target.is_empty())
+                    .map(|_| index)
+            })
+        });
+        if release_caret != Some(press_index) {
+            return false;
+        }
+        let already_open = self
+            .registry
+            .get(window_id)
+            .and_then(|window| window.breadcrumb_menu.as_ref())
+            .is_some_and(|menu| menu.arrow_index == press_index);
+        if already_open {
+            if let Some(window) = self.registry.get_mut(window_id) {
+                window.close_breadcrumb_menu();
+            }
+        } else {
+            self.open_breadcrumb_menu(window_id, press_index);
+        }
+        true
+    }
+
+    fn release_path_drag(&mut self, window_id: u64, x: f64, y: f64) -> bool {
+        let Some(drag) = self.path_drag else {
+            return false;
+        };
+        if drag.window_id != window_id {
+            return false;
+        }
+        self.path_drag = None;
+        if drag.moved {
+            return true;
+        }
+        let hit = self.pointer_hit(window_id, x, y);
+        if let Some(id) = hit {
+            if id.0 == HIT_PATH_ENTRY {
+                if let Some(window) = self.registry.get_mut(window_id) {
+                    window.click_path_tail();
+                    window.hover_segment = None;
+                }
+            } else if (HIT_SEGMENT_BASE..=HIT_SEGMENT_END).contains(&id.0) {
+                let index = (id.0 - HIT_SEGMENT_BASE) as usize;
+                self.activate_segment_hit(window_id, index);
+            }
+        }
+        true
+    }
+
+    fn release_drag_state(&mut self, window_id: u64, x: f64) -> bool {
         if self.scrollbar_drag.is_some() {
             self.scrollbar_drag = None;
             return true;
@@ -784,26 +819,31 @@ impl FilesApp {
             self.column_drag = None;
             return true;
         }
-        let hit = self.pointer_hit(window_id, x, y);
-        let pressed = self.pointer_pressed_control.take();
-        if let Some(window) = self.registry.get_mut(window_id) {
-            window.pressed_control = None;
-        }
-        if let Some((pressed_window, control_id)) = pressed {
-            if pressed_window == window_id && hit.is_some_and(|id| id.0 == control_id) {
-                let control = self
-                    .registry
-                    .get(window_id)
-                    .and_then(|window| Self::control_for_id(window, control_id));
-                if let Some(control) = control {
-                    let _ = self.handle_control(window_id, control);
-                }
-            }
-            return true;
-        }
-        let Some(id) = hit else {
-            return self.in_listing_scrollbar_gutter(window_id, x, y);
+        false
+    }
+
+    fn release_pressed_control(
+        &mut self,
+        window_id: u64,
+        pressed: Option<(u64, u64)>,
+        hit: Option<WidgetId>,
+    ) -> bool {
+        let Some((pressed_window, control_id)) = pressed else {
+            return false;
         };
+        if pressed_window == window_id && hit.is_some_and(|id| id.0 == control_id) {
+            let control = self
+                .registry
+                .get(window_id)
+                .and_then(|window| Self::control_for_id(window, control_id));
+            if let Some(control) = control {
+                let _ = self.handle_control(window_id, control);
+            }
+        }
+        true
+    }
+
+    fn release_hit_action(&mut self, window_id: u64, id: WidgetId) {
         if id.0 == HIT_PREVIEW_OPEN {
             let target = self.registry.get(window_id).and_then(|window| {
                 window
@@ -815,14 +855,12 @@ impl FilesApp {
             if let Some(path) = target {
                 let _ = self.activate_preview_open(window_id, &path);
             }
-            return true;
+            return;
         }
         if (HIT_SEGMENT_BASE..=HIT_SEGMENT_END).contains(&id.0) {
             let index = (id.0 - HIT_SEGMENT_BASE) as usize;
             self.activate_segment_hit(window_id, index);
-            return true;
         }
-        true
     }
     pub(super) fn handle_pointer_axis(
         &mut self,

@@ -8,8 +8,8 @@ use tinshell_app::session::{
 };
 
 use crate::browser::{BrowserWindow, ColumnWidths};
-use crate::fs::{SortKey, SortOrder};
 use crate::preview::{PreviewMode, PreviewSession, PreviewSettings};
+use tinshell_ui::file_browser::{SortKey, SortOrder};
 
 /// Rule-name prefix used for restored files windows.
 pub const FILES_RESTORE_RULE_PREFIX: &str = "files-restore";

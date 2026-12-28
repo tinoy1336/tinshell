@@ -40,14 +40,7 @@ fn hash_window_core(window: &BrowserWindow, hasher: &mut DefaultHasher) {
     window.selection_revision.hash(hasher);
     window.hover_row.hash(hasher);
     window.hover_segment.hash(hasher);
-    window
-        .hover_column
-        .map(|key| match key {
-            SortKey::Name => 0u8,
-            SortKey::Size => 1,
-            SortKey::Modified => 2,
-        })
-        .hash(hasher);
+    crate::browser::hash_hover_column(window, hasher);
     window.hover_breadcrumb_menu_row.hash(hasher);
     if let Some(menu) = &window.breadcrumb_menu {
         1u8.hash(hasher);
@@ -92,18 +85,7 @@ fn hash_window_status(window: &BrowserWindow, hasher: &mut DefaultHasher) {
     window.hover_status_name.hash(hasher);
     window.column_widths.size.map(f64::to_bits).hash(hasher);
     window.column_widths.modified.map(f64::to_bits).hash(hasher);
-    window
-        .status_rename
-        .as_ref()
-        .map(|rename| {
-            (
-                rename.target_path.as_str(),
-                rename.input.text(),
-                rename.input.cursor(),
-                rename.input.selection(),
-            )
-        })
-        .hash(hasher);
+    crate::browser::hash_status_rename(window, hasher);
     window
         .drag_ghost
         .as_ref()
@@ -171,58 +153,13 @@ fn hash_window_status(window: &BrowserWindow, hasher: &mut DefaultHasher) {
 }
 
 fn hash_window_preview(window: &BrowserWindow, hasher: &mut DefaultHasher) {
-    window
-        .swipe_glow
-        .map(|direction| match direction {
-            SwipeDirection::Back => 0u8,
-            SwipeDirection::Forward => 1,
-        })
-        .hash(hasher);
-    window.show_hidden.hash(hasher);
-    window.order.ascending.hash(hasher);
-    let order_key = match window.order.key {
-        SortKey::Name => 0u8,
-        SortKey::Size => 1,
-        SortKey::Modified => 2,
-    };
-    order_key.hash(hasher);
-    window.policy.dirs_first.hash(hasher);
-    window.policy.show_size.hash(hasher);
-    window.policy.show_modified.hash(hasher);
-    window.scroll.offset.to_bits().hash(hasher);
+    crate::browser::hash_listing_sort_state(window, hasher);
     window.preview.details_scroll.offset.to_bits().hash(hasher);
     window.listing_scrollbar.opacity().to_bits().hash(hasher);
     window.preview.enabled.hash(hasher);
     window.drop_target.hash(hasher);
     window.drop_pulse_phase().to_bits().hash(hasher);
-    let preview_mode = match window.preview.mode {
-        PreviewMode::Pane => 0u8,
-        PreviewMode::Full => 1,
-    };
-    preview_mode.hash(hasher);
-    window.preview.width.to_bits().hash(hasher);
-    window
-        .preview
-        .current
-        .as_ref()
-        .map(|entry| &entry.path)
-        .hash(hasher);
-    window.preview.identity.hash(hasher);
-    window.preview.openable.hash(hasher);
-    match &window.preview.content {
-        crate::preview::PreviewContent::Empty => 0u8.hash(hasher),
-        crate::preview::PreviewContent::Loading { frame } => {
-            1u8.hash(hasher);
-            frame.hash(hasher);
-        }
-        crate::preview::PreviewContent::Still { .. } => 2u8.hash(hasher),
-        crate::preview::PreviewContent::Animated { player, .. } => {
-            4u8.hash(hasher);
-            player.identity().hash(hasher);
-            player.current_index().hash(hasher);
-        }
-        crate::preview::PreviewContent::Placeholder { .. } => 3u8.hash(hasher),
-    }
+    crate::browser::hash_preview_identity(window, hasher);
     window.tooltip.map(BrowserControl::id).hash(hasher);
     window.path_tooltip.hash(hasher);
     window.path_bar.is_editing().hash(hasher);

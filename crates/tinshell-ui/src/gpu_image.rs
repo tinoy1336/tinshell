@@ -400,6 +400,15 @@ enum RunSource<'a> {
     },
 }
 
+impl RunSource<'_> {
+    fn dimensions(self) -> (i32, i32) {
+        match self {
+            Self::Surface(surface) => (surface.width(), surface.height()),
+            Self::Rgba { width, height, .. } => (width, height),
+        }
+    }
+}
+
 struct DeviceState {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -587,17 +596,12 @@ impl DeviceState {
         result
     }
 
-    fn run_scoped(
-        &mut self,
+    fn source_extents(
         source: RunSource<'_>,
-        params: &SamplerParams,
         temp_width: i32,
         temp_height: i32,
-    ) -> Option<Vec<u8>> {
-        let (source_width, source_height) = match source {
-            RunSource::Surface(surface) => (surface.width(), surface.height()),
-            RunSource::Rgba { width, height, .. } => (width, height),
-        };
+    ) -> Option<(u64, u64)> {
+        let (source_width, source_height) = source.dimensions();
         if source_width <= 0 || source_height <= 0 {
             return None;
         }
@@ -615,6 +619,10 @@ impl DeviceState {
         let output_len = (temp_width as u64)
             .checked_mul(temp_height as u64)?
             .checked_mul(4)?;
+        Some((source_len, output_len))
+    }
+
+    fn allocate_buffers(&mut self, source_len: u64, output_len: u64) -> (bool, bool) {
         let input_reallocated = Self::ensure_buffer(
             &self.device,
             &mut self.input,
@@ -636,10 +644,10 @@ impl DeviceState {
             wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             "tinshell-gpu-image-readback",
         );
-        let input = self.input.as_ref()?;
-        let output = self.output.as_ref()?;
-        let readback = self.readback.as_ref()?;
+        (input_reallocated, output_reallocated)
+    }
 
+    fn upload_params(&mut self, params: &SamplerParams) {
         let params_len = (params.header.len() + params.table.len()) * 4;
         self.params_bytes.clear();
         self.params_bytes.reserve(params_len);
@@ -647,10 +655,16 @@ impl DeviceState {
             self.params_bytes.extend_from_slice(&value.to_le_bytes());
         }
         self.queue.write_buffer(&self.params, 0, &self.params_bytes);
+    }
+
+    fn upload_source(&self, source: RunSource<'_>, source_len: u64) -> bool {
+        let Some(input) = self.input.as_ref() else {
+            return false;
+        };
         let mut write_ok = false;
         match source {
             RunSource::Surface(surface) => {
-                surface
+                if surface
                     .with_data(|data| {
                         if data.len() >= source_len as usize {
                             self.queue
@@ -658,7 +672,10 @@ impl DeviceState {
                             write_ok = true;
                         }
                     })
-                    .ok()?;
+                    .is_err()
+                {
+                    return false;
+                }
             }
             RunSource::Rgba { bytes, .. } => {
                 if bytes.len() >= source_len as usize {
@@ -668,35 +685,51 @@ impl DeviceState {
                 }
             }
         }
-        if !write_ok {
-            return None;
+        write_ok
+    }
+
+    fn ensure_bind_group(&mut self, input_reallocated: bool, output_reallocated: bool) {
+        if self.bind_group.is_some() && !input_reallocated && !output_reallocated {
+            return;
         }
-        if self.bind_group.is_none() || input_reallocated || output_reallocated {
-            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("tinshell-gpu-image"),
-                layout: &self.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: input.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: output.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.params.as_entire_binding(),
-                    },
-                ],
-            });
-            self.bind_group = Some(bind_group);
-            #[cfg(test)]
-            {
-                self.bind_groups_created += 1;
-            }
+        let (Some(input), Some(output)) = (self.input.as_ref(), self.output.as_ref()) else {
+            return;
+        };
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tinshell-gpu-image"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: input.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: output.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.params.as_entire_binding(),
+                },
+            ],
+        });
+        self.bind_group = Some(bind_group);
+        #[cfg(test)]
+        {
+            self.bind_groups_created += 1;
         }
-        let bind_group = self.bind_group.as_ref()?;
+    }
+
+    fn dispatch(
+        &self,
+        bind_group: &wgpu::BindGroup,
+        filter: Filter,
+        temp_width: i32,
+        temp_height: i32,
+        output_len: u64,
+    ) -> Option<Vec<u8>> {
+        let output = self.output.as_ref()?;
+        let readback = self.readback.as_ref()?;
         let pixels = u32::try_from(i64::from(temp_width) * i64::from(temp_height)).ok()?;
         let groups = pixels.div_ceil(WORKGROUP_SIZE);
         let mut encoder = self
@@ -709,7 +742,7 @@ impl DeviceState {
                 label: Some("tinshell-gpu-image"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(match params.filter {
+            pass.set_pipeline(match filter {
                 Filter::Bilinear => &self.bilinear,
                 Filter::Convolve => &self.convolve,
             });
@@ -730,6 +763,33 @@ impl DeviceState {
         drop(mapped);
         readback.unmap();
         Some(bytes)
+    }
+
+    fn run_scoped(
+        &mut self,
+        source: RunSource<'_>,
+        params: &SamplerParams,
+        temp_width: i32,
+        temp_height: i32,
+    ) -> Option<Vec<u8>> {
+        let (source_len, output_len) = Self::source_extents(source, temp_width, temp_height)?;
+        let (input_reallocated, output_reallocated) = self.allocate_buffers(source_len, output_len);
+        self.input.as_ref()?;
+        self.output.as_ref()?;
+        self.readback.as_ref()?;
+        self.upload_params(params);
+        if !self.upload_source(source, source_len) {
+            return None;
+        }
+        self.ensure_bind_group(input_reallocated, output_reallocated);
+        let bind_group = self.bind_group.as_ref()?;
+        self.dispatch(
+            bind_group,
+            params.filter,
+            temp_width,
+            temp_height,
+            output_len,
+        )
     }
 }
 
@@ -961,23 +1021,39 @@ enum PaintSource<'a> {
     },
 }
 
-fn try_paint_source_with(
-    canvas: &Canvas,
-    source: PaintSource<'_>,
-    pattern_matrix: Matrix,
-    dest: Rect,
-    alpha: f64,
-    allow: impl FnOnce(&SamplerParams) -> bool,
-    straight: bool,
-) -> bool {
-    let (source_width, source_height) = match source {
-        PaintSource::Surface(surface) => (surface.width(), surface.height()),
-        PaintSource::Straight { width, height, .. } => (width, height),
-    };
-    if source_width <= 0 || source_height <= 0 {
-        return false;
+impl<'a> PaintSource<'a> {
+    fn dimensions(&self) -> (i32, i32) {
+        match self {
+            Self::Surface(surface) => (surface.width(), surface.height()),
+            Self::Straight { width, height, .. } => (*width, *height),
+        }
     }
-    let cr = canvas.context();
+
+    fn into_run_source(self) -> RunSource<'a> {
+        match self {
+            Self::Surface(surface) => RunSource::Surface(surface),
+            Self::Straight {
+                width,
+                height,
+                rgba,
+            } => RunSource::Rgba {
+                width,
+                height,
+                bytes: rgba,
+            },
+        }
+    }
+}
+
+struct PaintPlan {
+    ctm: Matrix,
+    transform: Affine,
+    origin: (i32, i32),
+    size: (i32, i32),
+    center: (f64, f64),
+}
+
+fn plan_paint(cr: &cairo::Context, pattern_matrix: Matrix, dest: Rect) -> Option<PaintPlan> {
     let ctm = cr.matrix();
     if ctm.xy() != 0.0
         || ctm.yx() != 0.0
@@ -986,11 +1062,9 @@ fn try_paint_source_with(
         || !ctm.xx().is_finite()
         || !ctm.yy().is_finite()
     {
-        return false;
+        return None;
     }
-    let Ok(inv_ctm) = ctm.try_invert() else {
-        return false;
-    };
+    let inv_ctm = ctm.try_invert().ok()?;
     let transform = Affine::from_matrix(Matrix::multiply(&inv_ctm, &pattern_matrix));
     let (device_x0, device_y0) = transform_point_plain(&ctm, dest.x, dest.y);
     let (device_x1, device_y1) =
@@ -1004,10 +1078,10 @@ fn try_paint_source_with(
     let temp_width = x1 - x0;
     let temp_height = y1 - y0;
     if temp_width <= 0 || temp_height <= 0 {
-        return false;
+        return None;
     }
     if i64::from(temp_width) * i64::from(temp_height) > MAX_TEMP_PIXELS {
-        return false;
+        return None;
     }
     // Cairo converts the pattern matrix relative to the integer extents of
     // the clipped painted area, which can differ from the fractional rect.
@@ -1024,45 +1098,33 @@ fn try_paint_source_with(
         f64::from(ext_left + ext_right) * 0.5,
         f64::from(ext_top + ext_bottom) * 0.5,
     );
-    let Some(params) = sampler_params(
+    Some(PaintPlan {
+        ctm,
         transform,
-        (x0, y0),
-        (temp_width, temp_height),
-        (source_width, source_height),
+        origin: (x0, y0),
+        size: (temp_width, temp_height),
         center,
-        straight,
-    ) else {
-        return false;
-    };
-    if !allow(&params) {
-        return false;
-    }
-    let Some(state) = device_state() else {
-        return false;
-    };
-    let Ok(mut state) = state.lock() else {
-        return false;
-    };
-    let run_source = match source {
-        PaintSource::Surface(surface) => RunSource::Surface(surface),
-        PaintSource::Straight {
-            width,
-            height,
-            rgba,
-        } => RunSource::Rgba {
-            width,
-            height,
-            bytes: rgba,
-        },
-    };
-    let Some(bytes) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        state.run(run_source, &params, temp_width, temp_height)
+    })
+}
+
+fn run_paint(source: PaintSource<'_>, params: &SamplerParams, size: (i32, i32)) -> Option<Vec<u8>> {
+    let state = device_state()?;
+    let mut state = state.lock().ok()?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.run(source.into_run_source(), params, size.0, size.1)
     }))
     .ok()
-    .flatten() else {
-        return false;
-    };
-    let Ok(mut temp) = ImageSurface::create(Format::ARgb32, temp_width, temp_height) else {
+    .flatten()
+}
+
+fn composite_region(
+    canvas: &Canvas,
+    plan: &PaintPlan,
+    dest: Rect,
+    alpha: f64,
+    bytes: &[u8],
+) -> bool {
+    let Ok(mut temp) = ImageSurface::create(Format::ARgb32, plan.size.0, plan.size.1) else {
         return false;
     };
     {
@@ -1072,7 +1134,7 @@ fn try_paint_source_with(
         if data.len() < bytes.len() {
             return false;
         }
-        data[..bytes.len()].copy_from_slice(&bytes);
+        data[..bytes.len()].copy_from_slice(bytes);
     }
     temp.mark_dirty();
     let pattern = cairo::SurfacePattern::create(&temp);
@@ -1082,16 +1144,52 @@ fn try_paint_source_with(
     // compositing path (matching a scaled pattern's mask rounding) while
     // pixman's 7-bit bilinear weight stays zero, so pixels copy exactly.
     const PATH_NUDGE: f64 = 1.0 / 256.0;
+    let ctm = plan.ctm;
     pattern.set_matrix(Matrix::new(
         ctm.xx(),
         ctm.yx(),
         ctm.xy(),
         ctm.yy(),
-        ctm.x0() - f64::from(x0) + PATH_NUDGE,
-        ctm.y0() - f64::from(y0) + PATH_NUDGE,
+        ctm.x0() - f64::from(plan.origin.0) + PATH_NUDGE,
+        ctm.y0() - f64::from(plan.origin.1) + PATH_NUDGE,
     ));
     crate::image::paint_pattern(canvas, &pattern, dest, alpha);
     true
+}
+
+fn try_paint_source_with(
+    canvas: &Canvas,
+    source: PaintSource<'_>,
+    pattern_matrix: Matrix,
+    dest: Rect,
+    alpha: f64,
+    allow: impl FnOnce(&SamplerParams) -> bool,
+    straight: bool,
+) -> bool {
+    let (source_width, source_height) = source.dimensions();
+    if source_width <= 0 || source_height <= 0 {
+        return false;
+    }
+    let Some(plan) = plan_paint(canvas.context(), pattern_matrix, dest) else {
+        return false;
+    };
+    let Some(params) = sampler_params(
+        plan.transform,
+        plan.origin,
+        plan.size,
+        (source_width, source_height),
+        plan.center,
+        straight,
+    ) else {
+        return false;
+    };
+    if !allow(&params) {
+        return false;
+    }
+    let Some(bytes) = run_paint(source, &params, plan.size) else {
+        return false;
+    };
+    composite_region(canvas, &plan, dest, alpha, &bytes)
 }
 
 fn transform_point_plain(matrix: &Matrix, x: f64, y: f64) -> (f64, f64) {

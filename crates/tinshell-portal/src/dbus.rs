@@ -697,7 +697,6 @@ mod tests {
     use crate::test_support::ShortTempDir;
     use std::process::{Child, Command, Stdio};
     use std::sync::mpsc;
-    use tinshell_paths::{MapEnv, Paths};
     use tinshell_services::ServiceNames;
 
     struct BusGuard {
@@ -764,31 +763,10 @@ mod tests {
     }
 
     fn backend_for(dir: &std::path::Path) -> PortalBackend {
-        let home = dir.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let paths = Paths::resolve(
-            &MapEnv::new()
-                .with("HOME", home.to_string_lossy())
-                .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
-                .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
-                .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
-                .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
-                .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
-                .with("TINSHELL_DEV", "1")
-                .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
-                .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
-                .with(
-                    "TINSHELL_GREETER_DIR",
-                    dir.join("greeter").to_string_lossy(),
-                )
-                .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
-                .with(
-                    "TINSHELL_CRASH_LOG",
-                    dir.join("crash.log").to_string_lossy(),
-                ),
+        PortalBackend::new(
+            ServiceNames::development("portal"),
+            crate::test_support::dev_env(dir).paths,
         )
-        .unwrap();
-        PortalBackend::new(ServiceNames::development("portal"), paths)
     }
 
     fn open_file_values(handle: &str, folder: &str, title: &str) -> Vec<DbusValue> {
@@ -1059,34 +1037,7 @@ mod tests {
         let backend = backend_for(&dir);
         let bus_name = backend.names().portal_backend_bus.clone();
         let object_path = backend.names().portal_object_path.clone();
-        let home = dir.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let paths = Paths::resolve(
-            &MapEnv::new()
-                .with("HOME", home.to_string_lossy())
-                .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
-                .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
-                .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
-                .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
-                .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
-                .with("TINSHELL_DEV", "1")
-                .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
-                .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
-                .with(
-                    "TINSHELL_GREETER_DIR",
-                    dir.join("greeter").to_string_lossy(),
-                )
-                .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
-                .with(
-                    "TINSHELL_CRASH_LOG",
-                    dir.join("crash.log").to_string_lossy(),
-                ),
-        )
-        .unwrap();
-        let env = tinshell_app::AppEnv {
-            identity: tinshell_app::AppIdentity::development("portal", "portal"),
-            paths,
-        };
+        let env = crate::test_support::dev_env(&dir);
         let app =
             crate::app::PortalApp::mount_with_bus_address(env, &[], Some(bus.address.clone()))
                 .unwrap();

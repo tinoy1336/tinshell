@@ -718,128 +718,153 @@ fn load_preview_payload(
     let path = entry.path.as_str();
     let kind = media_kind(path);
     if is_still_image(path) {
-        if kind == MediaKind::AnimatedImage {
-            match load_animated_preview(path) {
-                Ok(Some((width, height, frames))) => {
-                    if cancel.load(Ordering::Relaxed) {
-                        return None;
-                    }
-                    let mut details =
-                        file_details(path, &entry.display_name, kind, Some((width, height)));
-                    replace_animated_note(&mut details, ANIMATED_LIVE_NOTE);
-                    return Some(PreviewPayload {
-                        content: PreviewPayloadContent::Animated {
-                            width,
-                            height,
-                            frames,
-                        },
-                        details,
-                        openable: false,
-                    });
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    if cancel.load(Ordering::Relaxed) {
-                        return None;
-                    }
-                    return Some(placeholder_preview_payload(
-                        path,
-                        entry,
-                        kind,
-                        PREVIEW_GLYPH_IMAGE,
-                        "cannot preview",
-                    ));
-                }
-            }
-        }
-        match load_still(Path::new(path)) {
-            Ok(surface) => {
-                if cancel.load(Ordering::Relaxed) {
-                    return None;
-                }
-                surface.flush();
-                let width = surface.width();
-                let height = surface.height();
-                let stride = surface.stride();
-                if width > 0 && height > 0 && stride > 0 {
-                    let mut data = Vec::new();
-                    if surface
-                        .with_data(|bytes| {
-                            data.extend_from_slice(&bytes[..stride as usize * height as usize]);
-                        })
-                        .is_ok()
-                    {
-                        return Some(PreviewPayload {
-                            content: PreviewPayloadContent::Still {
-                                width,
-                                height,
-                                stride,
-                                data,
-                            },
-                            details: file_details(
-                                path,
-                                &entry.display_name,
-                                kind,
-                                Some((width as u32, height as u32)),
-                            ),
-                            openable: false,
-                        });
-                    }
-                }
-                Some(placeholder_preview_payload(
-                    path,
-                    entry,
-                    kind,
-                    PREVIEW_GLYPH_IMAGE,
-                    "cannot preview",
-                ))
-            }
-            Err(_) => {
-                if cancel.load(Ordering::Relaxed) {
-                    return None;
-                }
-                Some(placeholder_preview_payload(
-                    path,
-                    entry,
-                    kind,
-                    PREVIEW_GLYPH_IMAGE,
-                    "cannot preview",
-                ))
-            }
-        }
+        load_still_image_payload(entry, path, kind, cancel)
     } else {
-        if cancel.load(Ordering::Relaxed) {
-            return None;
+        load_non_image_payload(entry, path, kind, cancel, cover_cache, cover_loads)
+    }
+}
+
+fn unavailable_image_payload(entry: &DirEntry, path: &str, kind: MediaKind) -> PreviewPayload {
+    placeholder_preview_payload(path, entry, kind, PREVIEW_GLYPH_IMAGE, "cannot preview")
+}
+
+fn unavailable_image_or_cancel(
+    entry: &DirEntry,
+    path: &str,
+    kind: MediaKind,
+    cancel: &AtomicBool,
+) -> Option<PreviewPayload> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(unavailable_image_payload(entry, path, kind))
+}
+
+fn load_animated_image_payload(
+    entry: &DirEntry,
+    path: &str,
+    kind: MediaKind,
+    cancel: &AtomicBool,
+) -> Result<Option<PreviewPayload>, ()> {
+    match load_animated_preview(path) {
+        Ok(Some((width, height, frames))) => {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(());
+            }
+            let mut details = file_details(path, &entry.display_name, kind, Some((width, height)));
+            replace_animated_note(&mut details, ANIMATED_LIVE_NOTE);
+            Ok(Some(PreviewPayload {
+                content: PreviewPayloadContent::Animated {
+                    width,
+                    height,
+                    frames,
+                },
+                details,
+                openable: false,
+            }))
         }
-        if kind == MediaKind::Audio
-            && let Some(cover) = load_audio_cover_payload(path, entry, cover_cache, cover_loads)
-        {
+        Ok(None) => Ok(None),
+        Err(_) => match unavailable_image_or_cancel(entry, path, kind, cancel) {
+            Some(payload) => Ok(Some(payload)),
+            None => Err(()),
+        },
+    }
+}
+
+fn load_still_image_payload(
+    entry: &DirEntry,
+    path: &str,
+    kind: MediaKind,
+    cancel: &AtomicBool,
+) -> Option<PreviewPayload> {
+    if kind == MediaKind::AnimatedImage {
+        match load_animated_image_payload(entry, path, kind, cancel) {
+            Err(()) => return None,
+            Ok(Some(payload)) => return Some(payload),
+            Ok(None) => {}
+        }
+    }
+    match load_still(Path::new(path)) {
+        Ok(surface) => {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            return Some(PreviewPayload {
-                content: PreviewPayloadContent::Still {
-                    width: cover.width,
-                    height: cover.height,
-                    stride: cover.stride,
-                    data: cover.data,
-                },
-                details: file_details(path, &entry.display_name, kind, None),
-                openable: true,
-            });
-        }
-        let is_dir = fs::metadata(path).is_ok_and(|meta| meta.is_dir());
-        let (glyph, note) = if is_dir {
-            (PREVIEW_GLYPH_FOLDER, "folder")
-        } else {
-            match kind {
-                MediaKind::Video => (PREVIEW_GLYPH_VIDEO, "video"),
-                MediaKind::Audio => (PREVIEW_GLYPH_AUDIO, "audio"),
-                _ => (PREVIEW_GLYPH_FILE, "no preview"),
+            surface.flush();
+            let width = surface.width();
+            let height = surface.height();
+            let stride = surface.stride();
+            if width > 0 && height > 0 && stride > 0 {
+                let mut data = Vec::new();
+                if surface
+                    .with_data(|bytes| {
+                        data.extend_from_slice(&bytes[..stride as usize * height as usize]);
+                    })
+                    .is_ok()
+                {
+                    return Some(PreviewPayload {
+                        content: PreviewPayloadContent::Still {
+                            width,
+                            height,
+                            stride,
+                            data,
+                        },
+                        details: file_details(
+                            path,
+                            &entry.display_name,
+                            kind,
+                            Some((width as u32, height as u32)),
+                        ),
+                        openable: false,
+                    });
+                }
             }
-        };
-        Some(placeholder_preview_payload(path, entry, kind, glyph, note))
+            Some(unavailable_image_payload(entry, path, kind))
+        }
+        Err(_) => unavailable_image_or_cancel(entry, path, kind, cancel),
     }
+}
+
+fn non_image_placeholder(path: &str, kind: MediaKind) -> (&'static str, &'static str) {
+    if fs::metadata(path).is_ok_and(|meta| meta.is_dir()) {
+        return (PREVIEW_GLYPH_FOLDER, "folder");
+    }
+    match kind {
+        MediaKind::Video => (PREVIEW_GLYPH_VIDEO, "video"),
+        MediaKind::Audio => (PREVIEW_GLYPH_AUDIO, "audio"),
+        _ => (PREVIEW_GLYPH_FILE, "no preview"),
+    }
+}
+
+fn load_non_image_payload(
+    entry: &DirEntry,
+    path: &str,
+    kind: MediaKind,
+    cancel: &AtomicBool,
+    cover_cache: &Arc<Mutex<HashMap<CoverKey, Option<CoverPayload>>>>,
+    cover_loads: &Arc<AtomicU64>,
+) -> Option<PreviewPayload> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    if kind == MediaKind::Audio
+        && let Some(cover) = load_audio_cover_payload(path, entry, cover_cache, cover_loads)
+    {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        return Some(PreviewPayload {
+            content: PreviewPayloadContent::Still {
+                width: cover.width,
+                height: cover.height,
+                stride: cover.stride,
+                data: cover.data,
+            },
+            details: file_details(path, &entry.display_name, kind, None),
+            openable: true,
+        });
+    }
+    let (glyph, note) = non_image_placeholder(path, kind);
+    Some(placeholder_preview_payload(path, entry, kind, glyph, note))
 }
 
 fn placeholder_preview_payload(

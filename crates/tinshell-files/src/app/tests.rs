@@ -1,4 +1,5 @@
 use super::*;
+use crate::preview::PreviewMode;
 use crate::test_support::isolated_env;
 use std::path::{Path, PathBuf};
 use tinshell_app::{AppIdentity, HostError, WindowBridge, WindowId, WindowPresenter};
@@ -4746,7 +4747,8 @@ fn header_sort_cross_transitions_toggle_and_ignore_hover_sweep() {
 
 #[test]
 fn header_sort_clicks_reorder_rendered_rows_at_all_scales_and_points() {
-    use crate::fs::{DirEntry, EntryKind, SortOrder};
+    use crate::fs::{DirEntry, EntryKind};
+    use tinshell_ui::file_browser::SortOrder;
     let dir = scratch("sort-real-rows");
     let work = dir.join("work");
     std::fs::create_dir_all(&work).unwrap();
@@ -4992,7 +4994,7 @@ fn active_text_inputs_blur_before_other_files_interactions() {
         // Header click blurs first and sorts by the clicked column.
         {
             let window = app.registry.get_mut(id).unwrap();
-            window.order = crate::fs::SortOrder {
+            window.order = tinshell_ui::file_browser::SortOrder {
                 key: SortKey::Name,
                 ascending: true,
             };

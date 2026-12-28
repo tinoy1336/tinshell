@@ -47,9 +47,10 @@ use crate::browser::{
     BreadcrumbMenu, BrowserControl, BrowserWindow, COLUMN_HEADER_HEIGHT, DropHoverTarget,
     HEADER_HEIGHT, ROW_HEIGHT, STATUS_HEIGHT, STATUS_SEPARATOR, SwipeDirection,
 };
-use crate::fs::{DirEntry, SortKey, glyph_for, listing_modified_text, listing_size_text};
+use crate::fs::{DirEntry, glyph_for, listing_modified_text, listing_size_text};
 use crate::preview::{PreviewContent, PreviewMode, PreviewView};
 use crate::style::FilesStyle;
+use tinshell_ui::file_browser::SortKey;
 
 use tinshell_ui::chrome::{
     CONTROL_GAP, CONTROL_WIDTH, HEADER_CONTENT_HEIGHT, HEADER_PAD_SIDE, HEADER_PAD_TOP,
@@ -306,50 +307,14 @@ fn popup_window_key(window: &BrowserWindow, hasher: &mut DefaultHasher) {
     window.hover_segment.hash(hasher);
     window.drop_target.hash(hasher);
     window.drop_pulse_phase().to_bits().hash(hasher);
-    window
-        .hover_column
-        .map(|key| match key {
-            SortKey::Name => 0u8,
-            SortKey::Size => 1,
-            SortKey::Modified => 2,
-        })
-        .hash(hasher);
+    crate::browser::hash_hover_column(window, hasher);
     window.hover_status_name.hash(hasher);
     window.hover_control.map(BrowserControl::id).hash(hasher);
     window.pressed_control.map(BrowserControl::id).hash(hasher);
-    window
-        .swipe_glow
-        .map(|direction| match direction {
-            SwipeDirection::Back => 0u8,
-            SwipeDirection::Forward => 1,
-        })
-        .hash(hasher);
-    window.show_hidden.hash(hasher);
-    window.order.ascending.hash(hasher);
-    let order_key = match window.order.key {
-        SortKey::Name => 0u8,
-        SortKey::Size => 1,
-        SortKey::Modified => 2,
-    };
-    order_key.hash(hasher);
-    window.policy.dirs_first.hash(hasher);
-    window.policy.show_size.hash(hasher);
-    window.policy.show_modified.hash(hasher);
-    window.scroll.offset.to_bits().hash(hasher);
+    crate::browser::hash_listing_sort_state(window, hasher);
     window.column_widths.size.map(f64::to_bits).hash(hasher);
     window.column_widths.modified.map(f64::to_bits).hash(hasher);
-    window
-        .status_rename
-        .as_ref()
-        .map(|rename| {
-            (
-                rename.target_path.as_str(),
-                rename.input.text(),
-                rename.input.cursor(),
-                rename.input.selection(),
-            )
-        })
-        .hash(hasher);
+    crate::browser::hash_status_rename(window, hasher);
     window
         .free_space
         .map(|space| (space.free, space.total))
@@ -363,34 +328,7 @@ fn popup_window_key(window: &BrowserWindow, hasher: &mut DefaultHasher) {
 
 fn popup_preview_key(window: &BrowserWindow, hasher: &mut DefaultHasher) {
     window.preview.enabled.hash(hasher);
-    let preview_mode = match window.preview.mode {
-        PreviewMode::Pane => 0u8,
-        PreviewMode::Full => 1,
-    };
-    preview_mode.hash(hasher);
-    window.preview.width.to_bits().hash(hasher);
-    window
-        .preview
-        .current
-        .as_ref()
-        .map(|entry| &entry.path)
-        .hash(hasher);
-    window.preview.identity.hash(hasher);
-    window.preview.openable.hash(hasher);
-    match &window.preview.content {
-        PreviewContent::Empty => 0u8.hash(hasher),
-        PreviewContent::Loading { frame } => {
-            1u8.hash(hasher);
-            frame.hash(hasher);
-        }
-        PreviewContent::Still { .. } => 2u8.hash(hasher),
-        PreviewContent::Animated { player, .. } => {
-            4u8.hash(hasher);
-            player.identity().hash(hasher);
-            player.current_index().hash(hasher);
-        }
-        PreviewContent::Placeholder { .. } => 3u8.hash(hasher),
-    }
+    crate::browser::hash_preview_identity(window, hasher);
     window.preview.details.len().hash(hasher);
     window.preview.details_scroll.offset.to_bits().hash(hasher);
     window.tooltip.map(BrowserControl::id).hash(hasher);

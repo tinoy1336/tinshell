@@ -16,7 +16,6 @@ use tinshell_ui::path_navigator::{
 use tinshell_ui::preview_divider::{DIVIDER_HIT_WIDTH, PreviewDividerDrag};
 use tinshell_ui::{CursorRole, Modifiers};
 
-use crate::fs::SortKey;
 use crate::render::{
     ChooserHover, ChooserLayout, TOOLTIP_ACCEPT, TOOLTIP_BACK, TOOLTIP_CANCEL, TOOLTIP_FORWARD,
     TOOLTIP_HIDDEN, TOOLTIP_PREVIEW, TOOLTIP_RELOAD, TOOLTIP_UP, modal_button_boxes,
@@ -24,6 +23,7 @@ use crate::render::{
     preview_max_width, preview_open_box, tooltip_place_id, tooltip_segment_id,
 };
 use crate::window::ChooserWindow;
+use tinshell_ui::file_browser::SortKey;
 
 /// One semantic target under a pointer position.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -2,6 +2,8 @@
 //! multi-window registry.
 
 use std::collections::BTreeSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::Hash;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -16,13 +18,16 @@ use tinshell_ui::text_input::TextInput;
 
 use crate::actions::{PromptRequest, RowAction, row_action};
 use crate::fs::{
-    DirEntry, FreeSpace, SortKey, SortOrder, SortPolicy, absolute_path, basename, check_dir,
-    clean_name, copy_path, delete_path, dirname, free_space, is_filesystem_root, mkdir_path,
-    rename_path, rename_path_overwrite, rename_target_conflict, trash_path,
+    DirEntry, FreeSpace, SortPolicy, absolute_path, basename, check_dir, clean_name, copy_path,
+    delete_path, dirname, free_space, is_filesystem_root, mkdir_path, rename_path,
+    rename_path_overwrite, rename_target_conflict, trash_path,
 };
 use crate::listing::{DirectoryMonitor, ListingHub, ListingMessage, ReloadDebounce};
-use crate::preview::{PreviewSession, PreviewSettings, PreviewStore, PreviewView};
+use crate::preview::{
+    PreviewContent, PreviewMode, PreviewSession, PreviewSettings, PreviewStore, PreviewView,
+};
 use crate::style::FilesStyle;
+use tinshell_ui::file_browser::{SortKey, SortOrder};
 
 mod keys;
 mod ops;
@@ -59,6 +64,81 @@ impl TrashConfig {
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
         }
+    }
+}
+
+fn sort_key_code(key: SortKey) -> u8 {
+    match key {
+        SortKey::Name => 0,
+        SortKey::Size => 1,
+        SortKey::Modified => 2,
+    }
+}
+
+pub(crate) fn hash_hover_column(window: &BrowserWindow, hasher: &mut DefaultHasher) {
+    window.hover_column.map(sort_key_code).hash(hasher);
+}
+
+pub(crate) fn hash_status_rename(window: &BrowserWindow, hasher: &mut DefaultHasher) {
+    window
+        .status_rename
+        .as_ref()
+        .map(|rename| {
+            (
+                rename.target_path.as_str(),
+                rename.input.text(),
+                rename.input.cursor(),
+                rename.input.selection(),
+            )
+        })
+        .hash(hasher);
+}
+
+pub(crate) fn hash_listing_sort_state(window: &BrowserWindow, hasher: &mut DefaultHasher) {
+    window
+        .swipe_glow
+        .map(|direction| match direction {
+            SwipeDirection::Back => 0u8,
+            SwipeDirection::Forward => 1,
+        })
+        .hash(hasher);
+    window.show_hidden.hash(hasher);
+    window.order.ascending.hash(hasher);
+    sort_key_code(window.order.key).hash(hasher);
+    window.policy.dirs_first.hash(hasher);
+    window.policy.show_size.hash(hasher);
+    window.policy.show_modified.hash(hasher);
+    window.scroll.offset.to_bits().hash(hasher);
+}
+
+pub(crate) fn hash_preview_identity(window: &BrowserWindow, hasher: &mut DefaultHasher) {
+    let preview_mode = match window.preview.mode {
+        PreviewMode::Pane => 0u8,
+        PreviewMode::Full => 1,
+    };
+    preview_mode.hash(hasher);
+    window.preview.width.to_bits().hash(hasher);
+    window
+        .preview
+        .current
+        .as_ref()
+        .map(|entry| &entry.path)
+        .hash(hasher);
+    window.preview.identity.hash(hasher);
+    window.preview.openable.hash(hasher);
+    match &window.preview.content {
+        PreviewContent::Empty => 0u8.hash(hasher),
+        PreviewContent::Loading { frame } => {
+            1u8.hash(hasher);
+            frame.hash(hasher);
+        }
+        PreviewContent::Still { .. } => 2u8.hash(hasher),
+        PreviewContent::Animated { player, .. } => {
+            4u8.hash(hasher);
+            player.identity().hash(hasher);
+            player.current_index().hash(hasher);
+        }
+        PreviewContent::Placeholder { .. } => 3u8.hash(hasher),
     }
 }
 

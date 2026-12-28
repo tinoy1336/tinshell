@@ -17,7 +17,7 @@ use tinshell_ui::file_browser::{
     GLYPH_ARCHIVE, GLYPH_AUDIO, GLYPH_C, GLYPH_CODE, GLYPH_CPP, GLYPH_CSS, GLYPH_DB, GLYPH_EXEC,
     GLYPH_FILE, GLYPH_FOLDER, GLYPH_GIF, GLYPH_GO, GLYPH_HTML, GLYPH_IMAGE, GLYPH_JPG, GLYPH_JS,
     GLYPH_LINK, GLYPH_PDF, GLYPH_PNG, GLYPH_PPT, GLYPH_PY, GLYPH_TEXT, GLYPH_VIDEO, GLYPH_WORD,
-    GLYPH_XLS, GLYPH_ZIP,
+    GLYPH_XLS, GLYPH_ZIP, SortKey, SortOrder,
 };
 use tinshell_ui::path_autofill::expand_tilde;
 
@@ -48,30 +48,6 @@ pub struct DirEntry {
 impl DirEntry {
     pub fn is_dir(&self) -> bool {
         self.kind == EntryKind::Directory
-    }
-}
-
-/// Column a listing sorts by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SortKey {
-    Name,
-    Size,
-    Modified,
-}
-
-/// Listing sort order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SortOrder {
-    pub key: SortKey,
-    pub ascending: bool,
-}
-
-impl Default for SortOrder {
-    fn default() -> Self {
-        Self {
-            key: SortKey::Name,
-            ascending: true,
-        }
     }
 }
 

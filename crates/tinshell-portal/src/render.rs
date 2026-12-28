@@ -34,13 +34,14 @@ use tinshell_ui::tooltip;
 use tinshell_ui::{LIVE_INHERITED_FONT_SIZE, UiStyle};
 
 use crate::config::PortalAppearance;
-use crate::fs::{SortKey, basename, glyph_for, listing_meta};
+use crate::fs::{basename, glyph_for, listing_meta};
 use crate::preview::PreviewContent;
 pub use crate::preview::{
     GLYPH_PREVIEW_AUDIO, GLYPH_PREVIEW_FILE, GLYPH_PREVIEW_FOLDER, GLYPH_PREVIEW_IMAGE,
     GLYPH_PREVIEW_VIDEO,
 };
 use crate::window::{ChooserWindow, Modal};
+use tinshell_ui::file_browser::SortKey;
 
 mod layout;
 pub use layout::{ChooserLayout, ColumnLayout, preview_max_width};

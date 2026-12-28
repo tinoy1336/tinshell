@@ -947,13 +947,13 @@ pub(crate) fn placeholder_geometry(
     (glyph_rect, note_rect)
 }
 
-pub(crate) fn compute_preview_layout(
-    preview: &PreviewView,
-    pane: Rect,
-    style: &UiStyle,
-    font_size: f64,
-    icon_size: f64,
-) -> PreviewLayout {
+struct PreviewMetrics {
+    note_size: f64,
+    row_height: f64,
+    natural_details_height: f64,
+}
+
+fn preview_metrics(preview: &PreviewView, style: &UiStyle, font_size: f64) -> PreviewMetrics {
     let note_size = (font_size - 3.0).max(10.0);
     let note_metrics = text_metrics(
         style,
@@ -969,9 +969,27 @@ pub(crate) fn compute_preview_layout(
         let rows = preview.details.len() as f64;
         rows * row_height + (rows - 1.0) * PANE_DETAILS_ROW_SPACING
     };
-    let (button_width, button_height) = preview_button_size(style, preview);
-    let glyph_size = icon_size * 2.0;
-    let has_details = !preview.details.is_empty();
+    PreviewMetrics {
+        note_size,
+        row_height,
+        natural_details_height,
+    }
+}
+
+struct PreviewStack {
+    view: Rect,
+    details: Option<Rect>,
+    open_button: Option<Rect>,
+}
+
+fn stack_preview(
+    pane: Rect,
+    has_details: bool,
+    button_size: (f64, f64),
+    natural_details_height: f64,
+    compact_view: Option<f64>,
+) -> PreviewStack {
+    let (button_width, button_height) = button_size;
     let has_button = button_height > 0.0;
     let mut gaps = 0.0;
     if has_details {
@@ -980,8 +998,6 @@ pub(crate) fn compute_preview_layout(
     if has_button {
         gaps += PANE_SPACING;
     }
-    let (placeholder_glyph, placeholder_note, compact_view) =
-        preview_placeholder_layout(style, preview, glyph_size, note_size);
     let other_fixed = (if has_button { button_height } else { 0.0 }) + gaps;
     let available_details = (pane.height - compact_view.unwrap_or(0.0) - other_fixed).max(0.0);
     let details_height = if has_details {
@@ -1015,7 +1031,29 @@ pub(crate) fn compute_preview_layout(
             button_height,
         )
     });
-    let details_content = details.map(|rect| {
+    PreviewStack {
+        view,
+        details,
+        open_button,
+    }
+}
+
+struct PreviewDetailsLayout {
+    content: Option<Rect>,
+    scroll_offset: f64,
+    scrollbar: Option<Rect>,
+    label_width: f64,
+    value_x: f64,
+}
+
+fn layout_preview_details(
+    preview: &PreviewView,
+    style: &UiStyle,
+    note_size: f64,
+    details: Option<Rect>,
+    natural_details_height: f64,
+) -> PreviewDetailsLayout {
+    let content = details.map(|rect| {
         Rect::new(
             (rect.x + PANE_DETAILS_PAD_X).round(),
             rect.y,
@@ -1023,11 +1061,12 @@ pub(crate) fn compute_preview_layout(
             rect.height,
         )
     });
+    let details_height = details.map(|rect| rect.height).unwrap_or(0.0);
     let details_max_scroll = (natural_details_height - details_height).max(0.0);
-    let details_scroll_offset = preview.details_scroll.offset.clamp(0.0, details_max_scroll);
-    let details_scrollbar = details.and_then(|rect| {
+    let scroll_offset = preview.details_scroll.offset.clamp(0.0, details_max_scroll);
+    let scrollbar = details.and_then(|rect| {
         let state = ScrollState {
-            offset: details_scroll_offset,
+            offset: scroll_offset,
             content: natural_details_height,
             viewport: rect.height,
         };
@@ -1035,7 +1074,7 @@ pub(crate) fn compute_preview_layout(
             .layout(rect, &state)
             .map(|layout| layout.thumb)
     });
-    let (details_label_width, details_value_x) = match details_content {
+    let (label_width, value_x) = match content {
         Some(content) => {
             let label_width =
                 preview_detail_label_width(style, note_size, &preview.details, content.width)
@@ -1047,12 +1086,48 @@ pub(crate) fn compute_preview_layout(
         }
         None => (0.0, 0.0),
     };
+    PreviewDetailsLayout {
+        content,
+        scroll_offset,
+        scrollbar,
+        label_width,
+        value_x,
+    }
+}
+
+pub(crate) fn compute_preview_layout(
+    preview: &PreviewView,
+    pane: Rect,
+    style: &UiStyle,
+    font_size: f64,
+    icon_size: f64,
+) -> PreviewLayout {
+    let metrics = preview_metrics(preview, style, font_size);
+    let note_size = metrics.note_size;
+    let glyph_size = icon_size * 2.0;
+    let button_size = preview_button_size(style, preview);
+    let (placeholder_glyph, placeholder_note, compact_view) =
+        preview_placeholder_layout(style, preview, glyph_size, note_size);
+    let stack = stack_preview(
+        pane,
+        !preview.details.is_empty(),
+        button_size,
+        metrics.natural_details_height,
+        compact_view,
+    );
+    let details = layout_preview_details(
+        preview,
+        style,
+        note_size,
+        stack.details,
+        metrics.natural_details_height,
+    );
     let (placeholder_glyph_ink, placeholder_label_ink, loading_dots) = preview_placeholder_parts(
         style,
         PreviewPlaceholderParts {
             preview,
             note_size,
-            view,
+            view: stack.view,
             glyph_size,
             compact_view,
             placeholder_glyph,
@@ -1062,19 +1137,19 @@ pub(crate) fn compute_preview_layout(
     PreviewLayout {
         pane,
         inner: pane,
-        view,
-        details,
-        details_content,
-        details_content_height: natural_details_height,
-        details_scroll_offset,
-        details_scrollbar,
-        details_row_height: row_height,
-        details_label_width,
-        details_value_x,
+        view: stack.view,
+        details: stack.details,
+        details_content: details.content,
+        details_content_height: metrics.natural_details_height,
+        details_scroll_offset: details.scroll_offset,
+        details_scrollbar: details.scrollbar,
+        details_row_height: metrics.row_height,
+        details_label_width: details.label_width,
+        details_value_x: details.value_x,
         placeholder_glyph_ink,
         placeholder_label_ink,
         loading_dots,
-        open_button,
+        open_button: stack.open_button,
     }
 }
 

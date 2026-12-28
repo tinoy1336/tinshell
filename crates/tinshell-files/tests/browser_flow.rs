@@ -10,9 +10,10 @@ use tinshell_draw::{Paint, Rect};
 use tinshell_files::actions::{ProcessRunner, RowAction, RunResult};
 use tinshell_files::app::FilesApp;
 use tinshell_files::browser::{BrowserControl, BrowserKeyOutcome, BrowserWindow, ControlOutcome};
-use tinshell_files::fs::{DirEntry, EntryKind, SortKey, SortOrder};
+use tinshell_files::fs::{DirEntry, EntryKind};
 use tinshell_files::preview::{PreviewContent, PreviewMode};
 use tinshell_files::render::{compute_layout, render_browser_png};
+use tinshell_files::{SortKey, SortOrder};
 use tinshell_ui::HeadlessSurface;
 use tinshell_ui::input::{Key, Modifiers};
 
