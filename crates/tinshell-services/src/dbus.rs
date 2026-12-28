@@ -149,7 +149,7 @@ fn align_len(buffer: &mut Vec<u8>, alignment: usize) {
     buffer.resize(buffer.len() + padding, 0);
 }
 
-fn marshal_into(value: &DbusValue, signature: &Sig, buffer: &mut Vec<u8>) -> Result<(), DbusError> {
+fn marshal_fixed(value: &DbusValue, signature: &Sig, buffer: &mut Vec<u8>) -> bool {
     match (value, signature) {
         (DbusValue::Byte(v), Sig::Byte) => buffer.push(*v),
         (DbusValue::Bool(v), Sig::Bool) => {
@@ -184,6 +184,16 @@ fn marshal_into(value: &DbusValue, signature: &Sig, buffer: &mut Vec<u8>) -> Res
             align_len(buffer, 8);
             buffer.extend_from_slice(&v.to_le_bytes());
         }
+        _ => return false,
+    }
+    true
+}
+
+fn marshal_into(value: &DbusValue, signature: &Sig, buffer: &mut Vec<u8>) -> Result<(), DbusError> {
+    if marshal_fixed(value, signature, buffer) {
+        return Ok(());
+    }
+    match (value, signature) {
         (DbusValue::String(text), Sig::String) => {
             write_string_like(buffer, text.as_bytes(), 4);
         }
