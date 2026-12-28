@@ -42,6 +42,30 @@ fn render_frame<'a>(text: &'a str, scroll: f64, revision: u64) -> RenderFrame<'a
 }
 
 #[test]
+fn editor_body_keeps_ligatures_enabled() {
+    let style = style();
+    let model = build_model("office", &style, 234.0, None, None, 0, None).0;
+    let line = &model.lines[0];
+    let base = line_text_style(&style, &line.spec);
+    assert!(base.ligatures);
+    measure_canvas(|canvas| {
+        let layout = build_line_layout(
+            canvas,
+            line.display.as_ref().expect("text line display"),
+            &style,
+            &line.spec,
+        );
+        let has_font_features = layout.attributes().is_some_and(|attrs| {
+            attrs
+                .attributes()
+                .iter()
+                .any(|attr| attr.type_() == tinshell_ui::pango::AttrType::FontFeatures)
+        });
+        assert!(!has_font_features);
+    });
+}
+
+#[test]
 fn square_corners_fill_the_card_corner_and_rounded_keeps_it_clear() {
     let style = style();
     let frame = input("");
@@ -89,11 +113,17 @@ fn escaped_backslash_reveals_for_caret_and_hides_away() {
             &style,
             escaped,
             None,
-            250.0,
-            250.0,
-            0.0,
-            viewport.x + f64::from(offset),
-            viewport.y + 15.0,
+            HitTestQuery {
+                width: 250.0,
+
+                height: 250.0,
+
+                scroll_offset: 0.0,
+
+                x: viewport.x + f64::from(offset),
+
+                y: viewport.y + 15.0,
+            },
         ) {
             hits.insert(index);
         }
@@ -143,9 +173,11 @@ fn selection_hides_caret_and_menu_geometry_draws_over_content() {
     assert!(geometry.caret.is_none());
     assert_eq!(geometry.caret_opacity, 0.0);
     frame.selection = None;
-    frame.context_menu = Some(TextEditMenuState::new(
+    frame.now_ms = tinshell_ui::POPUP_FADE_MS;
+    frame.context_menu = Some(NoteContextMenu::new(
         tinshell_draw::Point::new(40.0, 30.0),
         tinshell_ui::TextEditCapabilities::from_text(true, true, true, true),
+        0,
     ));
     let geometry = note_geometry(&style, &frame, 250.0, 250.0);
     assert!(geometry.menu.is_some());
@@ -157,6 +189,49 @@ fn selection_hides_caret_and_menu_geometry_draws_over_content() {
     )
     .unwrap();
     assert_ne!(bytes, plain);
+}
+
+#[test]
+fn context_menu_fades_and_glows_hovered_row_through_shared_surface() {
+    let style = style();
+    let target = RenderTarget::new(250.0, 250.0, 1.0);
+    let plain = render_note_png(&style, &input("alpha beta"), target).unwrap();
+    let capabilities = tinshell_ui::TextEditCapabilities::from_text(false, true, true, true);
+    let mut frame = input("alpha beta");
+    frame.now_ms = 0;
+    frame.context_menu = Some(NoteContextMenu::new(
+        tinshell_draw::Point::new(80.0, 60.0),
+        capabilities,
+        0,
+    ));
+    assert_eq!(
+        render_note_png(&style, &frame, target).unwrap(),
+        plain,
+        "zero opacity skips painting"
+    );
+    frame.now_ms = tinshell_ui::POPUP_FADE_MS / 2;
+    let faded = render_note_png(&style, &frame, target).unwrap();
+    assert_ne!(faded, plain);
+    let menu = frame
+        .context_menu
+        .as_ref()
+        .unwrap()
+        .layout(Rect::new(0.0, 0.0, 250.0, 250.0), &style);
+    assert!(menu.command_enabled(tinshell_ui::TextEditCommand::Paste));
+    assert!(!menu.command_enabled(tinshell_ui::TextEditCommand::Cut));
+    let row = menu.item_rect(tinshell_ui::TextEditCommand::Paste).unwrap();
+    assert_eq!(
+        menu.command_at(tinshell_draw::Point::new(
+            row.x + 4.0,
+            row.y + row.height / 2.0
+        )),
+        Some(tinshell_ui::TextEditCommand::Paste)
+    );
+    let mut hovered = frame.context_menu.clone().unwrap();
+    hovered.hovered = Some(tinshell_ui::TextEditCommand::Paste);
+    frame.context_menu = Some(hovered);
+    let glow = render_note_png(&style, &frame, target).unwrap();
+    assert_ne!(faded, glow, "hovered row paints the shared glow");
 }
 
 #[test]
@@ -948,11 +1023,17 @@ fn image_block_layout_paints_fits_width_and_missing_falls_back() {
             &style,
             &text,
             Some(note.as_path()),
-            250.0,
-            250.0,
-            0.0,
-            20.0,
-            hit_y,
+            HitTestQuery {
+                width: 250.0,
+
+                height: 250.0,
+
+                scroll_offset: 0.0,
+
+                x: 20.0,
+
+                y: hit_y,
+            },
         ),
         Some(NoteHit::Image { start, end })
     );
@@ -1381,11 +1462,17 @@ fn wrapped_checkbox_incremental_edits_match_full_rebuild_and_align_first_line() 
         &style,
         &toggled,
         None,
-        width,
-        height,
-        0.0,
-        viewport.x + rect.x + rect.width / 2.0,
-        viewport.y + rect.y + rect.height / 2.0,
+        HitTestQuery {
+            width,
+
+            height,
+
+            scroll_offset: 0.0,
+
+            x: viewport.x + rect.x + rect.width / 2.0,
+
+            y: viewport.y + rect.y + rect.height / 2.0,
+        },
     );
     assert!(matches!(hit, Some(NoteHit::Checkbox { .. })));
 
@@ -1485,11 +1572,17 @@ fn markdown_checkbox_and_link_hit_regions_map_back_to_raw_indices() {
         &style,
         text,
         None,
-        250.0,
-        250.0,
-        0.0,
-        viewport.x + rect.x + rect.width / 2.0,
-        viewport.y + rect.y + rect.height / 2.0,
+        HitTestQuery {
+            width: 250.0,
+
+            height: 250.0,
+
+            scroll_offset: 0.0,
+
+            x: viewport.x + rect.x + rect.width / 2.0,
+
+            y: viewport.y + rect.y + rect.height / 2.0,
+        },
     );
     assert_eq!(
         hit,
@@ -1502,9 +1595,18 @@ fn markdown_checkbox_and_link_hit_regions_map_back_to_raw_indices() {
     let link_text = "see [docs](https://example.com) now";
     let mut found = None;
     for x in 8..240 {
-        if let Some(NoteHit::Link { destination, caret }) =
-            hit_test_point_in(&style, link_text, None, 250.0, 250.0, 0.0, x as f64, 15.0)
-        {
+        if let Some(NoteHit::Link { destination, caret }) = hit_test_point_in(
+            &style,
+            link_text,
+            None,
+            HitTestQuery {
+                width: 250.0,
+                height: 250.0,
+                scroll_offset: 0.0,
+                x: x as f64,
+                y: 15.0,
+            },
+        ) {
             found = Some((destination, caret));
             break;
         }

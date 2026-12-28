@@ -178,6 +178,9 @@ impl NotesApp {
             if let Some(deadline) = window.editor.drag_scroll_deadline() {
                 next = Some(next.map_or(deadline, |current| current.min(deadline)));
             }
+            if let Some(deadline) = window.editor.context_menu_deadline(self.now) {
+                next = Some(next.map_or(deadline, |current| current.min(deadline)));
+            }
             if let Some(deadline) = window.editor.image_animation_deadline_in_view(
                 self.now,
                 &style,
@@ -341,16 +344,13 @@ impl NotesApp {
         let instance = self.env.identity.instance().to_string();
         let (width, height) = config::window_size(&self.config);
         let style = crate::style::NotesStyle::from_store(&self.config);
-        let mut editor = NoteEditor::begin_loading(
-            &self.env.paths,
-            &self.config,
-            &self.state,
-            &instance,
-            path,
-            name,
-            options,
-            now_ms,
-        );
+        let editor_env = EditorEnv {
+            paths: &self.env.paths,
+            store: &self.config,
+            state: &self.state,
+            instance: &instance,
+        };
+        let mut editor = NoteEditor::begin_loading(editor_env, path, name, options, now_ms);
         let mut loading = None;
         let (sender, receiver) = mpsc::channel();
         let worker_paths = self.env.paths.clone();
@@ -361,34 +361,24 @@ impl NotesApp {
         let spawned = std::thread::Builder::new()
             .name("tinshell-notes-load".to_string())
             .spawn(move || {
-                let prepared = prepare_note(
-                    &worker_paths,
-                    &worker_config,
-                    &worker_instance,
-                    &worker_path,
-                    worker_initial,
+                let prepared = prepare_note(PrepareNoteInput {
+                    paths: worker_paths,
+                    store: worker_config,
+                    instance: worker_instance,
+                    path: worker_path,
+                    initial: worker_initial,
                     now_ms,
-                    &style,
+                    style,
                     width,
                     height,
-                );
+                });
                 let _ = sender.send(prepared);
             });
         if spawned.is_ok() {
             loading = Some(NoteLoadJob { receiver });
         } else {
             let contents = initial.unwrap_or_else(|| store::read_note(std::path::Path::new(path)));
-            editor = NoteEditor::create(
-                &self.env.paths,
-                &self.config,
-                &self.state,
-                &instance,
-                path,
-                name,
-                contents,
-                options,
-                now_ms,
-            );
+            editor = NoteEditor::create(editor_env, path, name, contents, options, now_ms);
         }
         let frame = CardFrame::new(
             CardFrameSpec::new("notes", editor.title(), width, height)
@@ -443,11 +433,14 @@ impl NotesApp {
                 ),
                 layout: None,
             });
+            let editor_env = EditorEnv {
+                paths: &self.env.paths,
+                store: &self.config,
+                state: &self.state,
+                instance: &instance,
+            };
             let mut editor = NoteEditor::from_prepared(
-                &self.env.paths,
-                &self.config,
-                &self.state,
-                &instance,
+                editor_env,
                 &path,
                 &name,
                 prepared,

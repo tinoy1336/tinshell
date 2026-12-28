@@ -6,12 +6,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
+use tinshell_ui::DOUBLE_CLICK_MS;
 
 use serde::Serialize;
 use tinshell_config::ConfigStore;
 use tinshell_paths::Paths;
 use tinshell_ui::scroll::{FlickScroll, ScrollSource, Scrollbar, ScrollbarSpec};
-use tinshell_ui::{Key, Modifiers, TextBuffer, TextEditMenu, TextEditMenuState};
+use tinshell_ui::{Key, Modifiers, TextBuffer};
+
+use crate::context_menu::NoteContextMenu;
 
 use crate::config;
 use crate::history::{
@@ -31,8 +34,6 @@ mod input;
 mod persist;
 mod scroll;
 
-/// Window between two primary clicks that selects the word under the pointer.
-const DOUBLE_CLICK_MS: u64 = 400;
 /// Pointer travel allowed between the two clicks of a double click.
 const DOUBLE_CLICK_SLOP: f64 = 4.0;
 /// Frame cadence for pointer drag-selection auto-scroll.
@@ -131,7 +132,7 @@ impl RoutePrompter {
 }
 
 fn run_prompt(program: &str, prompt: &SaveAsPrompt, timeout: Duration) -> Option<String> {
-    let encoded = base64_encode(prompt.to_json().as_bytes());
+    let encoded = tinshell_app::base64::encode(prompt.to_json().as_bytes());
     let output = run_bounded(program, &["promptd", "input", &encoded], timeout).ok()?;
     if output.status != Some(0) {
         return None;
@@ -187,29 +188,6 @@ impl NotePrompter for NullPrompter {
     }
 
     fn notify_saved(&mut self, _target: &str) {}
-}
-
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = chunk.get(1).copied().unwrap_or(0);
-        let b2 = chunk.get(2).copied().unwrap_or(0);
-        out.push(TABLE[(b0 >> 2) as usize] as char);
-        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(b2 & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 /// Construction options for one note window.
@@ -289,7 +267,8 @@ pub struct NoteEditor {
     drag_scroll_deadline: Option<u64>,
     last_click: Option<(u64, f64, f64)>,
     blink_origin_ms: u64,
-    context_menu: Option<TextEditMenuState>,
+    context_menu: Option<NoteContextMenu>,
+    context_menu_frost: RefCell<Option<tinshell_ui::PopupSurfaceCache>>,
     text_revision: u64,
     history_base_deferred: bool,
     layout_cache: RefCell<crate::render::NoteLayoutCache>,
@@ -308,26 +287,39 @@ pub(crate) struct PreparedNote {
     pub layout: Option<crate::render::PreparedLayout>,
 }
 
+/// Owned inputs for off-thread note preparation.
+pub(crate) struct PrepareNoteInput {
+    pub paths: Paths,
+    pub store: ConfigStore,
+    pub instance: String,
+    pub path: String,
+    pub initial: Option<String>,
+    pub now_ms: u64,
+    pub style: crate::style::NotesStyle,
+    pub width: f64,
+    pub height: f64,
+}
+
 /// Read/load and prepare one note off the UI thread. `initial` bypasses the
 /// file read for a new blank note while still creating its storage file.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn prepare_note(
-    paths: &Paths,
-    store: &ConfigStore,
-    instance: &str,
-    path: &str,
-    initial: Option<String>,
-    now_ms: u64,
-    style: &crate::style::NotesStyle,
-    width: f64,
-    height: f64,
-) -> PreparedNote {
-    let contents = initial.unwrap_or_else(|| store::read_note(Path::new(path)));
-    let _ = store::ensure_dir(&store::storage_dir(paths, store));
-    let _ = store::write_note_if_changed(Path::new(path), &contents);
-    let history = history_store::load_for_note(paths, instance, path, &contents, now_ms);
-    images::prepare_note_assets(Path::new(path), &contents);
-    let layout = crate::render::prepare_layout(Path::new(path), &contents, style, width, height);
+pub(crate) fn prepare_note(input: PrepareNoteInput) -> PreparedNote {
+    let PrepareNoteInput {
+        paths,
+        store,
+        instance,
+        path,
+        initial,
+        now_ms,
+        style,
+        width,
+        height,
+    } = input;
+    let contents = initial.unwrap_or_else(|| store::read_note(Path::new(&path)));
+    let _ = store::ensure_dir(&store::storage_dir(&paths, &store));
+    let _ = store::write_note_if_changed(Path::new(&path), &contents);
+    let history = history_store::load_for_note(&paths, &instance, &path, &contents, now_ms);
+    images::prepare_note_assets(Path::new(&path), &contents);
+    let layout = crate::render::prepare_layout(Path::new(&path), &contents, &style, width, height);
     PreparedNote {
         contents,
         history,
@@ -335,49 +327,63 @@ pub(crate) fn prepare_note(
     }
 }
 
+/// One flick axis sample delivered to a note editor.
+pub struct FlickSample {
+    pub dx: f64,
+    pub dy: f64,
+    pub source: ScrollSource,
+    pub stop: bool,
+    pub timestamp_ms: u64,
+}
+
+/// Borrowed editor construction context.
+#[derive(Clone, Copy)]
+pub struct EditorEnv<'a> {
+    pub paths: &'a Paths,
+    pub store: &'a ConfigStore,
+    pub state: &'a NotesState,
+    pub instance: &'a str,
+}
+
 impl NoteEditor {
     /// Create one editor synchronously, loading history and reconciling disk.
-    #[allow(clippy::too_many_arguments)]
     pub fn create(
-        paths: &Paths,
-        store: &ConfigStore,
-        state: &NotesState,
-        instance: &str,
+        env: EditorEnv<'_>,
         path: &str,
         name: &str,
         contents: impl Into<String>,
         options: EditorOptions,
         now_ms: u64,
     ) -> Self {
-        let style = crate::style::NotesStyle::from_store(store);
-        let prepared = prepare_note(
-            paths,
-            store,
-            instance,
-            path,
-            Some(contents.into()),
+        let style = crate::style::NotesStyle::from_store(env.store);
+        let prepared = prepare_note(PrepareNoteInput {
+            paths: env.paths.clone(),
+            store: env.store.clone(),
+            instance: env.instance.to_string(),
+            path: path.to_string(),
+            initial: Some(contents.into()),
             now_ms,
-            &style,
-            0.0,
-            0.0,
-        );
-        Self::from_prepared(
-            paths, store, state, instance, path, name, prepared, options, now_ms,
-        )
+            style,
+            width: 0.0,
+            height: 0.0,
+        });
+        Self::from_prepared(env, path, name, prepared, options, now_ms)
     }
 
     /// Create the uninteractive placeholder shown while preparation runs.
-    #[allow(clippy::too_many_arguments)]
     pub fn begin_loading(
-        paths: &Paths,
-        store: &ConfigStore,
-        state: &NotesState,
-        instance: &str,
+        env: EditorEnv<'_>,
         path: &str,
         name: &str,
         options: EditorOptions,
         now_ms: u64,
     ) -> Self {
+        let EditorEnv {
+            paths,
+            store,
+            state,
+            instance,
+        } = env;
         let base_name = name.strip_suffix(".md").unwrap_or(name).to_string();
         let owner = history_store::current_owner(instance);
         let history = crate::history::empty_history(path, "", 0, owner, now_ms);
@@ -413,6 +419,7 @@ impl NoteEditor {
             last_click: None,
             blink_origin_ms: now_ms,
             context_menu: None,
+            context_menu_frost: RefCell::new(None),
             text_revision: 0,
             history_base_deferred: false,
             layout_cache: RefCell::new(crate::render::NoteLayoutCache::default()),
@@ -425,18 +432,20 @@ impl NoteEditor {
     }
 
     /// Apply prepared content/history/layout and enable interaction.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_prepared(
-        paths: &Paths,
-        store: &ConfigStore,
-        state: &NotesState,
-        instance: &str,
+        env: EditorEnv<'_>,
         path: &str,
         name: &str,
         prepared: PreparedNote,
         options: EditorOptions,
         now_ms: u64,
     ) -> Self {
+        let EditorEnv {
+            paths,
+            store,
+            state,
+            instance,
+        } = env;
         let PreparedNote {
             contents,
             history: loaded,
@@ -506,6 +515,7 @@ impl NoteEditor {
             last_click: None,
             blink_origin_ms: now_ms,
             context_menu: None,
+            context_menu_frost: RefCell::new(None),
             text_revision: 0,
             history_base_deferred,
             layout_cache: RefCell::new(layout_cache),

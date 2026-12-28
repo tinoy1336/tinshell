@@ -1,4 +1,6 @@
 use super::*;
+use crate::render::HitTestQuery;
+use tinshell_app::AxisSource;
 
 fn settle_note_loads(app: &mut NotesApp) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -677,7 +679,18 @@ fn pointer_cursor_marks_only_clickable_checkbox_and_link_interiors() {
     while y < viewport.bottom() && (checkbox.is_none() || link.is_none()) {
         let mut x = viewport.x;
         while x < viewport.right() {
-            match crate::render::hit_test_point_in(&style, text, None, width, height, 0.0, x, y) {
+            match crate::render::hit_test_point_in(
+                &style,
+                text,
+                None,
+                HitTestQuery {
+                    width,
+                    height,
+                    scroll_offset: 0.0,
+                    x,
+                    y,
+                },
+            ) {
                 Some(crate::render::NoteHit::Checkbox { .. }) if checkbox.is_none() => {
                     checkbox = Some((x, y));
                 }
@@ -700,11 +713,17 @@ fn pointer_cursor_marks_only_clickable_checkbox_and_link_interiors() {
         &style,
         text,
         None,
-        width,
-        height,
-        0.0,
-        viewport.x + 0.5,
-        cy,
+        HitTestQuery {
+            width,
+
+            height,
+
+            scroll_offset: 0.0,
+
+            x: viewport.x + 0.5,
+
+            y: cy,
+        },
     );
     assert!(matches!(edge_hit, Some(crate::render::NoteHit::Caret(_))));
     assert_eq!(
@@ -722,11 +741,17 @@ fn pointer_cursor_marks_only_clickable_checkbox_and_link_interiors() {
         &style,
         text,
         None,
-        width,
-        height,
-        0.0,
-        viewport.x + 0.5,
-        ly,
+        HitTestQuery {
+            width,
+
+            height,
+
+            scroll_offset: 0.0,
+
+            x: viewport.x + 0.5,
+
+            y: ly,
+        },
     );
     assert!(matches!(
         link_edge_hit,
@@ -861,18 +886,14 @@ fn context_menu_opens_on_secondary_click_and_runs_clipboard_commands() {
         .editor
         .context_menu_layout(&style, width, height)
         .expect("menu open");
-    assert_eq!(menu.rows.len(), 6);
-    assert!(!menu.rows[0].enabled);
-    assert!(menu.rows[2].enabled);
-    assert!(menu.rows[5].enabled);
+    assert_eq!(menu.menu.items.len(), 5);
+    assert!(!menu.command_enabled(tinshell_ui::TextEditCommand::Cut));
+    assert!(menu.command_enabled(tinshell_ui::TextEditCommand::Paste));
+    assert!(menu.command_enabled(tinshell_ui::TextEditCommand::SelectAll));
 
     let command = tinshell_ui::TextEditCommand::SelectAll;
-    let row = menu
-        .rows
-        .iter()
-        .find(|row| matches!(row.kind, tinshell_ui::TextEditRowKind::Command(c) if c == command))
-        .unwrap();
-    let point = (row.hit.x + 4.0, row.hit.y + row.hit.height / 2.0);
+    let rect = menu.item_rect(command).unwrap();
+    let point = (rect.x + 4.0, rect.y + rect.height / 2.0);
     app.window_event(
         &path,
         &pointer_event(PointerKind::Press(0x110), point.0, point.1),
@@ -889,6 +910,7 @@ fn context_menu_opens_on_secondary_click_and_runs_clipboard_commands() {
     app.window_event(&path, &pointer_event(PointerKind::Press(0x111), 60.0, 40.0));
     assert!(app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Copy, 2));
     assert_eq!(clipboard.borrow().as_deref(), Some("alpha beta"));
+    app.tick(2 + tinshell_ui::POPUP_FADE_MS);
     assert!(app.editor_for(&path).unwrap().context_menu().is_none());
 
     app.window_event(&path, &pointer_event(PointerKind::Press(0x111), 60.0, 40.0));
@@ -905,8 +927,94 @@ fn context_menu_opens_on_secondary_click_and_runs_clipboard_commands() {
         .editor
         .context_menu_layout(&style, width, height)
         .unwrap();
-    assert!(!menu.rows[2].enabled);
+    assert!(!menu.command_enabled(tinshell_ui::TextEditCommand::Paste));
+    let close_at = app.now;
     app.window_event(&path, &pointer_event(PointerKind::Press(0x110), 1.0, 1.0));
+    assert!(app.editor_for(&path).unwrap().context_menu().is_some());
+    app.tick(close_at + tinshell_ui::POPUP_FADE_MS);
+    assert!(app.editor_for(&path).unwrap().context_menu().is_none());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn context_menu_keyboard_navigation_fades_dismissal_and_schedules_frames() {
+    let dir = scratch("menu-keys");
+    let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+    let clipboard = std::rc::Rc::new(std::cell::RefCell::new(Some("paste".to_string())));
+    app.set_clipboard(Box::new(FakeClipboard(std::rc::Rc::clone(&clipboard))));
+    app.open_fresh_note(0);
+    settle_note_loads(&mut app);
+    let path = app.windows[0].path.clone();
+    app.type_note_text(&path, "alpha beta", 0);
+    app.window_event(&path, &pointer_event(PointerKind::Press(0x111), 60.0, 40.0));
+    let now = app.now;
+    assert_eq!(
+        app.editor_for(&path).unwrap().context_menu_deadline(now),
+        Some(now + 16),
+        "open fade schedules frame deadlines"
+    );
+    let mods = Modifiers::default();
+    assert_eq!(
+        app.handle_note_key(&path, Key::Down, mods, now + 16),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(
+        app.editor_for(&path)
+            .unwrap()
+            .context_menu()
+            .unwrap()
+            .hovered,
+        Some(TextEditCommand::Paste)
+    );
+    assert_eq!(
+        app.handle_note_key(&path, Key::Down, mods, now + 16),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(
+        app.editor_for(&path)
+            .unwrap()
+            .context_menu()
+            .unwrap()
+            .hovered,
+        Some(TextEditCommand::SelectAll)
+    );
+    assert_eq!(
+        app.handle_note_key(&path, Key::Enter, mods, now + 16),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(
+        app.editor_for(&path).unwrap().buffer().selection(),
+        Some((0, 10))
+    );
+    let menu = app
+        .editor_for(&path)
+        .unwrap()
+        .context_menu()
+        .expect("closing ghost stays for the fade");
+    assert!(!menu.is_interactive());
+    assert!(
+        app.editor_for(&path)
+            .unwrap()
+            .context_menu_deadline(now + 16)
+            .is_some()
+    );
+    app.tick(now + 16 + tinshell_ui::POPUP_FADE_MS);
+    assert!(app.editor_for(&path).unwrap().context_menu().is_none());
+
+    app.window_event(&path, &pointer_event(PointerKind::Press(0x111), 60.0, 40.0));
+    let escape_at = app.now;
+    assert_eq!(
+        app.handle_note_key(&path, Key::Escape, mods, escape_at),
+        NoteKeyAction::Handled
+    );
+    assert!(
+        !app.editor_for(&path)
+            .unwrap()
+            .context_menu()
+            .unwrap()
+            .is_interactive()
+    );
+    app.tick(escape_at + tinshell_ui::POPUP_FADE_MS);
     assert!(app.editor_for(&path).unwrap().context_menu().is_none());
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1576,7 +1684,7 @@ fn image_paste_copy_cut_delete_and_text_precedence_use_injected_clipboard() {
         .editor
         .context_menu_layout(&style, width, height)
         .expect("menu open");
-    assert!(menu.rows[2].enabled);
+    assert!(menu.command_enabled(tinshell_ui::TextEditCommand::Paste));
     app.window_event(&path, &pointer_event(PointerKind::Press(0x110), 1.0, 1.0));
 
     // Pointer press on the image block selects its token.
@@ -2511,9 +2619,18 @@ fn link_click_routes_through_link_opener_and_refuses_unsafe_urls() {
     let mut x = geometry.viewport.x;
     while x < geometry.viewport.right() {
         let y = geometry.viewport.y + geometry.line_height / 2.0;
-        if let Some(crate::render::NoteHit::Link { .. }) =
-            crate::render::hit_test_point_in(&style, &text, None, width, height, 0.0, x, y)
-        {
+        if let Some(crate::render::NoteHit::Link { .. }) = crate::render::hit_test_point_in(
+            &style,
+            &text,
+            None,
+            HitTestQuery {
+                width,
+                height,
+                scroll_offset: 0.0,
+                x,
+                y,
+            },
+        ) {
             point = Some((x, y));
             break;
         }
@@ -2533,7 +2650,18 @@ fn link_click_routes_through_link_opener_and_refuses_unsafe_urls() {
     while bad_x < geometry.viewport.right() {
         let y = geometry.viewport.y + geometry.line_height / 2.0;
         if let Some(crate::render::NoteHit::Link { destination, .. }) =
-            crate::render::hit_test_point_in(&style, &text, None, width, height, 0.0, bad_x, y)
+            crate::render::hit_test_point_in(
+                &style,
+                &text,
+                None,
+                HitTestQuery {
+                    width,
+                    height,
+                    scroll_offset: 0.0,
+                    x: bad_x,
+                    y,
+                },
+            )
             && destination == "javascript:alert(1)"
         {
             bad_point = Some((bad_x, y));
@@ -2568,9 +2696,18 @@ fn checkbox_click_toggles_raw_marker_and_undo_restores_it() {
     let mut x = geometry.viewport.x;
     while x < geometry.viewport.x + 40.0 {
         let y = geometry.viewport.y + geometry.line_height / 2.0;
-        if let Some(crate::render::NoteHit::Checkbox { .. }) =
-            crate::render::hit_test_point_in(&style, &text, None, width, height, 0.0, x, y)
-        {
+        if let Some(crate::render::NoteHit::Checkbox { .. }) = crate::render::hit_test_point_in(
+            &style,
+            &text,
+            None,
+            HitTestQuery {
+                width,
+                height,
+                scroll_offset: 0.0,
+                x,
+                y,
+            },
+        ) {
             point = Some((x, y));
             break;
         }

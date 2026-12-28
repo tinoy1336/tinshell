@@ -92,29 +92,6 @@ impl NotesStyle {
     pub fn selection_paint(&self) -> Paint {
         self.selection
     }
-
-    /// GTK popover menu tokens from the notes dynamic CSS block.
-    pub fn text_edit_menu_theme(&self) -> tinshell_ui::TextEditMenuTheme {
-        tinshell_ui::TextEditMenuTheme {
-            panel: self.card,
-            ink: self.text,
-            ink_disabled: self.text.with_alpha(0.55),
-            hover: Paint::new(0.0, 0.0, 0.0, 0.15),
-            separator: Paint::new(0.0, 0.0, 0.0, 0.12),
-            radius: self.panel_radius,
-            item_radius: 8.0,
-            padding: 6.0,
-            item_pad_x: 14.0,
-            item_pad_y: 6.0,
-            item_margin_x: 4.0,
-            item_margin_y: 2.0,
-            sep_margin_x: 12.0,
-            sep_margin_y: 4.0,
-            font_family: self.font_family.clone(),
-            font_size: 12.0,
-            blur: self.blur,
-        }
-    }
 }
 
 #[cfg(test)]

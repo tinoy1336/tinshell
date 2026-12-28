@@ -87,6 +87,12 @@ impl NoteEditor {
 
     /// Advance the shared scrollbar, GIF animations and the throttled auto-save timer.
     pub fn tick(&mut self, now_ms: u64, state: &mut NotesState, store: &ConfigStore) -> bool {
+        if let Some(menu) = &mut self.context_menu {
+            menu.tick(now_ms);
+            if menu.is_closed() {
+                self.context_menu = None;
+            }
+        }
         if self.torn || self.loading {
             return false;
         }
@@ -110,6 +116,7 @@ impl NoteEditor {
     /// Flush pending edits and history on focus loss.
     pub fn focus_lost(&mut self, now_ms: u64, state: &mut NotesState, store: &ConfigStore) {
         self.focused = false;
+        self.close_context_menu(now_ms);
         self.end_drag_select();
         if self.torn {
             return;

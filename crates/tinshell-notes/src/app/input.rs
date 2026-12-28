@@ -2,6 +2,17 @@
 
 use super::*;
 
+pub(super) struct EditorPointerSample<'a> {
+    pub(super) index: usize,
+    pub(super) path: &'a str,
+    pub(super) kind: PointerKind,
+    pub(super) x: f64,
+    pub(super) y: f64,
+    pub(super) serial: Option<u32>,
+    pub(super) width: f64,
+    pub(super) height: f64,
+}
+
 impl NotesApp {
     pub(super) fn handle_key_event(
         &mut self,
@@ -46,14 +57,25 @@ impl NotesApp {
         serial: Option<u32>,
     ) {
         let (width, height) = self.window_dimensions(path);
-        let menu_open = self
-            .editor_for(path)
-            .is_some_and(|editor| editor.context_menu().is_some());
+        let menu_open = self.editor_for(path).is_some_and(|editor| {
+            editor
+                .context_menu()
+                .is_some_and(|menu| menu.is_interactive())
+        });
         if menu_open && self.handle_context_menu_pointer(path, kind, x, y, width, height) {
             return;
         }
         if let Some(index) = self.window_index(path) {
-            self.handle_editor_pointer(index, path, kind, x, y, serial, width, height);
+            self.handle_editor_pointer(EditorPointerSample {
+                index,
+                path,
+                kind,
+                x,
+                y,
+                serial,
+                width,
+                height,
+            });
         }
     }
 
@@ -68,13 +90,11 @@ impl NotesApp {
     ) -> bool {
         match kind {
             PointerKind::Motion | PointerKind::Enter => {
-                let style = crate::style::NotesStyle::from_store(&self.config);
                 let Some(index) = self.window_index(path) else {
                     return true;
                 };
-                let hovered = self.windows[index]
-                    .editor
-                    .context_menu_layout(&style, width, height)
+                let hovered = self
+                    .context_menu_layout_for(path)
                     .and_then(|menu| menu.command_at(tinshell_draw::Point::new(x, y)));
                 if let Some(state) = self.windows[index].editor.context_menu_mut() {
                     state.hovered = hovered;
@@ -82,14 +102,19 @@ impl NotesApp {
                 return true;
             }
             PointerKind::Press(0x110) => {
-                let inside = self.menu_contains(path, x, y);
-                if !inside && let Some(index) = self.window_index(path) {
-                    self.windows[index].editor.close_context_menu();
-                }
+                let layout = self.context_menu_layout_for(path);
+                let inside = layout
+                    .as_ref()
+                    .is_some_and(|menu| menu.contains(tinshell_draw::Point::new(x, y)));
                 if !inside {
+                    if let Some(index) = self.window_index(path) {
+                        self.windows[index].editor.close_context_menu(self.now);
+                    }
                     return true;
                 }
-                let command = self.menu_command_at(path, x, y);
+                let command = layout
+                    .as_ref()
+                    .and_then(|menu| menu.row_at(tinshell_draw::Point::new(x, y)));
                 if let Some(index) = self.window_index(path)
                     && let Some(state) = self.windows[index].editor.context_menu_mut()
                 {
@@ -100,7 +125,9 @@ impl NotesApp {
                 return true;
             }
             PointerKind::Release(0x110) => {
-                let command = self.menu_command_at(path, x, y);
+                let command = self
+                    .context_menu_layout_for(path)
+                    .and_then(|menu| menu.row_at(tinshell_draw::Point::new(x, y)));
                 let pressed = self
                     .editor_for(path)
                     .and_then(|editor| editor.context_menu())
@@ -121,13 +148,15 @@ impl NotesApp {
             PointerKind::Axis { dx, dy } => {
                 self.handle_note_axis(
                     path,
-                    width,
-                    height,
-                    dx,
-                    dy,
-                    ScrollSource::Wheel,
-                    false,
-                    self.now,
+                    NoteAxisSample {
+                        width,
+                        height,
+                        dx,
+                        dy,
+                        source: ScrollSource::Wheel,
+                        stop: false,
+                        timestamp_ms: self.now,
+                    },
                 );
                 return true;
             }
@@ -138,8 +167,19 @@ impl NotesApp {
                 stop,
                 timestamp_ms,
             } => {
-                let source = map_axis_source(source);
-                self.handle_note_axis(path, width, height, dx, dy, source, stop, timestamp_ms);
+                let source = tinshell_ui::scroll::ScrollSource::from(source);
+                self.handle_note_axis(
+                    path,
+                    NoteAxisSample {
+                        width,
+                        height,
+                        dx,
+                        dy,
+                        source,
+                        stop,
+                        timestamp_ms,
+                    },
+                );
                 return true;
             }
             _ => {}
@@ -148,28 +188,36 @@ impl NotesApp {
         false
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn handle_editor_pointer(
-        &mut self,
-        index: usize,
-        path: &str,
-        kind: PointerKind,
-        x: f64,
-        y: f64,
-        serial: Option<u32>,
-        width: f64,
-        height: f64,
-    ) {
+    pub(super) fn handle_editor_pointer(&mut self, sample: EditorPointerSample<'_>) {
+        let EditorPointerSample {
+            index,
+            path,
+            kind,
+            x,
+            y,
+            serial,
+            width,
+            height,
+        } = sample;
         match kind {
             PointerKind::Press(button) if is_secondary_button(button) => {
                 let can_paste =
                     self.clipboard.read_text().is_some() || self.image_clipboard.has_image();
                 self.windows[index]
                     .editor
-                    .open_context_menu(width, height, x, y, can_paste);
+                    .open_context_menu(x, y, can_paste, self.now);
             }
             PointerKind::Press(0x110) => {
-                self.handle_note_primary_press(index, path, x, y, serial, width, height);
+                self.handle_note_primary_press(EditorPointerSample {
+                    index,
+                    path,
+                    kind,
+                    x,
+                    y,
+                    serial,
+                    width,
+                    height,
+                });
             }
             PointerKind::Motion | PointerKind::Enter => {
                 self.handle_note_pointer_motion(index, path, x, y, width, height);
@@ -203,13 +251,15 @@ impl NotesApp {
             PointerKind::Axis { dx, dy } => {
                 self.handle_note_axis(
                     path,
-                    width,
-                    height,
-                    dx,
-                    dy,
-                    ScrollSource::Wheel,
-                    false,
-                    self.now,
+                    NoteAxisSample {
+                        width,
+                        height,
+                        dx,
+                        dy,
+                        source: ScrollSource::Wheel,
+                        stop: false,
+                        timestamp_ms: self.now,
+                    },
                 );
             }
             PointerKind::ScrollAxis {
@@ -219,26 +269,41 @@ impl NotesApp {
                 stop,
                 timestamp_ms,
             } => {
-                let source = map_axis_source(source);
-                self.handle_note_axis(path, width, height, dx, dy, source, stop, timestamp_ms);
+                let source = tinshell_ui::scroll::ScrollSource::from(source);
+                self.handle_note_axis(
+                    path,
+                    NoteAxisSample {
+                        width,
+                        height,
+                        dx,
+                        dy,
+                        source,
+                        stop,
+                        timestamp_ms,
+                    },
+                );
             }
             _ => {}
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn handle_note_primary_press(
-        &mut self,
-        index: usize,
-        path: &str,
-        x: f64,
-        y: f64,
-        serial: Option<u32>,
-        width: f64,
-        height: f64,
-    ) {
-        if self.windows[index].editor.context_menu().is_some() {
-            self.windows[index].editor.close_context_menu();
+    pub(super) fn handle_note_primary_press(&mut self, sample: EditorPointerSample<'_>) {
+        let EditorPointerSample {
+            index,
+            path,
+            x,
+            y,
+            serial,
+            width,
+            height,
+            ..
+        } = sample;
+        if self.windows[index]
+            .editor
+            .context_menu()
+            .is_some_and(|menu| menu.is_interactive())
+        {
+            self.windows[index].editor.close_context_menu(self.now);
             return;
         }
         let style = crate::style::NotesStyle::from_store(&self.config);

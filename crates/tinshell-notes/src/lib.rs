@@ -4,6 +4,7 @@ pub mod app;
 pub(crate) mod clipboard;
 pub mod commands;
 pub mod config;
+pub mod context_menu;
 pub mod editor;
 pub mod history;
 pub mod history_store;
@@ -19,6 +20,7 @@ pub mod window;
 
 pub use app::{CloseMode, NotesApp, OpenWindow};
 pub use config::{defaults, open, schema};
+pub use context_menu::{NoteContextMenu, NoteContextMenuLayout};
 pub use editor::{
     EditorOptions, HistoryInfo, NoteEditor, NoteKeyAction, NoteLinkOpener, NotePrompter,
     NullPrompter, RoutePrompter, SaveAsOutcome, SaveAsPrompt, SystemNoteLinkOpener,

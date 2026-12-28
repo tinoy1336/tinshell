@@ -55,7 +55,7 @@ pub(crate) struct RenderFrame<'a> {
     pub(crate) scrollbar: Scrollbar,
     pub(crate) now_ms: u64,
     pub(crate) blink_origin_ms: u64,
-    pub(crate) context_menu: Option<&'a TextEditMenuState>,
+    pub(crate) context_menu: Option<&'a crate::context_menu::NoteContextMenu>,
     pub(crate) note_path: Option<&'a Path>,
     pub(crate) revision: Option<u64>,
     pub(crate) edit: Option<NoteEdit>,
@@ -108,6 +108,38 @@ impl<'a> RenderFrame<'a> {
             editor: Some(editor),
         }
     }
+}
+
+pub(crate) struct NoteGeomCtx<'a, 'c, 'f> {
+    pub(crate) canvas: &'a Canvas<'c>,
+    pub(crate) layouts: &'a mut LayoutLru,
+    pub(crate) layout_cap: usize,
+    pub(crate) frame: &'a RenderFrame<'f>,
+    pub(crate) style: &'a NotesStyle,
+    pub(crate) wrap_width: f64,
+}
+
+impl NoteGeomCtx<'_, '_, '_> {
+    fn ensure_layout(&mut self, model: &LayoutModel, index: usize) -> tinshell_ui::pango::Layout {
+        ensure_layout(
+            self.layouts,
+            self.layout_cap,
+            self.canvas,
+            self.style,
+            model,
+            index,
+        )
+    }
+}
+
+/// Window-local pointer query for hit testing.
+#[derive(Clone, Copy)]
+pub(crate) struct HitTestQuery {
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+    pub(crate) scroll_offset: f64,
+    pub(crate) x: f64,
+    pub(crate) y: f64,
 }
 
 thread_local! {
@@ -188,18 +220,14 @@ pub fn scrollbar_hit_rect(style: &NotesStyle, width: f64, height: f64) -> Rect {
     Scrollbar::new(ScrollbarSpec::notes()).hover_rect(viewport)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn selection_rects_model(
-    canvas: &Canvas,
-    layouts: &mut LayoutLru,
-    layout_cap: usize,
-    frame: &RenderFrame<'_>,
-    style: &NotesStyle,
-    wrap_width: f64,
+    ctx: &mut NoteGeomCtx<'_, '_, '_>,
     model: &LayoutModel,
     selection: (usize, usize),
     visible: std::ops::Range<usize>,
 ) -> Vec<Rect> {
+    let _ = (ctx.frame, ctx.style);
+    let wrap_width = ctx.wrap_width;
     let (start_char, end_char) = selection;
     if start_char >= end_char {
         return Vec::new();
@@ -237,9 +265,7 @@ pub(crate) fn selection_rects_model(
         if seg_end <= seg_start {
             continue;
         }
-        let layout = ensure_layout(
-            layouts, layout_cap, canvas, frame.text, style, wrap_width, model, index,
-        );
+        let layout = ctx.ensure_layout(model, index);
         for layout_line in layout.lines().iter() {
             let line_start = layout_line.start_index();
             let line_length = layout_line.length();
@@ -270,14 +296,8 @@ pub(crate) fn selection_rects_model(
     rects
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn caret_rect_model(
-    canvas: &Canvas,
-    layouts: &mut LayoutLru,
-    layout_cap: usize,
-    frame: &RenderFrame<'_>,
-    style: &NotesStyle,
-    wrap_width: f64,
+    ctx: &mut NoteGeomCtx<'_, '_, '_>,
     model: &LayoutModel,
     cursor_char: usize,
     line_height: f64,
@@ -302,9 +322,7 @@ pub(crate) fn caret_rect_model(
     let display_char = raw_to_display_local(line, local_char);
     let display = line.display.as_ref().expect("non-image line has display");
     let local_byte = display_char_to_byte(&display.text, display_char);
-    let layout = ensure_layout(
-        layouts, layout_cap, canvas, frame.text, style, wrap_width, model, index,
-    );
+    let layout = ctx.ensure_layout(model, index);
     let pos = layout.index_to_pos(local_byte as i32);
     let x = line.spec.indent + f64::from(pos.x()) / scale;
     let y = line.top + f64::from(pos.y()) / scale;
@@ -312,17 +330,12 @@ pub(crate) fn caret_rect_model(
     Rect::new(x, y, CARET_WIDTH, line_height.max(height))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn metrics_with_model(
-    canvas: &Canvas,
-    layouts: &mut LayoutLru,
-    layout_cap: usize,
-    frame: &RenderFrame<'_>,
-    style: &NotesStyle,
-    wrap_width: f64,
+    ctx: &mut NoteGeomCtx<'_, '_, '_>,
     viewport: Rect,
     model: &LayoutModel,
 ) -> TextMetrics {
+    let frame = ctx.frame;
     let natural_line_height = model.line_height;
     let caret_height = natural_line_height.ceil();
     let has_selection = frame.selection.is_some_and(|(start, end)| start < end);
@@ -331,23 +344,10 @@ pub(crate) fn metrics_with_model(
     } else {
         let selection = frame.selection.expect("checked has_selection");
         let visible = model.visible_range(frame.scroll_offset, viewport.height, 2.0);
-        selection_rects_model(
-            canvas, layouts, layout_cap, frame, style, wrap_width, model, selection, visible,
-        )
+        selection_rects_model(ctx, model, selection, visible)
     };
-    let caret = (frame.focused && !frame.restoring && !has_selection).then(|| {
-        caret_rect_model(
-            canvas,
-            layouts,
-            layout_cap,
-            frame,
-            style,
-            wrap_width,
-            model,
-            frame.cursor,
-            caret_height,
-        )
-    });
+    let caret = (frame.focused && !frame.restoring && !has_selection)
+        .then(|| caret_rect_model(ctx, model, frame.cursor, caret_height));
     TextMetrics {
         content_height: model.content_height,
         line_height: natural_line_height,
@@ -357,28 +357,16 @@ pub(crate) fn metrics_with_model(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn geometry_inner(
-    canvas: &Canvas,
+    ctx: &mut NoteGeomCtx<'_, '_, '_>,
     model: &LayoutModel,
-    layouts: &mut LayoutLru,
-    layout_cap: usize,
-    frame: &RenderFrame<'_>,
-    style: &NotesStyle,
     width: f64,
     height: f64,
 ) -> NoteRenderGeometry {
+    let frame = ctx.frame;
+    let style = ctx.style;
     let (pad_rect, viewport) = viewport_rects(width, height, style.padding);
-    let metrics = metrics_with_model(
-        canvas,
-        layouts,
-        layout_cap,
-        frame,
-        style,
-        viewport.width,
-        viewport,
-        model,
-    );
+    let metrics = metrics_with_model(ctx, viewport, model);
     let max_scroll = (metrics.content_height - viewport.height).max(0.0);
     let scroll = frame.scroll_offset.clamp(0.0, max_scroll);
     let card = Rect::new(0.0, 0.0, width, height);
@@ -422,12 +410,9 @@ pub(crate) fn geometry_inner(
         None
     } else {
         frame.context_menu.map(|state| {
-            TextEditMenu::layout(
-                state,
-                Rect::new(0.0, 0.0, width, height),
-                style.text_edit_menu_theme(),
-            )
-            .rect
+            state
+                .layout(Rect::new(0.0, 0.0, width, height), style)
+                .rect()
         })
     };
     let selection = if frame.restoring {
@@ -508,7 +493,15 @@ pub(crate) fn geometry_with_cache(
     measure_canvas(|canvas| {
         let (model, layouts, cap) =
             cache_parts(cache, frame, style, viewport.width, viewport.height);
-        geometry_inner(canvas, model, layouts, cap, frame, style, width, height)
+        let mut ctx = NoteGeomCtx {
+            canvas,
+            layouts,
+            layout_cap: cap,
+            frame,
+            style,
+            wrap_width: viewport.width,
+        };
+        geometry_inner(&mut ctx, model, width, height)
     })
 }
 
@@ -539,17 +532,15 @@ pub(crate) fn reveal_caret_offset_with_cache(
         let (model, layouts, cap) =
             cache_parts(cache, frame, style, viewport.width, viewport.height);
         let line_height = model.line_height;
-        let caret = caret_rect_model(
+        let mut ctx = NoteGeomCtx {
             canvas,
             layouts,
-            cap,
+            layout_cap: cap,
             frame,
             style,
-            viewport.width,
-            model,
-            frame.cursor,
-            line_height.ceil(),
-        );
+            wrap_width: viewport.width,
+        };
+        let caret = caret_rect_model(&mut ctx, model, frame.cursor, line_height.ceil());
         let max_scroll = (model.content_height - viewport.height).max(0.0);
         let mut scroll = scroll_offset.clamp(0.0, max_scroll);
         if caret.y < scroll {
@@ -569,7 +560,6 @@ pub(crate) fn line_visual_count(line: &LineMetric) -> usize {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn visual_move_with_cache(
     cache: &mut NoteLayoutCache,
     frame: &RenderFrame<'_>,
@@ -582,14 +572,20 @@ pub(crate) fn visual_move_with_cache(
     measure_canvas(|canvas| {
         let (model, layouts, cap) =
             cache_parts(cache, frame, style, viewport.width, viewport.height);
+        let mut ctx = NoteGeomCtx {
+            canvas,
+            layouts,
+            layout_cap: cap,
+            frame,
+            style,
+            wrap_width: viewport.width,
+        };
         if model.lines.is_empty() {
             return None;
         }
         let line_index = model.line_for_char(frame.cursor);
         let line = &model.lines[line_index];
-        let (current_visual, x) = current_visual_position(
-            canvas, layouts, cap, model, frame, style, viewport, line_index,
-        );
+        let (current_visual, x) = current_visual_position(&mut ctx, model, line_index);
         let current_count = line_visual_count(line);
         let target = if up {
             if current_visual > 0 {
@@ -608,23 +604,16 @@ pub(crate) fn visual_move_with_cache(
         } else {
             return Some(line.end_char);
         };
-        visual_target_char(
-            canvas, layouts, cap, model, frame, style, viewport, target, x,
-        )
+        visual_target_char(&mut ctx, model, target, x)
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn current_visual_position(
-    canvas: &Canvas,
-    layouts: &mut LayoutLru,
-    cap: usize,
+    ctx: &mut NoteGeomCtx<'_, '_, '_>,
     model: &LayoutModel,
-    frame: &RenderFrame<'_>,
-    style: &NotesStyle,
-    viewport: Rect,
     line_index: usize,
 ) -> (usize, f64) {
+    let frame = ctx.frame;
     let line = &model.lines[line_index];
     if line.image.is_some() {
         return (0, 0.0);
@@ -637,16 +626,7 @@ fn current_visual_position(
     let display_char = raw_to_display_local(line, local_char);
     let display = line.display.as_ref().expect("non-image line has display");
     let local_byte = display_char_to_byte(&display.text, display_char);
-    let layout = ensure_layout(
-        layouts,
-        cap,
-        canvas,
-        frame.text,
-        style,
-        viewport.width,
-        model,
-        line_index,
-    );
+    let layout = ctx.ensure_layout(model, line_index);
     let mut visual = 0usize;
     for (index, layout_line) in layout.lines().iter().enumerate() {
         if layout_line.start_index().max(0) as usize <= local_byte {
@@ -657,15 +637,9 @@ fn current_visual_position(
     (visual, line.spec.indent * scale + f64::from(pos.x()))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn visual_target_char(
-    canvas: &Canvas,
-    layouts: &mut LayoutLru,
-    cap: usize,
+    ctx: &mut NoteGeomCtx<'_, '_, '_>,
     model: &LayoutModel,
-    frame: &RenderFrame<'_>,
-    style: &NotesStyle,
-    viewport: Rect,
     target: (usize, usize),
     x: f64,
 ) -> Option<usize> {
@@ -679,16 +653,7 @@ fn visual_target_char(
         .display
         .as_ref()
         .expect("non-image target has display");
-    let target_layout = ensure_layout(
-        layouts,
-        cap,
-        canvas,
-        frame.text,
-        style,
-        viewport.width,
-        model,
-        target_line_index,
-    );
+    let target_layout = ctx.ensure_layout(model, target_line_index);
     let target_lines = target_layout.lines();
     let (target_start, target_len) = if target_lines.is_empty() {
         (0usize, 0usize)
@@ -731,21 +696,31 @@ pub(crate) fn image_start_char(line: &LineMetric, _image: &ImageLine) -> usize {
     line.start_char
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn hit_test_with_cache(
     cache: &mut NoteLayoutCache,
     frame: &RenderFrame<'_>,
     style: &NotesStyle,
-    width: f64,
-    height: f64,
-    scroll_offset: f64,
-    x: f64,
-    y: f64,
+    query: HitTestQuery,
 ) -> Option<NoteHit> {
+    let HitTestQuery {
+        width,
+        height,
+        scroll_offset,
+        x,
+        y,
+    } = query;
     let (_, viewport) = viewport_rects(width, height, style.padding);
     measure_canvas(|canvas| {
         let (model, layouts, cap) =
             cache_parts(cache, frame, style, viewport.width, viewport.height);
+        let mut ctx = NoteGeomCtx {
+            canvas,
+            layouts,
+            layout_cap: cap,
+            frame,
+            style,
+            wrap_width: viewport.width,
+        };
         if model.lines.is_empty() {
             return None;
         }
@@ -782,16 +757,7 @@ pub(crate) fn hit_test_with_cache(
         let scale = f64::from(tinshell_ui::pango::SCALE);
         let rel_y = ((local_y - line.top).max(0.0) * scale) as i32;
         let rel_x = (((local_x - line.spec.indent).max(0.0)) * scale) as i32;
-        let layout = ensure_layout(
-            layouts,
-            cap,
-            canvas,
-            frame.text,
-            style,
-            viewport.width,
-            model,
-            index,
-        );
+        let layout = ctx.ensure_layout(model, index);
         let (_inside, hit_index, trailing) = layout.xy_to_index(rel_x, rel_y);
         let mut hit_display_char = display_byte_to_char(&display.text, hit_index.max(0) as usize);
         if trailing != 0 {
@@ -988,7 +954,14 @@ pub fn caret_index_for_point(
         editor: None,
     };
     with_scratch_cache(|cache| {
-        match hit_test_with_cache(cache, &frame, style, width, height, scroll_offset, x, y) {
+        let query = HitTestQuery {
+            width,
+            height,
+            scroll_offset,
+            x,
+            y,
+        };
+        match hit_test_with_cache(cache, &frame, style, query) {
             Some(NoteHit::Caret(index)) => Some(index),
             _ => None,
         }
@@ -998,17 +971,13 @@ pub fn caret_index_for_point(
 /// Hit-test a window-local pointer point, returning an image block selection
 /// or a text caret index.
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn hit_test_point_in(
     style: &NotesStyle,
     text: &str,
     note_path: Option<&Path>,
-    width: f64,
-    height: f64,
-    scroll_offset: f64,
-    x: f64,
-    y: f64,
+    query: HitTestQuery,
 ) -> Option<NoteHit> {
+    let HitTestQuery { scroll_offset, .. } = query;
     let frame = RenderFrame {
         text,
         cursor: 0,
@@ -1026,9 +995,7 @@ pub(crate) fn hit_test_point_in(
         edit: None,
         editor: None,
     };
-    with_scratch_cache(|cache| {
-        hit_test_with_cache(cache, &frame, style, width, height, scroll_offset, x, y)
-    })
+    with_scratch_cache(|cache| hit_test_with_cache(cache, &frame, style, query))
 }
 
 /// Compute geometry and text metrics without drawing.
@@ -1164,10 +1131,12 @@ pub(crate) fn editor_hit_test(
         &mut cache,
         &frame,
         style,
-        width,
-        height,
-        scroll_offset,
-        x,
-        y,
+        HitTestQuery {
+            width,
+            height,
+            scroll_offset,
+            x,
+            y,
+        },
     )
 }

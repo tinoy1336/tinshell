@@ -44,16 +44,32 @@ impl NoteEditor {
         tinshell_draw::caret::next_deadline(now_ms, self.blink_origin_ms)
     }
 
-    pub fn context_menu(&self) -> Option<&TextEditMenuState> {
+    pub fn context_menu(&self) -> Option<&NoteContextMenu> {
         self.context_menu.as_ref()
     }
 
-    pub fn context_menu_mut(&mut self) -> Option<&mut TextEditMenuState> {
+    pub fn context_menu_mut(&mut self) -> Option<&mut NoteContextMenu> {
         self.context_menu.as_mut()
     }
 
-    pub fn close_context_menu(&mut self) {
-        self.context_menu = None;
+    pub fn context_menu_frost(
+        &self,
+    ) -> &std::cell::RefCell<Option<tinshell_ui::PopupSurfaceCache>> {
+        &self.context_menu_frost
+    }
+
+    /// Start the closing fade for the context menu.
+    pub fn close_context_menu(&mut self, now_ms: u64) {
+        if let Some(menu) = &mut self.context_menu {
+            menu.dismiss(now_ms);
+        }
+    }
+
+    /// Earliest frame deadline while the context menu fade is active.
+    pub fn context_menu_deadline(&self, now_ms: u64) -> Option<u64> {
+        self.context_menu
+            .as_ref()
+            .and_then(|menu| menu.deadline(now_ms))
     }
 
     /// Build the context menu geometry for the current window size.
@@ -62,18 +78,14 @@ impl NoteEditor {
         style: &crate::style::NotesStyle,
         width: f64,
         height: f64,
-    ) -> Option<TextEditMenu> {
-        self.context_menu.as_ref().map(|state| {
-            TextEditMenu::layout(
-                state,
-                tinshell_draw::Rect::new(0.0, 0.0, width, height),
-                style.text_edit_menu_theme(),
-            )
-        })
+    ) -> Option<crate::context_menu::NoteContextMenuLayout> {
+        self.context_menu
+            .as_ref()
+            .map(|state| state.layout(tinshell_draw::Rect::new(0.0, 0.0, width, height), style))
     }
 
     /// Open the edit context menu at a pointer point.
-    pub fn open_context_menu(&mut self, width: f64, height: f64, x: f64, y: f64, can_paste: bool) {
+    pub fn open_context_menu(&mut self, x: f64, y: f64, can_paste: bool, now_ms: u64) {
         if self.torn {
             return;
         }
@@ -81,10 +93,11 @@ impl NoteEditor {
         let has_text = !self.buffer.text().is_empty();
         let capabilities =
             tinshell_ui::TextEditCapabilities::from_text(has_selection, has_text, true, can_paste);
-        let _ = (width, height);
-        self.context_menu = Some(TextEditMenuState::new(
+        *self.context_menu_frost.borrow_mut() = None;
+        self.context_menu = Some(NoteContextMenu::new(
             tinshell_draw::Point::new(x, y),
             capabilities,
+            now_ms,
         ));
     }
 

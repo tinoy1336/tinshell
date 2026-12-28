@@ -64,7 +64,7 @@ impl NotesApp {
                 handled = true;
             }
         }
-        self.windows[index].editor.close_context_menu();
+        self.windows[index].editor.close_context_menu(now_ms);
         if changed {
             let title = self.windows[index].editor.title().to_string();
             if self.windows[index].frame.title() != title {
@@ -105,7 +105,7 @@ impl NotesApp {
         let (width, height) = self.window_dimensions(path);
         let style = crate::style::NotesStyle::from_store(&self.config);
         if self.windows[index].editor.context_menu().is_some() {
-            self.windows[index].editor.close_context_menu();
+            self.windows[index].editor.close_context_menu(self.now);
         }
         let _ = self.windows[index]
             .editor
@@ -154,33 +154,14 @@ impl NotesApp {
             .unwrap_or_else(|| config::window_size(&self.config))
     }
 
-    pub(super) fn menu_command_at(
+    pub(super) fn context_menu_layout_for(
         &self,
         path: &str,
-        x: f64,
-        y: f64,
-    ) -> Option<(TextEditCommand, bool)> {
-        let window = self.windows.iter().find(|window| window.path == path)?;
+    ) -> Option<crate::context_menu::NoteContextMenuLayout> {
+        let editor = self.editor_for(path)?;
         let style = crate::style::NotesStyle::from_store(&self.config);
         let (width, height) = self.window_dimensions(path);
-        let menu = window.editor.context_menu_layout(&style, width, height)?;
-        let row = menu.row_at(tinshell_draw::Point::new(x, y))?;
-        Some((
-            row,
-            menu.command_at(tinshell_draw::Point::new(x, y)) == Some(row),
-        ))
-    }
-
-    pub(super) fn menu_contains(&self, path: &str, x: f64, y: f64) -> bool {
-        let Some(window) = self.windows.iter().find(|window| window.path == path) else {
-            return false;
-        };
-        let style = crate::style::NotesStyle::from_store(&self.config);
-        let (width, height) = self.window_dimensions(path);
-        window
-            .editor
-            .context_menu_layout(&style, width, height)
-            .is_some_and(|menu| menu.contains(tinshell_draw::Point::new(x, y)))
+        editor.context_menu_layout(&style, width, height)
     }
 
     pub(super) fn context_menu_key(
@@ -189,37 +170,31 @@ impl NotesApp {
         key: Key,
         now_ms: u64,
     ) -> Option<NoteKeyAction> {
-        let has_menu = self
-            .editor_for(path)
-            .is_some_and(|editor| editor.context_menu().is_some());
+        let has_menu = self.editor_for(path).is_some_and(|editor| {
+            editor
+                .context_menu()
+                .is_some_and(|menu| menu.is_interactive())
+        });
         if !has_menu {
             return None;
         }
         match key {
             Key::Escape => {
-                self.editor_for_mut(path)?.close_context_menu();
+                self.editor_for_mut(path)?.close_context_menu(now_ms);
                 Some(NoteKeyAction::Handled)
             }
             Key::Up | Key::Down => {
-                let style = crate::style::NotesStyle::from_store(&self.config);
-                let (width, height) = self.window_dimensions(path);
                 let editor = self.editor_for_mut(path)?;
-                let layout = editor.context_menu_layout(&style, width, height)?;
-                let enabled: Vec<TextEditCommand> = layout
-                    .rows
-                    .iter()
-                    .filter(|row| row.enabled)
-                    .filter_map(|row| match row.kind {
-                        tinshell_ui::TextEditRowKind::Command(command) => Some(command),
-                        tinshell_ui::TextEditRowKind::Separator => None,
-                    })
+                let menu = editor.context_menu_mut()?;
+                let enabled: Vec<TextEditCommand> = TextEditCommand::ALL
+                    .into_iter()
+                    .filter(|command| menu.capabilities.enabled(*command))
                     .collect();
                 if enabled.is_empty() {
                     return Some(NoteKeyAction::Handled);
                 }
-                let current = editor
-                    .context_menu()
-                    .and_then(|state| state.hovered)
+                let current = menu
+                    .hovered
                     .and_then(|hovered| enabled.iter().position(|item| *item == hovered));
                 let next = match (key, current) {
                     (Key::Down, Some(index)) => (index + 1) % enabled.len(),
@@ -228,9 +203,7 @@ impl NotesApp {
                     (Key::Up, None) => enabled.len() - 1,
                     _ => 0,
                 };
-                if let Some(state) = editor.context_menu_mut() {
-                    state.hovered = Some(enabled[next]);
-                }
+                menu.hovered = Some(enabled[next]);
                 Some(NoteKeyAction::Handled)
             }
             Key::Enter => {
@@ -241,12 +214,12 @@ impl NotesApp {
                 if let Some(command) = command {
                     self.invoke_context_command(path, command, now_ms);
                 } else {
-                    self.editor_for_mut(path)?.close_context_menu();
+                    self.editor_for_mut(path)?.close_context_menu(now_ms);
                 }
                 Some(NoteKeyAction::Handled)
             }
             _ => {
-                self.editor_for_mut(path)?.close_context_menu();
+                self.editor_for_mut(path)?.close_context_menu(now_ms);
                 None
             }
         }

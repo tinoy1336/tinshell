@@ -1,18 +1,18 @@
 //! Notes app state, window registry, restore entry and host hooks.
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use tinshell_ui::scroll::ScrollSource;
 
 use cairo::ImageSurface;
 use tinshell_app::session::PlacementContext;
 use tinshell_app::{
-    AppEnv, AppError, AxisSource, CommandRegistry, ConfigApp, DragStartRequest, OutputEvent,
-    OutputInfo, PointerKind, Service, ServiceError, ServiceHooks, WindowApplication, WindowBinding,
+    AppEnv, AppError, CommandRegistry, ConfigApp, DragStartRequest, OutputEvent, OutputInfo,
+    PointerKind, Service, ServiceError, ServiceHooks, WindowApplication, WindowBinding,
     WindowEvent, register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_paths::{Deployment, Paths};
 use tinshell_ui::card::{CardFrame, CardFrameSpec};
-use tinshell_ui::scroll::ScrollSource;
 use tinshell_ui::{
     Key, Modifiers, RenderTarget, TextClipboard, TextEditCommand, is_secondary_button,
 };
@@ -22,8 +22,9 @@ use crate::clipboard::{ImageClipboard, SystemClipboard};
 use crate::commands;
 use crate::config;
 use crate::editor::{
-    EditorOptions, HistoryInfo, NoteEditor, NoteKeyAction, NoteLinkOpener, NotePrompter,
-    PreparedNote, RoutePrompter, SaveAsOutcome, SystemNoteLinkOpener, prepare_note,
+    EditorEnv, EditorOptions, HistoryInfo, NoteEditor, NoteKeyAction, NoteLinkOpener, NotePrompter,
+    PrepareNoteInput, PreparedNote, RoutePrompter, SaveAsOutcome, SystemNoteLinkOpener,
+    prepare_note,
 };
 use crate::history_store;
 use crate::notes::{ColdStart, NoteRegistry, OpenNote, file_basename};
@@ -146,28 +147,27 @@ impl NotesApp {
     }
 }
 
-fn map_axis_source(source: AxisSource) -> ScrollSource {
-    match source {
-        AxisSource::Wheel => ScrollSource::Wheel,
-        AxisSource::Finger => ScrollSource::Finger,
-        AxisSource::Continuous => ScrollSource::Continuous,
-        AxisSource::Unknown => ScrollSource::Unknown,
-    }
+pub(super) struct NoteAxisSample {
+    pub(super) width: f64,
+    pub(super) height: f64,
+    pub(super) dx: f64,
+    pub(super) dy: f64,
+    pub(super) source: ScrollSource,
+    pub(super) stop: bool,
+    pub(super) timestamp_ms: u64,
 }
 
 impl NotesApp {
-    #[allow(clippy::too_many_arguments)]
-    fn handle_note_axis(
-        &mut self,
-        path: &str,
-        width: f64,
-        height: f64,
-        dx: f64,
-        dy: f64,
-        source: ScrollSource,
-        stop: bool,
-        timestamp_ms: u64,
-    ) {
+    fn handle_note_axis(&mut self, path: &str, sample: NoteAxisSample) {
+        let NoteAxisSample {
+            width,
+            height,
+            dx,
+            dy,
+            source,
+            stop,
+            timestamp_ms,
+        } = sample;
         let style = crate::style::NotesStyle::from_store(&self.config);
         let Some(index) = self.window_index(path) else {
             return;
@@ -175,11 +175,13 @@ impl NotesApp {
         let (content_height, viewport_height) =
             crate::render::editor_scroll_extent(&self.windows[index].editor, &style, width, height);
         self.windows[index].editor.flick_input(
-            dx,
-            dy,
-            source,
-            stop,
-            timestamp_ms,
+            crate::editor::FlickSample {
+                dx,
+                dy,
+                source,
+                stop,
+                timestamp_ms,
+            },
             content_height,
             viewport_height,
             self.now,
@@ -372,7 +374,10 @@ impl WindowApplication for NotesApp {
         if editor.is_loading() {
             return tinshell_ui::CursorRole::Default;
         }
-        if editor.context_menu().is_some() {
+        if editor
+            .context_menu()
+            .is_some_and(|menu| menu.is_interactive())
+        {
             return tinshell_ui::CursorRole::Default;
         }
         let (width, height) = self.window_dimensions(path);

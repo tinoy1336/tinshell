@@ -15,7 +15,9 @@ use tinshell_ui::scroll::{
     ScrollbarVisibility,
 };
 use tinshell_ui::text::measure_canvas;
-use tinshell_ui::{HeadlessSurface, RenderTarget, TextEditMenu, TextEditMenuState, UiError};
+use tinshell_ui::{HeadlessSurface, RenderTarget, UiError};
+
+use crate::context_menu::{NoteContextMenu, NoteContextMenuLayout};
 
 use crate::editor::NoteEditor;
 use crate::images::{self, IMAGE_BLOCK_MARGIN};
@@ -53,7 +55,7 @@ pub struct NoteRenderInput {
     pub scroll_indicator_visible: bool,
     pub now_ms: u64,
     pub blink_origin_ms: u64,
-    pub context_menu: Option<TextEditMenuState>,
+    pub context_menu: Option<NoteContextMenu>,
     pub note_path: Option<PathBuf>,
 }
 
@@ -106,7 +108,7 @@ pub(crate) struct TextMetrics {
 }
 
 fn text_style(style: &NotesStyle, wrap_width: f64) -> TextStyle {
-    let mut text_style = TextStyle::new(style.font_size, style.text);
+    let mut text_style = TextStyle::new(style.font_size, style.text).with_ligatures();
     text_style.family = style.font_family.clone();
     text_style.weight = TextStyleWeight::Normal;
     text_style.wrap_width = Some(wrap_width.max(1.0));
@@ -150,7 +152,8 @@ fn marker_text_style(style: &NotesStyle, scale: f64) -> TextStyle {
     let mut text_style = TextStyle::new(
         style.font_size * scale,
         style.text.with_alpha(style.text.a * 0.8),
-    );
+    )
+    .with_ligatures();
     text_style.family = style.font_family.clone();
     text_style.weight = TextStyleWeight::Normal;
     text_style
@@ -223,18 +226,30 @@ fn render_with_cache(
     render_with_cache_corners(canvas, cache, frame, style, width, height, false)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_note_content(
-    group: &Canvas,
-    cache: &mut NoteLayoutCache,
-    frame: &RenderFrame<'_>,
-    style: &NotesStyle,
+struct NotePaintRequest<'a, 'c, 'f> {
+    group: &'a Canvas<'c>,
+    cache: &'a mut NoteLayoutCache,
+    frame: &'a RenderFrame<'f>,
+    style: &'a NotesStyle,
     width: f64,
     height: f64,
     viewport: Rect,
-    geometry: &NoteRenderGeometry,
+    geometry: &'a NoteRenderGeometry,
     square_corners: bool,
-) {
+}
+
+fn paint_note_content(request: NotePaintRequest<'_, '_, '_>) {
+    let NotePaintRequest {
+        group,
+        cache,
+        frame,
+        style,
+        width,
+        height,
+        viewport,
+        geometry,
+        square_corners,
+    } = request;
     let content_radius = if square_corners {
         0.0
     } else {
@@ -269,16 +284,7 @@ fn paint_note_content(
                 paint_image(group, &surface, dest, 1.0);
             }
         } else {
-            let layout = ensure_layout(
-                layouts,
-                cap,
-                group,
-                frame.text,
-                style,
-                viewport.width,
-                model,
-                index,
-            );
+            let layout = ensure_layout(layouts, cap, group, style, model, index);
             paint_line_decoration(group, line, style, viewport, geometry.scroll, layouts);
             group.draw_layout(
                 viewport.x + line.spec.indent,
@@ -333,27 +339,28 @@ fn render_with_cache_corners(
     let geometry = {
         let (model, layouts, cap) =
             cache_parts(cache, frame, style, viewport.width, viewport.height);
-        geometry_inner(canvas, model, layouts, cap, frame, style, width, height)
+        let mut ctx = NoteGeomCtx {
+            canvas,
+            layouts,
+            layout_cap: cap,
+            frame,
+            style,
+            wrap_width: viewport.width,
+        };
+        geometry_inner(&mut ctx, model, width, height)
     };
-    let menu_layout = frame.context_menu.map(|state| {
-        TextEditMenu::layout(
-            state,
-            Rect::new(0.0, 0.0, width, height),
-            style.text_edit_menu_theme(),
-        )
-    });
+    let bounds = Rect::new(0.0, 0.0, width, height);
+    let menu_layout = frame.context_menu.map(|state| state.layout(bounds, style));
     fill_card(canvas, geometry.card);
     if geometry.pad_opacity <= 0.0
         || geometry.viewport.width <= 0.0
         || geometry.viewport.height <= 0.0
     {
-        if let Some(menu) = &menu_layout {
-            menu.draw(canvas);
-        }
+        paint_context_menu(canvas, menu_layout.as_ref(), frame, style, bounds);
         return geometry;
     }
     let mut draw_content = |group: &Canvas| {
-        paint_note_content(
+        paint_note_content(NotePaintRequest {
             group,
             cache,
             frame,
@@ -361,9 +368,9 @@ fn render_with_cache_corners(
             width,
             height,
             viewport,
-            &geometry,
+            geometry: &geometry,
             square_corners,
-        );
+        });
     };
 
     if geometry.pad_opacity >= 0.999 {
@@ -371,10 +378,58 @@ fn render_with_cache_corners(
     } else {
         canvas.paint_group(geometry.pad_opacity, draw_content);
     }
-    if let Some(menu) = &menu_layout {
-        menu.draw(canvas);
-    }
+    paint_context_menu(canvas, menu_layout.as_ref(), frame, style, bounds);
     geometry
+}
+
+fn context_menu_cache_key(
+    menu: &NoteContextMenuLayout,
+    bounds: Rect,
+    scale: (f64, f64),
+    frame: &RenderFrame<'_>,
+    style: &NotesStyle,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    frame.revision.unwrap_or(0).hash(&mut hasher);
+    frame.scroll_offset.to_bits().hash(&mut hasher);
+    style.card.r.to_bits().hash(&mut hasher);
+    style.card.g.to_bits().hash(&mut hasher);
+    style.card.b.to_bits().hash(&mut hasher);
+    style.card.a.to_bits().hash(&mut hasher);
+    tinshell_ui::frosted_popup_cache_key(menu.rect(), bounds, scale.0, scale.1, hasher.finish())
+}
+
+fn canvas_scale(canvas: &Canvas) -> (f64, f64) {
+    canvas
+        .context()
+        .user_to_device_distance(1.0, 1.0)
+        .map(|(sx, sy)| (sx.abs(), sy.abs()))
+        .unwrap_or((1.0, 1.0))
+}
+
+fn paint_context_menu(
+    canvas: &Canvas,
+    menu: Option<&NoteContextMenuLayout>,
+    frame: &RenderFrame<'_>,
+    style: &NotesStyle,
+    bounds: Rect,
+) {
+    let (Some(menu), Some(state)) = (menu, frame.context_menu) else {
+        return;
+    };
+    let opacity = state.opacity(frame.now_ms);
+    if opacity <= 0.0 {
+        return;
+    }
+    let key = context_menu_cache_key(menu, bounds, canvas_scale(canvas), frame, style);
+    if let Some(editor) = frame.editor {
+        let mut cache = editor.context_menu_frost().borrow_mut();
+        menu.paint(canvas, style, opacity, &mut cache, key);
+    } else {
+        let mut cache = None;
+        menu.paint(canvas, style, opacity, &mut cache, key);
+    }
 }
 
 /// Paint one note frame into `canvas` and return its geometry.
