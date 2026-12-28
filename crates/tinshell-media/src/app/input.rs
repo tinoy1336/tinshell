@@ -41,52 +41,50 @@ impl MediaApp {
                 self.handle_media_primary_press(context, serial, allow_drag)
             }
             PointerKind::Release(0x110) => {
-                let mut rate = None;
-                if let Some(window) = self.window_mut(id)
-                    && window.state.scrubbing
-                {
-                    rate = window.state.end_scrub();
-                }
-                if let Some(rate) = rate
-                    && let Some(window) = self.window_mut(id)
-                {
-                    window.pipeline.set_speed(rate);
-                }
-                if rate.is_some() {
-                    self.mark_state_changed();
-                }
-                if self
-                    .media_drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.window_id == id)
-                {
-                    self.media_drag = None;
-                    self.pending_drag_start = None;
-                }
+                self.finish_media_scrub(id);
                 true
             }
-            PointerKind::Axis { dy, .. } => {
-                if let Some(window) = self.window_mut(id) {
-                    let handled = window.state.apply_scroll(dy, false);
-                    if handled {
-                        self.mark_state_changed();
-                    }
-                    return handled;
-                }
-                false
-            }
-            PointerKind::ScrollAxis { dy, .. } => {
-                if let Some(window) = self.window_mut(id) {
-                    let handled = window.state.apply_scroll(dy, false);
-                    if handled {
-                        self.mark_state_changed();
-                    }
-                    return handled;
-                }
-                false
+            PointerKind::Axis { dy, .. } | PointerKind::ScrollAxis { dy, .. } => {
+                self.apply_media_scroll(id, dy)
             }
             PointerKind::Press(_) | PointerKind::Release(_) => true,
         }
+    }
+
+    fn finish_media_scrub(&mut self, id: usize) {
+        let mut rate = None;
+        if let Some(window) = self.window_mut(id)
+            && window.state.scrubbing
+        {
+            rate = window.state.end_scrub();
+        }
+        if let Some(rate) = rate
+            && let Some(window) = self.window_mut(id)
+        {
+            window.pipeline.set_speed(rate);
+        }
+        if rate.is_some() {
+            self.mark_state_changed();
+        }
+        if self
+            .media_drag
+            .as_ref()
+            .is_some_and(|drag| drag.window_id == id)
+        {
+            self.media_drag = None;
+            self.pending_drag_start = None;
+        }
+    }
+
+    fn apply_media_scroll(&mut self, id: usize, dy: f64) -> bool {
+        if let Some(window) = self.window_mut(id) {
+            let handled = window.state.apply_scroll(dy, false);
+            if handled {
+                self.mark_state_changed();
+            }
+            return handled;
+        }
+        false
     }
 
     pub(super) fn handle_media_motion(&mut self, context: MediaPointerContext) -> bool {

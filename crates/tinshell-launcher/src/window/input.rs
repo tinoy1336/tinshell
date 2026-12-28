@@ -260,92 +260,111 @@ impl LauncherWindow {
                 KeyOutcome::Hide
             }
             Key::Enter => self.handle_enter_key(modifiers, ctx),
-            Key::Tab => {
-                if modifiers.shift {
-                    if self.handle_tab(true, ctx) {
-                        return KeyOutcome::Handled;
-                    }
-                    self.move_selection(-1, ctx.config);
-                } else if self.handle_tab(false, ctx) {
-                    return KeyOutcome::Handled;
-                } else {
-                    self.move_selection(1, ctx.config);
-                }
-                KeyOutcome::Handled
-            }
+            Key::Tab => self.handle_tab_key(modifiers, ctx),
             Key::Down => {
-                if self.emoji_grid_active() {
-                    self.move_emoji_selection(config::emoji_columns(ctx.config) as i32, ctx.config);
-                } else {
-                    self.move_selection(1, ctx.config);
-                }
+                self.handle_vertical_key(1, ctx);
                 KeyOutcome::Handled
             }
             Key::Up => {
-                if self.emoji_grid_active() {
-                    self.move_emoji_selection(
-                        -(config::emoji_columns(ctx.config) as i32),
-                        ctx.config,
-                    );
-                } else {
-                    self.move_selection(-1, ctx.config);
-                }
+                self.handle_vertical_key(-1, ctx);
                 KeyOutcome::Handled
             }
-            Key::Left => {
-                if self.emoji_grid_active() {
-                    self.move_emoji_selection(-1, ctx.config);
-                    KeyOutcome::Handled
-                } else {
-                    self.autofill.reset();
-                    self.selection_start = None;
-                    self.selection_end = None;
-                    self.input.handle_key(&key, &modifiers);
-                    KeyOutcome::Handled
-                }
+            Key::Left => self.handle_left_key(key, modifiers, ctx),
+            Key::Right => self.handle_right_key(key, modifiers, ctx),
+            other => self.handle_text_key(other, modifiers, ctx),
+        }
+    }
+
+    fn handle_tab_key(&mut self, modifiers: Modifiers, ctx: &SourceContext<'_>) -> KeyOutcome {
+        if modifiers.shift {
+            if self.handle_tab(true, ctx) {
+                return KeyOutcome::Handled;
             }
-            Key::Right => {
-                if self.emoji_grid_active() {
-                    self.move_emoji_selection(1, ctx.config);
-                    KeyOutcome::Handled
-                } else if let Some(query) = self
-                    .results
-                    .get(self.selected)
-                    .and_then(|row| self.recent_query_for_row(row, ctx))
-                {
-                    self.set_query(&query, ctx);
-                    KeyOutcome::Handled
-                } else {
-                    self.autofill.set_home(std::path::PathBuf::from(&ctx.home));
-                    if let Some(result) = self
-                        .autofill
-                        .on_accept_with(self.input.text(), &path_extract)
-                    {
-                        self.input.set_text(&result.text);
-                        self.selection_start = None;
-                        self.selection_end = None;
-                        KeyOutcome::Handled
-                    } else {
-                        self.selection_start = None;
-                        self.selection_end = None;
-                        self.input.handle_key(&key, &modifiers);
-                        KeyOutcome::Handled
-                    }
-                }
-            }
-            other => {
-                if self.input.handle_key(&other, &modifiers) {
-                    self.selection_start = None;
-                    self.selection_end = None;
-                    let text = self.input.text().to_string();
-                    self.autofill.on_input(&text);
-                    let batch = self.combiner.query_did_change(&text, ctx);
-                    self.apply_batch(batch, ctx.config);
-                    KeyOutcome::Handled
-                } else {
-                    KeyOutcome::Unhandled
-                }
-            }
+            self.move_selection(-1, ctx.config);
+        } else if self.handle_tab(false, ctx) {
+            return KeyOutcome::Handled;
+        } else {
+            self.move_selection(1, ctx.config);
+        }
+        KeyOutcome::Handled
+    }
+
+    fn handle_vertical_key(&mut self, direction: i32, ctx: &SourceContext<'_>) {
+        if self.emoji_grid_active() {
+            let step = config::emoji_columns(ctx.config) as i32 * direction;
+            self.move_emoji_selection(step, ctx.config);
+        } else {
+            self.move_selection(direction, ctx.config);
+        }
+    }
+
+    fn handle_left_key(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+        ctx: &SourceContext<'_>,
+    ) -> KeyOutcome {
+        if self.emoji_grid_active() {
+            self.move_emoji_selection(-1, ctx.config);
+            return KeyOutcome::Handled;
+        }
+        self.autofill.reset();
+        self.selection_start = None;
+        self.selection_end = None;
+        self.input.handle_key(&key, &modifiers);
+        KeyOutcome::Handled
+    }
+
+    fn handle_right_key(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+        ctx: &SourceContext<'_>,
+    ) -> KeyOutcome {
+        if self.emoji_grid_active() {
+            self.move_emoji_selection(1, ctx.config);
+            return KeyOutcome::Handled;
+        }
+        if let Some(query) = self
+            .results
+            .get(self.selected)
+            .and_then(|row| self.recent_query_for_row(row, ctx))
+        {
+            self.set_query(&query, ctx);
+            return KeyOutcome::Handled;
+        }
+        self.autofill.set_home(std::path::PathBuf::from(&ctx.home));
+        if let Some(result) = self
+            .autofill
+            .on_accept_with(self.input.text(), &path_extract)
+        {
+            self.input.set_text(&result.text);
+            self.selection_start = None;
+            self.selection_end = None;
+            return KeyOutcome::Handled;
+        }
+        self.selection_start = None;
+        self.selection_end = None;
+        self.input.handle_key(&key, &modifiers);
+        KeyOutcome::Handled
+    }
+
+    fn handle_text_key(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+        ctx: &SourceContext<'_>,
+    ) -> KeyOutcome {
+        if self.input.handle_key(&key, &modifiers) {
+            self.selection_start = None;
+            self.selection_end = None;
+            let text = self.input.text().to_string();
+            self.autofill.on_input(&text);
+            let batch = self.combiner.query_did_change(&text, ctx);
+            self.apply_batch(batch, ctx.config);
+            KeyOutcome::Handled
+        } else {
+            KeyOutcome::Unhandled
         }
     }
 

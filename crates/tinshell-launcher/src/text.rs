@@ -6,34 +6,7 @@ const TIER_WORD: f64 = 2200.0;
 const TIER_INSIDE: f64 = 1200.0;
 const TIER_FUZZY: f64 = 500.0;
 
-/// Score `text` against `query`, case-insensitive. Zero means no match.
-pub fn fuzzy_score(query: &str, text: &str) -> f64 {
-    if query.is_empty() {
-        return 0.0;
-    }
-    let q: Vec<char> = query.to_lowercase().chars().collect();
-    let t: Vec<char> = text.to_lowercase().chars().collect();
-    if q.is_empty() || !t.contains(&q[0]) {
-        return 0.0;
-    }
-    let length_penalty = ((t.len() as f64 - q.len() as f64).max(0.0) * 2.0).min(200.0);
-    if t == q {
-        return TIER_EXACT;
-    }
-    let lower_t: String = t.iter().collect();
-    let lower_q: String = q.iter().collect();
-    if let Some(byte_index) = lower_t.find(&lower_q) {
-        let index = lower_t[..byte_index].chars().count();
-        if index == 0 {
-            return TIER_PREFIX - length_penalty;
-        }
-        let previous = t[index - 1];
-        if matches!(previous, ' ' | '-' | '_' | '.' | ':' | '/' | '(') {
-            return TIER_WORD - length_penalty - (index as f64).min(100.0);
-        }
-        return TIER_INSIDE - length_penalty - (index as f64).min(100.0);
-    }
-
+fn fuzzy_subsequence(q: &[char], t: &[char]) -> Option<(f64, usize, usize)> {
     let mut score = 0.0;
     let mut qi = 0usize;
     let mut prev_match: Option<usize> = None;
@@ -69,10 +42,40 @@ pub fn fuzzy_score(query: &str, text: &str) -> f64 {
             qi += 1;
         }
     }
-    if qi < q.len() {
+    (qi == q.len()).then(|| (score, first_match.unwrap_or(0), best_run))
+}
+
+/// Score `text` against `query`, case-insensitive. Zero means no match.
+pub fn fuzzy_score(query: &str, text: &str) -> f64 {
+    if query.is_empty() {
         return 0.0;
     }
-    let first = first_match.unwrap_or(0);
+    let q: Vec<char> = query.to_lowercase().chars().collect();
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    if q.is_empty() || !t.contains(&q[0]) {
+        return 0.0;
+    }
+    let length_penalty = ((t.len() as f64 - q.len() as f64).max(0.0) * 2.0).min(200.0);
+    if t == q {
+        return TIER_EXACT;
+    }
+    let lower_t: String = t.iter().collect();
+    let lower_q: String = q.iter().collect();
+    if let Some(byte_index) = lower_t.find(&lower_q) {
+        let index = lower_t[..byte_index].chars().count();
+        if index == 0 {
+            return TIER_PREFIX - length_penalty;
+        }
+        let previous = t[index - 1];
+        if matches!(previous, ' ' | '-' | '_' | '.' | ':' | '/' | '(') {
+            return TIER_WORD - length_penalty - (index as f64).min(100.0);
+        }
+        return TIER_INSIDE - length_penalty - (index as f64).min(100.0);
+    }
+
+    let Some((mut score, first, best_run)) = fuzzy_subsequence(&q, &t) else {
+        return 0.0;
+    };
     if first > 0 && !matches!(t[first - 1], ' ' | '-' | '_' | '.' | ':' | '/') {
         return 0.0;
     }

@@ -53,8 +53,7 @@ fn desktop_dirs(paths: &tinshell_paths::Paths) -> Vec<PathBuf> {
     dirs
 }
 
-fn parse_desktop_file(path: &Path, desktop_id: &str, desktops: &[String]) -> Option<AppEntry> {
-    let text = fs::read_to_string(path).ok()?;
+fn parse_desktop_values(text: &str) -> HashMap<String, String> {
     let mut in_entry = false;
     let mut values: HashMap<String, String> = HashMap::new();
     for line in text.lines() {
@@ -78,27 +77,40 @@ fn parse_desktop_file(path: &Path, desktop_id: &str, desktops: &[String]) -> Opt
         }
         values.insert(key.to_string(), value.trim().to_string());
     }
+    values
+}
+
+fn desktop_entry_visible(values: &HashMap<String, String>, desktops: &[String]) -> bool {
     if values.get("Type").is_some_and(|kind| kind != "Application") {
-        return None;
+        return false;
     }
     if values
         .get("NoDisplay")
         .is_some_and(|value| parse_bool(value))
         || values.get("Hidden").is_some_and(|value| parse_bool(value))
     {
-        return None;
+        return false;
     }
     if let Some(only) = values.get("OnlyShowIn") {
         let listed: Vec<&str> = only.split(';').filter(|item| !item.is_empty()).collect();
         if !listed.is_empty() && !listed.iter().any(|item| desktops.iter().any(|d| d == item)) {
-            return None;
+            return false;
         }
     }
     if let Some(not) = values.get("NotShowIn") {
         let listed: Vec<&str> = not.split(';').filter(|item| !item.is_empty()).collect();
         if listed.iter().any(|item| desktops.iter().any(|d| d == item)) {
-            return None;
+            return false;
         }
+    }
+    true
+}
+
+fn parse_desktop_file(path: &Path, desktop_id: &str, desktops: &[String]) -> Option<AppEntry> {
+    let text = fs::read_to_string(path).ok()?;
+    let values = parse_desktop_values(&text);
+    if !desktop_entry_visible(&values, desktops) {
+        return None;
     }
     let name = values.get("Name").cloned().unwrap_or_default();
     if name.is_empty() {

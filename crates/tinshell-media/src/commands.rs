@@ -1,7 +1,7 @@
 //! Media command surface.
 
 use tinshell_app::commands::ping;
-use tinshell_app::{CommandRegistry, register_config_commands};
+use tinshell_app::{CommandFn, CommandRegistry, register_config_commands};
 use tinshell_config::Tier;
 use tinshell_ipc::{ErrorKind, Reply};
 
@@ -50,36 +50,40 @@ pub const COMMAND_PATHS: &[&[&str]] = &[
 
 const NO_MEDIA: &str = "no media window open (use `media open <path>` or `media new`)";
 
+const HANDLERS: &[(&[&str], CommandFn<MediaApp>)] = &[
+    (&["ping"], ping),
+    (&["open"], open),
+    (&["new"], new_window),
+    (&["reopen-last"], reopen_last),
+    (&["ring"], ring),
+    (&["close"], close),
+    (&["append"], append),
+    (&["toggle"], toggle),
+    (&["play"], play),
+    (&["pause"], pause),
+    (&["seek"], seek),
+    (&["volume"], volume),
+    (&["mute"], mute),
+    (&["next"], next),
+    (&["prev"], prev),
+    (&["zoom"], zoom),
+    (&["playlist"], playlist),
+    (&["remove"], remove),
+    (&["clear"], clear),
+    (&["shuffle"], shuffle),
+    (&["speed"], speed),
+    (&["status"], status),
+    (&["preview"], preview),
+    (&["debug", "viewer"], debug_viewer),
+    (&["debug-unload"], debug_unload),
+];
+
 pub fn register(registry: &mut CommandRegistry<MediaApp>) {
     for path in COMMAND_PATHS {
-        match *path {
-            ["ping"] => registry.register(path, ping),
-            ["open"] => registry.register(path, open),
-            ["new"] => registry.register(path, new_window),
-            ["reopen-last"] => registry.register(path, reopen_last),
-            ["ring"] => registry.register(path, ring),
-            ["close"] => registry.register(path, close),
-            ["append"] => registry.register(path, append),
-            ["toggle"] => registry.register(path, toggle),
-            ["play"] => registry.register(path, play),
-            ["pause"] => registry.register(path, pause),
-            ["seek"] => registry.register(path, seek),
-            ["volume"] => registry.register(path, volume),
-            ["mute"] => registry.register(path, mute),
-            ["next"] => registry.register(path, next),
-            ["prev"] => registry.register(path, prev),
-            ["zoom"] => registry.register(path, zoom),
-            ["playlist"] => registry.register(path, playlist),
-            ["remove"] => registry.register(path, remove),
-            ["clear"] => registry.register(path, clear),
-            ["shuffle"] => registry.register(path, shuffle),
-            ["speed"] => registry.register(path, speed),
-            ["status"] => registry.register(path, status),
-            ["preview"] => registry.register(path, preview),
-            ["debug", "viewer"] => registry.register(path, debug_viewer),
-            ["debug-unload"] => registry.register(path, debug_unload),
-            ["config", "get"] | ["config", "set"] | ["config", "reload"] | ["config", "all"] => {}
-            _ => registry.register_stub(path),
+        if let Some((_, handler)) = HANDLERS.iter().find(|(route, _)| route == path) {
+            registry.register(path, *handler);
+        } else if path[0] != "config" {
+            registry.register_stub(path);
         }
     }
 }

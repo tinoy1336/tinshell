@@ -527,48 +527,9 @@ impl Pipeline {
                 self.emit(MediaEvent::Ended);
                 self.advance_or_stop();
             }
-            BackendEvent::AsyncDone => {
-                let position = self.current_position_sec();
-                let duration = self.duration_sec();
-                let time_pos = if let Some(target) = self.restore_target_sec {
-                    if position.is_some_and(|value| (value - target).abs() <= 0.5) {
-                        self.restore_target_sec = None;
-                        position
-                    } else {
-                        Some(target)
-                    }
-                } else {
-                    position
-                };
-                self.emit(MediaEvent::Position { time_pos, duration });
-            }
-            BackendEvent::Tags(tags) => {
-                if let Some(artist) = tags.artist.filter(|value| !value.is_empty()) {
-                    self.artist = artist;
-                }
-                if let Some(album) = tags.album.filter(|value| !value.is_empty()) {
-                    self.album = album;
-                }
-                if let Some(title) = tags.title
-                    && !title.is_empty()
-                    && title != self.title
-                {
-                    self.title = title.clone();
-                    self.emit(MediaEvent::Title(title));
-                }
-                if let Some(frame) = tags.art
-                    && self.last_art.is_none()
-                {
-                    self.last_art = Some(frame.clone());
-                    self.emit(MediaEvent::Art(Some(frame)));
-                }
-            }
-            BackendEvent::Art(frame) => {
-                if self.last_art.is_none() {
-                    self.last_art = Some(frame.clone());
-                    self.emit(MediaEvent::Art(Some(frame)));
-                }
-            }
+            BackendEvent::AsyncDone => self.handle_async_done(),
+            BackendEvent::Tags(tags) => self.handle_tags(tags),
+            BackendEvent::Art(frame) => self.handle_art(frame),
             BackendEvent::Error(message) => {
                 self.playing = false;
                 self.emit(MediaEvent::Error(message));
@@ -581,12 +542,53 @@ impl Pipeline {
                 }
             }
             BackendEvent::VideoFrame(frame) => {
-                if frame.width == 0 || frame.height == 0 {
-                    return;
+                if frame.width != 0 && frame.height != 0 {
+                    self.frame = Some(frame.clone());
+                    self.emit(MediaEvent::VideoFrame(Some(frame)));
                 }
-                self.frame = Some(frame.clone());
-                self.emit(MediaEvent::VideoFrame(Some(frame)));
             }
+        }
+    }
+
+    fn handle_async_done(&mut self) {
+        let position = self.current_position_sec();
+        let duration = self.duration_sec();
+        let time_pos = if let Some(target) = self.restore_target_sec {
+            if position.is_some_and(|value| (value - target).abs() <= 0.5) {
+                self.restore_target_sec = None;
+                position
+            } else {
+                Some(target)
+            }
+        } else {
+            position
+        };
+        self.emit(MediaEvent::Position { time_pos, duration });
+    }
+
+    fn handle_tags(&mut self, tags: StreamTags) {
+        if let Some(artist) = tags.artist.filter(|value| !value.is_empty()) {
+            self.artist = artist;
+        }
+        if let Some(album) = tags.album.filter(|value| !value.is_empty()) {
+            self.album = album;
+        }
+        if let Some(title) = tags.title
+            && !title.is_empty()
+            && title != self.title
+        {
+            self.title = title.clone();
+            self.emit(MediaEvent::Title(title));
+        }
+        if let Some(frame) = tags.art {
+            self.handle_art(frame);
+        }
+    }
+
+    fn handle_art(&mut self, frame: Frame) {
+        if self.last_art.is_none() {
+            self.last_art = Some(frame.clone());
+            self.emit(MediaEvent::Art(Some(frame)));
         }
     }
 

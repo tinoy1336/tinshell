@@ -232,34 +232,35 @@ pub fn format_local(epoch: i64, offset: i64, format: &str) -> String {
     out
 }
 
-fn format_spec(civil: &Civil, spec: char, no_pad: bool, out: &mut String) {
-    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    const FULL_WEEKDAYS: [&str; 7] = [
-        "Sunday",
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
-    ];
-    const FULL_MONTHS: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const FULL_WEEKDAYS: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+const FULL_MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+fn push_time_spec(civil: &Civil, spec: char, out: &mut String) -> bool {
     match spec {
         'H' => out.push_str(&format!("{:02}", civil.hour)),
         'M' => out.push_str(&format!("{:02}", civil.minute)),
@@ -269,6 +270,19 @@ fn format_spec(civil: &Civil, spec: char, no_pad: bool, out: &mut String) {
             out.push_str(&format!("{:02}", if hour == 0 { 12 } else { hour }));
         }
         'p' => out.push_str(if civil.hour < 12 { "AM" } else { "PM" }),
+        'R' => out.push_str(&format!("{:02}:{:02}", civil.hour, civil.minute)),
+        'T' => out.push_str(&format!(
+            "{:02}:{:02}:{:02}",
+            civil.hour, civil.minute, civil.second
+        )),
+        '%' => out.push('%'),
+        _ => return false,
+    }
+    true
+}
+
+fn push_date_spec(civil: &Civil, spec: char, no_pad: bool, out: &mut String) -> bool {
+    match spec {
         'a' => out.push_str(WEEKDAYS[civil.weekday as usize]),
         'A' => out.push_str(FULL_WEEKDAYS[civil.weekday as usize]),
         'b' | 'h' => out.push_str(MONTHS[(civil.month - 1) as usize]),
@@ -285,20 +299,20 @@ fn format_spec(civil: &Civil, spec: char, no_pad: bool, out: &mut String) {
             "{:04}-{:02}-{:02}",
             civil.year, civil.month, civil.day
         )),
-        'R' => out.push_str(&format!("{:02}:{:02}", civil.hour, civil.minute)),
-        'T' => out.push_str(&format!(
-            "{:02}:{:02}:{:02}",
-            civil.hour, civil.minute, civil.second
-        )),
-        '%' => out.push('%'),
-        other => {
-            out.push('%');
-            if no_pad {
-                out.push('-');
-            }
-            out.push(other);
-        }
+        _ => return false,
     }
+    true
+}
+
+fn format_spec(civil: &Civil, spec: char, no_pad: bool, out: &mut String) {
+    if push_time_spec(civil, spec, out) || push_date_spec(civil, spec, no_pad, out) {
+        return;
+    }
+    out.push('%');
+    if no_pad {
+        out.push('-');
+    }
+    out.push(spec);
 }
 
 /// Current epoch seconds.

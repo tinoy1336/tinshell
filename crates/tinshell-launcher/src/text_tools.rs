@@ -360,29 +360,38 @@ fn parse_hex_colour(hex: &str) -> Option<(f64, f64, f64, f64)> {
     Some((r, g, b, a))
 }
 
+fn functional_colour_body(lower: &str) -> Option<&str> {
+    if let Some(rest) = lower.strip_prefix("rgba(") {
+        return rest.strip_suffix(')');
+    }
+    if let Some(rest) = lower.strip_prefix("rgb(") {
+        return rest.strip_suffix(')');
+    }
+    if lower.starts_with("rgb") {
+        return None;
+    }
+    Some(lower)
+}
+
+fn rgb_channels(parts: &[&str]) -> Option<(f64, f64, f64)> {
+    let r = parts[0].parse::<f64>().ok()?;
+    let g = parts[1].parse::<f64>().ok()?;
+    let b = parts[2].parse::<f64>().ok()?;
+    if !(0.0..=255.0).contains(&r) || !(0.0..=255.0).contains(&g) || !(0.0..=255.0).contains(&b) {
+        return None;
+    }
+    Some((r, g, b))
+}
+
 fn parse_functional_colour(text: &str) -> Option<(f64, f64, f64, f64)> {
     let lower = text.to_lowercase();
-    let body = if let Some(rest) = lower.strip_prefix("rgba(") {
-        rest.strip_suffix(')')?
-    } else if let Some(rest) = lower.strip_prefix("rgb(") {
-        rest.strip_suffix(')')?
-    } else {
-        lower.as_str()
-    };
+    let body = functional_colour_body(&lower)?;
     let normalized = body.replace([',', '/'], " ");
     let parts: Vec<&str> = normalized.split_whitespace().collect();
     if parts.len() != 3 && parts.len() != 4 {
         return None;
     }
-    if lower.starts_with("rgb") && !lower.contains('(') {
-        return None;
-    }
-    let r = parts[0].parse::<f64>().ok()?;
-    let g = parts[1].parse::<f64>().ok()?;
-    let b = parts[2].parse::<f64>().ok()?;
-    if r > 255.0 || g > 255.0 || b > 255.0 || r < 0.0 || g < 0.0 || b < 0.0 {
-        return None;
-    }
+    let (r, g, b) = rgb_channels(&parts)?;
     let a = if parts.len() == 4 {
         parse_alpha(parts[3])?
     } else {
@@ -552,6 +561,44 @@ fn cron_macro(expr: &str) -> Option<&'static str> {
     }
 }
 
+fn cron_step(step_part: Option<&str>) -> Option<i64> {
+    let Some(step) = step_part else {
+        return Some(1);
+    };
+    let value: i64 = step.parse().ok()?;
+    (value > 0).then_some(value)
+}
+
+fn cron_bound(token: &str, names: Option<&[(&str, i64)]>) -> Option<i64> {
+    let key = token.to_lowercase();
+    if let Some(names) = names
+        && let Some((_, value)) = names.iter().find(|(name, _)| *name == key)
+    {
+        return Some(*value);
+    }
+    if !token.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    token.parse().ok()
+}
+
+fn cron_field_range(
+    range_part: &str,
+    has_step: bool,
+    min: i64,
+    max: i64,
+    names: Option<&[(&str, i64)]>,
+) -> Option<(i64, i64)> {
+    if range_part == "*" {
+        return Some((min, max));
+    }
+    if let Some((a, b)) = range_part.split_once('-') {
+        return Some((cron_bound(a, names)?, cron_bound(b, names)?));
+    }
+    let start = cron_bound(range_part, names)?;
+    Some((start, if has_step { max } else { start }))
+}
+
 fn parse_cron_field(
     raw: &str,
     min: i64,
@@ -567,36 +614,8 @@ fn parse_cron_field(
             Some((range, step)) => (range, Some(step)),
             None => (part, None),
         };
-        let step = match step_part {
-            Some(step) => {
-                let value: i64 = step.parse().ok()?;
-                (value > 0).then_some(value)?
-            }
-            None => 1,
-        };
-        let bound = |token: &str| -> Option<i64> {
-            let key = token.to_lowercase();
-            if let Some(names) = names
-                && let Some((_, value)) = names.iter().find(|(name, _)| *name == key)
-            {
-                return Some(*value);
-            }
-            if !token.chars().all(|ch| ch.is_ascii_digit()) {
-                return None;
-            }
-            token.parse().ok()
-        };
-        let (from, to) = if range_part == "*" {
-            (min, max)
-        } else if let Some((a, b)) = range_part.split_once('-') {
-            let start = bound(a)?;
-            let end = bound(b)?;
-            (start, end)
-        } else {
-            let start = bound(range_part)?;
-            let end = if step_part.is_some() { max } else { start };
-            (start, end)
-        };
+        let step = cron_step(step_part)?;
+        let (from, to) = cron_field_range(range_part, step_part.is_some(), min, max, names)?;
         if from < min || to > max || from > to {
             return None;
         }

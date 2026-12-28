@@ -127,6 +127,100 @@ fn dock_with_mode(mut config: SliceConfig, mode: ClockMode, layout: ClockLayout)
     config
 }
 
+type SurfaceWriter<'a> = dyn FnMut(&'static str, ImageSurface) -> Result<(), RenderError> + 'a;
+
+fn render_dock_surfaces(
+    config: &SliceConfig,
+    scale: f64,
+    write: &mut SurfaceWriter<'_>,
+) -> Result<(), RenderError> {
+    let base_state = DockState::sample();
+    write(
+        "dock-pill-default.png",
+        render_dock(config, &DockState::sample_brightness(), scale)?,
+    )?;
+    write(
+        "slice-clock-digital-stacked.png",
+        render_dock(config, &base_state, scale)?,
+    )?;
+
+    for (name, mode, layout) in [
+        (
+            "slice-clock-digital-one-line.png",
+            ClockMode::Digital,
+            ClockLayout::OneLine,
+        ),
+        (
+            "slice-clock-analogue-stacked.png",
+            ClockMode::Analogue,
+            ClockLayout::Stacked,
+        ),
+        (
+            "slice-clock-clean-stacked.png",
+            ClockMode::Clean,
+            ClockLayout::Stacked,
+        ),
+    ] {
+        let variant = dock_with_mode(config.clone(), mode, layout);
+        write(name, render_dock(&variant, &base_state, scale)?)?;
+    }
+
+    render_dock_clock_state(
+        config,
+        scale,
+        &base_state,
+        "slice-clock-transient-volume.png",
+        |clock| clock.readout = Some("72".to_string()),
+        write,
+    )?;
+    render_dock_clock_state(
+        config,
+        scale,
+        &base_state,
+        "slice-clock-hover.png",
+        |clock| clock.hovered = true,
+        write,
+    )?;
+    render_dock_clock_state(
+        config,
+        scale,
+        &base_state,
+        "slice-clock-active.png",
+        |clock| clock.active = true,
+        write,
+    )
+}
+
+fn render_dock_clock_state(
+    config: &SliceConfig,
+    scale: f64,
+    base: &DockState,
+    name: &'static str,
+    apply: impl FnOnce(&mut crate::clock::ClockState),
+    write: &mut SurfaceWriter<'_>,
+) -> Result<(), RenderError> {
+    let mut state = base.clone();
+    apply(&mut state.clock);
+    write(name, render_dock(config, &state, scale)?)
+}
+
+fn render_menu_surfaces(
+    config: &SliceConfig,
+    scale: f64,
+    write: &mut SurfaceWriter<'_>,
+) -> Result<(), RenderError> {
+    let open = MenuState::sample_wifi(config);
+    write(
+        "slice-menu-wifi-open.png",
+        render_menu(config, &open, scale)?,
+    )?;
+    let hover = MenuState::sample_wifi_hover(config);
+    write(
+        "slice-menu-wifi-row-hover.png",
+        render_menu(config, &hover, scale)?,
+    )
+}
+
 /// Every deterministic slice render and its scenario name.
 pub fn render_all(
     out_dir: &Path,
@@ -151,74 +245,17 @@ pub fn render_all(
     };
 
     if matches!(filter, SurfaceFilter::All | SurfaceFilter::Dock) {
-        let base_state = DockState::sample();
-        write(
-            "dock-pill-default.png",
-            render_dock(config, &DockState::sample_brightness(), scale)?,
-        )?;
-        write(
-            "slice-clock-digital-stacked.png",
-            render_dock(config, &base_state, scale)?,
-        )?;
-
-        let one_line = dock_with_mode(config.clone(), ClockMode::Digital, ClockLayout::OneLine);
-        write(
-            "slice-clock-digital-one-line.png",
-            render_dock(&one_line, &base_state, scale)?,
-        )?;
-
-        let analogue = dock_with_mode(config.clone(), ClockMode::Analogue, ClockLayout::Stacked);
-        write(
-            "slice-clock-analogue-stacked.png",
-            render_dock(&analogue, &base_state, scale)?,
-        )?;
-
-        let clean = dock_with_mode(config.clone(), ClockMode::Clean, ClockLayout::Stacked);
-        write(
-            "slice-clock-clean-stacked.png",
-            render_dock(&clean, &base_state, scale)?,
-        )?;
-
-        let mut readout = base_state.clone();
-        readout.clock.readout = Some("72".to_string());
-        write(
-            "slice-clock-transient-volume.png",
-            render_dock(config, &readout, scale)?,
-        )?;
-
-        let mut hover = base_state.clone();
-        hover.clock.hovered = true;
-        write("slice-clock-hover.png", render_dock(config, &hover, scale)?)?;
-
-        let mut active = base_state.clone();
-        active.clock.active = true;
-        write(
-            "slice-clock-active.png",
-            render_dock(config, &active, scale)?,
-        )?;
+        render_dock_surfaces(config, scale, &mut write)?;
     }
-
     if matches!(filter, SurfaceFilter::All | SurfaceFilter::Menu) {
-        let open = MenuState::sample_wifi(config);
-        write(
-            "slice-menu-wifi-open.png",
-            render_menu(config, &open, scale)?,
-        )?;
-        let hover = MenuState::sample_wifi_hover(config);
-        write(
-            "slice-menu-wifi-row-hover.png",
-            render_menu(config, &hover, scale)?,
-        )?;
+        render_menu_surfaces(config, scale, &mut write)?;
     }
-
     if matches!(filter, SurfaceFilter::All | SurfaceFilter::Card) {
-        let state = CardState::sample();
         write(
             "files-card-default.png",
-            render_card(config, &state, &theme, scale)?,
+            render_card(config, &CardState::sample(), &theme, scale)?,
         )?;
     }
-
     Ok(rendered)
 }
 

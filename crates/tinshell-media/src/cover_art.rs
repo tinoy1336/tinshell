@@ -116,6 +116,43 @@ pub fn folder_cover_path(audio_path: &Path) -> Option<PathBuf> {
     best.map(|(_, _, path)| path)
 }
 
+fn id3_extended_header_size(data: &[u8], pos: usize, end: usize, version: u8) -> Option<usize> {
+    if pos + 4 > end {
+        return None;
+    }
+    if version == 4 {
+        Some(syncsafe_u32(&data[pos..pos + 4]))
+    } else {
+        Some(4 + be_u32(&data[pos..pos + 4]))
+    }
+}
+
+fn id3_frame_header(
+    data: &[u8],
+    pos: usize,
+    end: usize,
+    version: u8,
+) -> Option<(usize, usize, usize)> {
+    if version == 2 {
+        if pos + 6 > end {
+            return None;
+        }
+        let size = ((data[pos + 3] as usize) << 16)
+            | ((data[pos + 4] as usize) << 8)
+            | data[pos + 5] as usize;
+        return Some((3, 6, size));
+    }
+    if pos + 10 > end {
+        return None;
+    }
+    let size = if version == 4 {
+        syncsafe_u32(&data[pos + 4..pos + 8])
+    } else {
+        be_u32(&data[pos + 4..pos + 8])
+    };
+    Some((4, 10, size))
+}
+
 fn find_id3_apic(data: &[u8]) -> Option<&[u8]> {
     if data.len() < 10 || &data[..3] != b"ID3" {
         return None;
@@ -127,42 +164,16 @@ fn find_id3_apic(data: &[u8]) -> Option<&[u8]> {
     let flags = data[5];
     let tag_size = syncsafe_u32(&data[6..10]);
     let end = (10 + tag_size).min(data.len());
-    let mut pos = 10;
+    let mut pos = 10usize;
     if flags & 0x40 != 0 {
-        let ext_size = if version == 4 {
-            if pos + 4 > end {
-                return None;
-            }
-            syncsafe_u32(&data[pos..pos + 4])
-        } else {
-            if pos + 4 > end {
-                return None;
-            }
-            4 + be_u32(&data[pos..pos + 4])
-        };
-        pos = pos.saturating_add(ext_size);
+        pos = pos.saturating_add(id3_extended_header_size(data, pos, end, version)?);
     }
     let mut front = None;
     let mut first = None;
     while pos < end {
-        let (id_len, header_len, frame_size) = if version == 2 {
-            if pos + 6 > end {
-                break;
-            }
-            let size = ((data[pos + 3] as usize) << 16)
-                | ((data[pos + 4] as usize) << 8)
-                | (data[pos + 5] as usize);
-            (3usize, 6usize, size)
-        } else {
-            if pos + 10 > end {
-                break;
-            }
-            let size = if version == 4 {
-                syncsafe_u32(&data[pos + 4..pos + 8])
-            } else {
-                be_u32(&data[pos + 4..pos + 8])
-            };
-            (4usize, 10usize, size)
+        let Some((id_len, header_len, frame_size)) = id3_frame_header(data, pos, end, version)
+        else {
+            break;
         };
         if frame_size == 0 || pos + header_len + frame_size > end {
             break;

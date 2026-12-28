@@ -97,57 +97,77 @@ fn validate_text(name: &str, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_ring(ring_path: Option<&str>, ring_index: i64) -> Result<(), String> {
+    if let Some(ring_path) = ring_path {
+        validate_text("ring path", ring_path)?;
+        if ring_index < 0 {
+            return Err("ring index is negative".to_string());
+        }
+    } else if ring_index != -1 {
+        return Err("ring index without a ring path".to_string());
+    }
+    Ok(())
+}
+
+fn validate_playlist(playlist: &[String], playlist_pos: i64) -> Result<(), String> {
+    if playlist.len() > 4096 {
+        return Err("playlist is too long".to_string());
+    }
+    for entry in playlist {
+        if entry.is_empty() {
+            return Err("playlist entry is empty".to_string());
+        }
+        validate_text("playlist entry", entry)?;
+    }
+    if playlist.is_empty() {
+        if playlist_pos != -1 {
+            return Err("playlist position without entries".to_string());
+        }
+    } else if playlist_pos < 0 || playlist_pos >= playlist.len() as i64 {
+        return Err("playlist position is out of range".to_string());
+    }
+    Ok(())
+}
+
+fn validate_playback(
+    volume: f64,
+    speed: f64,
+    zoom: &MediaZoomPayload,
+    time_pos: Option<f64>,
+) -> Result<(), String> {
+    if !volume.is_finite() || !(0.0..=100.0).contains(&volume) {
+        return Err("volume is out of range".to_string());
+    }
+    if !speed.is_finite() || speed <= 0.0 {
+        return Err("speed must be positive".to_string());
+    }
+    if let MediaZoomPayload::Scaled { scale } = zoom
+        && (!scale.is_finite() || !(ZOOM_MIN..=ZOOM_MAX).contains(scale))
+    {
+        return Err("zoom is out of range".to_string());
+    }
+    if let Some(time_pos) = time_pos
+        && (!time_pos.is_finite() || time_pos < 0.0)
+    {
+        return Err("time position is invalid".to_string());
+    }
+    Ok(())
+}
+
+fn validate_window_size(width: f64, height: f64) -> Result<(), String> {
+    if !width.is_finite() || width <= 0.0 || !height.is_finite() || height <= 0.0 {
+        return Err("window size must be positive".to_string());
+    }
+    Ok(())
+}
+
 impl MediaWindowPayload {
     pub fn validate(&self) -> Result<(), String> {
         validate_text("path", &self.path)?;
-        if let Some(ring_path) = &self.ring_path {
-            validate_text("ring path", ring_path)?;
-            if self.ring_index < 0 {
-                return Err("ring index is negative".to_string());
-            }
-        } else if self.ring_index != -1 {
-            return Err("ring index without a ring path".to_string());
-        }
-        if self.playlist.len() > 4096 {
-            return Err("playlist is too long".to_string());
-        }
-        for entry in &self.playlist {
-            if entry.is_empty() {
-                return Err("playlist entry is empty".to_string());
-            }
-            validate_text("playlist entry", entry)?;
-        }
-        if self.playlist.is_empty() {
-            if self.playlist_pos != -1 {
-                return Err("playlist position without entries".to_string());
-            }
-        } else if self.playlist_pos < 0 || self.playlist_pos >= self.playlist.len() as i64 {
-            return Err("playlist position is out of range".to_string());
-        }
-        if !self.volume.is_finite() || !(0.0..=100.0).contains(&self.volume) {
-            return Err("volume is out of range".to_string());
-        }
-        if !self.speed.is_finite() || self.speed <= 0.0 {
-            return Err("speed must be positive".to_string());
-        }
-        if let MediaZoomPayload::Scaled { scale } = self.zoom
-            && (!scale.is_finite() || !(ZOOM_MIN..=ZOOM_MAX).contains(&scale))
-        {
-            return Err("zoom is out of range".to_string());
-        }
-        if let Some(time_pos) = self.time_pos
-            && (!time_pos.is_finite() || time_pos < 0.0)
-        {
-            return Err("time position is invalid".to_string());
-        }
-        if !self.width.is_finite()
-            || self.width <= 0.0
-            || !self.height.is_finite()
-            || self.height <= 0.0
-        {
-            return Err("window size must be positive".to_string());
-        }
-        Ok(())
+        validate_ring(self.ring_path.as_deref(), self.ring_index)?;
+        validate_playlist(&self.playlist, self.playlist_pos)?;
+        validate_playback(self.volume, self.speed, &self.zoom, self.time_pos)?;
+        validate_window_size(self.width, self.height)
     }
 
     pub fn is_restorable(&self) -> bool {

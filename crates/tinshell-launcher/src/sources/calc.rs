@@ -162,41 +162,51 @@ pub fn looks_like_monetary_amount(query: &str) -> bool {
     tokens.len() == 2 && is_amount(tokens[0]) && is_currency_code(tokens[1])
 }
 
+fn looks_like_call(lower: &str) -> bool {
+    let Some(open) = lower.find('(') else {
+        return false;
+    };
+    lower.ends_with(')')
+        && open > 0
+        && lower[..open]
+            .trim()
+            .chars()
+            .all(|ch| ch.is_ascii_alphabetic() || ch == '_')
+}
+
+fn looks_like_unit_conversion(words: &[&str]) -> bool {
+    words.len() == 4
+        && matches!(words[2], "to" | "in" | "as")
+        && ((is_amount(words[0]) && !words[1].chars().any(char::is_whitespace))
+            || (is_amount(words[1]) && !words[0].chars().any(char::is_whitespace)))
+}
+
 /// Does the query look like maths worth sending to qalc?
 pub fn looks_like_math(query: &str) -> bool {
     let s = query.trim();
     if s.is_empty() {
         return false;
     }
-    if s.chars().any(|ch| ch.is_ascii_digit())
+    let has_digit = s.chars().any(|ch| ch.is_ascii_digit());
+    if has_digit
         && s.chars()
             .any(|ch| matches!(ch, '-' | '+' | '*' | '/' | '^' | '%' | '(' | ')'))
     {
         return true;
     }
-    if s.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+    if has_digit
+        && s.chars().next().is_some_and(|ch| ch.is_ascii_digit())
         && s.chars()
             .all(|ch| ch.is_ascii_digit() || ch == '.' || ch == ',' || ch.is_whitespace())
     {
         return true;
     }
     let lower = s.to_lowercase();
-    if let Some(open) = lower.find('(')
-        && lower.ends_with(')')
-        && open > 0
-        && lower[..open]
-            .trim()
-            .chars()
-            .all(|ch| ch.is_ascii_alphabetic() || ch == '_')
-    {
+    if looks_like_call(&lower) {
         return true;
     }
-    let tokens: Vec<&str> = lower.split_whitespace().collect();
-    if tokens.len() == 4
-        && matches!(tokens[2], "to" | "in" | "as")
-        && ((is_amount(tokens[0]) && tokens[1].chars().all(|ch| !ch.is_whitespace()))
-            || (is_amount(tokens[1]) && tokens[0].chars().all(|ch| !ch.is_whitespace())))
-    {
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    if looks_like_unit_conversion(&words) {
         return true;
     }
     looks_like_rate(s) || looks_like_monetary_amount(s)
@@ -334,6 +344,47 @@ fn target_applied(
     true
 }
 
+struct CalcContext {
+    raw: String,
+    expr: String,
+    timeout_ms: u64,
+    currency_timeout: u64,
+    looks_monetary: bool,
+    need_refresh: bool,
+    conversion: Option<(String, String, String)>,
+}
+
+fn run_calc_answer(ctx: &CalcContext, runner: &dyn QalcRunner) -> Option<String> {
+    let mut args = Vec::new();
+    if ctx.need_refresh {
+        args.push("-e".to_string());
+    }
+    args.push("-t".to_string());
+    args.push(ctx.expr.clone());
+    let timeout = if ctx.need_refresh {
+        ctx.currency_timeout
+    } else {
+        ctx.timeout_ms
+    };
+    runner.run(&args, timeout)
+}
+
+fn calc_answer_description(ctx: &CalcContext, runner: &dyn QalcRunner) -> String {
+    if ctx.looks_monetary
+        && let Some(conv) = &ctx.conversion
+        && let Some(rate) = fetch_rate(
+            &conv.1,
+            &conv.2,
+            ctx.need_refresh,
+            ctx.currency_timeout,
+            runner,
+        )
+    {
+        return format!("{rate}  ({})", ctx.raw);
+    }
+    ctx.raw.clone()
+}
+
 /// Evaluate a query through qalc with an injected runner and rate cache stamp.
 pub fn calc_with(
     query: &str,
@@ -375,41 +426,28 @@ pub fn calc_with(
                 .action(RowAction::Preview),
         );
     }
-    let mut args = Vec::new();
-    if need_refresh {
-        args.push("-e".to_string());
-    }
-    args.push("-t".to_string());
-    args.push(expr.clone());
-    let answer = runner.run(
-        &args,
-        if need_refresh {
-            currency_timeout
-        } else {
-            timeout_ms
-        },
-    )?;
-    if is_echo(&answer, &expr) {
-        return None;
-    }
-    if has_compound_unit(&answer, &conversion) {
+    let ctx = CalcContext {
+        raw: raw.to_string(),
+        expr,
+        timeout_ms,
+        currency_timeout,
+        looks_monetary,
+        need_refresh,
+        conversion,
+    };
+    let answer = run_calc_answer(&ctx, runner)?;
+    if is_echo(&answer, &ctx.expr) || has_compound_unit(&answer, &ctx.conversion) {
         return None;
     }
     if need_refresh {
         *rates_last_refresh = now_ms;
     }
-    if let Some(conv) = &conversion
+    if let Some(conv) = &ctx.conversion
         && !target_applied(conv, &answer, timeout_ms, runner)
     {
         return None;
     }
-    let mut description = raw.to_string();
-    if looks_monetary
-        && let Some(conv) = &conversion
-        && let Some(rate) = fetch_rate(&conv.1, &conv.2, need_refresh, currency_timeout, runner)
-    {
-        description = format!("{rate}  ({raw})");
-    }
+    let description = calc_answer_description(&ctx, runner);
     Some(
         LauncherRow::new("calc:qalc", answer.clone(), RowCategory::Calc)
             .description(description)

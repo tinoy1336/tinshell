@@ -258,6 +258,42 @@ fn zone_of(part: &str) -> Option<ZoneInfo> {
     }
 }
 
+fn split_meridiem(text: &str) -> (&str, Option<String>) {
+    for suffix in ["a.m.", "p.m.", "am", "pm"] {
+        if let Some(rest) = text.strip_suffix(suffix) {
+            return (rest.trim(), Some(suffix.replace('.', "")));
+        }
+    }
+    (text.trim(), None)
+}
+
+fn parse_clock_minute(minute: Option<&str>) -> Option<u32> {
+    let Some(minute) = minute else {
+        return Some(0);
+    };
+    if minute.is_empty() || minute.len() > 2 || !minute.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    let minute: u32 = minute.parse().ok()?;
+    (minute <= 59).then_some(minute)
+}
+
+fn apply_meridiem(hour: u32, minute: u32, meridiem: Option<&str>) -> Option<(u32, u32)> {
+    let Some(mer) = meridiem else {
+        return (hour <= 23).then_some((hour, minute));
+    };
+    if !(1..=12).contains(&hour) {
+        return None;
+    }
+    if mer.starts_with("pm") && hour != 12 {
+        return Some((hour + 12, minute));
+    }
+    if mer.starts_with("am") && hour == 12 {
+        return Some((0, minute));
+    }
+    Some((hour, minute))
+}
+
 fn clock_of(part: &str) -> Option<(u32, u32)> {
     let lower = part.trim().to_lowercase();
     if lower == "noon" {
@@ -266,18 +302,10 @@ fn clock_of(part: &str) -> Option<(u32, u32)> {
     if lower == "midnight" {
         return Some((0, 0));
     }
-    let mut text = lower.as_str();
-    let mut meridiem = None;
-    for suffix in ["a.m.", "p.m.", "am", "pm"] {
-        if let Some(rest) = text.strip_suffix(suffix) {
-            meridiem = Some(suffix.replace('.', ""));
-            text = rest.trim();
-            break;
-        }
-    }
+    let (text, meridiem) = split_meridiem(&lower);
     let (hour_text, minute_text) = match text.split_once(':') {
         Some((hour, minute)) => (hour.trim(), Some(minute.trim())),
-        None => (text.trim(), None),
+        None => (text, None),
     };
     if hour_text.is_empty()
         || hour_text.len() > 2
@@ -286,34 +314,8 @@ fn clock_of(part: &str) -> Option<(u32, u32)> {
         return None;
     }
     let hour: u32 = hour_text.parse().ok()?;
-    let minute: u32 = match minute_text {
-        Some(minute) => {
-            if minute.is_empty()
-                || minute.len() > 2
-                || !minute.chars().all(|ch| ch.is_ascii_digit())
-            {
-                return None;
-            }
-            minute.parse().ok()?
-        }
-        None => 0,
-    };
-    if minute > 59 {
-        return None;
-    }
-    if let Some(mer) = meridiem {
-        if !(1..=12).contains(&hour) {
-            return None;
-        }
-        if mer.starts_with("pm") && hour != 12 {
-            return Some((hour + 12, minute));
-        }
-        if mer.starts_with("am") && hour == 12 {
-            return Some((0, minute));
-        }
-        return Some((hour, minute));
-    }
-    (hour <= 23).then_some((hour, minute))
+    let minute = parse_clock_minute(minute_text)?;
+    apply_meridiem(hour, minute, meridiem.as_deref())
 }
 
 struct Left {
@@ -445,51 +447,48 @@ fn strip_spoken_opener(text: &str) -> String {
     text.trim().to_string()
 }
 
-fn parse_time_query(q: &str, now_ms: i64) -> Option<Parsed> {
-    let s = strip_spoken_opener(q);
-    if s.is_empty() {
-        return None;
+fn parsed_now(to: ZoneInfo, now_ms: i64) -> Parsed {
+    Parsed {
+        epoch_ms: now_ms,
+        from: ZoneInfo::local(),
+        to,
     }
-    if let Some(sep) = find_separator(&s) {
-        let left = s[..sep.start].trim();
-        let right = s[sep.end..].trim();
-        let to = zone_of(right)?;
-        if left.is_empty() {
-            return Some(Parsed {
-                epoch_ms: now_ms,
-                from: ZoneInfo::local(),
-                to,
-            });
-        }
-        let side = left_side(left)?;
-        let directional = matches!(sep.word.as_str(), "to" | "→" | "->" | "=");
-        if !directional
-            && let Some((hour, minute)) = side.clock
-            && side.zone.is_none()
-        {
-            return Some(Parsed {
-                epoch_ms: instant_for(&to, hour, minute, now_ms),
-                from: to,
-                to: ZoneInfo::local(),
-            });
-        }
-        let date = date_of_side(&side, now_ms);
+}
+
+fn parse_separator_query(s: &str, sep: &Separator, now_ms: i64) -> Option<Parsed> {
+    let left = s[..sep.start].trim();
+    let right = s[sep.end..].trim();
+    let to = zone_of(right)?;
+    if left.is_empty() {
+        return Some(parsed_now(to, now_ms));
+    }
+    let side = left_side(left)?;
+    let directional = matches!(sep.word.as_str(), "to" | "→" | "->" | "=");
+    if !directional
+        && let Some((hour, minute)) = side.clock
+        && side.zone.is_none()
+    {
         return Some(Parsed {
-            epoch_ms: date,
-            from: side.zone.unwrap_or_else(ZoneInfo::local),
-            to,
+            epoch_ms: instant_for(&to, hour, minute, now_ms),
+            from: to,
+            to: ZoneInfo::local(),
         });
     }
+    let date = date_of_side(&side, now_ms);
+    Some(Parsed {
+        epoch_ms: date,
+        from: side.zone.unwrap_or_else(ZoneInfo::local),
+        to,
+    })
+}
+
+fn parse_leading_zone(s: &str, now_ms: i64) -> Option<Parsed> {
     let lower = s.to_lowercase();
     for lead in ["to ", "in ", "at ", "→ ", "-> ", "= "] {
         if lower.starts_with(lead) {
             let rest = s[lead.len()..].trim();
             if let Some(to) = zone_of(rest) {
-                return Some(Parsed {
-                    epoch_ms: now_ms,
-                    from: ZoneInfo::local(),
-                    to,
-                });
+                return Some(parsed_now(to, now_ms));
             }
         }
     }
@@ -497,35 +496,42 @@ fn parse_time_query(q: &str, now_ms: i64) -> Option<Parsed> {
     if let Some(prefix) = lower_trimmed.strip_suffix(" time")
         && let Some(to) = zone_of(prefix)
     {
-        return Some(Parsed {
-            epoch_ms: now_ms,
-            from: ZoneInfo::local(),
-            to,
-        });
-    }
-    let words: Vec<&str> = s.split_whitespace().collect();
-    if words.len() >= 2 {
-        let first = words[0];
-        let rest = words[1..].join(" ");
-        if (first.eq_ignore_ascii_case("now") || clock_of(first).is_some())
-            && let Some(zone) = zone_of(&rest)
-        {
-            let side = left_side(first)?;
-            if let Some((hour, minute)) = side.clock {
-                return Some(Parsed {
-                    epoch_ms: instant_for(&zone, hour, minute, now_ms),
-                    from: zone,
-                    to: ZoneInfo::local(),
-                });
-            }
-            return Some(Parsed {
-                epoch_ms: now_ms,
-                from: ZoneInfo::local(),
-                to: zone,
-            });
-        }
+        return Some(parsed_now(to, now_ms));
     }
     None
+}
+
+fn parse_clock_zone(s: &str, now_ms: i64) -> Option<Parsed> {
+    let words: Vec<&str> = s.split_whitespace().collect();
+    if words.len() < 2 {
+        return None;
+    }
+    let first = words[0];
+    let rest = words[1..].join(" ");
+    if !(first.eq_ignore_ascii_case("now") || clock_of(first).is_some()) {
+        return None;
+    }
+    let zone = zone_of(&rest)?;
+    let side = left_side(first)?;
+    if let Some((hour, minute)) = side.clock {
+        return Some(Parsed {
+            epoch_ms: instant_for(&zone, hour, minute, now_ms),
+            from: zone,
+            to: ZoneInfo::local(),
+        });
+    }
+    Some(parsed_now(zone, now_ms))
+}
+
+fn parse_time_query(q: &str, now_ms: i64) -> Option<Parsed> {
+    let s = strip_spoken_opener(q);
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(sep) = find_separator(&s) {
+        return parse_separator_query(&s, &sep, now_ms);
+    }
+    parse_leading_zone(&s, now_ms).or_else(|| parse_clock_zone(&s, now_ms))
 }
 
 /// Convert a time-zone query to zero or one row at a fixed clock.

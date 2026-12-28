@@ -495,17 +495,43 @@ fn named_entity(name: &str) -> Option<&'static str> {
     }
 }
 
-fn strip_html(html: &str) -> String {
-    let mut without_tags = String::new();
+fn strip_tags(input: &str) -> String {
+    let mut out = String::new();
     let mut in_tag = false;
-    for ch in html.chars() {
+    for ch in input.chars() {
         match ch {
             '<' => in_tag = true,
             '>' => in_tag = false,
-            other if !in_tag => without_tags.push(other),
+            other if !in_tag => out.push(other),
             _ => {}
         }
     }
+    out
+}
+
+fn decode_entity(entity: &str) -> Option<String> {
+    if let Some(hex) = entity
+        .strip_prefix("#x")
+        .or_else(|| entity.strip_prefix("#X"))
+    {
+        if let Ok(value) = i64::from_str_radix(hex, 16)
+            && let Some(ch) = char::from_u32(value as u32)
+        {
+            return Some(ch.to_string());
+        }
+    } else if let Some(dec) = entity.strip_prefix('#')
+        && let Ok(value) = dec.parse::<i64>()
+        && let Some(ch) = char::from_u32(value as u32)
+    {
+        return Some(ch.to_string());
+    } else if let Some(replacement) = named_entity(entity) {
+        return Some(replacement.to_string());
+    }
+    None
+}
+
+fn strip_html(html: &str) -> String {
+    let without_tags = strip_tags(html);
     let bytes: Vec<char> = without_tags.chars().collect();
     let mut out = String::new();
     let mut i = 0usize;
@@ -521,26 +547,8 @@ fn strip_html(html: &str) -> String {
         }
         if end < bytes.len() && bytes[end] == ';' {
             let entity: String = bytes[i + 1..end].iter().collect();
-            if let Some(hex) = entity
-                .strip_prefix("#x")
-                .or_else(|| entity.strip_prefix("#X"))
-            {
-                if let Ok(value) = i64::from_str_radix(hex, 16)
-                    && let Some(ch) = char::from_u32(value as u32)
-                {
-                    out.push(ch);
-                    i = end + 1;
-                    continue;
-                }
-            } else if let Some(dec) = entity.strip_prefix('#')
-                && let Ok(value) = dec.parse::<i64>()
-                && let Some(ch) = char::from_u32(value as u32)
-            {
-                out.push(ch);
-                i = end + 1;
-                continue;
-            } else if let Some(replacement) = named_entity(&entity) {
-                out.push_str(replacement);
+            if let Some(decoded) = decode_entity(&entity) {
+                out.push_str(&decoded);
                 i = end + 1;
                 continue;
             }
@@ -549,6 +557,40 @@ fn strip_html(html: &str) -> String {
         i += 1;
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn strip_wikitext_links(out: &mut String) {
+    while let Some(start) = out.find("[[") {
+        let Some(rel_end) = out[start + 2..].find("]]") else {
+            break;
+        };
+        let inner = out[start + 2..start + 2 + rel_end].to_string();
+        let replacement = wiki_link_replacement(&inner);
+        out.replace_range(start..start + 2 + rel_end + 2, &replacement);
+    }
+}
+
+fn wiki_link_replacement(inner: &str) -> String {
+    if let Some((namespace, rest)) = inner.split_once(':') {
+        if namespace
+            .chars()
+            .all(|ch| ch.is_ascii_alphabetic() || ch == ' ' || ch == '_' || ch == '-')
+            && !namespace.is_empty()
+        {
+            return String::new();
+        }
+        let _ = rest;
+        return inner
+            .split_once('|')
+            .map(|(_, label)| label)
+            .unwrap_or(inner)
+            .to_string();
+    }
+    inner
+        .split_once('|')
+        .map(|(_, label)| label)
+        .unwrap_or(inner)
+        .to_string()
 }
 
 fn strip_wikitext(wikitext: &str) -> String {
@@ -565,17 +607,7 @@ fn strip_wikitext(wikitext: &str) -> String {
         };
         out.replace_range(start..start + rel_end + 6, "");
     }
-    let mut cleaned = String::new();
-    let mut in_tag = false;
-    for ch in out.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            other if !in_tag => cleaned.push(other),
-            _ => {}
-        }
-    }
-    out = cleaned;
+    out = strip_tags(&out);
     for _ in 0..5 {
         let Some(start) = out.find("{{") else {
             break;
@@ -585,35 +617,7 @@ fn strip_wikitext(wikitext: &str) -> String {
         };
         out.replace_range(start..start + 2 + rel_end + 2, "");
     }
-    while let Some(start) = out.find("[[") {
-        let Some(rel_end) = out[start + 2..].find("]]") else {
-            break;
-        };
-        let inner = out[start + 2..start + 2 + rel_end].to_string();
-        let replacement = if let Some((namespace, rest)) = inner.split_once(':') {
-            if namespace
-                .chars()
-                .all(|ch| ch.is_ascii_alphabetic() || ch == ' ' || ch == '_' || ch == '-')
-                && !namespace.is_empty()
-            {
-                String::new()
-            } else {
-                let _ = rest;
-                inner
-                    .split_once('|')
-                    .map(|(_, label)| label)
-                    .unwrap_or(&inner)
-                    .to_string()
-            }
-        } else {
-            inner
-                .split_once('|')
-                .map(|(_, label)| label)
-                .unwrap_or(&inner)
-                .to_string()
-        };
-        out.replace_range(start..start + 2 + rel_end + 2, &replacement);
-    }
+    strip_wikitext_links(&mut out);
     while out.contains("'''") {
         out = out.replace("'''", "");
     }
@@ -651,51 +655,47 @@ fn is_gloss(inner: &str) -> bool {
         })
 }
 
-fn prose_of(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::new();
-    let mut i = 0usize;
-    while i < chars.len() {
-        if chars[i] == '(' {
-            let mut depth = 0usize;
-            let mut end = i;
-            while end < chars.len() {
-                if chars[end] == '(' {
-                    depth += 1;
-                } else if chars[end] == ')' {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                end += 1;
-            }
-            if end < chars.len() {
-                let inner: String = chars[i + 1..end].iter().collect();
-                if is_gloss(&inner) {
-                    out.push(' ');
-                } else {
-                    out.extend(chars[i..=end].iter());
-                }
-                i = end + 1;
-                continue;
-            }
-        }
-        if chars[i] == '[' {
-            let mut end = i + 1;
-            while end < chars.len() && chars[end].is_ascii_digit() {
-                end += 1;
-            }
-            if end < chars.len() && chars[end] == ']' && end > i + 1 {
-                out.push(' ');
-                i = end + 1;
-                continue;
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
+fn skipping_parenthetical(chars: &[char], i: usize, out: &mut String) -> Option<usize> {
+    if chars[i] != '(' {
+        return None;
     }
-    let mut prose = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut depth = 0usize;
+    let mut end = i;
+    while end < chars.len() {
+        if chars[end] == '(' {
+            depth += 1;
+        } else if chars[end] == ')' {
+            depth -= 1;
+            if depth == 0 {
+                break;
+            }
+        }
+        end += 1;
+    }
+    if end >= chars.len() {
+        return None;
+    }
+    let inner: String = chars[i + 1..end].iter().collect();
+    if is_gloss(&inner) {
+        out.push(' ');
+    } else {
+        out.extend(chars[i..=end].iter());
+    }
+    Some(end + 1)
+}
+
+fn skipping_citation(chars: &[char], i: usize) -> Option<usize> {
+    if chars[i] != '[' {
+        return None;
+    }
+    let mut end = i + 1;
+    while end < chars.len() && chars[end].is_ascii_digit() {
+        end += 1;
+    }
+    (end < chars.len() && chars[end] == ']' && end > i + 1).then_some(end + 1)
+}
+
+fn strip_prose_lead(mut prose: String) -> String {
     let lower = prose.to_lowercase();
     for prefix in ["for ", "this article is about "] {
         if lower.starts_with(prefix)
@@ -709,6 +709,27 @@ fn prose_of(text: &str) -> String {
         }
     }
     prose
+}
+
+fn prose_of(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if let Some(next) = skipping_parenthetical(&chars, i, &mut out) {
+            i = next;
+            continue;
+        }
+        if let Some(next) = skipping_citation(&chars, i) {
+            out.push(' ');
+            i = next;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    let prose = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    strip_prose_lead(prose)
 }
 
 fn stopword(word: &str) -> bool {

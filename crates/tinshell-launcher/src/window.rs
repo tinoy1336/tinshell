@@ -850,31 +850,45 @@ pub(crate) fn parse_paint(text: &str, fallback: Paint) -> Paint {
     fallback
 }
 
+const ICON_GLYPHS: &[(&str, &str)] = &[
+    ("insert-link", "\u{f0c1}"),
+    ("folder", "\u{e5ff}"),
+    ("folder-new", "\u{e5ff}"),
+    ("folder-new-symbolic", "\u{e5ff}"),
+    ("file", "\u{f15c}"),
+    ("document-new", "\u{f15c}"),
+    ("text-x-generic", "\u{f15c}"),
+    ("firefox", "\u{e745}"),
+    ("chromium", "\u{f268}"),
+    ("accessories-calculator", "\u{f1ec}"),
+    ("x-office-calendar", "\u{f073}"),
+    ("appointment-soon", "\u{f073}"),
+    ("clock", "\u{f073}"),
+    ("utilities-terminal", "\u{f120}"),
+    ("dialog-warning", "\u{f071}"),
+    ("dialog-password", "\u{f023}"),
+    ("security-high", "\u{f023}"),
+    ("network-server", "\u{f233}"),
+    ("camera-photo", "\u{f030}"),
+    ("applications-graphics", "\u{f1fc}"),
+    ("applications-development", "\u{f121}"),
+    ("applications-multimedia", "\u{f03d}"),
+    ("video-x-generic", "\u{f03d}"),
+    ("package-x-generic", "\u{f1b2}"),
+    ("system-search", "\u{f002}"),
+    ("help-browser", "\u{f002}"),
+    ("window-close", "\u{f00d}"),
+    ("audio-volume-high", "\u{f028}"),
+    ("document-open-recent", "\u{f1da}"),
+    ("vscode", "\u{e70c}"),
+];
+
 fn icon_glyph(name: &str) -> &'static str {
-    match name {
-        "insert-link" => "\u{f0c1}",
-        "folder" | "folder-new" | "folder-new-symbolic" => "\u{e5ff}",
-        "file" | "document-new" | "text-x-generic" => "\u{f15c}",
-        "firefox" => "\u{e745}",
-        "chromium" => "\u{f268}",
-        "accessories-calculator" => "\u{f1ec}",
-        "x-office-calendar" | "appointment-soon" | "clock" => "\u{f073}",
-        "utilities-terminal" => "\u{f120}",
-        "dialog-warning" => "\u{f071}",
-        "dialog-password" | "security-high" => "\u{f023}",
-        "network-server" => "\u{f233}",
-        "camera-photo" => "\u{f030}",
-        "applications-graphics" => "\u{f1fc}",
-        "applications-development" => "\u{f121}",
-        "applications-multimedia" | "video-x-generic" => "\u{f03d}",
-        "package-x-generic" => "\u{f1b2}",
-        "system-search" | "help-browser" => "\u{f002}",
-        "window-close" => "\u{f00d}",
-        "audio-volume-high" => "\u{f028}",
-        "document-open-recent" => "\u{f1da}",
-        "vscode" => "\u{e70c}",
-        _ => "\u{f2db}",
-    }
+    ICON_GLYPHS
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, glyph)| *glyph)
+        .unwrap_or("\u{f2db}")
 }
 
 fn truncate_for_width(text: &str, width: f64, px_per_char: f64) -> String {

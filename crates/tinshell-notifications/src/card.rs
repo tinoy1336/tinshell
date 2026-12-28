@@ -218,53 +218,69 @@ fn is_ascii_alnum(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
 }
 
+fn code_boundary(bytes: &[u8], pos: usize) -> bool {
+    pos >= bytes.len() || matches!(bytes[pos], b' ' | b'.' | b',')
+}
+
+fn grouped_digit_code(text: &str, bytes: &[u8], i: usize) -> Option<String> {
+    if i + 7 > bytes.len()
+        || !bytes[i..i + 3].iter().all(u8::is_ascii_digit)
+        || !matches!(bytes[i + 3], b'-' | b' ')
+        || !bytes[i + 4..i + 7].iter().all(u8::is_ascii_digit)
+        || !code_boundary(bytes, i + 7)
+    {
+        return None;
+    }
+    Some(
+        text[i..i + 7]
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect(),
+    )
+}
+
+fn plain_digit_code(text: &str, bytes: &[u8], i: usize) -> Option<String> {
+    for len in (4..=8).rev() {
+        if i + len <= bytes.len()
+            && bytes[i..i + len].iter().all(u8::is_ascii_digit)
+            && code_boundary(bytes, i + len)
+        {
+            return Some(text[i..i + len].to_string());
+        }
+    }
+    None
+}
+
+fn mixed_alphanumeric_code(text: &str, bytes: &[u8], i: usize) -> Option<String> {
+    if i + 5 > bytes.len() {
+        return None;
+    }
+    let slice = &bytes[i..i + 5];
+    if slice.iter().all(|b| b.is_ascii_alphanumeric())
+        && slice.iter().any(|b| b.is_ascii_alphabetic())
+        && slice.iter().any(|b| b.is_ascii_digit())
+        && code_boundary(bytes, i + 5)
+    {
+        return Some(text[i..i + 5].to_string());
+    }
+    None
+}
+
 /// Detect a code-shaped token in `text`.
 pub fn detect_2fa(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
-    let n = bytes.len();
-    let boundary_after =
-        |pos: usize| -> bool { pos >= n || matches!(bytes[pos], b' ' | b'.' | b',') };
-    for i in 0..n {
-        if !is_ascii_alnum(bytes[i]) {
+    for i in 0..bytes.len() {
+        if !is_ascii_alnum(bytes[i]) || (i > 0 && bytes[i - 1] != b' ') {
             continue;
         }
-        if i > 0 && bytes[i - 1] != b' ' {
-            continue;
-        }
-        // Grouped digit code: DDD-DDD or DDD DDD.
-        if i + 7 <= n
-            && bytes[i].is_ascii_digit()
-            && bytes[i + 1].is_ascii_digit()
-            && bytes[i + 2].is_ascii_digit()
-            && matches!(bytes[i + 3], b'-' | b' ')
-            && bytes[i + 4].is_ascii_digit()
-            && bytes[i + 5].is_ascii_digit()
-            && bytes[i + 6].is_ascii_digit()
-            && boundary_after(i + 7)
-        {
-            let code: String = text[i..i + 7]
-                .chars()
-                .filter(char::is_ascii_alphanumeric)
-                .collect();
+        if let Some(code) = grouped_digit_code(text, bytes, i) {
             return Some(code);
         }
-        // Plain digit code: 4 to 8 digits, longest first.
-        for len in (4..=8).rev() {
-            if i + len <= n
-                && bytes[i..i + len].iter().all(u8::is_ascii_digit)
-                && boundary_after(i + len)
-            {
-                return Some(text[i..i + len].to_string());
-            }
+        if let Some(code) = plain_digit_code(text, bytes, i) {
+            return Some(code);
         }
-        // Mixed alphanumeric code of exactly five characters.
-        if i + 5 <= n
-            && bytes[i..i + 5].iter().all(|b| b.is_ascii_alphanumeric())
-            && bytes[i..i + 5].iter().any(|b| b.is_ascii_alphabetic())
-            && bytes[i..i + 5].iter().any(|b| b.is_ascii_digit())
-            && boundary_after(i + 5)
-        {
-            return Some(text[i..i + 5].to_string());
+        if let Some(code) = mixed_alphanumeric_code(text, bytes, i) {
+            return Some(code);
         }
     }
     None

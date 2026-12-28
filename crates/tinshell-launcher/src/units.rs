@@ -621,40 +621,41 @@ fn is_literal_shape(text: &str) -> bool {
         && text[2..].chars().all(|ch| ch.is_ascii_alphanumeric())
 }
 
-fn numeral_conversions(s: &str) -> Option<Vec<UnitConversion>> {
-    if let Some((left, target)) = split_once_sep(s) {
-        let head = left.trim();
-        if is_literal_shape(head) {
-            let value = parse_literal(head)?;
-            let wanted = numeral_base(target)?;
-            return Some(numeral_row(value, wanted));
-        }
-        if !head.is_empty() && head.len() <= 15 && head.chars().all(|ch| "IVXLCDM".contains(ch)) {
-            let value = from_roman(head)?;
-            let wanted = numeral_base(target)?;
-            return Some(numeral_row(value, wanted));
-        }
-        if !head.is_empty() && head.chars().all(|ch| ch.is_ascii_digit()) {
-            let value: i64 = head.parse().ok()?;
-            if matches!(
-                norm_token(target).as_str(),
-                "char" | "character" | "ascii" | "unicode" | "codepoint"
-            ) {
-                let ch = char_for(value)?;
-                let reps: Vec<String> = ["dec", "hex", "bin", "roman"]
-                    .iter()
-                    .filter_map(|base| numeral_repr(value, base))
-                    .collect();
-                return Some(vec![UnitConversion {
-                    title: ch,
-                    description: Some(reps.join("  ·  ")),
-                }]);
-            }
-            let wanted = numeral_base(target)?;
-            return Some(numeral_row(value, wanted));
-        }
-        return None;
+fn numeral_pair_conversion(left: &str, target: &str) -> Option<Vec<UnitConversion>> {
+    let head = left.trim();
+    if is_literal_shape(head) {
+        let value = parse_literal(head)?;
+        let wanted = numeral_base(target)?;
+        return Some(numeral_row(value, wanted));
     }
+    if !head.is_empty() && head.len() <= 15 && head.chars().all(|ch| "IVXLCDM".contains(ch)) {
+        let value = from_roman(head)?;
+        let wanted = numeral_base(target)?;
+        return Some(numeral_row(value, wanted));
+    }
+    if !head.is_empty() && head.chars().all(|ch| ch.is_ascii_digit()) {
+        let value: i64 = head.parse().ok()?;
+        if matches!(
+            norm_token(target).as_str(),
+            "char" | "character" | "ascii" | "unicode" | "codepoint"
+        ) {
+            let ch = char_for(value)?;
+            let reps: Vec<String> = ["dec", "hex", "bin", "roman"]
+                .iter()
+                .filter_map(|base| numeral_repr(value, base))
+                .collect();
+            return Some(vec![UnitConversion {
+                title: ch,
+                description: Some(reps.join("  ·  ")),
+            }]);
+        }
+        let wanted = numeral_base(target)?;
+        return Some(numeral_row(value, wanted));
+    }
+    None
+}
+
+fn numeral_bare_conversion(s: &str) -> Option<Vec<UnitConversion>> {
     if is_literal_shape(s) {
         let value = parse_literal(s)?;
         let bases = match s.as_bytes()[1].to_ascii_lowercase() {
@@ -680,6 +681,13 @@ fn numeral_conversions(s: &str) -> Option<Vec<UnitConversion>> {
         );
     }
     None
+}
+
+fn numeral_conversions(s: &str) -> Option<Vec<UnitConversion>> {
+    if let Some((left, target)) = split_once_sep(s) {
+        return numeral_pair_conversion(left, target);
+    }
+    numeral_bare_conversion(s)
 }
 
 fn by_display(display: &str) -> Option<Ref> {
@@ -809,6 +817,7 @@ fn aspect_ratio(s: &str) -> Option<Vec<UnitConversion>> {
     }])
 }
 
+#[derive(Clone, Copy)]
 struct Ingredient {
     names: &'static [&'static str],
     label: &'static str,
@@ -868,11 +877,104 @@ const INGREDIENTS: [Ingredient; 10] = [
     },
 ];
 
-fn ingredient_conversion(s: &str) -> Option<Vec<UnitConversion>> {
-    let (head, target_text) = match split_once_sep(s) {
-        Some((head, target)) => (head.trim(), Some(target.trim())),
-        None => (s.trim(), None),
-    };
+struct IngredientMeasure {
+    millilitres: f64,
+    density: f64,
+    note: String,
+    chart: String,
+}
+
+impl IngredientMeasure {
+    fn mass_in(&self, unit: &Unit) -> f64 {
+        (self.millilitres * self.density) / 1000.0 / unit.factor
+    }
+
+    fn volume_in(&self, unit: &Unit) -> f64 {
+        self.millilitres / 1000.0 / unit.factor
+    }
+
+    fn description(&self, convention: &str) -> String {
+        format!("{}  ·  {}{convention}", self.note, self.chart)
+    }
+}
+
+struct IngredientQuery {
+    amount_text: String,
+    amount: f64,
+    from: Unit,
+    from_index: usize,
+    ingredient: Ingredient,
+    measure: IngredientMeasure,
+}
+
+impl IngredientQuery {
+    fn target_rows(&self, target_text: &str) -> Option<Vec<UnitConversion>> {
+        let Some(Ref::Unit(to_index)) = resolve_unit(target_text) else {
+            return None;
+        };
+        let to = table().units[to_index].clone();
+        if to.family == self.from.family {
+            return Some(vec![linear_row(
+                &self.amount_text,
+                self.amount,
+                Ref::Unit(self.from_index),
+                Ref::Unit(to_index),
+            )]);
+        }
+        let (value, convention) = if self.from.family == Family::Volume && to.family == Family::Mass
+        {
+            (self.measure.mass_in(&to), self.from.note)
+        } else if self.from.family == Family::Mass && to.family == Family::Volume {
+            (self.measure.volume_in(&to), to.note)
+        } else {
+            return None;
+        };
+        let convention = convention
+            .map(|note| format!("  ·  {note}"))
+            .unwrap_or_default();
+        Some(vec![UnitConversion {
+            title: format!(
+                "{} {} {} = {} {}",
+                self.amount_text,
+                self.from.display,
+                self.ingredient.label,
+                fmt_number(value),
+                to.display
+            ),
+            description: Some(self.measure.description(&convention)),
+        }])
+    }
+
+    fn mass_rows(&self) -> Vec<UnitConversion> {
+        let convention = self
+            .from
+            .note
+            .map(|note| format!("  ·  {note}"))
+            .unwrap_or_default();
+        let mut rows = Vec::new();
+        for display in ["g", "oz"] {
+            if let Some(Ref::Unit(to_index)) = by_display(display) {
+                let to = table().units[to_index].clone();
+                if to.family == Family::Mass {
+                    rows.push(UnitConversion {
+                        title: format!(
+                            "{} {} {} = {} {}",
+                            self.amount_text,
+                            self.from.display,
+                            self.ingredient.label,
+                            fmt_number(self.measure.mass_in(&to)),
+                            to.display
+                        ),
+                        description: Some(self.measure.description(&convention)),
+                    });
+                }
+            }
+        }
+        rows
+    }
+}
+
+fn ingredient_query(head: &str) -> Option<IngredientQuery> {
     let (amount_text, from_token, after) = parse_ingredient_unit(head)?;
     let Some(Ref::Unit(from_index)) = resolve_unit(&from_token) else {
         return None;
@@ -886,7 +988,7 @@ fn ingredient_conversion(s: &str) -> Option<Vec<UnitConversion>> {
         return None;
     }
     let ingredient_norm = norm_token(after);
-    let ingredient = INGREDIENTS
+    let ingredient = *INGREDIENTS
         .iter()
         .find(|item| item.names.iter().any(|name| *name == ingredient_norm))?;
     let amount = parse_amount(&amount_text)?;
@@ -896,74 +998,36 @@ fn ingredient_conversion(s: &str) -> Option<Vec<UnitConversion>> {
     } else {
         (amount * from.factor * 1000.0) / density
     };
-    let density_text = {
-        let rounded = (density * 10000.0).round() / 10000.0;
-        fmt_number(rounded)
+    let density_text = fmt_number((density * 10000.0).round() / 10000.0);
+    let measure = IngredientMeasure {
+        millilitres,
+        density,
+        note: format!("{}, {} g/mL", ingredient.label, density_text),
+        chart: format!("1 US cup = {} g", fmt_number(ingredient.grams_per_us_cup)),
     };
-    let note = format!("{}, {} g/mL", ingredient.label, density_text);
-    let chart = format!("1 US cup = {} g", fmt_number(ingredient.grams_per_us_cup));
-    let mass_in = |unit: &Unit| (millilitres * density) / 1000.0 / unit.factor;
-    let volume_in = |unit: &Unit| millilitres / 1000.0 / unit.factor;
+    Some(IngredientQuery {
+        amount_text,
+        amount,
+        from,
+        from_index,
+        ingredient,
+        measure,
+    })
+}
+
+fn ingredient_conversion(s: &str) -> Option<Vec<UnitConversion>> {
+    let (head, target_text) = match split_once_sep(s) {
+        Some((head, target)) => (head.trim(), Some(target.trim())),
+        None => (s.trim(), None),
+    };
+    let query = ingredient_query(head)?;
     if let Some(target_text) = target_text {
-        let Some(Ref::Unit(to_index)) = resolve_unit(target_text) else {
-            return None;
-        };
-        let to = table().units[to_index].clone();
-        if to.family == from.family {
-            return Some(vec![linear_row(
-                &amount_text,
-                amount,
-                Ref::Unit(from_index),
-                Ref::Unit(to_index),
-            )]);
-        }
-        let (value, convention) = if from.family == Family::Volume && to.family == Family::Mass {
-            (mass_in(&to), from.note)
-        } else if from.family == Family::Mass && to.family == Family::Volume {
-            (volume_in(&to), to.note)
-        } else {
-            return None;
-        };
-        let convention = convention
-            .map(|note| format!("  ·  {note}"))
-            .unwrap_or_default();
-        return Some(vec![UnitConversion {
-            title: format!(
-                "{amount_text} {} {} = {} {}",
-                from.display,
-                ingredient.label,
-                fmt_number(value),
-                to.display
-            ),
-            description: Some(format!("{note}  ·  {chart}{convention}")),
-        }]);
+        return query.target_rows(target_text);
     }
-    if from.family != Family::Volume {
+    if query.from.family != Family::Volume {
         return None;
     }
-    let convention = from
-        .note
-        .map(|note| format!("  ·  {note}"))
-        .unwrap_or_default();
-    let mut rows = Vec::new();
-    for display in ["g", "oz"] {
-        if let Some(Ref::Unit(to_index)) = by_display(display) {
-            let to = table().units[to_index].clone();
-            if to.family == Family::Mass {
-                rows.push(UnitConversion {
-                    title: format!(
-                        "{amount_text} {} {} = {} {}",
-                        from.display,
-                        ingredient.label,
-                        fmt_number(mass_in(&to)),
-                        to.display
-                    ),
-                    description: Some(format!("{note}  ·  {chart}{convention}")),
-                });
-            }
-        }
-    }
-    Some(rows)
+    Some(query.mass_rows())
 }
 
 fn parse_ingredient_unit(head: &str) -> Option<(String, String, String)> {
@@ -1126,10 +1190,70 @@ fn photon_row(amount_text: &str, amount: f64, from: Ref, to: Ref) -> Option<Unit
     })
 }
 
+fn normalize_unit_query(query: &str) -> String {
+    let s = query.trim().replace("->", " -> ").replace('→', " -> ");
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn resolve_source_reference(
+    token: &str,
+    target_family: Option<Family>,
+    raw_target: Option<Ref>,
+) -> Option<(Ref, bool)> {
+    let spelling = resolve_spelling(token);
+    let known_reference = if spelling.known {
+        spelling.reference
+    } else {
+        None
+    };
+    let mut from = resolve_contexts(token, target_family).or(known_reference);
+    if from.is_none() {
+        from = resolve_scale_short(token, !matches!(raw_target, Some(Ref::Temp(_))));
+    }
+    let from_guessed = from.is_none() && spelling.reference.is_some();
+    if from.is_none() {
+        from = spelling.reference;
+    }
+    Some((from?, from_guessed))
+}
+
+fn resolve_target_reference(to_token: &str, from: Ref, raw_target: Option<Ref>) -> Option<Ref> {
+    let from_family = match from {
+        Ref::Unit(index) => Some(table().units[index].family),
+        Ref::Temp(_) => None,
+    };
+    resolve_contexts(to_token, from_family)
+        .or_else(|| match from {
+            Ref::Temp(_) => resolve_scale_short(to_token, false),
+            Ref::Unit(_) => None,
+        })
+        .or(raw_target)
+}
+
+fn conversion_rows(parsed: &Parsed, amount: f64, from: Ref, to: Ref) -> Vec<UnitConversion> {
+    match (from, to) {
+        (Ref::Temp(from_scale), Ref::Temp(to_scale)) => vec![temperature_row(
+            &parsed.amount_text,
+            amount,
+            from_scale,
+            to_scale,
+        )],
+        (Ref::Unit(from_index), Ref::Unit(to_index)) => {
+            if let Some(photon) = photon_row(&parsed.amount_text, amount, from, to) {
+                return vec![photon];
+            }
+            if table().units[from_index].family != table().units[to_index].family {
+                return Vec::new();
+            }
+            vec![linear_row(&parsed.amount_text, amount, from, to)]
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Conversion rows for `query`; empty when the table does not know it.
 pub fn unit_conversions(query: &str) -> Vec<UnitConversion> {
-    let mut s = query.trim().replace("->", " -> ").replace('→', " -> ");
-    s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let s = normalize_unit_query(query);
     if s.is_empty() {
         return Vec::new();
     }
@@ -1157,69 +1281,24 @@ pub fn unit_conversions(query: &str) -> Vec<UnitConversion> {
         Ref::Unit(index) => Some(table().units[index].family),
         Ref::Temp(_) => None,
     });
-    let spelling = resolve_spelling(&parsed.from_token);
-    let known_reference = if spelling.known {
-        spelling.reference
-    } else {
-        None
-    };
-    let mut from = resolve_contexts(&parsed.from_token, target_family).or(known_reference);
-    if from.is_none() {
-        from = resolve_scale_short(
-            &parsed.from_token,
-            !matches!(raw_target, Some(Ref::Temp(_))),
-        );
-    }
-    let from_guessed = from.is_none() && spelling.reference.is_some();
-    if from.is_none() {
-        from = spelling.reference;
-    }
-    let Some(from) = from else {
+    let Some((from, from_guessed)) =
+        resolve_source_reference(&parsed.from_token, target_family, raw_target)
+    else {
         return Vec::new();
     };
-    if from_guessed && parsed.to_token.is_none() && !spelling.prefix {
-        return Vec::new();
-    }
-    if parsed.to_token.is_none() {
+    let Some(to_token) = parsed.to_token.as_deref() else {
+        if from_guessed && !resolve_spelling(&parsed.from_token).prefix {
+            return Vec::new();
+        }
         return rows_for_no_target(from, &parsed.amount_text, amount);
-    }
-    let to_token = parsed.to_token.as_deref().unwrap_or("");
-    let from_family = match from {
-        Ref::Unit(index) => Some(table().units[index].family),
-        Ref::Temp(_) => None,
     };
-    let to = resolve_contexts(to_token, from_family)
-        .or_else(|| match from {
-            Ref::Temp(_) => resolve_scale_short(to_token, false),
-            Ref::Unit(_) => None,
-        })
-        .or(raw_target);
-    let Some(to) = to else {
+    let Some(to) = resolve_target_reference(to_token, from, raw_target) else {
         return Vec::new();
     };
     if from_guessed && !target_spelling.is_some_and(|spelling| spelling.known) {
         return Vec::new();
     }
-    match (from, to) {
-        (Ref::Temp(from_scale), Ref::Temp(to_scale)) => {
-            vec![temperature_row(
-                &parsed.amount_text,
-                amount,
-                from_scale,
-                to_scale,
-            )]
-        }
-        (Ref::Unit(from_index), Ref::Unit(to_index)) => {
-            if let Some(photon) = photon_row(&parsed.amount_text, amount, from, to) {
-                return vec![photon];
-            }
-            if table().units[from_index].family != table().units[to_index].family {
-                return Vec::new();
-            }
-            vec![linear_row(&parsed.amount_text, amount, from, to)]
-        }
-        _ => Vec::new(),
-    }
+    conversion_rows(&parsed, amount, from, to)
 }
 
 #[cfg(test)]

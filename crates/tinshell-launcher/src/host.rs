@@ -175,24 +175,7 @@ impl LauncherApp {
             return false;
         }
         match kind {
-            PointerKind::Enter | PointerKind::Motion => {
-                if !self.window.visible {
-                    return false;
-                }
-                let size = self.surface_size;
-                let dragging = self.window_context(|window, ctx| {
-                    if window.pointer_drag_text(point, size.0, size.1, ctx.config) {
-                        return true;
-                    }
-                    window.pointer_move(point, size.0, size.1, ctx.config);
-                    false
-                });
-                if dragging {
-                    self.flush_pending_effects();
-                    self.persist_history();
-                }
-                true
-            }
+            PointerKind::Enter | PointerKind::Motion => self.handle_pointer_motion(point),
             PointerKind::Leave => {
                 self.pressed_pointer = None;
                 self.window_context(|window, _| window.pointer_leave());
@@ -209,57 +192,92 @@ impl LauncherApp {
                 true
             }
             PointerKind::Release(button) if *button == PRIMARY_POINTER_BUTTON => {
-                let press = self.pressed_pointer.take();
-                let dragged = self.window_context(|window, _| window.pointer_release_text());
-                if dragged {
-                    self.flush_pending_effects();
-                    self.persist_history();
-                    return true;
-                }
-                if press.is_none() || !self.window.visible {
-                    return false;
-                }
-                self.click_at(point, self.modifiers.shift)
+                self.handle_pointer_release(point)
             }
-            PointerKind::Axis { dy, .. } => {
-                if !self.window.visible || *dy == 0.0 {
-                    return false;
-                }
-                self.window.cancel_flicks();
-                let size = self.surface_size;
-                self.window_context(|window, ctx| {
-                    window.handle_scroll(point, *dy, ScrollUnit::Wheel, size.0, size.1, ctx.config)
-                });
-                true
-            }
+            PointerKind::Axis { dy, .. } => self.handle_pointer_axis(point, *dy),
             PointerKind::ScrollAxis {
                 dx,
                 dy,
                 source,
                 stop,
                 timestamp_ms,
-            } => {
-                if !self.window.visible {
-                    return false;
-                }
-                let source = tinshell_ui::scroll::ScrollSource::from(*source);
-                let size = self.surface_size;
-                self.window.anim_clock_ms = *timestamp_ms;
-                self.window.touchpad_scroll(crate::window::TouchpadScroll {
-                    point,
-                    dx: *dx,
-                    dy: *dy,
-                    source,
-                    stop: *stop,
-                    timestamp_ms: *timestamp_ms,
-                    width: size.0,
-                    height: size.1,
-                    store: &self.config,
-                });
-                true
-            }
+            } => self.handle_pointer_scroll_axis(point, *dx, *dy, *source, *stop, *timestamp_ms),
             _ => false,
         }
+    }
+
+    fn handle_pointer_motion(&mut self, point: Point) -> bool {
+        if !self.window.visible {
+            return false;
+        }
+        let size = self.surface_size;
+        let dragging = self.window_context(|window, ctx| {
+            if window.pointer_drag_text(point, size.0, size.1, ctx.config) {
+                return true;
+            }
+            window.pointer_move(point, size.0, size.1, ctx.config);
+            false
+        });
+        if dragging {
+            self.flush_pending_effects();
+            self.persist_history();
+        }
+        true
+    }
+
+    fn handle_pointer_release(&mut self, point: Point) -> bool {
+        let press = self.pressed_pointer.take();
+        let dragged = self.window_context(|window, _| window.pointer_release_text());
+        if dragged {
+            self.flush_pending_effects();
+            self.persist_history();
+            return true;
+        }
+        if press.is_none() || !self.window.visible {
+            return false;
+        }
+        self.click_at(point, self.modifiers.shift)
+    }
+
+    fn handle_pointer_axis(&mut self, point: Point, dy: f64) -> bool {
+        if !self.window.visible || dy == 0.0 {
+            return false;
+        }
+        self.window.cancel_flicks();
+        let size = self.surface_size;
+        self.window_context(|window, ctx| {
+            window.handle_scroll(point, dy, ScrollUnit::Wheel, size.0, size.1, ctx.config)
+        });
+        true
+    }
+
+    fn handle_pointer_scroll_axis(
+        &mut self,
+        point: Point,
+        dx: f64,
+        dy: f64,
+        source: tinshell_app::AxisSource,
+        stop: bool,
+        timestamp_ms: u64,
+    ) -> bool {
+        if !self.window.visible {
+            return false;
+        }
+        let source = tinshell_ui::scroll::ScrollSource::from(source);
+        let size = self.surface_size;
+        self.window.anim_clock_ms = timestamp_ms;
+        self.window.touchpad_scroll(crate::window::TouchpadScroll {
+            point,
+            dx,
+            dy,
+            source,
+            stop,
+            timestamp_ms,
+            width: size.0,
+            height: size.1,
+            store: &self.config,
+        });
+        true
     }
 
     fn handle_touch_event(&mut self, phase: TouchPhase, point: Point) -> bool {

@@ -2,6 +2,12 @@
 
 use super::*;
 
+#[derive(Default)]
+struct EventOutcome {
+    playing_now: bool,
+    position_changed: bool,
+}
+
 impl MediaApp {
     pub fn poll_positions(&mut self) {
         for window in &mut self.windows {
@@ -18,6 +24,46 @@ impl MediaApp {
         self.pump_events();
     }
 
+    fn apply_media_event(&mut self, index: usize, event: MediaEvent, outcome: &mut EventOutcome) {
+        match event {
+            MediaEvent::State { playing } => {
+                self.pending_mpris_state = true;
+                if playing {
+                    outcome.playing_now = true;
+                }
+            }
+            MediaEvent::Position { time_pos, duration } => {
+                let previous = self.windows[index].state.time_pos;
+                self.windows[index].state.apply_position(time_pos, duration);
+                if self.windows[index].state.mode == MediaWindowMode::Transport
+                    && previous != self.windows[index].state.time_pos
+                {
+                    outcome.position_changed = true;
+                }
+            }
+            MediaEvent::Title(_) => {
+                self.pending_mpris_metadata = true;
+            }
+            MediaEvent::Volume { .. } => {
+                self.pending_mpris_volume = true;
+            }
+            MediaEvent::Playlist { .. } | MediaEvent::Ended => {}
+            MediaEvent::Error(_) => {}
+            MediaEvent::VideoFrame(frame) => {
+                if frame.is_some() {
+                    self.frame_counter = self.frame_counter.wrapping_add(1);
+                }
+                self.windows[index].state.apply_video_frame(frame);
+            }
+            MediaEvent::Art(frame) => {
+                if frame.is_some() {
+                    self.frame_counter = self.frame_counter.wrapping_add(1);
+                }
+                self.windows[index].state.apply_art_frame(frame);
+            }
+        }
+    }
+
     pub(super) fn pump_events(&mut self) {
         let mut focus_playing: Option<usize> = None;
         for index in 0..self.windows.len() {
@@ -27,51 +73,14 @@ impl MediaApp {
                 continue;
             }
             let id = self.windows[index].id;
-            let mut playing_now = false;
-            let mut position_changed = false;
+            let mut outcome = EventOutcome::default();
             for event in events {
-                match event {
-                    MediaEvent::State { playing } => {
-                        self.pending_mpris_state = true;
-                        if playing {
-                            playing_now = true;
-                        }
-                    }
-                    MediaEvent::Position { time_pos, duration } => {
-                        let previous = self.windows[index].state.time_pos;
-                        self.windows[index].state.apply_position(time_pos, duration);
-                        if self.windows[index].state.mode == MediaWindowMode::Transport
-                            && previous != self.windows[index].state.time_pos
-                        {
-                            position_changed = true;
-                        }
-                    }
-                    MediaEvent::Title(_) => {
-                        self.pending_mpris_metadata = true;
-                    }
-                    MediaEvent::Volume { .. } => {
-                        self.pending_mpris_volume = true;
-                    }
-                    MediaEvent::Playlist { .. } | MediaEvent::Ended => {}
-                    MediaEvent::Error(_) => {}
-                    MediaEvent::VideoFrame(frame) => {
-                        if frame.is_some() {
-                            self.frame_counter = self.frame_counter.wrapping_add(1);
-                        }
-                        self.windows[index].state.apply_video_frame(frame);
-                    }
-                    MediaEvent::Art(frame) => {
-                        if frame.is_some() {
-                            self.frame_counter = self.frame_counter.wrapping_add(1);
-                        }
-                        self.windows[index].state.apply_art_frame(frame);
-                    }
-                }
+                self.apply_media_event(index, event, &mut outcome);
             }
-            if playing_now {
+            if outcome.playing_now {
                 focus_playing = Some(id);
             }
-            if position_changed {
+            if outcome.position_changed {
                 self.mark_state_changed();
             }
         }

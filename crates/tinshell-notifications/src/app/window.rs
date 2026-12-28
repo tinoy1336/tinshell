@@ -157,20 +157,24 @@ impl WindowApplication for NotificationsApp {
     }
 }
 
+fn centre_event_cancels_flick(event: &WindowEvent) -> bool {
+    matches!(
+        event,
+        WindowEvent::Key { pressed: true, .. }
+            | WindowEvent::Pointer {
+                kind: PointerKind::Press(_),
+                ..
+            }
+            | WindowEvent::Touch {
+                phase: tinshell_app::TouchPhase::Down,
+                ..
+            }
+    )
+}
+
 impl NotificationsApp {
     fn handle_centre_window_event(&mut self, event: &WindowEvent) {
-        if matches!(
-            event,
-            WindowEvent::Key { pressed: true, .. }
-                | WindowEvent::Pointer {
-                    kind: PointerKind::Press(_),
-                    ..
-                }
-                | WindowEvent::Touch {
-                    phase: tinshell_app::TouchPhase::Down,
-                    ..
-                }
-        ) {
+        if centre_event_cancels_flick(event) {
             self.centre_flick.cancel();
         }
         match event {
@@ -184,83 +188,102 @@ impl NotificationsApp {
                 pressed: true,
                 modifiers,
                 ..
-            } => {
-                let Some(key) = map_window_key(*keysym, utf8.as_deref()) else {
-                    return;
-                };
-                let mods = map_window_modifiers(*modifiers);
-                let _ = self.handle_centre_key(key, mods);
-            }
+            } => self.handle_centre_key_event(*keysym, utf8.as_deref(), *modifiers),
             WindowEvent::Key { .. } => {}
-            WindowEvent::Pointer { kind, x, y, .. } => match kind {
-                PointerKind::Enter | PointerKind::Motion => self.centre.hover_at(*x, *y),
-                PointerKind::Leave => self.centre.hovered_hit = None,
-                PointerKind::Press(button) if *button == 0x110 => {
-                    let action = self.centre.click(*x, *y);
-                    self.apply_centre_action(action);
-                }
-                PointerKind::Axis { dy, .. } if *dy != 0.0 => {
-                    self.centre_flick.input(
-                        0.0,
-                        *dy,
-                        tinshell_ui::scroll::ScrollSource::Wheel,
-                        false,
-                        self.flick_clock_ms,
-                    );
+            WindowEvent::Pointer { kind, x, y, .. } => {
+                self.handle_centre_pointer_event(kind, *x, *y)
+            }
+            WindowEvent::Touch { phase, x, y, .. } => {
+                self.handle_centre_touch_event(*phase, *x, *y)
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_centre_key_event(
+        &mut self,
+        keysym: Option<u32>,
+        utf8: Option<&str>,
+        modifiers: KeyModifiers,
+    ) {
+        let Some(key) = map_window_key(keysym, utf8) else {
+            return;
+        };
+        let mods = map_window_modifiers(modifiers);
+        let _ = self.handle_centre_key(key, mods);
+    }
+
+    fn handle_centre_pointer_event(&mut self, kind: &PointerKind, x: f64, y: f64) {
+        match kind {
+            PointerKind::Enter | PointerKind::Motion => self.centre.hover_at(x, y),
+            PointerKind::Leave => self.centre.hovered_hit = None,
+            PointerKind::Press(button) if *button == 0x110 => {
+                let action = self.centre.click(x, y);
+                self.apply_centre_action(action);
+            }
+            PointerKind::Axis { dy, .. } if *dy != 0.0 => {
+                self.centre_flick.input(
+                    0.0,
+                    *dy,
+                    tinshell_ui::scroll::ScrollSource::Wheel,
+                    false,
+                    self.flick_clock_ms,
+                );
+                let _ = self.centre.scroll_frame_by(*dy);
+            }
+            PointerKind::ScrollAxis {
+                dx,
+                dy,
+                source,
+                stop,
+                timestamp_ms,
+            } => {
+                self.flick_clock_ms = *timestamp_ms;
+                let source = tinshell_ui::scroll::ScrollSource::from(*source);
+                self.centre_flick
+                    .input(*dx, *dy, source, *stop, *timestamp_ms);
+                if *dy != 0.0 {
                     let _ = self.centre.scroll_frame_by(*dy);
                 }
-                PointerKind::ScrollAxis {
-                    dx,
-                    dy,
-                    source,
-                    stop,
-                    timestamp_ms,
-                } => {
-                    self.flick_clock_ms = *timestamp_ms;
-                    let source = tinshell_ui::scroll::ScrollSource::from(*source);
-                    self.centre_flick
-                        .input(*dx, *dy, source, *stop, *timestamp_ms);
-                    if *dy != 0.0 {
-                        let _ = self.centre.scroll_frame_by(*dy);
-                    }
+            }
+            PointerKind::Release(_) | PointerKind::Press(_) | PointerKind::Axis { .. } => {}
+        }
+    }
+
+    fn handle_centre_touch_event(&mut self, phase: tinshell_app::TouchPhase, x: f64, y: f64) {
+        match phase {
+            tinshell_app::TouchPhase::Down => {
+                self.centre_touch = Some(CentreTouch {
+                    start_y: y,
+                    last_y: y,
+                    dragging: false,
+                });
+            }
+            tinshell_app::TouchPhase::Motion => {
+                let Some(touch) = self.centre_touch.as_mut() else {
+                    return;
+                };
+                let dy = touch.last_y - y;
+                touch.last_y = y;
+                if (touch.last_y - touch.start_y).abs() >= CENTRE_TOUCH_DRAG_PX {
+                    touch.dragging = true;
                 }
-                PointerKind::Release(_) | PointerKind::Press(_) | PointerKind::Axis { .. } => {}
-            },
-            WindowEvent::Touch { phase, x, y, .. } => match phase {
-                tinshell_app::TouchPhase::Down => {
-                    self.centre_touch = Some(CentreTouch {
-                        start_y: *y,
-                        last_y: *y,
-                        dragging: false,
-                    });
+                if touch.dragging && dy != 0.0 {
+                    let _ = self.centre.scroll_frame_by(dy);
                 }
-                tinshell_app::TouchPhase::Motion => {
-                    let Some(touch) = self.centre_touch.as_mut() else {
-                        return;
-                    };
-                    let dy = touch.last_y - *y;
-                    touch.last_y = *y;
-                    if (touch.last_y - touch.start_y).abs() >= CENTRE_TOUCH_DRAG_PX {
-                        touch.dragging = true;
-                    }
-                    if touch.dragging && dy != 0.0 {
-                        let _ = self.centre.scroll_frame_by(dy);
-                    }
+            }
+            tinshell_app::TouchPhase::Up => {
+                let Some(touch) = self.centre_touch.take() else {
+                    return;
+                };
+                if !touch.dragging {
+                    let action = self.centre.click(x, y);
+                    self.apply_centre_action(action);
                 }
-                tinshell_app::TouchPhase::Up => {
-                    let Some(touch) = self.centre_touch.take() else {
-                        return;
-                    };
-                    if !touch.dragging {
-                        let action = self.centre.click(*x, *y);
-                        self.apply_centre_action(action);
-                    }
-                }
-                tinshell_app::TouchPhase::Cancel => {
-                    self.centre_touch = None;
-                }
-            },
-            _ => {}
+            }
+            tinshell_app::TouchPhase::Cancel => {
+                self.centre_touch = None;
+            }
         }
     }
 
