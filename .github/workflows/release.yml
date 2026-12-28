@@ -23,6 +23,7 @@ jobs:
       - name: Install git
         run: |
           pacman -Syu --noconfirm --needed git
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Checkout
         uses: actions/checkout@v4
