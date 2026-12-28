@@ -197,7 +197,7 @@ pub fn register_all(domains: &mut BTreeMap<String, Box<dyn Domain>>) {
         Box::new(battery::BatteryDomain),
         Box::new(bluetooth::BluetoothDomain),
         Box::new(brightness::BrightnessDomain),
-        Box::new(cpu::CpuDomain),
+        Box::new(cpu::CpuDomain::default()),
         Box::new(fs::FsDomain),
         Box::new(keyboard::KeyboardDomain),
         Box::new(media_window::MediaWindowDomain),

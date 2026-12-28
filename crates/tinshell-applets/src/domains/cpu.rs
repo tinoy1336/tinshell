@@ -121,7 +121,34 @@ fn read_cpu_temperature() -> Option<f64> {
     parse_temperature(&read_file_trimmed(path))
 }
 
-pub struct CpuDomain;
+#[derive(Debug, Default)]
+pub struct CpuDomain {
+    previous: Option<(u64, u64)>,
+    last: i64,
+}
+
+impl CpuDomain {
+    /// Utilization since the previous call; the first call seeds the baseline.
+    fn sample_utilization(&mut self, data: &str) -> i64 {
+        let (idle, total) = parse_cpu_stats(data);
+        if total == 0 {
+            return self.last;
+        }
+        let value = match self.previous {
+            Some((prev_idle, prev_total)) if total > prev_total => {
+                self.previous = Some((idle, total));
+                cpu_utilization_between(prev_idle, prev_total, idle, total)
+            }
+            Some((_, prev_total)) if total == prev_total => return self.last,
+            _ => {
+                self.previous = Some((idle, total));
+                0
+            }
+        };
+        self.last = value;
+        value
+    }
+}
 
 impl Domain for CpuDomain {
     fn name(&self) -> &'static str {
@@ -149,8 +176,7 @@ impl Domain for CpuDomain {
         match member {
             "cpuUtilization" => {
                 let data = read_file_trimmed("/proc/stat");
-                let (idle, total) = parse_cpu_stats(&data);
-                Ok(json!(cpu_utilization_between(0, 0, idle, total)))
+                Ok(json!(self.sample_utilization(&data)))
             }
             "cpuTemperature" => Ok(match read_cpu_temperature() {
                 Some(value) => json!(value),
@@ -199,6 +225,36 @@ mod tests {
     }
 
     #[test]
+    fn utilization_uses_interval_between_consecutive_samples() {
+        let mut domain = CpuDomain::default();
+        assert_eq!(
+            domain.sample_utilization("cpu0 900 0 0 100 0 0 0 0\n"),
+            0,
+            "first sample seeds the baseline instead of reporting since-boot load"
+        );
+        assert_eq!(
+            domain.sample_utilization("cpu0 950 0 0 150 0 0 0 0\n"),
+            50,
+            "50 busy and 50 idle jiffies report 50 percent"
+        );
+        assert_eq!(
+            domain.sample_utilization("cpu0 1040 0 0 160 0 0 0 0\n"),
+            90,
+            "90 busy and 10 idle jiffies report 90 percent"
+        );
+        assert_eq!(
+            domain.sample_utilization("cpu0 1040 0 0 160 0 0 0 0\n"),
+            90,
+            "a repeated sample keeps the last utilization"
+        );
+        assert_eq!(
+            domain.sample_utilization("cpu0 10 0 0 90 0 0 0 0\n"),
+            0,
+            "a reset counter seeds a new baseline"
+        );
+    }
+
+    #[test]
     fn parses_meminfo_and_ram_utilization() {
         let data = "MemTotal:       16000000 kB\nMemFree:  100 kB\nMemAvailable:    4000000 kB\n";
         let (total, available) = parse_meminfo(data);
@@ -228,7 +284,7 @@ mod tests {
 
     #[test]
     fn domain_reads_live_stats_and_rejects_bad_interval() {
-        let mut domain = CpuDomain;
+        let mut domain = CpuDomain::default();
         let cpu = domain.call("cpuUtilization", &[json!(3000)]).unwrap();
         let value = cpu.as_i64().unwrap();
         assert!((0..=100).contains(&value));

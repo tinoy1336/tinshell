@@ -184,7 +184,7 @@ pub fn local_backend(is_lock: bool) -> Backend {
     let mut backend = Backend::empty();
     backend.register_domain(Box::new(BatteryDomain));
     backend.register_domain(Box::new(BrightnessDomain));
-    backend.register_domain(Box::new(CpuDomain));
+    backend.register_domain(Box::new(CpuDomain::default()));
     backend.register_domain(Box::new(SystemDomain));
     backend.register_domain(Box::new(PowerProfileDomain));
     backend.register_domain(Box::new(TlpDomain::default()));

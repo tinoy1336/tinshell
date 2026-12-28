@@ -1657,6 +1657,71 @@ mod tests {
         bytes
     }
 
+    fn render_performance_step(
+        cpu: f64,
+        ram: f64,
+        temp: Option<f64>,
+        config: &DockConfig,
+    ) -> Vec<u8> {
+        let (surface, cr) = Canvas::new_surface(34, 34).unwrap();
+        let canvas = Canvas::new(&cr);
+        canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+        draw_step_icon(
+            &canvas,
+            config,
+            "performance",
+            &crate::live::StepIcon::Performance {
+                cpu,
+                ram,
+                temp,
+                gpu_colour: "none".to_string(),
+            },
+            17.0,
+            17.0,
+            34.0,
+            1.0,
+            1.0,
+            false,
+        );
+        surface.flush();
+        let mut bytes = Vec::new();
+        surface
+            .with_data(|data| bytes.extend_from_slice(data))
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn performance_cpu_ring_arc_maps_from_utilization_value() {
+        let config = DockConfig::default();
+        let blue_pixels = |bytes: &[u8]| {
+            bytes
+                .chunks_exact(4)
+                .filter(|pixel| pixel[3] > 0 && blue_dominant(pixel))
+                .count()
+        };
+        let idle = render_performance_step(0.0, 0.0, Some(41.0), &config);
+        assert_eq!(blue_pixels(&idle), 0, "zero utilization paints no CPU arc");
+        let low = tinshell_applets::domains::cpu::cpu_utilization_between(0, 0, 90, 100) as f64;
+        let high = tinshell_applets::domains::cpu::cpu_utilization_between(0, 0, 55, 100) as f64;
+        assert_eq!((low, high), (10.0, 45.0));
+        let low_frame = render_performance_step(low, 0.0, Some(41.0), &config);
+        let high_frame = render_performance_step(high, 0.0, Some(41.0), &config);
+        let low_pixels = blue_pixels(&low_frame);
+        let high_pixels = blue_pixels(&high_frame);
+        assert!(low_pixels > 0, "real utilization paints the blue CPU arc");
+        assert!(
+            high_pixels > low_pixels * 2,
+            "CPU arc grows with utilization: 10%={low_pixels}px, 45%={high_pixels}px"
+        );
+        let warmer = render_performance_step(high, 0.0, Some(72.0), &config);
+        assert_ne!(
+            high_frame, warmer,
+            "temperature readout follows temperature"
+        );
+        assert_eq!(blue_pixels(&warmer), high_pixels);
+    }
+
     fn count_bluetooth_pixels(
         bytes: &[u8],
         inner: bool,

@@ -2110,6 +2110,9 @@ Dock and applets:
   notch layers scale each layer's shadow with its fade alpha and paint idle
   ticks only where the incoming run is unlit, and the overflow icon applies its
   passed clock fade once.
+- The CPU domain reports `cpuUtilization` as the interval between consecutive
+  `/proc/stat` samples and seeds its baseline on the first call, so performance
+  rings reflect live load rather than the since-boot average.
 - External tools used: `grim`, `slurp`, `wf-recorder`, `wl-paste`, `wl-copy`,
   `qalc`, `notify-send`, `hyprctl`, `systemctl`, `systemd-run`, `loginctl`,
   `brightnessctl`, `ydotool`, `wtype`, `yad`, `zenity`, `sudo`, `python3` and
