@@ -3,7 +3,9 @@
 use tinshell_draw::{Paint, RingSpec, TextStyleWeight};
 
 use crate::applet::{Applet, AppletIcon};
-use crate::domains::battery::{battery_ac_state, battery_colour, parse_js_int};
+use crate::domains::battery::{
+    ac_connected_while_discharging, battery_ac_state, battery_colour, parse_js_int,
+};
 use crate::domains::tlp::tlp_profile_colour;
 
 pub const THRESHOLD_SYSFS_PATH: &str = "/sys/class/power_supply/BAT0/charge_control_end_threshold";
@@ -11,12 +13,7 @@ pub const LOW_WARNING_KEY: &str = "lowBatteryWarned";
 pub const PLUGGED_SINCE_KEY: &str = "pluggedSince";
 pub const THRESHOLD_STEP: f64 = 5.0;
 
-const RING_THICKNESS: f64 = 2.5;
-const DISC_COLOUR: Paint = Paint::new(0.04, 0.05, 0.07, 0.10);
-const LABEL_SIZE: f64 = 11.0;
-const GLYPH_SIZE: f64 = 15.0;
-const SHADOW: Paint = Paint::new(0.0, 0.0, 0.0, 0.44);
-const PCT_TEXT: Paint = Paint::new(1.0, 1.0, 1.0, 1.0);
+use super::{DISC_COLOUR, GLYPH_SIZE, LABEL_SIZE, PCT_TEXT, RING_THICKNESS, SHADOW};
 const BATTERY_IDLE_GLYPH: &str = "\u{f0e7}";
 
 /// Battery percentage thresholds.
@@ -67,6 +64,7 @@ pub struct BatteryReading {
     pub percentage: f64,
     pub wattage: Option<f64>,
     pub status: String,
+    pub ac_online: Option<bool>,
 }
 
 impl BatteryReading {
@@ -75,6 +73,7 @@ impl BatteryReading {
             percentage,
             wattage: None,
             status: status.to_string(),
+            ac_online: None,
         }
     }
 }
@@ -85,6 +84,7 @@ impl Default for BatteryReading {
             percentage: 100.0,
             wattage: None,
             status: "Unknown".to_string(),
+            ac_online: None,
         }
     }
 }
@@ -156,6 +156,7 @@ pub fn battery_ring_bands(
                 percentage: end,
                 wattage: None,
                 status: reading.status.clone(),
+                ac_online: reading.ac_online,
             },
             thresholds,
             colours,
@@ -500,7 +501,13 @@ pub fn draw_battery_icon(
     let pct_text_alpha = 1.0 - fill;
     if overlay_alpha > 0.001 {
         draw_battery_ring(icon, state, cx, cy, radius, thickness, overlay_alpha);
-        let colour = state.watt_colour.with_alpha(0.9 * overlay_alpha);
+        let base = if ac_connected_while_discharging(state.reading.ac_online, &state.reading.status)
+        {
+            battery_watt_colour("red")
+        } else {
+            state.watt_colour
+        };
+        let colour = base.with_alpha(0.9 * overlay_alpha);
         let shadow = SHADOW.with_alpha(SHADOW.a * overlay_alpha);
         draw_battery_center(icon, state, cx, cy, colour, shadow);
     }
@@ -512,11 +519,13 @@ pub fn draw_battery_icon(
             cx,
             cy,
             &text,
-            &icon.style.font_family,
-            LABEL_SIZE,
-            colour,
-            TextStyleWeight::Normal,
-            None,
+            &tinshell_draw::GlyphStyle {
+                family: &icon.style.font_family,
+                size_px: LABEL_SIZE,
+                colour,
+                weight: TextStyleWeight::Normal,
+                shadow: None,
+            },
         );
     }
 }
@@ -545,8 +554,7 @@ fn draw_battery_ring(
         })
         .collect();
     icon.canvas.draw_rings(
-        cx,
-        cy,
+        tinshell_draw::Point::new(cx, cy),
         radius,
         thickness,
         &reserved,
@@ -554,8 +562,7 @@ fn draw_battery_ring(
         tinshell_draw::LineCapStyle::Round,
     );
     icon.canvas.draw_rings(
-        cx,
-        cy,
+        tinshell_draw::Point::new(cx, cy),
         radius,
         thickness,
         &[RingSpec {
@@ -586,11 +593,13 @@ fn draw_battery_center(
         cx,
         cy,
         &text,
-        family,
-        size,
-        colour,
-        TextStyleWeight::Normal,
-        Some((shadow, 1.0)),
+        &tinshell_draw::GlyphStyle {
+            family,
+            size_px: size,
+            colour,
+            weight: TextStyleWeight::Normal,
+            shadow: Some((shadow, 1.0)),
+        },
     );
 }
 

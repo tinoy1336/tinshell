@@ -6,11 +6,8 @@ use crate::applet::{Applet, AppletIcon};
 use crate::domains::power_profile::{Profile, profile_to_restore};
 use crate::domains::system::gpu_colour;
 
-const RING_THICKNESS: f64 = 2.5;
-const DISC_COLOUR: Paint = Paint::new(0.04, 0.05, 0.07, 0.10);
-const LABEL_SIZE: f64 = 11.0;
+use super::{DISC_COLOUR, LABEL_SIZE, RING_THICKNESS, SHADOW};
 const DEGREE_SIZE: f64 = 8.0;
-const SHADOW: Paint = Paint::new(0.0, 0.0, 0.0, 0.44);
 
 /// Threshold percentages for the CPU ring colour.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,18 +54,78 @@ impl TemperatureColour {
     }
 }
 
-/// CPU ring colour from the configured thresholds.
-pub fn cpu_ring_colour(cpu_pct: f64, thresholds: CpuThresholds) -> Paint {
-    if cpu_pct > thresholds.cpu_high {
-        Paint::new(1.0, 0.3, 0.3, 1.0)
-    } else if cpu_pct > thresholds.cpu_mid {
-        Paint::new(1.0, 0.7, 0.3, 1.0)
-    } else {
-        Paint::new(0.3, 0.8, 0.95, 1.0)
+/// RGB and alpha stops for the continuous CPU ring gradient.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CpuRingStops {
+    pub low: Paint,
+    pub mid: Paint,
+    pub high: Paint,
+}
+
+impl Default for CpuRingStops {
+    fn default() -> Self {
+        Self {
+            low: Paint::new(0.3, 0.8, 0.95, 1.0),
+            mid: Paint::new(1.0, 0.7, 0.3, 1.0),
+            high: Paint::new(1.0, 0.3, 0.3, 1.0),
+        }
     }
 }
 
-/// RAM ring colour.
+fn lerp_paint(from: Paint, to: Paint, t: f64) -> Paint {
+    let t = t.clamp(0.0, 1.0);
+    Paint::new(
+        from.r + (to.r - from.r) * t,
+        from.g + (to.g - from.g) * t,
+        from.b + (to.b - from.b) * t,
+        from.a + (to.a - from.a) * t,
+    )
+}
+
+/// Continuous CPU ring colour: low to mid over 0..cpuMid, mid to high over
+/// cpuMid..cpuHigh, and high at or above cpuHigh.
+pub fn cpu_ring_colour_with_stops(
+    cpu_pct: f64,
+    thresholds: CpuThresholds,
+    stops: CpuRingStops,
+) -> Paint {
+    let CpuRingStops { low, mid, high } = stops;
+    if !cpu_pct.is_finite() {
+        return if cpu_pct > 0.0 { high } else { low };
+    }
+    let pct = cpu_pct.max(0.0);
+    let mid_t = thresholds.cpu_mid;
+    let high_t = thresholds.cpu_high;
+    if mid_t.is_finite() && high_t.is_finite() && mid_t > 0.0 && high_t > mid_t {
+        if pct <= 0.0 {
+            return low;
+        }
+        if pct < mid_t {
+            return lerp_paint(low, mid, pct / mid_t);
+        }
+        if pct < high_t {
+            return lerp_paint(mid, high, (pct - mid_t) / (high_t - mid_t));
+        }
+        return high;
+    }
+    if high_t.is_finite() && high_t > 0.0 {
+        if pct <= 0.0 {
+            return low;
+        }
+        if pct >= high_t {
+            return high;
+        }
+        return lerp_paint(low, high, pct / high_t);
+    }
+    if pct <= 0.0 { low } else { high }
+}
+
+/// CPU ring colour from the configured thresholds and default stops.
+pub fn cpu_ring_colour(cpu_pct: f64, thresholds: CpuThresholds) -> Paint {
+    cpu_ring_colour_with_stops(cpu_pct, thresholds, CpuRingStops::default())
+}
+
+/// RAM ring colour, matching the shipped green default.
 pub fn ram_ring_colour() -> Paint {
     Paint::new(0.35, 0.85, 0.35, 1.0)
 }
@@ -251,8 +308,7 @@ pub fn draw_performance_icon(icon: &AppletIcon<'_>, state: &PerformanceState, ri
             },
         ];
         icon.canvas.draw_overlap_rings(
-            cx,
-            cy,
+            tinshell_draw::Point::new(cx, cy),
             radius,
             RING_THICKNESS,
             &rings,
@@ -270,21 +326,25 @@ pub fn draw_performance_icon(icon: &AppletIcon<'_>, state: &PerformanceState, ri
             cx - 1.0,
             cy,
             &reading,
-            family,
-            LABEL_SIZE,
-            colour,
-            TextStyleWeight::Normal,
-            Some((shadow, 1.0)),
+            &tinshell_draw::GlyphStyle {
+                family,
+                size_px: LABEL_SIZE,
+                colour,
+                weight: TextStyleWeight::Normal,
+                shadow: Some((shadow, 1.0)),
+            },
         );
         let _ = icon.canvas.draw_glyph(
             cx + 5.0,
             cy - 3.0,
             "°",
-            family,
-            DEGREE_SIZE,
-            colour,
-            TextStyleWeight::Normal,
-            Some((shadow, 1.0)),
+            &tinshell_draw::GlyphStyle {
+                family,
+                size_px: DEGREE_SIZE,
+                colour,
+                weight: TextStyleWeight::Normal,
+                shadow: Some((shadow, 1.0)),
+            },
         );
     }
 }
@@ -358,25 +418,123 @@ mod tests {
         .unwrap()
     }
 
+    fn assert_paint(actual: Paint, expected: Paint) {
+        for (label, actual, expected) in [
+            ("r", actual.r, expected.r),
+            ("g", actual.g, expected.g),
+            ("b", actual.b, expected.b),
+            ("a", actual.a, expected.a),
+        ] {
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "{label}: {actual} != {expected}"
+            );
+        }
+    }
+
     #[test]
-    fn cpu_ring_colour_switches_above_each_threshold() {
+    fn cpu_ring_colour_interpolates_between_thresholds() {
+        let thresholds = CpuThresholds::default();
+        assert_paint(
+            cpu_ring_colour(0.0, thresholds),
+            Paint::new(0.3, 0.8, 0.95, 1.0),
+        );
+        assert_paint(
+            cpu_ring_colour(25.0, thresholds),
+            Paint::new(0.65, 0.75, 0.625, 1.0),
+        );
+        assert_paint(
+            cpu_ring_colour(50.0, thresholds),
+            Paint::new(1.0, 0.7, 0.3, 1.0),
+        );
+        assert_paint(
+            cpu_ring_colour(65.0, thresholds),
+            Paint::new(1.0, 0.5, 0.3, 1.0),
+        );
+        assert_paint(
+            cpu_ring_colour(80.0, thresholds),
+            Paint::new(1.0, 0.3, 0.3, 1.0),
+        );
+        assert_eq!(
+            cpu_ring_colour(95.0, thresholds),
+            cpu_ring_colour(80.0, thresholds)
+        );
+    }
+
+    #[test]
+    fn cpu_ring_colour_guards_degenerate_thresholds() {
+        let equal = CpuThresholds {
+            cpu_mid: 50.0,
+            cpu_high: 50.0,
+        };
+        assert_paint(
+            cpu_ring_colour(25.0, equal),
+            Paint::new(0.65, 0.55, 0.625, 1.0),
+        );
+        let inverted = CpuThresholds {
+            cpu_mid: 80.0,
+            cpu_high: 50.0,
+        };
+        assert_paint(
+            cpu_ring_colour(25.0, inverted),
+            cpu_ring_colour(25.0, equal),
+        );
+        let zero_mid = CpuThresholds {
+            cpu_mid: 0.0,
+            cpu_high: 80.0,
+        };
+        assert_paint(
+            cpu_ring_colour(0.0, zero_mid),
+            Paint::new(0.3, 0.8, 0.95, 1.0),
+        );
+        assert!(cpu_ring_colour(40.0, zero_mid).r.is_finite());
+        let zero_all = CpuThresholds {
+            cpu_mid: 0.0,
+            cpu_high: 0.0,
+        };
+        assert_eq!(
+            cpu_ring_colour(0.0, zero_all),
+            cpu_ring_colour(-10.0, zero_all)
+        );
+        assert_paint(
+            cpu_ring_colour(10.0, zero_all),
+            Paint::new(1.0, 0.3, 0.3, 1.0),
+        );
         let thresholds = CpuThresholds::default();
         assert_eq!(
-            cpu_ring_colour(50.0, thresholds),
-            Paint::new(0.3, 0.8, 0.95, 1.0)
+            cpu_ring_colour(f64::NAN, thresholds),
+            cpu_ring_colour(0.0, thresholds)
         );
         assert_eq!(
-            cpu_ring_colour(50.1, thresholds),
-            Paint::new(1.0, 0.7, 0.3, 1.0)
+            cpu_ring_colour(f64::INFINITY, thresholds),
+            cpu_ring_colour(80.0, thresholds)
         );
         assert_eq!(
-            cpu_ring_colour(80.0, thresholds),
-            Paint::new(1.0, 0.7, 0.3, 1.0)
+            cpu_ring_colour(f64::NEG_INFINITY, thresholds),
+            cpu_ring_colour(0.0, thresholds)
         );
-        assert_eq!(
-            cpu_ring_colour(80.1, thresholds),
-            Paint::new(1.0, 0.3, 0.3, 1.0)
+    }
+
+    #[test]
+    fn cpu_ring_colour_interpolates_custom_stops_alpha() {
+        let stops = CpuRingStops {
+            low: Paint::new(0.0, 0.0, 0.0, 0.2),
+            mid: Paint::new(1.0, 0.0, 0.0, 0.6),
+            high: Paint::new(1.0, 1.0, 0.0, 1.0),
+        };
+        assert_paint(
+            cpu_ring_colour_with_stops(25.0, CpuThresholds::default(), stops),
+            Paint::new(0.5, 0.0, 0.0, 0.4),
         );
+        assert_paint(
+            cpu_ring_colour_with_stops(65.0, CpuThresholds::default(), stops),
+            Paint::new(1.0, 0.5, 0.0, 0.8),
+        );
+    }
+
+    #[test]
+    fn ram_ring_colour_keeps_shipped_green_default() {
+        assert_eq!(ram_ring_colour(), Paint::new(0.35, 0.85, 0.35, 1.0));
     }
 
     #[test]

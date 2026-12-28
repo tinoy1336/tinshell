@@ -25,6 +25,7 @@ pub struct BatteryState {
     pub percentage: f64,
     pub wattage: Option<f64>,
     pub status: String,
+    pub ac_online: Option<bool>,
 }
 
 impl BatteryState {
@@ -39,6 +40,13 @@ impl BatteryState {
             },
         );
         object.insert("status".to_string(), Value::String(self.status.clone()));
+        object.insert(
+            "acOnline".to_string(),
+            match self.ac_online {
+                Some(value) => Value::Bool(value),
+                None => Value::Null,
+            },
+        );
         Value::Object(object)
     }
 }
@@ -49,6 +57,7 @@ pub fn seed_battery_state() -> BatteryState {
         percentage: 100.0,
         wattage: None,
         status: "Unknown".to_string(),
+        ac_online: None,
     }
 }
 
@@ -189,7 +198,36 @@ pub fn parse_battery_files(capacity: &str, power_now: &str, status: &str) -> Opt
         percentage: (pct as f64).clamp(0.0, 100.0),
         wattage,
         status: status_text,
+        ac_online: None,
     })
+}
+
+/// True when the AC adapter is online while the pack reports Discharging.
+pub fn ac_connected_while_discharging(ac_online: Option<bool>, status: &str) -> bool {
+    ac_online == Some(true) && status.eq_ignore_ascii_case("Discharging")
+}
+
+/// Read the AC adapter online state from one power_supply directory tree.
+pub fn read_ac_online_in(root: &Path) -> Option<bool> {
+    let entries = fs::read_dir(root).ok()?;
+    let mut result = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let kind = read_file_trimmed(path.join("type"));
+        if !kind.eq_ignore_ascii_case("Mains") {
+            continue;
+        }
+        let online = match read_file_trimmed(path.join("online")).as_str() {
+            "1" => true,
+            "0" => false,
+            _ => continue,
+        };
+        if online {
+            return Some(true);
+        }
+        result = Some(false);
+    }
+    result
 }
 
 /// Read one battery root directory.
@@ -197,7 +235,11 @@ pub fn read_battery_state_in(root: &str) -> Option<BatteryState> {
     let capacity = read_file_trimmed(format!("{root}/capacity"));
     let power_now = read_file_trimmed(format!("{root}/power_now"));
     let status = read_file_trimmed(format!("{root}/status"));
-    parse_battery_files(&capacity, &power_now, &status)
+    let mut state = parse_battery_files(&capacity, &power_now, &status)?;
+    if let Some(parent) = Path::new(root).parent() {
+        state.ac_online = read_ac_online_in(parent);
+    }
+    Some(state)
 }
 
 fn arg_str(args: &[Value], index: usize) -> Result<&str, AppletError> {
@@ -447,102 +489,140 @@ impl Domain for BatteryDomain {
         if !self.members().contains(&member) {
             return unknown("battery", member);
         }
+        if let Some(result) = self.call_charge_store(member, args) {
+            return result;
+        }
+        if let Some(result) = self.call_plugged_store(member, args) {
+            return result;
+        }
         match member {
-            "batteryColour" => {
-                let percentage = args
-                    .first()
-                    .and_then(Value::as_f64)
-                    .ok_or_else(|| bad_arg("batteryColour expects a percentage"))?;
-                let thresholds: BTreeMap<String, f64> = args
-                    .get(1)
-                    .and_then(Value::as_object)
-                    .map(|object| {
-                        object
-                            .iter()
-                            .filter_map(|(key, value)| {
-                                value.as_f64().map(|number| (key.clone(), number))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let low = thresholds.get("batteryLow").copied();
-                let warn = thresholds.get("batteryWarn").copied();
-                Ok(json!(battery_colour(percentage, low, warn)))
-            }
+            "batteryColour" => battery_colour_member(args),
+            "batteryState" => battery_state_member(args),
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn battery_colour_member(args: &[Value]) -> Result<Value, AppletError> {
+    let percentage = args
+        .first()
+        .and_then(Value::as_f64)
+        .ok_or_else(|| bad_arg("batteryColour expects a percentage"))?;
+    let thresholds: BTreeMap<String, f64> = args
+        .get(1)
+        .and_then(Value::as_object)
+        .map(|object| {
+            object
+                .iter()
+                .filter_map(|(key, value)| value.as_f64().map(|number| (key.clone(), number)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let low = thresholds.get("batteryLow").copied();
+    let warn = thresholds.get("batteryWarn").copied();
+    Ok(json!(battery_colour(percentage, low, warn)))
+}
+
+fn battery_state_member(args: &[Value]) -> Result<Value, AppletError> {
+    if let Some(first) = args.first()
+        && !first.is_null()
+        && first.as_f64().is_none()
+    {
+        return Err(bad_arg("poll interval must be a number"));
+    }
+    let state = read_battery_state_in(BAT0_ROOT).unwrap_or_else(seed_battery_state);
+    Ok(state.to_json())
+}
+
+impl BatteryDomain {
+    fn call_charge_store(
+        &mut self,
+        member: &str,
+        args: &[Value],
+    ) -> Option<Result<Value, AppletError>> {
+        Some(match member {
             "chargeThresholdStore.path" => Ok(json!(self.state().charge.path.to_string_lossy())),
-            "chargeThresholdStore.get" => {
-                let key = arg_str(args, 0)?;
-                if key != CHARGE_THRESHOLD_KEY {
-                    return Ok(Value::Null);
-                }
-                Ok(self
-                    .state()
-                    .charge
-                    .value
-                    .map(number_value)
-                    .unwrap_or(Value::Null))
-            }
+            "chargeThresholdStore.get" => self.charge_store_get(args),
             "chargeThresholdStore.ready" => Ok(json!(self.state().charge.ready)),
-            "chargeThresholdStore.set" => {
-                let key = arg_str(args, 0)?;
-                let Some(value) = args.get(1) else {
-                    return Err(bad_arg("set expects a value"));
-                };
-                if key != CHARGE_THRESHOLD_KEY || !valid_percentage(value) {
-                    return Ok(json!(false));
-                }
-                let number = value.as_f64().unwrap_or(0.0);
-                self.state().charge.set(number);
-                Ok(json!(true))
-            }
+            "chargeThresholdStore.set" => self.charge_store_set(args),
             "chargeThresholdStore.reload" => {
                 self.state().charge.reload();
                 Ok(Value::Null)
             }
             "chargeThresholdStore.dump" => Ok(json!(self.state().charge.dump())),
+            _ => return None,
+        })
+    }
+
+    fn call_plugged_store(
+        &mut self,
+        member: &str,
+        args: &[Value],
+    ) -> Option<Result<Value, AppletError>> {
+        Some(match member {
             "pluggedSinceStore.path" => Ok(json!(self.state().plugged.path.to_string_lossy())),
-            "pluggedSinceStore.get" => {
-                let key = arg_str(args, 0)?;
-                if key != PLUGGED_SINCE_KEY {
-                    return Ok(Value::Null);
-                }
-                Ok(self
-                    .state()
-                    .plugged
-                    .value
-                    .map(number_value)
-                    .unwrap_or(Value::Null))
-            }
+            "pluggedSinceStore.get" => self.plugged_store_get(args),
             "pluggedSinceStore.ready" => Ok(json!(self.state().plugged.ready)),
-            "pluggedSinceStore.set" => {
-                let key = arg_str(args, 0)?;
-                let Some(value) = args.get(1) else {
-                    return Err(bad_arg("set expects a value"));
-                };
-                if key != PLUGGED_SINCE_KEY || !valid_stamp(value) {
-                    return Ok(json!(false));
-                }
-                let number = value.as_f64().unwrap_or(0.0);
-                self.state().plugged.set(number);
-                Ok(json!(true))
-            }
+            "pluggedSinceStore.set" => self.plugged_store_set(args),
             "pluggedSinceStore.reload" => {
                 self.state().plugged.reload();
                 Ok(Value::Null)
             }
             "pluggedSinceStore.dump" => Ok(json!(self.state().plugged.dump())),
-            "batteryState" => {
-                if let Some(first) = args.first()
-                    && !first.is_null()
-                    && first.as_f64().is_none()
-                {
-                    return Err(bad_arg("poll interval must be a number"));
-                }
-                let state = read_battery_state_in(BAT0_ROOT).unwrap_or_else(seed_battery_state);
-                Ok(state.to_json())
-            }
-            _ => unreachable!(),
+            _ => return None,
+        })
+    }
+
+    fn charge_store_get(&mut self, args: &[Value]) -> Result<Value, AppletError> {
+        let key = arg_str(args, 0)?;
+        if key != CHARGE_THRESHOLD_KEY {
+            return Ok(Value::Null);
         }
+        Ok(self
+            .state()
+            .charge
+            .value
+            .map(number_value)
+            .unwrap_or(Value::Null))
+    }
+
+    fn charge_store_set(&mut self, args: &[Value]) -> Result<Value, AppletError> {
+        let key = arg_str(args, 0)?;
+        let Some(value) = args.get(1) else {
+            return Err(bad_arg("set expects a value"));
+        };
+        if key != CHARGE_THRESHOLD_KEY || !valid_percentage(value) {
+            return Ok(json!(false));
+        }
+        let number = value.as_f64().unwrap_or(0.0);
+        self.state().charge.set(number);
+        Ok(json!(true))
+    }
+
+    fn plugged_store_get(&mut self, args: &[Value]) -> Result<Value, AppletError> {
+        let key = arg_str(args, 0)?;
+        if key != PLUGGED_SINCE_KEY {
+            return Ok(Value::Null);
+        }
+        Ok(self
+            .state()
+            .plugged
+            .value
+            .map(number_value)
+            .unwrap_or(Value::Null))
+    }
+
+    fn plugged_store_set(&mut self, args: &[Value]) -> Result<Value, AppletError> {
+        let key = arg_str(args, 0)?;
+        let Some(value) = args.get(1) else {
+            return Err(bad_arg("set expects a value"));
+        };
+        if key != PLUGGED_SINCE_KEY || !valid_stamp(value) {
+            return Ok(json!(false));
+        }
+        let number = value.as_f64().unwrap_or(0.0);
+        self.state().plugged.set(number);
+        Ok(json!(true))
     }
 }
 
@@ -581,6 +661,30 @@ mod tests {
         assert_eq!(battery_ac_state("Not charging"), Some("plugged"));
         assert_eq!(battery_ac_state("Discharging"), Some("unplugged"));
         assert_eq!(battery_ac_state("Unknown"), None);
+    }
+
+    #[test]
+    fn ac_online_reads_mains_adapter_and_detects_discharging_on_ac() {
+        assert!(ac_connected_while_discharging(Some(true), "Discharging"));
+        assert!(!ac_connected_while_discharging(Some(true), "Charging"));
+        assert!(!ac_connected_while_discharging(Some(true), "Full"));
+        assert!(!ac_connected_while_discharging(Some(false), "Discharging"));
+        assert!(!ac_connected_while_discharging(None, "Discharging"));
+
+        let dir = temp_machine_dir("ac-online");
+        let ac = dir.join("AC0");
+        let battery = dir.join("BAT0");
+        fs::create_dir_all(&ac).unwrap();
+        fs::create_dir_all(&battery).unwrap();
+        fs::write(ac.join("type"), "Mains\n").unwrap();
+        fs::write(ac.join("online"), "1\n").unwrap();
+        fs::write(battery.join("type"), "Battery\n").unwrap();
+        fs::write(battery.join("online"), "0\n").unwrap();
+        assert_eq!(read_ac_online_in(&dir), Some(true));
+        fs::write(ac.join("online"), "0\n").unwrap();
+        assert_eq!(read_ac_online_in(&dir), Some(false));
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(read_ac_online_in(&dir), None);
     }
 
     #[test]

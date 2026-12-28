@@ -418,7 +418,7 @@ impl Domain for VolumeDomain {
         let inner = self.state.state();
         let probe = Arc::clone(&inner.probe);
         if changed {
-            probe.request_now();
+            probe.request_refresh();
         }
         let mut events = Vec::new();
         if !inner.pending_writes.load(Ordering::SeqCst)
@@ -475,6 +475,66 @@ impl Domain for VolumeDomain {
 
     fn needs_poll(&self) -> bool {
         false
+    }
+}
+
+/// Volume domain scoped for a host without the user's audio session, such as
+/// the greeter login user. Reads answer no sink and writes report a refused
+/// session instead of spawning `wpctl`.
+pub struct ScopedVolumeDomain {
+    inner: VolumeDomain,
+    allow_sink: bool,
+}
+
+impl ScopedVolumeDomain {
+    pub fn new(allow_sink: bool) -> Self {
+        Self {
+            inner: VolumeDomain,
+            allow_sink,
+        }
+    }
+}
+
+impl Domain for ScopedVolumeDomain {
+    fn name(&self) -> &'static str {
+        "volume"
+    }
+
+    fn members(&self) -> &'static [&'static str] {
+        self.inner.members()
+    }
+
+    fn attach_wake(&mut self, wake: super::events::WakeFlag) {
+        if self.allow_sink {
+            self.inner.attach_wake(wake);
+        }
+    }
+
+    fn needs_poll(&self) -> bool {
+        self.allow_sink && self.inner.needs_poll()
+    }
+
+    fn take_events(&mut self) -> Vec<DomainEvent> {
+        if self.allow_sink {
+            self.inner.take_events()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
+        if !self.allow_sink {
+            return match member {
+                "volumeState" => Ok(no_sink_state().to_json()),
+                "sinkReady" => Ok(Value::Bool(false)),
+                "setVolume" | "setMuted" => Err(AppletError {
+                    kind: tinshell_ipc::applets::AppletErrorKind::Denied,
+                    message: "volume writes need the session audio server".to_string(),
+                }),
+                other => unknown("volume", other),
+            };
+        }
+        self.inner.call(member, args)
     }
 }
 
@@ -799,6 +859,90 @@ mod tests {
             seen.iter().any(|event| event.value["volume"] == 45),
             "watcher event did not refresh volumeState: {seen:?}"
         );
+    }
+
+    struct SequencedVolumeProvider {
+        state: Arc<Mutex<VolumeState>>,
+        started: Arc<Mutex<Option<std::sync::mpsc::Sender<f64>>>>,
+        release: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl VolumeProvider for SequencedVolumeProvider {
+        fn read(&mut self) -> VolumeState {
+            let snapshot = self.state.lock().unwrap().clone();
+            if let Some(sender) = self.started.lock().unwrap().as_ref() {
+                let _ = sender.send(snapshot.volume);
+            }
+            let _ = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2));
+            snapshot
+        }
+        fn set_level(&mut self, pct: f64) {
+            let mut state = self.state.lock().unwrap();
+            state.volume = pct.round();
+        }
+        fn set_muted(&mut self, muted: bool) {
+            self.state.lock().unwrap().muted = muted;
+        }
+    }
+
+    #[test]
+    fn watcher_event_during_inflight_read_keeps_publishing_follow_up_values() {
+        let shared = Arc::new(Mutex::new(state_at(20.0, false)));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut domain = VolumeDomain::with_provider(Box::new(SequencedVolumeProvider {
+            state: Arc::clone(&shared),
+            started: Arc::new(Mutex::new(Some(started_tx))),
+            release: Arc::new(Mutex::new(release_rx)),
+        }));
+        let (watch, events) = crate::domains::events::spawn_test_channel_watch();
+        domain.state.events = Some(watch);
+        let _ = domain.call("volumeState", &[]);
+        assert_eq!(
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("first probe started"),
+            20.0
+        );
+        events
+            .send(DomainEvent::new("volumeState", json!({"event": [true]})))
+            .unwrap();
+        assert!(
+            domain.take_events().is_empty(),
+            "watcher event schedules a refresh without a completed value"
+        );
+        shared.lock().unwrap().volume = 35.0;
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("follow-up probe started"),
+            35.0
+        );
+        let first = domain.take_events();
+        let published_first = first
+            .iter()
+            .any(|event| event.member == "volumeState" && event.value["volume"] == 20);
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut published_second = false;
+        while !published_second && std::time::Instant::now() < deadline {
+            for event in domain.take_events() {
+                if event.member == "volumeState" && event.value["volume"] == 35 {
+                    published_second = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            published_first,
+            "in-flight probe was discarded by a rapid watcher event: {first:?}"
+        );
+        assert!(published_second, "follow-up probe did not publish 35");
     }
 
     struct GatedVolumeProvider {

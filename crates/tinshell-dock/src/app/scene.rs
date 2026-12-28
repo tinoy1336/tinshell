@@ -876,6 +876,7 @@ pub(super) fn hash_visual<H: Hasher>(hasher: &mut H, visual: &crate::render::Liv
             hash_f64(hasher, sample.text_value);
             hash_f64(hasher, sample.percentage);
             sample.status.hash(hasher);
+            sample.ac_online.hash(hasher);
             hash_option_f64(hasher, sample.wattage);
             hash_option_f64(hasher, sample.cap);
             sample.counter.hash(hasher);

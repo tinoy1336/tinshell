@@ -83,6 +83,17 @@ impl<T: Clone + Send + 'static> AsyncProbe<T> {
         state.value.clone()
     }
 
+    /// Request a fresh fetch without discarding an in-flight result. Repeated
+    /// requests during one fetch coalesce into a follow-up fetch, so a burst of
+    /// rapid changes keeps publishing values instead of starving the probe.
+    pub fn request_refresh(&self) -> Option<T> {
+        let mut state = self.shared.0.lock().unwrap();
+        state.requested = true;
+        state.last_request = Some(Instant::now());
+        self.shared.1.notify_one();
+        state.value.clone()
+    }
+
     /// Request a fresh fetch even inside the polling interval. A fetch already
     /// in flight is discarded when it completes, so the next completed value
     /// reflects state at or after this request.
@@ -199,6 +210,43 @@ mod tests {
         }
         assert_eq!(probe.cached(), Some("fresh"));
         assert!(probe.take_completed());
+    }
+
+    #[test]
+    fn refresh_requests_do_not_discard_inflight_fetch_and_follow_up() {
+        use std::sync::atomic::AtomicUsize;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let call_count = Arc::clone(&calls);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release = Mutex::new(release_rx);
+        let probe = AsyncProbe::new("probe-refresh-burst", move || {
+            let call = call_count.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = started_tx.send(call);
+            let _ = release.lock().unwrap().recv();
+            call
+        });
+        assert_eq!(probe.get(Duration::ZERO), None);
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)), Ok(1));
+        for _ in 0..3 {
+            assert_eq!(probe.request_refresh(), None);
+        }
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while probe.cached() != Some(1) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(probe.cached(), Some(1));
+        assert!(probe.take_completed());
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)), Ok(2));
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while probe.cached() != Some(2) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(probe.cached(), Some(2));
+        assert!(probe.take_completed());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]

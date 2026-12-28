@@ -1,11 +1,13 @@
 //! Live Cairo/Pango drawing for applet panels and icons.
 //! Formulas use the shared renderer geometry with live config sizes and backend
 //! samples each frame.
-use crate::config::{APPLET_BLUETOOTH, APPLET_LOCK_SESSION, APPLET_MEDIA, APPLET_OVERFLOW};
+use crate::config::{
+    APPLET_BLUETOOTH, APPLET_LOCK_SESSION, APPLET_MEDIA, APPLET_OVERFLOW, APPLET_PERFORMANCE,
+};
 
 use cairo::{FillRule, FontSlant, FontWeight};
 use tinshell_draw::OverlapRing;
-use tinshell_draw::{Canvas, LineCapStyle, Paint, Rect};
+use tinshell_draw::{Canvas, LineCapStyle, Paint, Point, Rect};
 
 use crate::clock::{ClockState, draw_clock_face};
 use crate::config::{ConfigColour, DockConfig};
@@ -34,18 +36,26 @@ fn disc(canvas: &Canvas, config: &DockConfig, cx: f64, cy: f64, size: f64) {
     canvas.fill_circle(cx, cy, size / 2.0, config.disc_paint());
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn draw_glyph_centered(
-    config: &DockConfig,
-    canvas: &Canvas,
-    cx: f64,
-    cy: f64,
-    text: &str,
-    font_size: f64,
-    colour: Rgba,
-    shadow_alpha: f64,
-    bold: bool,
-) {
+/// One centred glyph drawn directly into a Cairo context.
+pub struct CenteredGlyph<'a> {
+    pub text: &'a str,
+    pub centre: Point,
+    pub font_size: f64,
+    pub colour: Rgba,
+    pub shadow_alpha: f64,
+    pub bold: bool,
+}
+
+pub fn draw_glyph_centered(config: &DockConfig, canvas: &Canvas, glyph: &CenteredGlyph<'_>) {
+    let CenteredGlyph {
+        text,
+        centre,
+        font_size,
+        colour,
+        shadow_alpha,
+        bold,
+    } = *glyph;
+    let (cx, cy) = (centre.x, centre.y);
     let cr = canvas.context();
     cr.select_font_face(
         &config.fonts.family,
@@ -73,7 +83,6 @@ pub fn draw_glyph_centered(
     let _ = cr.show_text(text);
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn draw_rings_at(
     canvas: &Canvas,
     cx: f64,
@@ -94,8 +103,7 @@ pub fn draw_rings_at(
             continue;
         }
         canvas.draw_rings(
-            cx,
-            cy,
+            Point::new(cx, cy),
             radius,
             thickness,
             &[tinshell_draw::RingSpec {
@@ -215,7 +223,6 @@ pub fn bluetooth_glyph(config: &DockConfig, icon: &str) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn draw_continuous_panel(
     canvas: &Canvas,
     config: &DockConfig,
@@ -417,19 +424,32 @@ fn clip_grown_step_pill(
     cr.close_path();
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Fade, clip and spin state for the step emoji row.
+pub struct StepEmojiSpec<'a> {
+    pub options: &'a [(String, ConfigColour)],
+    pub skip_step0: bool,
+    pub fade: f64,
+    pub clip: Option<(f64, f64)>,
+    pub curved: bool,
+    pub spin_index: Option<usize>,
+    pub spin_angle: f64,
+}
+
 pub fn draw_step_emojis(
     canvas: &Canvas,
     config: &DockConfig,
     geometry: &DockGeometry,
-    options: &[(String, ConfigColour)],
-    skip_step0: bool,
-    fade: f64,
-    clip: Option<(f64, f64)>,
-    curved: bool,
-    spin_index: Option<usize>,
-    spin_angle: f64,
+    spec: &StepEmojiSpec<'_>,
 ) {
+    let StepEmojiSpec {
+        options,
+        skip_step0,
+        fade,
+        clip,
+        curved,
+        spin_index,
+        spin_angle,
+    } = *spec;
     let horizontal = geometry.grow_axis == Axis::X;
     let icon_size = config.layout.icon_size;
     let pill_height = config.layout.pill_height;
@@ -617,22 +637,25 @@ fn paint_step_panel_track(
     let _ = cr.restore();
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_step_panel_options(
     canvas: &Canvas,
     config: &DockConfig,
     geometry: &DockGeometry,
-    slot: f64,
-    display: f64,
-    options: &[(String, ConfigColour)],
-    skip_step0: bool,
-    icon: &crate::live::StepIcon,
-    key: &str,
-    spin_index: Option<usize>,
-    spin_angle: f64,
-    glyph_reveal: crate::render::StepGlyphReveal,
+    spec: &StepPanelSpec<'_>,
     layout: &StepPanelLayout,
 ) {
+    let StepPanelSpec {
+        slot,
+        display,
+        options,
+        skip_step0,
+        icon,
+        key,
+        spin_index,
+        spin_angle,
+        glyph_reveal,
+        ..
+    } = *spec;
     let StepPanelLayout {
         icon_size,
         pill_height,
@@ -676,7 +699,18 @@ fn draw_step_panel_options(
         (icon, glyph_fill > 0.001)
     };
     paint_step_panel_icons(
-        canvas, config, geometry, slot, key, icon, disc_icon, draw_glyph, ring_fill, glyph_fill,
+        canvas,
+        config,
+        geometry,
+        &StepPanelIcons {
+            slot,
+            key,
+            icon,
+            disc_icon,
+            draw_glyph,
+            ring_fill,
+            glyph_fill,
+        },
         layout,
     );
     let (pill_x, pill_y, pill_w, pill_h) = match geometry.grow_axis {
@@ -692,35 +726,45 @@ fn draw_step_panel_options(
             local,
             config,
             geometry,
-            options,
-            skip0,
-            glyph_fade,
-            if oh < pill_height {
-                Some((top, oh))
-            } else {
-                None
+            &StepEmojiSpec {
+                options,
+                skip_step0: skip0,
+                fade: glyph_fade,
+                clip: (oh < pill_height).then_some((top, oh)),
+                curved,
+                spin_index,
+                spin_angle,
             },
-            curved,
-            spin_index,
-            spin_angle,
         );
     });
 }
 
-#[allow(clippy::too_many_arguments)]
+struct StepPanelIcons<'a> {
+    slot: f64,
+    key: &'a str,
+    icon: &'a crate::live::StepIcon,
+    disc_icon: &'a crate::live::StepIcon,
+    draw_glyph: bool,
+    ring_fill: f64,
+    glyph_fill: f64,
+}
+
 fn paint_step_panel_icons(
     canvas: &Canvas,
     config: &DockConfig,
     geometry: &DockGeometry,
-    slot: f64,
-    key: &str,
-    icon: &crate::live::StepIcon,
-    disc_icon: &crate::live::StepIcon,
-    draw_glyph: bool,
-    ring_fill: f64,
-    glyph_fill: f64,
+    spec: &StepPanelIcons<'_>,
     layout: &StepPanelLayout,
 ) {
+    let StepPanelIcons {
+        slot,
+        key,
+        icon,
+        disc_icon,
+        draw_glyph,
+        ring_fill,
+        glyph_fill,
+    } = *spec;
     let icon_size = layout.icon_size;
     let (ix, iy) = match geometry.grow_axis {
         Axis::Y => (slot, layout.icon_top),
@@ -730,18 +774,25 @@ fn paint_step_panel_icons(
         draw_step_icon(
             local,
             config,
-            key,
-            disc_icon,
-            icon_size / 2.0,
-            icon_size / 2.0,
-            icon_size,
-            ring_fill,
-            0.0,
-            false,
+            &StepIconSpec {
+                key,
+                icon: disc_icon,
+                centre: Point::new(icon_size / 2.0, icon_size / 2.0),
+                size: icon_size,
+                ring_fill,
+                glyph_fill: 0.0,
+                skip_disc: false,
+            },
         );
     });
     if draw_glyph {
-        let glyph_top = layout.dock_icon_top;
+        // The temperature readout rides the expanding performance disc; other
+        // step glyphs stay anchored at the resting slot.
+        let glyph_top = if key == APPLET_PERFORMANCE {
+            layout.icon_top
+        } else {
+            layout.dock_icon_top
+        };
         let (gx, gy) = match geometry.grow_axis {
             Axis::Y => (slot, glyph_top),
             Axis::X => (glyph_top, slot),
@@ -750,69 +801,68 @@ fn paint_step_panel_icons(
             draw_step_icon(
                 local,
                 config,
-                key,
-                icon,
-                icon_size / 2.0,
-                icon_size / 2.0,
-                icon_size,
-                0.0,
-                glyph_fill,
-                true,
+                &StepIconSpec {
+                    key,
+                    icon,
+                    centre: Point::new(icon_size / 2.0, icon_size / 2.0),
+                    size: icon_size,
+                    ring_fill: 0.0,
+                    glyph_fill,
+                    skip_disc: true,
+                },
             );
         });
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Everything needed to paint one open step panel.
+pub struct StepPanelSpec<'a> {
+    pub slot: f64,
+    pub display: f64,
+    pub count: usize,
+    pub growth: f64,
+    pub options: &'a [(String, ConfigColour)],
+    pub skip_step0: bool,
+    pub icon: &'a crate::live::StepIcon,
+    pub key: &'a str,
+    pub spin_index: Option<usize>,
+    pub spin_angle: f64,
+    pub glyph_reveal: crate::render::StepGlyphReveal,
+}
+
 pub fn draw_step_panel(
     canvas: &Canvas,
     config: &DockConfig,
     geometry: &DockGeometry,
-    slot: f64,
-    display: f64,
-    count: usize,
-    growth: f64,
-    options: &[(String, ConfigColour)],
-    skip_step0: bool,
-    icon: &crate::live::StepIcon,
-    key: &str,
-    spin_index: Option<usize>,
-    spin_angle: f64,
-    glyph_reveal: crate::render::StepGlyphReveal,
+    spec: &StepPanelSpec<'_>,
 ) {
-    let layout = step_panel_layout(config, geometry, display, count, growth);
-    paint_step_panel_track(canvas, config, geometry, slot, &layout);
-    draw_step_panel_options(
-        canvas,
-        config,
-        geometry,
-        slot,
-        display,
-        options,
-        skip_step0,
-        icon,
-        key,
-        spin_index,
-        spin_angle,
-        glyph_reveal,
-        &layout,
-    );
+    let layout = step_panel_layout(config, geometry, spec.display, spec.count, spec.growth);
+    paint_step_panel_track(canvas, config, geometry, spec.slot, &layout);
+    draw_step_panel_options(canvas, config, geometry, spec, &layout);
 }
 
 /// Draw one closed icon for a step applet.
-#[allow(clippy::too_many_arguments)]
 pub fn draw_closed_step_icon(
     canvas: &Canvas,
     config: &DockConfig,
     key: &str,
     icon: &crate::live::StepIcon,
-    cx: f64,
-    cy: f64,
+    centre: Point,
     size: f64,
     ring_fill: f64,
 ) {
     draw_step_icon(
-        canvas, config, key, icon, cx, cy, size, ring_fill, ring_fill, false,
+        canvas,
+        config,
+        &StepIconSpec {
+            key,
+            icon,
+            centre,
+            size,
+            ring_fill,
+            glyph_fill: ring_fill,
+            skip_disc: false,
+        },
     );
 }
 
@@ -902,17 +952,19 @@ mod tests {
             &canvas,
             &config,
             &geometry,
-            0.0,
-            0.0,
-            1,
-            growth,
-            &options,
-            false,
-            &crate::live::StepIcon::None,
-            "performance",
-            None,
-            0.0,
-            reveal,
+            &StepPanelSpec {
+                slot: 0.0,
+                display: 0.0,
+                count: 1,
+                growth,
+                options: &options,
+                skip_step0: false,
+                icon: &crate::live::StepIcon::None,
+                key: "performance",
+                spin_index: None,
+                spin_angle: 0.0,
+                glyph_reveal: reveal,
+            },
         );
         surface.flush();
         let mut bytes = Vec::new();
@@ -952,17 +1004,19 @@ mod tests {
             &canvas,
             &config,
             geometry,
-            0.0,
-            display,
-            options.len(),
-            growth,
-            &options,
-            true,
-            icon,
-            key,
-            None,
-            0.0,
-            reveal,
+            &StepPanelSpec {
+                slot: 0.0,
+                display,
+                count: options.len(),
+                growth,
+                options: &options,
+                skip_step0: true,
+                icon,
+                key,
+                spin_index: None,
+                spin_angle: 0.0,
+                glyph_reveal: reveal,
+            },
         );
         surface.flush();
         let mut colored = 0usize;
@@ -1119,17 +1173,19 @@ mod tests {
                     &canvas,
                     &config,
                     &geometry,
-                    0.0,
-                    display,
-                    options.len(),
-                    growth,
-                    &options,
-                    matches!(key, "media"),
-                    icon,
-                    key,
-                    None,
-                    0.0,
-                    StepGlyphReveal::Curved,
+                    &StepPanelSpec {
+                        slot: 0.0,
+                        display,
+                        count: options.len(),
+                        growth,
+                        options: &options,
+                        skip_step0: matches!(key, "media"),
+                        icon,
+                        key,
+                        spin_index: None,
+                        spin_angle: 0.0,
+                        glyph_reveal: StepGlyphReveal::Curved,
+                    },
                 );
                 surface.flush();
                 let mut sum = 0.0;
@@ -1180,6 +1236,79 @@ mod tests {
                 "applet glyph dragged with the disc at display={display}: {baseline} -> {y}"
             );
         }
+    }
+
+    #[test]
+    fn performance_temperature_glyph_travels_with_growing_disc() {
+        let config = DockConfig::default();
+        let geometry = dock_geometry("bottom-middle", &config.layout);
+        let w = config.layout.icon_size as i32;
+        let h = config.layout.pill_height as i32;
+        let glyph_y = |growth: f64| -> f64 {
+            let (surface, cr) = Canvas::new_surface(w, h).unwrap();
+            let canvas = Canvas::new(&cr);
+            canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+            let colour = crate::config::ConfigColour {
+                rgb: [1.0, 1.0, 1.0],
+                alpha: 1.0,
+            };
+            let options = vec![(String::new(), colour); 4];
+            let icon = crate::live::StepIcon::Performance {
+                cpu: 0.0,
+                ram: 0.0,
+                temp: Some(45.0),
+                gpu_colour: "none".to_string(),
+            };
+            draw_step_panel(
+                &canvas,
+                &config,
+                &geometry,
+                &StepPanelSpec {
+                    slot: 0.0,
+                    display: 2.0,
+                    count: options.len(),
+                    growth,
+                    options: &options,
+                    skip_step0: false,
+                    icon: &icon,
+                    key: "performance",
+                    spin_index: None,
+                    spin_angle: 0.0,
+                    glyph_reveal: StepGlyphReveal::Curved,
+                },
+            );
+            surface.flush();
+            let mut sum = 0.0;
+            let mut count = 0usize;
+            surface
+                .with_data(|data| {
+                    let stride = surface.stride() as usize;
+                    for y in 0..h as usize {
+                        for x in 0..w as usize {
+                            let i = y * stride + x * 4;
+                            let b = u32::from(data[i]);
+                            let g = u32::from(data[i + 1]);
+                            let r = u32::from(data[i + 2]);
+                            let a = u32::from(data[i + 3]);
+                            let neutral = r.max(g).max(b) - r.min(g).min(b) < 30;
+                            if a > 60 && r > 70 && neutral {
+                                sum += y as f64;
+                                count += 1;
+                            }
+                        }
+                    }
+                })
+                .unwrap();
+            assert!(count > 0, "temperature glyph missing at growth={growth}");
+            sum / count as f64
+        };
+        let early = glyph_y(0.2);
+        let middle = glyph_y(0.4);
+        let late = glyph_y(0.6);
+        assert!(
+            early > middle + 5.0 && middle > late + 5.0,
+            "performance glyph stayed put while disc grew: {early} -> {middle} -> {late}"
+        );
     }
 
     #[test]
@@ -1285,20 +1414,22 @@ mod tests {
                 &canvas,
                 &config,
                 &geometry,
-                0.0,
-                0.0,
-                options.len(),
-                0.5,
-                &options,
-                true,
-                &crate::live::StepIcon::LockSession {
-                    inhibit: locked,
-                    dnd_enabled: false,
+                &StepPanelSpec {
+                    slot: 0.0,
+                    display: 0.0,
+                    count: options.len(),
+                    growth: 0.5,
+                    options: &options,
+                    skip_step0: true,
+                    icon: &crate::live::StepIcon::LockSession {
+                        inhibit: locked,
+                        dnd_enabled: false,
+                    },
+                    key: "lockSession",
+                    spin_index: None,
+                    spin_angle: 0.0,
+                    glyph_reveal: StepGlyphReveal::Curved,
                 },
-                "lockSession",
-                None,
-                0.0,
-                StepGlyphReveal::Curved,
             );
             surface.flush();
             let mut bytes = Vec::new();
@@ -1361,17 +1492,19 @@ mod tests {
                 &canvas,
                 &config,
                 &geometry,
-                0.0,
-                0.0,
-                options.len(),
-                growth,
-                options,
-                true,
-                icon,
-                "lockSession",
-                None,
-                0.0,
-                StepGlyphReveal::Curved,
+                &StepPanelSpec {
+                    slot: 0.0,
+                    display: 0.0,
+                    count: options.len(),
+                    growth,
+                    options,
+                    skip_step0: true,
+                    icon,
+                    key: "lockSession",
+                    spin_index: None,
+                    spin_angle: 0.0,
+                    glyph_reveal: StepGlyphReveal::Curved,
+                },
             );
             surface.flush();
             let mut bytes = Vec::new();
@@ -1483,17 +1616,19 @@ mod tests {
                 &canvas,
                 &config,
                 &geometry,
-                0.0,
-                0.0,
-                options.len(),
-                growth,
-                &options,
-                true,
-                &crate::live::StepIcon::None,
-                key,
-                None,
-                0.0,
-                reveal,
+                &StepPanelSpec {
+                    slot: 0.0,
+                    display: 0.0,
+                    count: options.len(),
+                    growth,
+                    options: &options,
+                    skip_step0: true,
+                    icon: &crate::live::StepIcon::None,
+                    key,
+                    spin_index: None,
+                    spin_angle: 0.0,
+                    glyph_reveal: reveal,
+                },
             );
             surface.flush();
             let mut bytes = Vec::new();
@@ -1544,20 +1679,22 @@ mod tests {
                 &canvas,
                 &config,
                 &geometry,
-                0.0,
-                0.0,
-                options.len(),
-                growth,
-                &options,
-                true,
-                &crate::live::StepIcon::LockSession {
-                    inhibit,
-                    dnd_enabled,
+                &StepPanelSpec {
+                    slot: 0.0,
+                    display: 0.0,
+                    count: options.len(),
+                    growth,
+                    options: &options,
+                    skip_step0: true,
+                    icon: &crate::live::StepIcon::LockSession {
+                        inhibit,
+                        dnd_enabled,
+                    },
+                    key: "lockSession",
+                    spin_index: None,
+                    spin_angle: 0.0,
+                    glyph_reveal: StepGlyphReveal::Curved,
                 },
-                "lockSession",
-                None,
-                0.0,
-                StepGlyphReveal::Curved,
             );
             surface.flush();
             let mut bytes = Vec::new();
@@ -1654,17 +1791,18 @@ mod tests {
             draw_step_icon(
                 &canvas,
                 &config,
-                "lockSession",
-                &crate::live::StepIcon::LockSession {
-                    inhibit,
-                    dnd_enabled,
+                &StepIconSpec {
+                    key: "lockSession",
+                    icon: &crate::live::StepIcon::LockSession {
+                        inhibit,
+                        dnd_enabled,
+                    },
+                    centre: Point::new(17.0, 17.0),
+                    size: 34.0,
+                    ring_fill: 1.0,
+                    glyph_fill: 1.0,
+                    skip_disc: false,
                 },
-                17.0,
-                17.0,
-                34.0,
-                1.0,
-                1.0,
-                false,
             );
             surface.flush();
             let mut bytes = Vec::new();
@@ -1716,18 +1854,19 @@ mod tests {
         draw_step_icon(
             &canvas,
             config,
-            "bluetooth",
-            &crate::live::StepIcon::Bluetooth {
-                glyph: glyph.to_string(),
-                down_ring,
-                up_ring,
+            &StepIconSpec {
+                key: "bluetooth",
+                icon: &crate::live::StepIcon::Bluetooth {
+                    glyph: glyph.to_string(),
+                    down_ring,
+                    up_ring,
+                },
+                centre: Point::new(17.0, 17.0),
+                size: 34.0,
+                ring_fill: 1.0,
+                glyph_fill: 1.0,
+                skip_disc: false,
             },
-            17.0,
-            17.0,
-            34.0,
-            1.0,
-            1.0,
-            false,
         );
         surface.flush();
         let mut bytes = Vec::new();
@@ -1744,18 +1883,19 @@ mod tests {
         draw_step_icon(
             &canvas,
             config,
-            "wifi",
-            &crate::live::StepIcon::Wifi {
-                glyph: glyph.to_string(),
-                down_ring,
-                up_ring,
+            &StepIconSpec {
+                key: "wifi",
+                icon: &crate::live::StepIcon::Wifi {
+                    glyph: glyph.to_string(),
+                    down_ring,
+                    up_ring,
+                },
+                centre: Point::new(17.0, 17.0),
+                size: 34.0,
+                ring_fill: 1.0,
+                glyph_fill: 1.0,
+                skip_disc: false,
             },
-            17.0,
-            17.0,
-            34.0,
-            1.0,
-            1.0,
-            false,
         );
         surface.flush();
         let mut bytes = Vec::new();
@@ -1777,19 +1917,20 @@ mod tests {
         draw_step_icon(
             &canvas,
             config,
-            "performance",
-            &crate::live::StepIcon::Performance {
-                cpu,
-                ram,
-                temp,
-                gpu_colour: "none".to_string(),
+            &StepIconSpec {
+                key: "performance",
+                icon: &crate::live::StepIcon::Performance {
+                    cpu,
+                    ram,
+                    temp,
+                    gpu_colour: "none".to_string(),
+                },
+                centre: Point::new(17.0, 17.0),
+                size: 34.0,
+                ring_fill: 1.0,
+                glyph_fill: 1.0,
+                skip_disc: false,
             },
-            17.0,
-            17.0,
-            34.0,
-            1.0,
-            1.0,
-            false,
         );
         surface.flush();
         let mut bytes = Vec::new();
@@ -1802,22 +1943,26 @@ mod tests {
     #[test]
     fn performance_cpu_ring_arc_maps_from_utilization_value() {
         let config = DockConfig::default();
-        let blue_pixels = |bytes: &[u8]| {
+        let ring_pixels = |bytes: &[u8]| {
             bytes
                 .chunks_exact(4)
-                .filter(|pixel| pixel[3] > 0 && blue_dominant(pixel))
+                .filter(|pixel| {
+                    let high = pixel[0].max(pixel[1]).max(pixel[2]);
+                    let low = pixel[0].min(pixel[1]).min(pixel[2]);
+                    pixel[3] > 0 && high - low > 20
+                })
                 .count()
         };
         let idle = render_performance_step(0.0, 0.0, Some(41.0), &config);
-        assert_eq!(blue_pixels(&idle), 0, "zero utilization paints no CPU arc");
+        assert_eq!(ring_pixels(&idle), 0, "zero utilization paints no CPU arc");
         let low = tinshell_applets::domains::cpu::cpu_utilization_between(0, 0, 90, 100) as f64;
         let high = tinshell_applets::domains::cpu::cpu_utilization_between(0, 0, 55, 100) as f64;
         assert_eq!((low, high), (10.0, 45.0));
         let low_frame = render_performance_step(low, 0.0, Some(41.0), &config);
         let high_frame = render_performance_step(high, 0.0, Some(41.0), &config);
-        let low_pixels = blue_pixels(&low_frame);
-        let high_pixels = blue_pixels(&high_frame);
-        assert!(low_pixels > 0, "real utilization paints the blue CPU arc");
+        let low_pixels = ring_pixels(&low_frame);
+        let high_pixels = ring_pixels(&high_frame);
+        assert!(low_pixels > 0, "real utilization paints the CPU arc");
         assert!(
             high_pixels > low_pixels * 2,
             "CPU arc grows with utilization: 10%={low_pixels}px, 45%={high_pixels}px"
@@ -1827,7 +1972,7 @@ mod tests {
             high_frame, warmer,
             "temperature readout follows temperature"
         );
-        assert_eq!(blue_pixels(&warmer), high_pixels);
+        assert_eq!(ring_pixels(&warmer), high_pixels);
     }
 
     fn count_bluetooth_pixels(
@@ -1852,14 +1997,14 @@ mod tests {
             .count()
     }
 
-    fn blue_dominant(pixel: &[u8]) -> bool {
-        u16::from(pixel[0]) > u16::from(pixel[2]) + 20
-            && u16::from(pixel[1]) > u16::from(pixel[2]) + 10
-    }
-
     fn violet_dominant(pixel: &[u8]) -> bool {
         u16::from(pixel[2]) > u16::from(pixel[1]) + 30
             && u16::from(pixel[0]) > u16::from(pixel[1]) + 30
+    }
+
+    fn blue_dominant(pixel: &[u8]) -> bool {
+        u16::from(pixel[0]) > u16::from(pixel[2]) + 20
+            && u16::from(pixel[1]) > u16::from(pixel[2]) + 10
     }
 
     fn red_dominant(pixel: &[u8]) -> bool {
@@ -1982,7 +2127,17 @@ mod tests {
             let canvas = Canvas::new(&cr);
             canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
             draw_overflow_icon(
-                &canvas, &config, 17.0, 17.0, 34.0, 1.0, 0.5, 0.0, &clock, None,
+                &canvas,
+                &config,
+                &OverflowIconSpec {
+                    centre: Point::new(17.0, 17.0),
+                    size: 34.0,
+                    ring_fill: 1.0,
+                    clock_fade: 0.5,
+                    caret_angle: 0.0,
+                    clock: &clock,
+                    recording_pulse: None,
+                },
             );
             surface.flush();
             let mut bytes = Vec::new();

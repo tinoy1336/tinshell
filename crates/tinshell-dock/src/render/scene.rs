@@ -8,6 +8,7 @@ pub struct BatterySample {
     pub text_value: f64,
     pub percentage: f64,
     pub status: String,
+    pub ac_online: Option<bool>,
     pub wattage: Option<f64>,
     pub wattage_readout: Option<f64>,
     pub cap: Option<f64>,

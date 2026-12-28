@@ -341,6 +341,20 @@ pub(crate) fn spawn_test_filtered_watch(
 }
 
 #[cfg(test)]
+pub(crate) fn spawn_test_channel_watch() -> (DbusWatch, mpsc::Sender<DomainEvent>) {
+    let (sender, receiver) = mpsc::channel();
+    (
+        DbusWatch {
+            receiver,
+            stop: Arc::new(AtomicBool::new(false)),
+            child: None,
+            join: None,
+        },
+        sender,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn spawn_test_file_watch(
     path: std::path::PathBuf,
     member: &'static str,

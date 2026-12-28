@@ -4,6 +4,9 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::Value;
+use tinshell_applets::applets::performance::{
+    CpuRingStops, CpuThresholds, cpu_ring_colour_with_stops,
+};
 use tinshell_config::ConfigStore;
 use tinshell_draw::Paint;
 
@@ -486,6 +489,39 @@ impl DockConfig {
         self.appearance.backdrop.paint()
     }
 
+    /// Continuous CPU ring colour: low to mid over 0..cpuMid, mid to high over
+    /// cpuMid..cpuHigh, and high at or above cpuHigh.
+    pub fn cpu_ring_colour(&self, cpu_pct: f64) -> ConfigColour {
+        let ring = &self.appearance.ring_colours.cpu;
+        let defaults = CpuRingStops::default();
+        let stops = CpuRingStops {
+            low: ring
+                .get("low")
+                .copied()
+                .map(ConfigColour::paint)
+                .unwrap_or(defaults.low),
+            mid: ring
+                .get("mid")
+                .copied()
+                .map(ConfigColour::paint)
+                .unwrap_or(defaults.mid),
+            high: ring
+                .get("high")
+                .copied()
+                .map(ConfigColour::paint)
+                .unwrap_or(defaults.high),
+        };
+        let thresholds = CpuThresholds {
+            cpu_mid: self.appearance.thresholds.cpu_mid,
+            cpu_high: self.appearance.thresholds.cpu_high,
+        };
+        let paint = cpu_ring_colour_with_stops(cpu_pct, thresholds, stops);
+        ConfigColour {
+            rgb: [paint.r, paint.g, paint.b],
+            alpha: paint.a,
+        }
+    }
+
     /// Fallback glyph for an applet key when no applet module draws it.
     pub fn fallback_glyph(&self, key: &str) -> Option<&str> {
         let icons = &self.appearance.icons;
@@ -571,6 +607,13 @@ mod tests {
                 alpha: 1.0,
             })
         );
+        assert_eq!(
+            config.appearance.ring_colours.ram,
+            ConfigColour {
+                rgb: [0.35, 0.85, 0.35],
+                alpha: 1.0,
+            }
+        );
         assert_eq!(config.timing.pill_anim, 300.0);
         assert_eq!(config.timing.fade_anim, 180.0);
         assert_eq!(config.timing.fade_easing, FadeEasing::EaseOut);
@@ -624,6 +667,87 @@ mod tests {
             schema["properties"]["appearance"]["properties"]["ringColours"]["properties"]
                 ["bluetoothRate"]
                 .is_object()
+        );
+    }
+
+    fn assert_colour(actual: ConfigColour, expected: [f64; 4]) {
+        let expected = ConfigColour {
+            rgb: [expected[0], expected[1], expected[2]],
+            alpha: expected[3],
+        };
+        for i in 0..3 {
+            assert!(
+                (actual.rgb[i] - expected.rgb[i]).abs() < 1e-12,
+                "channel {i}: {actual:?} != {expected:?}"
+            );
+        }
+        assert!(
+            (actual.alpha - expected.alpha).abs() < 1e-12,
+            "alpha: {actual:?} != {expected:?}"
+        );
+    }
+
+    #[test]
+    fn cpu_ring_colour_interpolates_between_stops() {
+        let config = DockConfig::default();
+        assert_colour(config.cpu_ring_colour(0.0), [0.3, 0.8, 0.95, 1.0]);
+        assert_colour(config.cpu_ring_colour(25.0), [0.65, 0.75, 0.625, 1.0]);
+        assert_colour(config.cpu_ring_colour(50.0), [1.0, 0.7, 0.3, 1.0]);
+        assert_colour(config.cpu_ring_colour(65.0), [1.0, 0.5, 0.3, 1.0]);
+        assert_colour(config.cpu_ring_colour(80.0), [1.0, 0.3, 0.3, 1.0]);
+        assert_eq!(config.cpu_ring_colour(95.0), config.cpu_ring_colour(80.0));
+    }
+
+    #[test]
+    fn cpu_ring_colour_interpolates_alpha() {
+        let config = DockConfig::from_value(&serde_json::json!({
+            "appearance": {
+                "ringColours": {"cpu": {
+                    "low": {"rgb": [0.0, 0.0, 0.0], "alpha": 0.2},
+                    "mid": {"rgb": [1.0, 0.0, 0.0], "alpha": 0.6},
+                    "high": {"rgb": [1.0, 1.0, 0.0], "alpha": 1.0}
+                }}
+            }
+        }));
+        assert_colour(config.cpu_ring_colour(25.0), [0.5, 0.0, 0.0, 0.4]);
+        assert_colour(config.cpu_ring_colour(65.0), [1.0, 0.5, 0.0, 0.8]);
+    }
+
+    #[test]
+    fn cpu_ring_colour_guards_degenerate_thresholds() {
+        let muted = DockConfig::from_value(&serde_json::json!({
+            "appearance": {"thresholds": {"cpuMid": 50.0, "cpuHigh": 50.0}}
+        }));
+        assert_colour(muted.cpu_ring_colour(25.0), [0.65, 0.55, 0.625, 1.0]);
+        assert_colour(muted.cpu_ring_colour(50.0), [1.0, 0.3, 0.3, 1.0]);
+        let inverted = DockConfig::from_value(&serde_json::json!({
+            "appearance": {"thresholds": {"cpuMid": 80.0, "cpuHigh": 50.0}}
+        }));
+        assert_colour(inverted.cpu_ring_colour(25.0), [0.65, 0.55, 0.625, 1.0]);
+        let zero_mid = DockConfig::from_value(&serde_json::json!({
+            "appearance": {"thresholds": {"cpuMid": 0.0, "cpuHigh": 80.0}}
+        }));
+        assert_colour(zero_mid.cpu_ring_colour(40.0), [0.65, 0.55, 0.625, 1.0]);
+        let zero_all = DockConfig::from_value(&serde_json::json!({
+            "appearance": {"thresholds": {"cpuMid": 0.0, "cpuHigh": 0.0}}
+        }));
+        assert_eq!(
+            zero_all.cpu_ring_colour(0.0),
+            zero_all.cpu_ring_colour(-10.0)
+        );
+        assert_colour(zero_all.cpu_ring_colour(10.0), [1.0, 0.3, 0.3, 1.0]);
+        let config = DockConfig::default();
+        assert_eq!(
+            config.cpu_ring_colour(f64::NAN),
+            config.cpu_ring_colour(0.0)
+        );
+        assert_eq!(
+            config.cpu_ring_colour(f64::INFINITY),
+            config.cpu_ring_colour(80.0)
+        );
+        assert_eq!(
+            config.cpu_ring_colour(f64::NEG_INFINITY),
+            config.cpu_ring_colour(0.0)
         );
     }
 

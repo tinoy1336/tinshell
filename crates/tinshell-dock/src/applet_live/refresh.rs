@@ -14,7 +14,7 @@ impl LiveModels {
         let visible = self.applet_visible(APPLET_PERFORMANCE);
         let visibility_changed = self.performance.poll_visible != visible;
         self.performance.poll_visible = visible;
-        if let AppletEnvelope::Ok(value) = backend.call("cpu", "cpuUtilization", &[])
+        let cpu_ok = if let AppletEnvelope::Ok(value) = backend.call("cpu", "cpuUtilization", &[])
             && let Some(cpu) = value.as_f64()
         {
             let changed = (cpu - self.performance.cpu).abs() > f64::EPSILON;
@@ -30,8 +30,11 @@ impl LiveModels {
                     visible,
                 );
             }
-        }
-        if let AppletEnvelope::Ok(value) = backend.call("cpu", "ramUtilization", &[])
+            true
+        } else {
+            false
+        };
+        let ram_ok = if let AppletEnvelope::Ok(value) = backend.call("cpu", "ramUtilization", &[])
             && let Some(ram) = value.as_f64()
         {
             let changed = (ram - self.performance.ram).abs() > f64::EPSILON;
@@ -47,7 +50,11 @@ impl LiveModels {
                     visible,
                 );
             }
-        }
+            true
+        } else {
+            false
+        };
+        self.performance.readable = cpu_ok && ram_ok;
         let new_temp = match backend.call("cpu", "cpuTemperature", &[]) {
             AppletEnvelope::Ok(Value::Number(number)) => number.as_f64(),
             _ => self.performance.temp,
@@ -179,15 +186,21 @@ impl LiveModels {
         let visibility_changed = self.battery.poll_visible != visible;
         self.battery.poll_visible = visible;
         let old_wattage = self.battery.wattage;
-        if let AppletEnvelope::Ok(value) = backend.call(APPLET_BATTERY, "batteryState", &[]) {
-            if let Some(pct) = value.get("percentage").and_then(Value::as_f64) {
-                self.battery.percentage = pct.clamp(0.0, 100.0);
-            }
-            self.battery.wattage = value.get("wattage").and_then(Value::as_f64);
-            if let Some(status) = value.get("status").and_then(Value::as_str) {
-                self.battery.status = status.to_string();
-            }
-        }
+        let battery_ok =
+            if let AppletEnvelope::Ok(value) = backend.call(APPLET_BATTERY, "batteryState", &[]) {
+                if let Some(pct) = value.get("percentage").and_then(Value::as_f64) {
+                    self.battery.percentage = pct.clamp(0.0, 100.0);
+                }
+                self.battery.wattage = value.get("wattage").and_then(Value::as_f64);
+                if let Some(status) = value.get("status").and_then(Value::as_str) {
+                    self.battery.status = status.to_string();
+                }
+                self.battery.ac_online = value.get("acOnline").and_then(Value::as_bool);
+                true
+            } else {
+                false
+            };
+        self.battery.readable = battery_ok;
         if option_f64_changed(old_wattage, self.battery.wattage) || visibility_changed {
             self.battery.wattage_tick.update(
                 self.battery.wattage.map(f64::abs),
@@ -306,6 +319,7 @@ impl LiveModels {
             percentage: self.battery.percentage,
             wattage: self.battery.wattage,
             status: self.battery.status.clone(),
+            ac_online: self.battery.ac_online,
         };
         match tinshell_applets::applets::battery::low_warning_step(
             &reading,
@@ -365,6 +379,13 @@ impl LiveModels {
     }
     pub(super) fn refresh_media(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
         let Some(value) = call_ok(backend, "mpris", "mprisState", &[]) else {
+            self.media.no_player = true;
+            self.media.playing = false;
+            self.media.hidden = true;
+            self.media.despawned = true;
+            self.media.last_active_ms = None;
+            self.media.idle_overflowed = false;
+            self.media.progress_next_ms = None;
             return;
         };
         self.apply_media_update(&value, config, now);

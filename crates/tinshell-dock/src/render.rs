@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 use cairo::{FillRule, ImageSurface};
 use tinshell_applets::applets::brightness::format_brightness_readout;
 use tinshell_applets::applets::volume::format_volume_readout;
-use tinshell_draw::{Canvas, CornerRadii, LineCapStyle, Paint, Rect, RingSpec, TextStyleWeight};
+use tinshell_draw::{
+    Canvas, CornerRadii, LineCapStyle, Paint, Point, Rect, RingSpec, TextStyleWeight,
+};
 use tinshell_ui::{HeadlessSurface, RenderTarget, UiError};
 
 use crate::clock::{ClockState, draw_clock_applet};
@@ -107,12 +109,10 @@ pub fn draw_pill_backdrop(
     let _ = cr.restore();
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_glyph(
     config: &DockConfig,
     canvas: &Canvas,
-    cx: f64,
-    cy: f64,
+    centre: Point,
     text: &str,
     font_size: f64,
     colour: Paint,
@@ -121,14 +121,16 @@ fn draw_glyph(
     let shadow = config.appearance.text_shadow;
     let shadow_paint = shadow.paint(shadow.alpha);
     let _ = canvas.draw_glyph(
-        cx,
-        cy,
+        centre.x,
+        centre.y,
         text,
-        &config.fonts.family,
-        font_size,
-        colour,
-        weight,
-        Some((shadow_paint, shadow.offset)),
+        &tinshell_draw::GlyphStyle {
+            family: &config.fonts.family,
+            size_px: font_size,
+            colour,
+            weight,
+            shadow: Some((shadow_paint, shadow.offset)),
+        },
     );
 }
 
@@ -156,12 +158,10 @@ fn icon_xy(scene: &DockScene<'_>, slot: f64) -> (f64, f64) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_live_glyph(
     canvas: &Canvas,
     config: &DockConfig,
-    cx: f64,
-    cy: f64,
+    centre: Point,
     text: &str,
     font_size: f64,
     colour: Paint,
@@ -170,23 +170,23 @@ fn draw_live_glyph(
     let shadow = config.appearance.text_shadow;
     let shadow_paint = (shadow_alpha > 0.001).then(|| (shadow.paint(shadow_alpha), shadow.offset));
     let _ = canvas.draw_glyph(
-        cx,
-        cy,
+        centre.x,
+        centre.y,
         text,
-        &config.fonts.family,
-        font_size,
-        colour,
-        TextStyleWeight::Normal,
-        shadow_paint,
+        &tinshell_draw::GlyphStyle {
+            family: &config.fonts.family,
+            size_px: font_size,
+            colour,
+            weight: TextStyleWeight::Normal,
+            shadow: shadow_paint,
+        },
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_live_number(
     canvas: &Canvas,
     config: &DockConfig,
-    cx: f64,
-    cy: f64,
+    centre: Point,
     text: &str,
     font_size: f64,
     colour: Paint,
@@ -194,16 +194,15 @@ fn draw_live_number(
 ) {
     let shadow = config.appearance.text_shadow;
     let shadow_paint = (shadow_alpha > 0.001).then(|| (shadow.paint(shadow_alpha), shadow.offset));
-    let _ = canvas.draw_digits(
-        cx,
-        cy,
+    let _ = canvas.draw_digits(&tinshell_draw::GlyphRun {
+        centre,
         text,
-        &config.fonts.family,
-        font_size,
+        family: &config.fonts.family,
+        size_px: font_size,
         colour,
-        TextStyleWeight::Normal,
-        shadow_paint,
-    );
+        weight: TextStyleWeight::Normal,
+        shadow: shadow_paint,
+    });
 }
 
 pub(crate) fn paint_widget(
@@ -374,11 +373,13 @@ fn draw_live_entry_local(
             cx,
             cy,
             &config.appearance.icons.volume_silent,
-            &config.fonts.family,
-            config.fonts.icon_size,
-            Paint::new(dg.rgb[0], dg.rgb[1], dg.rgb[2], dg.alpha),
-            TextStyleWeight::Normal,
-            Some((shadow.paint(shadow_alpha), shadow.offset)),
+            &tinshell_draw::GlyphStyle {
+                family: &config.fonts.family,
+                size_px: config.fonts.icon_size,
+                colour: Paint::new(dg.rgb[0], dg.rgb[1], dg.rgb[2], dg.alpha),
+                weight: TextStyleWeight::Normal,
+                shadow: Some((shadow.paint(shadow_alpha), shadow.offset)),
+            },
         );
         return;
     }
@@ -398,8 +399,7 @@ fn draw_live_entry_local(
                 colour: Paint::new(paint.r, paint.g, paint.b, paint.a * alpha),
             };
             canvas.draw_rings(
-                cx,
-                cy,
+                Point::new(cx, cy),
                 ring_radius,
                 thickness,
                 &[ring],
@@ -418,8 +418,7 @@ fn draw_live_entry_local(
             draw_live_glyph(
                 canvas,
                 config,
-                cx,
-                cy,
+                Point::new(cx, cy),
                 glyph,
                 config.fonts.icon_size,
                 Paint::new(0.9, 0.9, 0.9, weight),
@@ -437,8 +436,7 @@ fn draw_live_entry_local(
         draw_live_number(
             canvas,
             config,
-            cx,
-            cy,
+            Point::new(cx, cy),
             &text,
             config.fonts.label_size,
             Paint::new(pt.rgb[0], pt.rgb[1], pt.rgb[2], pt.alpha * (1.0 - rf)),
@@ -471,17 +469,37 @@ fn visual_centre(sample: &AppletSample) -> Option<(f64, f64, f64)> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn battery_watt_colour(config: &DockConfig, sample: &BatterySample) -> crate::config::ConfigColour {
+    let key = if tinshell_applets::domains::battery::ac_connected_while_discharging(
+        sample.ac_online,
+        &sample.status,
+    ) {
+        "red"
+    } else {
+        sample.watt_colour.as_str()
+    };
+    config
+        .appearance
+        .battery_watt_colours
+        .get(key)
+        .or_else(|| config.appearance.battery_watt_colours.get("none"))
+        .copied()
+        .unwrap_or(crate::config::ConfigColour {
+            rgb: [0.95, 0.95, 0.95],
+            alpha: 1.0,
+        })
+}
+
 fn draw_battery_icon(
     canvas: &Canvas,
     config: &DockConfig,
     sample: &BatterySample,
-    cx: f64,
-    cy: f64,
+    centre: Point,
     size: f64,
     ring_fill: f64,
     skip_disc: bool,
 ) {
+    let (cx, cy) = (centre.x, centre.y);
     let thickness = config.appearance.ring_thickness;
     let radius = (size - thickness) / 2.0;
     let rf = ring_fill.clamp(0.0, 1.0);
@@ -530,16 +548,7 @@ fn draw_battery_icon(
                 );
             }
         }
-        let colour = config
-            .appearance
-            .battery_watt_colours
-            .get(&sample.watt_colour)
-            .or_else(|| config.appearance.battery_watt_colours.get("none"))
-            .copied()
-            .unwrap_or(crate::config::ConfigColour {
-                rgb: [0.95, 0.95, 0.95],
-                alpha: 1.0,
-            });
+        let colour = battery_watt_colour(config, sample);
         let glyph_colour = [colour.rgb[0], colour.rgb[1], colour.rgb[2], 0.9 * rf];
         let shadow_alpha = config.appearance.text_shadow.alpha * rf;
         let (glyph, font_size) = if let Some(counter) = sample.counter.as_deref() {
@@ -560,13 +569,14 @@ fn draw_battery_icon(
         crate::live_draw::draw_glyph_centered(
             config,
             canvas,
-            cx,
-            cy,
-            &glyph,
-            font_size,
-            glyph_colour,
-            shadow_alpha,
-            false,
+            &crate::live_draw::CenteredGlyph {
+                text: &glyph,
+                centre: Point::new(cx, cy),
+                font_size,
+                colour: glyph_colour,
+                shadow_alpha,
+                bold: false,
+            },
         );
     }
     let pct_alpha = 1.0 - rf;
@@ -576,13 +586,14 @@ fn draw_battery_icon(
         crate::live_draw::draw_glyph_centered(
             config,
             canvas,
-            cx,
-            cy,
-            &text,
-            config.fonts.label_size,
-            [pt.rgb[0], pt.rgb[1], pt.rgb[2], pt.alpha * 0.95 * pct_alpha],
-            0.0,
-            false,
+            &crate::live_draw::CenteredGlyph {
+                text: &text,
+                centre: Point::new(cx, cy),
+                font_size: config.fonts.label_size,
+                colour: [pt.rgb[0], pt.rgb[1], pt.rgb[2], pt.alpha * 0.95 * pct_alpha],
+                shadow_alpha: 0.0,
+                bold: false,
+            },
         );
     }
 }
@@ -604,13 +615,14 @@ fn draw_workspaces_icon(
     crate::live_draw::draw_glyph_centered(
         config,
         canvas,
-        cx,
-        cy,
-        &text,
-        config.fonts.label_size,
-        [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha],
-        config.appearance.text_shadow.alpha,
-        false,
+        &crate::live_draw::CenteredGlyph {
+            text: &text,
+            centre: Point::new(cx, cy),
+            font_size: config.fonts.label_size,
+            colour: [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha],
+            shadow_alpha: config.appearance.text_shadow.alpha,
+            bold: false,
+        },
     );
 }
 
@@ -633,7 +645,7 @@ fn draw_visual_entry(
                     sample.value,
                     sample.growth,
                     |local, cx, cy, sz, rf, skip| {
-                        draw_battery_icon(local, config, sample, cx, cy, sz, rf, skip)
+                        draw_battery_icon(local, config, sample, Point::new(cx, cy), sz, rf, skip)
                     },
                 );
             } else {
@@ -642,8 +654,7 @@ fn draw_visual_entry(
                     canvas,
                     config,
                     sample,
-                    x + size / 2.0,
-                    y + size / 2.0,
+                    Point::new(x + size / 2.0, y + size / 2.0),
                     size,
                     sample.ring_fill,
                     false,
@@ -706,17 +717,19 @@ fn draw_visual_entry(
                     canvas,
                     config,
                     scene.geometry,
-                    entry.slot,
-                    sample.display,
-                    sample.steps.len(),
-                    sample.growth,
-                    &options,
-                    sample.skip_step0,
-                    &sample.icon,
-                    &sample.key,
-                    sample.spin_index,
-                    sample.spin_angle,
-                    sample.glyph_reveal,
+                    &crate::live_draw::StepPanelSpec {
+                        slot: entry.slot,
+                        display: sample.display,
+                        count: sample.steps.len(),
+                        growth: sample.growth,
+                        options: &options,
+                        skip_step0: sample.skip_step0,
+                        icon: &sample.icon,
+                        key: &sample.key,
+                        spin_index: sample.spin_index,
+                        spin_angle: sample.spin_angle,
+                        glyph_reveal: sample.glyph_reveal,
+                    },
                 );
             } else {
                 let (x, y) = icon_xy(scene, entry.slot);
@@ -725,8 +738,7 @@ fn draw_visual_entry(
                     config,
                     &sample.key,
                     &sample.icon,
-                    x + size / 2.0,
-                    y + size / 2.0,
+                    Point::new(x + size / 2.0, y + size / 2.0),
                     size,
                     sample.ring_fill,
                 );
@@ -812,8 +824,7 @@ fn generic_entry_local(
                 colour: ring_colour(config, &entry.name),
             };
             canvas.draw_rings(
-                cx,
-                cy,
+                Point::new(cx, cy),
                 ring_radius,
                 thickness,
                 &[ring],
@@ -824,8 +835,7 @@ fn generic_entry_local(
                 draw_glyph(
                     config,
                     canvas,
-                    cx,
-                    cy,
+                    Point::new(cx, cy),
                     glyph,
                     config.fonts.icon_size,
                     Paint::new(0.9, 0.9, 0.9, 1.0),
@@ -838,8 +848,7 @@ fn generic_entry_local(
             draw_glyph(
                 config,
                 canvas,
-                cx,
-                cy,
+                Point::new(cx, cy),
                 label,
                 config.fonts.label_size,
                 config.appearance.glyph_colour.paint(),
@@ -852,8 +861,7 @@ fn generic_entry_local(
         draw_glyph(
             config,
             canvas,
-            cx,
-            cy,
+            Point::new(cx, cy),
             glyph,
             config.fonts.icon_size,
             config.appearance.glyph_colour.paint(),
@@ -874,8 +882,7 @@ fn draw_closed_entry_local(canvas: &Canvas, scene: &DockScene<'_>, entry: &Scene
                 canvas,
                 config,
                 sample,
-                cx,
-                cy,
+                Point::new(cx, cy),
                 size,
                 sample.ring_fill,
                 false,
@@ -888,8 +895,7 @@ fn draw_closed_entry_local(canvas: &Canvas, scene: &DockScene<'_>, entry: &Scene
                 config,
                 &sample.key,
                 &sample.icon,
-                cx,
-                cy,
+                Point::new(cx, cy),
                 size,
                 sample.ring_fill,
             ),
@@ -1154,6 +1160,88 @@ mod tests {
             })
             .unwrap();
         (width, height, rgba)
+    }
+
+    #[test]
+    fn battery_watt_readout_turns_red_only_when_ac_online_while_discharging() {
+        let config = DockConfig::default();
+        let red_pixels = |status: &str, ac_online: Option<bool>, watt_colour: &str| -> usize {
+            let sample = BatterySample {
+                value: 50.0,
+                text_value: 50.0,
+                percentage: 50.0,
+                status: status.to_string(),
+                ac_online,
+                wattage: Some(15.0),
+                wattage_readout: None,
+                cap: None,
+                counter: None,
+                watt_colour: watt_colour.to_string(),
+                growth: 0.0,
+                ring_fill: 1.0,
+                level_fade: Vec::new(),
+            };
+            let (surface, cr) = Canvas::new_surface(34, 34).unwrap();
+            let canvas = Canvas::new(&cr);
+            canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+            draw_battery_icon(
+                &canvas,
+                &config,
+                &sample,
+                Point::new(17.0, 17.0),
+                34.0,
+                1.0,
+                false,
+            );
+            surface.flush();
+            let mut count = 0usize;
+            surface
+                .with_data(|data| {
+                    let stride = surface.stride() as usize;
+                    for y in 0..34usize {
+                        for x in 0..34usize {
+                            let i = y * stride + x * 4;
+                            let b = u32::from(data[i]);
+                            let g = u32::from(data[i + 1]);
+                            let r = u32::from(data[i + 2]);
+                            let a = u32::from(data[i + 3]);
+                            if a > 60 && r > g + 40 && r > b + 40 {
+                                count += 1;
+                            }
+                        }
+                    }
+                })
+                .unwrap();
+            count
+        };
+        assert!(
+            red_pixels("Discharging", Some(true), "none") > 0,
+            "AC online while discharging must paint the watt readout red"
+        );
+        assert!(
+            red_pixels("Discharging", Some(true), "green") > 0,
+            "discharging while on AC overrides the profile colour"
+        );
+        assert_eq!(
+            red_pixels("Charging", Some(true), "none"),
+            0,
+            "charging on AC keeps the normal watt colour"
+        );
+        assert_eq!(
+            red_pixels("Full", Some(true), "none"),
+            0,
+            "plugged idle keeps the normal watt colour"
+        );
+        assert_eq!(
+            red_pixels("Discharging", Some(false), "none"),
+            0,
+            "unplugged discharging keeps the normal watt colour"
+        );
+        assert_eq!(
+            red_pixels("Discharging", None, "none"),
+            0,
+            "unknown AC state keeps the normal watt colour"
+        );
     }
 
     #[test]

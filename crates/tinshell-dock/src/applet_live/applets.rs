@@ -8,6 +8,7 @@ pub struct BatteryLive {
     pub wattage: Option<f64>,
     pub wattage_tick: ValueTick,
     pub status: String,
+    pub ac_online: Option<bool>,
     pub cap: Option<f64>,
     pub cap_verified: bool,
     pub counter: Option<String>,
@@ -21,6 +22,8 @@ pub struct BatteryLive {
     pub warned_loaded: bool,
     pub visible: bool,
     pub poll_visible: bool,
+    /// True after the first successful batteryState read in this process.
+    pub readable: bool,
 }
 
 impl Default for BatteryLive {
@@ -30,6 +33,7 @@ impl Default for BatteryLive {
             wattage: None,
             wattage_tick: ValueTick::new(1.0),
             status: "Unknown".to_string(),
+            ac_online: None,
             cap: None,
             cap_verified: false,
             counter: None,
@@ -43,6 +47,7 @@ impl Default for BatteryLive {
             warned_loaded: false,
             visible: true,
             poll_visible: false,
+            readable: false,
         }
     }
 }
@@ -80,6 +85,8 @@ pub struct PerformanceLive {
     pub profile_restored: bool,
     pub visible: bool,
     pub poll_visible: bool,
+    /// True after the first CPU and memory readings succeeded.
+    pub readable: bool,
 }
 
 impl Default for PerformanceLive {
@@ -99,6 +106,7 @@ impl Default for PerformanceLive {
             profile_restored: false,
             visible: true,
             poll_visible: false,
+            readable: false,
         }
     }
 }

@@ -1,20 +1,29 @@
 //! Live icon painting for step applets and the overflow clock.
 use super::*;
 
+/// Icon, placement and fill state for one step applet disc.
+pub struct StepIconSpec<'a> {
+    pub key: &'a str,
+    pub icon: &'a crate::live::StepIcon,
+    pub centre: Point,
+    pub size: f64,
+    pub ring_fill: f64,
+    pub glyph_fill: f64,
+    pub skip_disc: bool,
+}
+
 /// Paint the disc and applet content for one icon-sized square.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_step_icon(
-    canvas: &Canvas,
-    config: &DockConfig,
-    key: &str,
-    icon: &crate::live::StepIcon,
-    cx: f64,
-    cy: f64,
-    size: f64,
-    ring_fill: f64,
-    glyph_fill: f64,
-    skip_disc: bool,
-) {
+pub fn draw_step_icon(canvas: &Canvas, config: &DockConfig, spec: &StepIconSpec<'_>) {
+    let StepIconSpec {
+        key,
+        icon,
+        centre,
+        size,
+        ring_fill,
+        glyph_fill,
+        skip_disc,
+    } = *spec;
+    let (cx, cy) = (centre.x, centre.y);
     let rf = ring_fill.clamp(0.0, 1.0);
     let gf = glyph_fill.clamp(0.0, 1.0);
     let thickness = config.appearance.ring_thickness;
@@ -75,14 +84,15 @@ pub fn draw_step_icon(
             draw_overflow_icon(
                 canvas,
                 config,
-                cx,
-                cy,
-                size,
-                rf,
-                *clock_fade,
-                *caret_angle,
-                clock,
-                *recording_pulse,
+                &OverflowIconSpec {
+                    centre: Point::new(cx, cy),
+                    size,
+                    ring_fill: rf,
+                    clock_fade: *clock_fade,
+                    caret_angle: *caret_angle,
+                    clock,
+                    recording_pulse: *recording_pulse,
+                },
             );
         }
         crate::live::StepIcon::None => {
@@ -122,19 +132,7 @@ fn draw_performance_icon(
         ..
     } = p;
     if rf > 0.001 {
-        let ring = &config.appearance.ring_colours.cpu;
-        let cpu_colour = if *cpu > config.appearance.thresholds.cpu_high {
-            ring.get("high")
-        } else if *cpu > config.appearance.thresholds.cpu_mid {
-            ring.get("mid")
-        } else {
-            ring.get("low")
-        }
-        .copied()
-        .unwrap_or(ConfigColour {
-            rgb: [0.3, 0.8, 0.95],
-            alpha: 1.0,
-        });
+        let cpu_colour = config.cpu_ring_colour(*cpu);
         let ram_colour = config.appearance.ring_colours.ram;
         let rings = [
             OverlapRing {
@@ -151,8 +149,7 @@ fn draw_performance_icon(
             },
         ];
         canvas.draw_overlap_rings(
-            cx,
-            cy,
+            Point::new(cx, cy),
             radius,
             thickness,
             &rings,
@@ -201,13 +198,14 @@ fn draw_media_icon(p: &StepIconPaint, progress: &f64, player: &str, playing: &bo
     draw_glyph_centered(
         config,
         canvas,
-        cx,
-        cy,
-        glyph,
-        config.fonts.icon_size,
-        [0.9, 0.9, 0.9, gf],
-        config.appearance.text_shadow.alpha * gf,
-        false,
+        &CenteredGlyph {
+            text: glyph,
+            centre: Point::new(cx, cy),
+            font_size: config.fonts.icon_size,
+            colour: [0.9, 0.9, 0.9, gf],
+            shadow_alpha: config.appearance.text_shadow.alpha * gf,
+            bold: false,
+        },
     );
 }
 
@@ -259,8 +257,7 @@ fn draw_wifi_icon(p: &StepIconPaint, glyph: &str, down_ring: &f64, up_ring: &f64
             },
         ];
         canvas.draw_overlap_rings(
-            cx,
-            cy,
+            Point::new(cx, cy),
             radius,
             thickness,
             &rings,
@@ -272,13 +269,14 @@ fn draw_wifi_icon(p: &StepIconPaint, glyph: &str, down_ring: &f64, up_ring: &f64
     draw_glyph_centered(
         config,
         canvas,
-        cx,
-        cy,
-        &wifi_glyph(config, glyph),
-        config.fonts.icon_size,
-        [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * gf],
-        config.appearance.text_shadow.alpha * gf,
-        false,
+        &CenteredGlyph {
+            text: &wifi_glyph(config, glyph),
+            centre: Point::new(cx, cy),
+            font_size: config.fonts.icon_size,
+            colour: [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * gf],
+            shadow_alpha: config.appearance.text_shadow.alpha * gf,
+            bold: false,
+        },
     );
 }
 
@@ -331,8 +329,7 @@ fn draw_bluetooth_icon(p: &StepIconPaint, glyph: &str, down_ring: &f64, up_ring:
             },
         ];
         canvas.draw_overlap_rings(
-            cx,
-            cy,
+            Point::new(cx, cy),
             radius,
             thickness,
             &rings,
@@ -357,13 +354,14 @@ fn draw_bluetooth_icon(p: &StepIconPaint, glyph: &str, down_ring: &f64, up_ring:
     draw_glyph_centered(
         config,
         canvas,
-        cx,
-        cy,
-        &bluetooth_glyph(config, glyph),
-        config.fonts.icon_size,
-        [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * gf],
-        config.appearance.text_shadow.alpha * gf,
-        false,
+        &CenteredGlyph {
+            text: &bluetooth_glyph(config, glyph),
+            centre: Point::new(cx, cy),
+            font_size: config.fonts.icon_size,
+            colour: [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * gf],
+            shadow_alpha: config.appearance.text_shadow.alpha * gf,
+            bold: false,
+        },
     );
 }
 
@@ -387,13 +385,14 @@ fn draw_screengrab_icon(p: &StepIconPaint, recording: &bool, blink_ms: &f64, ela
         draw_glyph_centered(
             config,
             canvas,
-            cx,
-            cy,
-            &config.appearance.icons.screengrab_recording,
-            config.fonts.icon_size,
-            [rc.rgb[0], rc.rgb[1], rc.rgb[2], pulse],
-            config.appearance.text_shadow.alpha * gf,
-            false,
+            &CenteredGlyph {
+                text: &config.appearance.icons.screengrab_recording,
+                centre: Point::new(cx, cy),
+                font_size: config.fonts.icon_size,
+                colour: [rc.rgb[0], rc.rgb[1], rc.rgb[2], pulse],
+                shadow_alpha: config.appearance.text_shadow.alpha * gf,
+                bold: false,
+            },
         );
         let pt = config.appearance.pct_text_colour;
         let cr = canvas.context();
@@ -412,13 +411,14 @@ fn draw_screengrab_icon(p: &StepIconPaint, recording: &bool, blink_ms: &f64, ela
         draw_glyph_centered(
             config,
             canvas,
-            cx,
-            cy,
-            &config.appearance.icons.screengrab_idle,
-            config.fonts.icon_size,
-            [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * gf],
-            config.appearance.text_shadow.alpha * gf,
-            false,
+            &CenteredGlyph {
+                text: &config.appearance.icons.screengrab_idle,
+                centre: Point::new(cx, cy),
+                font_size: config.fonts.icon_size,
+                colour: [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * gf],
+                shadow_alpha: config.appearance.text_shadow.alpha * gf,
+                bold: false,
+            },
         );
     }
 }
@@ -436,13 +436,14 @@ fn draw_keyboard_icon(p: &StepIconPaint) {
     draw_glyph_centered(
         config,
         canvas,
-        cx,
-        cy,
-        &config.appearance.icons.keyboard_show,
-        config.fonts.icon_size,
-        [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * gf],
-        config.appearance.text_shadow.alpha * gf,
-        false,
+        &CenteredGlyph {
+            text: &config.appearance.icons.keyboard_show,
+            centre: Point::new(cx, cy),
+            font_size: config.fonts.icon_size,
+            colour: [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * gf],
+            shadow_alpha: config.appearance.text_shadow.alpha * gf,
+            bold: false,
+        },
     );
 }
 
@@ -463,18 +464,19 @@ fn draw_lock_session_icon(p: &StepIconPaint, inhibit: &bool, dnd_enabled: &bool)
     draw_glyph_centered(
         config,
         canvas,
-        cx,
-        cy,
-        glyph,
-        config.fonts.icon_size,
-        [
-            colour.rgb[0],
-            colour.rgb[1],
-            colour.rgb[2],
-            colour.alpha * gf,
-        ],
-        config.appearance.text_shadow.alpha * gf,
-        false,
+        &CenteredGlyph {
+            text: glyph,
+            centre: Point::new(cx, cy),
+            font_size: config.fonts.icon_size,
+            colour: [
+                colour.rgb[0],
+                colour.rgb[1],
+                colour.rgb[2],
+                colour.alpha * gf,
+            ],
+            shadow_alpha: config.appearance.text_shadow.alpha * gf,
+            bold: false,
+        },
     );
 }
 
@@ -493,26 +495,28 @@ fn draw_power_icon(p: &StepIconPaint, uptime: &Option<String>) {
         draw_glyph_centered(
             config,
             canvas,
-            cx,
-            cy,
-            text,
-            config.fonts.label_size,
-            [ut.rgb[0], ut.rgb[1], ut.rgb[2], ut.alpha * gf],
-            sh.alpha * gf,
-            false,
+            &CenteredGlyph {
+                text,
+                centre: Point::new(cx, cy),
+                font_size: config.fonts.label_size,
+                colour: [ut.rgb[0], ut.rgb[1], ut.rgb[2], ut.alpha * gf],
+                shadow_alpha: sh.alpha * gf,
+                bold: false,
+            },
         );
     } else {
         let gc = config.appearance.glyph_colour;
         draw_glyph_centered(
             config,
             canvas,
-            cx,
-            cy,
-            &config.appearance.icons.shutdown,
-            config.fonts.icon_size,
-            [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * gf],
-            sh.alpha * gf,
-            false,
+            &CenteredGlyph {
+                text: &config.appearance.icons.shutdown,
+                centre: Point::new(cx, cy),
+                font_size: config.fonts.icon_size,
+                colour: [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * gf],
+                shadow_alpha: sh.alpha * gf,
+                bold: false,
+            },
         );
     }
 }
@@ -566,19 +570,28 @@ fn draw_performance_temp(
     let _ = cr.show_text(deg);
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn draw_overflow_icon(
-    canvas: &Canvas,
-    config: &DockConfig,
-    cx: f64,
-    cy: f64,
-    size: f64,
-    ring_fill: f64,
-    clock_fade: f64,
-    caret_angle: f64,
-    clock: &ClockState,
-    recording_pulse: Option<f64>,
-) {
+/// Clock and caret state for the overflow icon.
+pub struct OverflowIconSpec<'a> {
+    pub centre: Point,
+    pub size: f64,
+    pub ring_fill: f64,
+    pub clock_fade: f64,
+    pub caret_angle: f64,
+    pub clock: &'a ClockState,
+    pub recording_pulse: Option<f64>,
+}
+
+pub fn draw_overflow_icon(canvas: &Canvas, config: &DockConfig, spec: &OverflowIconSpec<'_>) {
+    let OverflowIconSpec {
+        centre,
+        size,
+        ring_fill,
+        clock_fade,
+        caret_angle,
+        clock,
+        recording_pulse,
+    } = *spec;
+    let (cx, cy) = (centre.x, centre.y);
     let rf = ring_fill.clamp(0.0, 1.0);
     let clock_on = config.appearance.clock.enabled && clock_fade > 0.001 && rf > 0.001;
     let caret_fade = if clock_on { 1.0 - clock_fade } else { 1.0 };

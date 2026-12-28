@@ -114,6 +114,7 @@ impl LiveModels {
             text_value,
             percentage: self.battery.percentage,
             status: self.battery.status.clone(),
+            ac_online: self.battery.ac_online,
             wattage: self.battery.wattage,
             wattage_readout: self
                 .battery
@@ -351,7 +352,6 @@ impl LiveModels {
         }
     }
     /// Refresh one polling group.
-    #[allow(clippy::too_many_arguments)]
     pub fn refresh_group(
         &mut self,
         backend: &mut Backend,
