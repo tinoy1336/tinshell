@@ -20,6 +20,10 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
     steps:
+      - name: Install git
+        run: |
+          pacman -Syu --noconfirm --needed git
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
