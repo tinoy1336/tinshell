@@ -661,7 +661,11 @@ refuse_out="$(env HOME="$refuse_home" XDG_CONFIG_HOME="$refuse_home/.config" \
 rc=$?
 set -e
 assert_eq "1" "$rc" "switchover full apply refuses non-root host run"
-assert_contains "$refuse_out" "phases separately" "switchover phase message"
+if [ "$(id -u)" -eq 0 ]; then
+  assert_contains "$refuse_out" "refusing to install user files as root" "switchover root phase message"
+else
+  assert_contains "$refuse_out" "phases separately" "switchover phase message"
+fi
 if [ -e "$tmp/switch-refuse-backup" ] || [ -e "$refuse_home/.local/bin" ]; then
   fail "switchover full apply refusal wrote files"
 fi
