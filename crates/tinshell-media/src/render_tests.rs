@@ -283,15 +283,19 @@ fn transport_video_frame_fits_within_the_window_without_stretching() {
 }
 
 #[test]
-fn scaled_zoom_boxes_anchor_oversized_boxes_and_center_smaller_ones() {
+fn scaled_zoom_boxes_center_oversized_boxes_and_pan_clamps_to_edges() {
     let mut state = state_with_viewer();
     state.img_w = 320;
     state.img_h = 200;
     state.path = "/tmp/user/still.png".into();
     state.set_zoom(crate::zoom::ZoomAction::In);
     let (layout, _) = render(&state, MediaHover::default());
-    assert_eq!(layout.picture, Some(Rect::new(0.0, 0.0, 760.0, 475.0)));
+    assert_eq!(layout.picture, Some(Rect::new(-45.0, -47.5, 760.0, 475.0)));
+    assert!(state.pan_by(1000.0, -1000.0));
+    let (layout, _) = render(&state, MediaHover::default());
+    assert_eq!(layout.picture, Some(Rect::new(0.0, -95.0, 760.0, 475.0)));
     state.set_zoom(crate::zoom::ZoomAction::Fit);
+    assert_eq!(state.pan, crate::zoom::PanOffset::default());
     state.set_zoom(crate::zoom::ZoomAction::Out);
     let (layout, _) = render(&state, MediaHover::default());
     assert_eq!(layout.picture, Some(Rect::new(92.0, 38.0, 486.0, 304.0)));

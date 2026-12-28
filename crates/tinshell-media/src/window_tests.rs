@@ -155,9 +155,102 @@ fn scroll_steps_zoom_by_wheel_and_touchpad_units() {
     assert_eq!(state.zoom_label(), "125%");
     assert!(state.apply_scroll(15.0, false));
     assert_eq!(state.zoom_label(), "100%");
-    assert!(!state.apply_scroll(-0.05, true));
-    assert!(state.apply_scroll(-0.15, true));
+    assert!(!state.apply_scroll(-10.0, true));
+    assert!(state.apply_scroll(-5.0, true));
     assert_eq!(state.zoom_label(), "125%");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn scaled_pan_clamps_resets_on_fit_and_reclamps_on_resize() {
+    let dir = scratch("window", "pan");
+    let path = dir.join("photo.png");
+    fs::write(&path, png_bytes()).unwrap();
+    let mut state = MediaWindowState::new(MediaWindowSpec::new(0, 670.0, 380.0), dir.clone());
+    state.configure(670.0, 380.0, 1.0);
+    state.load(&path.to_string_lossy());
+    state.img_w = 320;
+    state.img_h = 200;
+    assert!(!state.can_pan());
+    state.set_zoom(ZoomAction::In);
+    assert!(state.can_pan());
+    assert!(state.pan_by(1000.0, -1000.0));
+    assert_eq!(state.pan, crate::zoom::PanOffset { x: 45.0, y: -47.5 });
+    assert!(!state.pan_by(10.0, 0.0));
+    assert!(!state.pan_by(f64::NAN, 0.0));
+    state.configure(800.0, 500.0, 1.0);
+    assert_eq!(state.pan, crate::zoom::PanOffset::default());
+    assert!(!state.can_pan());
+    state.configure(670.0, 380.0, 1.0);
+    assert!(state.pan_by(-20.0, 15.0));
+    state.set_zoom(ZoomAction::Fit);
+    assert_eq!(state.pan, crate::zoom::PanOffset::default());
+    assert!(!state.can_pan());
+    state.set_zoom(ZoomAction::In);
+    assert!(state.pan_by(20.0, 15.0));
+    state.load(&path.to_string_lossy());
+    assert_eq!(state.zoom, Zoom::Fit);
+    assert_eq!(state.pan, crate::zoom::PanOffset::default());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn zoom_at_keeps_the_anchor_point_and_key_steps_keep_the_view_center() {
+    let dir = scratch("window", "zoom-anchor");
+    let path = dir.join("photo.png");
+    fs::write(&path, png_bytes()).unwrap();
+    let mut state = MediaWindowState::new(MediaWindowSpec::new(0, 670.0, 380.0), dir.clone());
+    state.configure(670.0, 380.0, 1.0);
+    state.load(&path.to_string_lossy());
+    state.img_w = 320;
+    state.img_h = 200;
+    let anchor = (200.0, 100.0);
+    let before = state.current_picture_rect().unwrap();
+    let u = (anchor.0 - before.x) / before.width;
+    let v = (anchor.1 - before.y) / before.height;
+    assert!(state.zoom_at(ZoomAction::In, anchor.0, anchor.1));
+    let after = state.current_picture_rect().unwrap();
+    assert!((after.x + u * after.width - anchor.0).abs() < 1e-9);
+    assert!((after.y + v * after.height - anchor.1).abs() < 1e-9);
+
+    assert!(state.pan_by(-15.0, 8.0));
+    let centre = (335.0, 190.0);
+    let before = state.current_picture_rect().unwrap();
+    let u = (centre.0 - before.x) / before.width;
+    let v = (centre.1 - before.y) / before.height;
+    state.set_zoom(ZoomAction::In);
+    let after = state.current_picture_rect().unwrap();
+    assert!((after.x + u * after.width - centre.0).abs() < 1e-9);
+    assert!((after.y + v * after.height - centre.1).abs() < 1e-9);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn pinch_state_scales_about_midpoint_pans_and_resets_on_new_image() {
+    let dir = scratch("window", "pinch");
+    let path = dir.join("photo.png");
+    fs::write(&path, png_bytes()).unwrap();
+    let mut state = MediaWindowState::new(MediaWindowSpec::new(0, 670.0, 380.0), dir.clone());
+    state.configure(670.0, 380.0, 1.0);
+    state.load(&path.to_string_lossy());
+    state.img_w = 320;
+    state.img_h = 200;
+    let start = state.pinch_anchor((300.0, 190.0), 100.0).unwrap();
+    assert!(state.apply_pinch(start, (300.0, 190.0), 200.0));
+    assert!(matches!(state.zoom, Zoom::Scaled(scale) if (scale - 3.8).abs() < 1e-9));
+    let before = state.pan;
+    let start = state.pinch_anchor((300.0, 190.0), 100.0).unwrap();
+    assert!(state.apply_pinch(start, (320.0, 180.0), 100.0));
+    assert!(matches!(state.zoom, Zoom::Scaled(scale) if (scale - 3.8).abs() < 1e-9));
+    assert!((state.pan.x - before.x - 20.0).abs() < 1e-9);
+    assert!((state.pan.y - before.y + 10.0).abs() < 1e-9);
+
+    state.set_zoom(ZoomAction::Fit);
+    let start = state.pinch_anchor((300.0, 190.0), 100.0).unwrap();
+    assert!(!state.apply_pinch(start, (320.0, 180.0), 100.0));
+    assert_eq!(state.zoom, Zoom::Fit);
+    assert_eq!(state.pan, crate::zoom::PanOffset::default());
+    assert!(state.pinch_anchor((300.0, 190.0), 0.0).is_none());
     let _ = fs::remove_dir_all(dir);
 }
 

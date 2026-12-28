@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use cairo::ImageSurface;
 use serde::{Deserialize, Serialize};
+use tinshell_draw::Rect;
 use tinshell_ui::card::CardKeys;
 use tinshell_ui::{CardKeyBinding, Key, Modifiers};
 use tinshell_window::{WindowAppId, WindowIdentity, WindowSizeRules, WindowSpec};
@@ -15,7 +16,10 @@ use crate::animated::AnimatedPlayer;
 use crate::cache::{FrameKey, FrameSlot, FrameSurfaceCache};
 use crate::classify::{MediaKind, is_still_image, media_kind};
 use crate::pipeline::{Frame, format_time, is_stream_url};
-use crate::zoom::{Zoom, ZoomAction, ZoomDirection, fit_scale, stepped_zoom, zoom_label};
+use crate::zoom::{
+    PanOffset, PictureSpace, PinchAnchor, Zoom, ZoomAction, ZoomDirection, fit_scale, pan_limits,
+    picture_rect, pinch_transform, stepped_zoom, zoom_label, zoom_pan_for_anchor,
+};
 use tinshell_ui::path_autofill::expand_path;
 
 /// Mode a media window switches to from the loaded file's kind.
@@ -40,8 +44,8 @@ pub const MEDIA_TITLE_STEM: &str = "media";
 
 /// Accumulated scroll delta that advances one zoom step.
 pub const SCROLL_WHEEL_STEP: f64 = tinshell_ui::scroll::WHEEL_NOTCH_PX;
-/// Touchpad smooth scroll step.
-pub const SCROLL_SURFACE_STEP: f64 = 0.15;
+/// Touchpad smooth scroll logical pixels per zoom step.
+pub const SCROLL_SURFACE_STEP: f64 = tinshell_ui::scroll::WHEEL_NOTCH_PX;
 /// Slowest scrub rate.
 pub const SCRUB_MIN_RATE: f64 = 0.25;
 /// Smallest rate change worth a rate-seek while scrubbing.
@@ -248,6 +252,7 @@ pub struct MediaWindowState {
     pub ring_path: Option<String>,
     pub ring_index: isize,
     pub zoom: Zoom,
+    pub pan: PanOffset,
     pub img_w: u32,
     pub img_h: u32,
     pub vid_w: u32,
@@ -291,6 +296,7 @@ impl MediaWindowState {
             ring_path: None,
             ring_index: -1,
             zoom: Zoom::Fit,
+            pan: PanOffset::default(),
             img_w: 0,
             img_h: 0,
             vid_w: 0,
@@ -349,6 +355,7 @@ impl MediaWindowState {
         if scale > 0.0 {
             self.device_scale = scale;
         }
+        let _ = self.clamp_pan_to_view();
     }
 
     pub fn stop_animation(&mut self) {
@@ -417,6 +424,8 @@ impl MediaWindowState {
         self.enter_mode(MediaWindowMode::Viewer);
         self.path = path.to_string();
         self.zoom = Zoom::Fit;
+        self.pan = PanOffset::default();
+        self.scroll_acc = 0.0;
         self.stop_animation();
         self.animation = None;
         self.img_w = 0;
@@ -453,6 +462,8 @@ impl MediaWindowState {
         self.animation = None;
         self.path = target.to_string();
         self.zoom = Zoom::Fit;
+        self.pan = PanOffset::default();
+        self.scroll_acc = 0.0;
         self.video_frame = None;
         self.art_frame = None;
         self.frame_cache.borrow_mut().clear();
@@ -475,6 +486,8 @@ impl MediaWindowState {
     pub fn show_still(&mut self, target: &str) {
         self.path = target.to_string();
         self.zoom = Zoom::Fit;
+        self.pan = PanOffset::default();
+        self.scroll_acc = 0.0;
         self.stop_animation();
         self.animation = None;
         self.img_w = 0;
@@ -541,6 +554,8 @@ impl MediaWindowState {
             self.stop_animation();
             self.path = target.to_string();
             self.zoom = Zoom::Fit;
+            self.pan = PanOffset::default();
+            self.scroll_acc = 0.0;
             self.video_frame = None;
             self.art_frame = None;
             self.frame_cache.borrow_mut().clear();
@@ -592,26 +607,123 @@ impl MediaWindowState {
         (next != self.path).then_some(next)
     }
 
-    pub fn current_fit_scale(&self) -> Option<f64> {
-        let (img_w, img_h) = match self.mode {
+    fn effective_device_scale(&self) -> f64 {
+        if self.device_scale > 0.0 && self.device_scale.is_finite() {
+            self.device_scale
+        } else {
+            1.0
+        }
+    }
+
+    /// Dimensions of the current picture in source pixels.
+    pub fn source_size(&self) -> (f64, f64) {
+        let (width, height) = match self.mode {
             MediaWindowMode::Viewer => (self.img_w, self.img_h),
             MediaWindowMode::Transport => (self.vid_w, self.vid_h),
         };
-        fit_scale(
-            f64::from(img_w),
-            f64::from(img_h),
-            self.view_w * self.device_scale,
-            self.view_h * self.device_scale,
+        (f64::from(width), f64::from(height))
+    }
+
+    pub fn viewport_rect(&self) -> Rect {
+        Rect::new(0.0, 0.0, self.view_w, self.view_h)
+    }
+
+    pub fn current_fit_scale(&self) -> Option<f64> {
+        let (img_w, img_h) = self.source_size();
+        let scale = self.effective_device_scale();
+        fit_scale(img_w, img_h, self.view_w * scale, self.view_h * scale)
+    }
+
+    /// Bounds on the pan offset for the current zoom and viewport.
+    pub fn pan_limits(&self) -> PanOffset {
+        if self.empty || self.loading {
+            return PanOffset::default();
+        }
+        let Zoom::Scaled(scale) = self.zoom else {
+            return PanOffset::default();
+        };
+        let (source_w, source_h) = self.source_size();
+        if source_w <= 0.0 || source_h <= 0.0 {
+            return PanOffset::default();
+        }
+        let device_scale = self.effective_device_scale();
+        pan_limits(
+            crate::zoom::zoomed_extent(source_w, scale, device_scale),
+            crate::zoom::zoomed_extent(source_h, scale, device_scale),
+            self.view_w,
+            self.view_h,
         )
     }
 
-    /// Apply a zoom action. A step out of fit starts from the scale fit
-    /// computed, never from 100%.
-    pub fn set_zoom(&mut self, action: ZoomAction) {
-        if self.empty || self.loading {
-            return;
+    /// True while the zoomed picture overflows the window on either axis.
+    pub fn can_pan(&self) -> bool {
+        let limits = self.pan_limits();
+        limits.x > 0.0 || limits.y > 0.0
+    }
+
+    /// Pan by a logical-pixel delta, clamped to the current overflow range.
+    pub fn pan_by(&mut self, dx: f64, dy: f64) -> bool {
+        if self.empty || self.loading || !dx.is_finite() || !dy.is_finite() {
+            return false;
         }
-        self.zoom = match action {
+        let limits = self.pan_limits();
+        let next = PanOffset {
+            x: (self.pan.x + dx).clamp(-limits.x, limits.x),
+            y: (self.pan.y + dy).clamp(-limits.y, limits.y),
+        };
+        if next == self.pan {
+            return false;
+        }
+        self.pan = next;
+        true
+    }
+
+    /// Re-clamp pan after a viewport, image or zoom change.
+    pub fn clamp_pan_to_view(&mut self) -> bool {
+        let limits = self.pan_limits();
+        let next = PanOffset {
+            x: if self.pan.x.is_finite() {
+                self.pan.x.clamp(-limits.x, limits.x)
+            } else {
+                0.0
+            },
+            y: if self.pan.y.is_finite() {
+                self.pan.y.clamp(-limits.y, limits.y)
+            } else {
+                0.0
+            },
+        };
+        if next == self.pan {
+            return false;
+        }
+        self.pan = next;
+        true
+    }
+
+    /// Destination rectangle for the current picture in `viewport`.
+    pub fn picture_rect_for(&self, source_w: f64, source_h: f64, viewport: Rect) -> Rect {
+        picture_rect(
+            source_w,
+            source_h,
+            self.zoom,
+            self.device_scale,
+            viewport,
+            self.pan,
+        )
+    }
+
+    /// Destination rectangle for the loaded picture in the window viewport.
+    pub fn current_picture_rect(&self) -> Option<Rect> {
+        let (source_w, source_h) = self.source_size();
+        (source_w > 0.0 && source_h > 0.0)
+            .then(|| self.picture_rect_for(source_w, source_h, self.viewport_rect()))
+    }
+
+    fn zoom_action_at(&mut self, action: ZoomAction, anchor: Option<(f64, f64)>) -> bool {
+        if self.empty || self.loading {
+            return false;
+        }
+        let target = match action {
             ZoomAction::Fit => Zoom::Fit,
             ZoomAction::Actual => Zoom::Scaled(1.0),
             ZoomAction::In => stepped_zoom(
@@ -633,6 +745,79 @@ impl MediaWindowState {
                 ZoomDirection::Out,
             ),
         };
+        let (source_w, source_h) = self.source_size();
+        let viewport = self.viewport_rect();
+        let anchor = anchor.unwrap_or((
+            viewport.x + viewport.width / 2.0,
+            viewport.y + viewport.height / 2.0,
+        ));
+        let space = PictureSpace {
+            source_w,
+            source_h,
+            device_scale: self.device_scale,
+            viewport,
+        };
+        let pan = if matches!(target, Zoom::Scaled(_)) {
+            zoom_pan_for_anchor(space, self.zoom, self.pan, target, anchor)
+        } else {
+            PanOffset::default()
+        };
+        if target == self.zoom && pan == self.pan {
+            return false;
+        }
+        self.zoom = target;
+        self.pan = pan;
+        true
+    }
+
+    /// Apply a zoom action about the viewport centre. A step out of fit starts
+    /// from the computed fit scale, never from 100%.
+    pub fn set_zoom(&mut self, action: ZoomAction) {
+        self.scroll_acc = 0.0;
+        let _ = self.zoom_action_at(action, None);
+    }
+
+    /// Apply a zoom action about a surface-local anchor point.
+    pub fn zoom_at(&mut self, action: ZoomAction, x: f64, y: f64) -> bool {
+        self.zoom_action_at(action, Some((x, y)))
+    }
+
+    /// Snapshot the current zoom and pan for a two-finger pinch.
+    pub fn pinch_anchor(&self, midpoint: (f64, f64), distance: f64) -> Option<PinchAnchor> {
+        if self.empty || self.loading {
+            return None;
+        }
+        let (source_w, source_h) = self.source_size();
+        if source_w <= 0.0 || source_h <= 0.0 || !distance.is_finite() || distance <= 0.0 {
+            return None;
+        }
+        Some(PinchAnchor {
+            zoom: self.zoom,
+            pan: self.pan,
+            midpoint,
+            distance,
+        })
+    }
+
+    /// Apply one continuous pinch sample from the gesture start snapshot.
+    pub fn apply_pinch(&mut self, start: PinchAnchor, midpoint: (f64, f64), distance: f64) -> bool {
+        let (source_w, source_h) = self.source_size();
+        let space = PictureSpace {
+            source_w,
+            source_h,
+            device_scale: self.device_scale,
+            viewport: self.viewport_rect(),
+        };
+        let Some((zoom, pan)) = pinch_transform(space, start, midpoint, distance) else {
+            return false;
+        };
+        if zoom == self.zoom && pan == self.pan {
+            return false;
+        }
+        self.zoom = zoom;
+        self.pan = pan;
+        self.scroll_acc = 0.0;
+        true
     }
 
     pub fn zoom_label(&self) -> String {
@@ -712,6 +897,7 @@ impl MediaWindowState {
             }
             _ => self.video_frame = None,
         }
+        let _ = self.clamp_pan_to_view();
     }
 
     pub fn apply_art_frame(&mut self, frame: Option<Frame>) {
@@ -725,11 +911,29 @@ impl MediaWindowState {
             }
             _ => self.art_frame = None,
         }
+        let _ = self.clamp_pan_to_view();
     }
 
-    /// Wheel or touchpad scroll over the window steps the zoom.
+    /// Clear accumulated scroll delta when a touchpad axis gesture stops.
+    pub fn reset_scroll_acc(&mut self) {
+        self.scroll_acc = 0.0;
+    }
+
+    /// Wheel or touchpad scroll over the window steps the zoom about the
+    /// viewport centre.
     pub fn apply_scroll(&mut self, dy: f64, touchpad_unit: bool) -> bool {
-        if self.empty || self.loading {
+        self.apply_scroll_at(dy, touchpad_unit, None)
+    }
+
+    /// Wheel or touchpad scroll over the window steps the zoom about an
+    /// optional surface-local anchor point.
+    pub fn apply_scroll_at(
+        &mut self,
+        dy: f64,
+        touchpad_unit: bool,
+        anchor: Option<(f64, f64)>,
+    ) -> bool {
+        if self.empty || self.loading || !dy.is_finite() || dy == 0.0 {
             return false;
         }
         let step = if touchpad_unit {
@@ -743,12 +947,12 @@ impl MediaWindowState {
         let mut handled = false;
         while self.scroll_acc >= step {
             self.scroll_acc -= step;
-            self.set_zoom(ZoomAction::In);
+            let _ = self.zoom_action_at(ZoomAction::In, anchor);
             handled = true;
         }
         while self.scroll_acc <= -step {
             self.scroll_acc += step;
-            self.set_zoom(ZoomAction::Out);
+            let _ = self.zoom_action_at(ZoomAction::Out, anchor);
             handled = true;
         }
         handled

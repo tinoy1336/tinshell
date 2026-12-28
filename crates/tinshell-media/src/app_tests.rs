@@ -128,7 +128,7 @@ fn key_routing_zoom_scroll_motion_and_space_follow_the_window_mode() {
     assert_eq!(state.window_state(id).unwrap().zoom_label(), "125%");
     assert!(state.handle_key(Key::Right, Modifiers::default()));
     assert!(!state.handle_key(Key::Character(' '), Modifiers::default()));
-    assert!(state.handle_scroll(-0.15, true));
+    assert!(state.handle_scroll(-15.0, true));
 
     state.open_path(Some(&track)).unwrap();
     assert_eq!(
@@ -2394,5 +2394,339 @@ fn dragging_out_transport_offers_the_current_playlist_entry() {
     let request = state.take_drag_start().expect("transport starts drag");
     assert_eq!(request.serial, 7);
     assert_eq!(request.paths, vec![b]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn window_touch(phase: TouchPhase, id: i32, x: f64, y: f64) -> WindowEvent {
+    WindowEvent::Touch {
+        window: tinshell_app::WindowId(1),
+        phase,
+        id,
+        x,
+        y,
+    }
+}
+
+fn zoomed_photo_app(dir: &Path) -> (MediaApp, usize) {
+    let image = photo(dir);
+    let mut state = app(dir);
+    state.open_path(Some(&image)).unwrap();
+    let id = state.active_window_id().unwrap();
+    let window = state.window_state_mut(id).unwrap();
+    window.configure(670.0, 380.0, 1.0);
+    window.img_w = 320;
+    window.img_h = 200;
+    state.set_active_zoom(crate::zoom::ZoomAction::In);
+    (state, id)
+}
+
+#[test]
+fn pointer_drag_pans_zoomed_viewer_and_clamps_at_edges() {
+    let dir = scratch("app", "pointer-pan");
+    let (mut state, id) = zoomed_photo_app(&dir);
+    let key = format!("media-{id}");
+    assert!(state.window_state(id).unwrap().can_pan());
+    assert_eq!(
+        state.pointer_cursor(&key, 300.0, 150.0),
+        tinshell_ui::CursorRole::Grab
+    );
+    state.window_event(
+        &key,
+        &window_pointer_serial(PointerKind::Press(0x110), 300.0, 150.0, 11),
+    );
+    assert_eq!(
+        state.pointer_cursor(&key, 300.0, 150.0),
+        tinshell_ui::CursorRole::Grabbing
+    );
+    state.window_event(
+        &key,
+        &window_pointer_serial(PointerKind::Motion, 320.0, 160.0, 11),
+    );
+    assert_eq!(
+        state.window_state(id).unwrap().pan,
+        crate::zoom::PanOffset { x: 20.0, y: 10.0 }
+    );
+    assert!(state.take_drag_start().is_none());
+    state.window_event(
+        &key,
+        &window_pointer_serial(PointerKind::Motion, 2000.0, 2000.0, 11),
+    );
+    assert_eq!(
+        state.window_state(id).unwrap().pan,
+        crate::zoom::PanOffset { x: 45.0, y: 47.5 }
+    );
+    state.window_event(
+        &key,
+        &window_pointer_serial(PointerKind::Release(0x110), 2000.0, 2000.0, 11),
+    );
+    assert_eq!(
+        state.pointer_cursor(&key, 300.0, 150.0),
+        tinshell_ui::CursorRole::Grab
+    );
+    assert!(state.take_drag_start().is_none());
+
+    state.set_active_zoom(crate::zoom::ZoomAction::Fit);
+    assert_eq!(
+        state.window_state(id).unwrap().pan,
+        crate::zoom::PanOffset::default()
+    );
+    assert_eq!(
+        state.pointer_cursor(&key, 300.0, 150.0),
+        tinshell_ui::CursorRole::Default
+    );
+    state.window_event(
+        &key,
+        &window_pointer_serial(PointerKind::Press(0x110), 10.0, 10.0, 12),
+    );
+    state.window_event(
+        &key,
+        &window_pointer_serial(PointerKind::Motion, 26.0, 26.0, 12),
+    );
+    assert!(state.take_drag_start().is_some());
+    state.window_event(
+        &key,
+        &window_pointer_serial(PointerKind::Release(0x110), 26.0, 26.0, 12),
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn wheel_and_touchpad_axis_zoom_anchor_at_pointer_and_reset_accumulator() {
+    let dir = scratch("app", "scroll-axis");
+    let image = photo(&dir);
+    let mut state = app(&dir);
+    state.open_path(Some(&image)).unwrap();
+    let id = state.active_window_id().unwrap();
+    let key = format!("media-{id}");
+    let window = state.window_state_mut(id).unwrap();
+    window.configure(670.0, 380.0, 1.0);
+    window.img_w = 320;
+    window.img_h = 200;
+    let anchor = (200.0, 100.0);
+    let before = state
+        .window_state(id)
+        .unwrap()
+        .current_picture_rect()
+        .unwrap();
+    let u = (anchor.0 - before.x) / before.width;
+    let v = (anchor.1 - before.y) / before.height;
+    state.window_event(
+        &key,
+        &window_pointer_delta_axis(&key, 0.0, -15.0, anchor.0, anchor.1),
+    );
+    let after = state
+        .window_state(id)
+        .unwrap()
+        .current_picture_rect()
+        .unwrap();
+    assert!((after.x + u * after.width - anchor.0).abs() < 1e-9);
+    assert!((after.y + v * after.height - anchor.1).abs() < 1e-9);
+    assert!(matches!(
+        state.window_state(id).unwrap().zoom,
+        crate::zoom::Zoom::Scaled(scale) if (scale - 2.375).abs() < 1e-9
+    ));
+    assert!(state.take_drag_start().is_none());
+
+    state.set_active_zoom(crate::zoom::ZoomAction::Fit);
+    let scroll = |dy: f64, stop: bool| WindowEvent::Pointer {
+        window: tinshell_app::WindowId(1),
+        kind: PointerKind::ScrollAxis {
+            dx: 0.0,
+            dy,
+            source: tinshell_app::AxisSource::Finger,
+            stop,
+            timestamp_ms: 0,
+        },
+        source: tinshell_app::InputSource::Pointer,
+        x: 300.0,
+        y: 150.0,
+        modifiers: Default::default(),
+        serial: None,
+    };
+    for _ in 0..5 {
+        state.window_event(&key, &scroll(-2.5, false));
+    }
+    assert_eq!(state.window_state(id).unwrap().zoom, crate::zoom::Zoom::Fit);
+    state.window_event(&key, &scroll(0.0, true));
+    for _ in 0..5 {
+        state.window_event(&key, &scroll(-2.5, false));
+    }
+    assert_eq!(state.window_state(id).unwrap().zoom, crate::zoom::Zoom::Fit);
+    state.window_event(&key, &scroll(-2.5, false));
+    assert!(matches!(
+        state.window_state(id).unwrap().zoom,
+        crate::zoom::Zoom::Scaled(scale) if (scale - 2.375).abs() < 1e-9
+    ));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn window_pointer_delta_axis(_key: &str, dx: f64, dy: f64, x: f64, y: f64) -> WindowEvent {
+    WindowEvent::Pointer {
+        window: tinshell_app::WindowId(1),
+        kind: PointerKind::Axis { dx, dy },
+        source: tinshell_app::InputSource::Pointer,
+        x,
+        y,
+        modifiers: Default::default(),
+        serial: None,
+    }
+}
+
+#[test]
+fn touch_pinch_scales_and_pans_and_cancels_pending_button_tap() {
+    let dir = scratch("app", "touch-pinch");
+    let (mut state, id) = zoomed_photo_app(&dir);
+    state.set_active_zoom(crate::zoom::ZoomAction::Fit);
+    let key = format!("media-{id}");
+    state.window_event(&key, &window_touch(TouchPhase::Down, 1, 300.0, 190.0));
+    state.window_event(&key, &window_touch(TouchPhase::Down, 2, 400.0, 190.0));
+    assert!(state.take_drag_start().is_none());
+    state.window_event(&key, &window_touch(TouchPhase::Motion, 1, 250.0, 190.0));
+    state.window_event(&key, &window_touch(TouchPhase::Motion, 2, 450.0, 190.0));
+    let zoomed = state.window_state(id).unwrap();
+    assert!(matches!(zoomed.zoom, crate::zoom::Zoom::Scaled(scale) if (scale - 3.8).abs() < 1e-9));
+    assert!(zoomed.can_pan());
+    let pan_before = zoomed.pan;
+    assert!(state.take_drag_start().is_none());
+    state.window_event(&key, &window_touch(TouchPhase::Motion, 1, 290.0, 190.0));
+    state.window_event(&key, &window_touch(TouchPhase::Motion, 2, 490.0, 190.0));
+    let zoomed = state.window_state(id).unwrap();
+    assert!(matches!(zoomed.zoom, crate::zoom::Zoom::Scaled(scale) if (scale - 3.8).abs() < 1e-9));
+    let pan_snapshot = zoomed.pan;
+    assert!((pan_snapshot.x - pan_before.x - 40.0).abs() < 1e-9);
+    assert!(state.take_drag_start().is_none());
+    state.window_event(&key, &window_touch(TouchPhase::Up, 1, 290.0, 190.0));
+    state.window_event(&key, &window_touch(TouchPhase::Motion, 2, 600.0, 300.0));
+    assert_eq!(state.window_state(id).unwrap().pan, pan_snapshot);
+    state.window_event(&key, &window_touch(TouchPhase::Up, 2, 600.0, 300.0));
+
+    state.set_active_zoom(crate::zoom::ZoomAction::Fit);
+    let zoom = state.layout_for(id).unwrap().zoom.unwrap();
+    let (zx, zy) = center(zoom);
+    state.window_event(&key, &window_touch(TouchPhase::Down, 3, zx, zy));
+    state.window_event(&key, &window_touch(TouchPhase::Down, 4, zx + 20.0, zy));
+    state.window_event(&key, &window_touch(TouchPhase::Up, 3, zx, zy));
+    state.window_event(&key, &window_touch(TouchPhase::Up, 4, zx + 20.0, zy));
+    assert_eq!(state.window_state(id).unwrap().zoom, crate::zoom::Zoom::Fit);
+    state.window_event(&key, &window_touch(TouchPhase::Down, 5, zx, zy));
+    state.window_event(&key, &window_touch(TouchPhase::Up, 5, zx, zy));
+    assert_eq!(
+        state.window_state(id).unwrap().zoom,
+        crate::zoom::Zoom::Scaled(1.0)
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn single_touch_drag_pans_zoomed_viewer_within_bounds() {
+    let dir = scratch("app", "touch-pan");
+    let (mut state, id) = zoomed_photo_app(&dir);
+    let key = format!("media-{id}");
+    state.window_event(&key, &window_touch(TouchPhase::Down, 1, 300.0, 150.0));
+    state.window_event(&key, &window_touch(TouchPhase::Motion, 1, 350.0, 220.0));
+    assert_eq!(
+        state.window_state(id).unwrap().pan,
+        crate::zoom::PanOffset { x: 45.0, y: 47.5 }
+    );
+    state.window_event(&key, &window_touch(TouchPhase::Motion, 1, 0.0, 0.0));
+    assert_eq!(
+        state.window_state(id).unwrap().pan,
+        crate::zoom::PanOffset { x: -45.0, y: -47.5 }
+    );
+    assert!(state.take_drag_start().is_none());
+    state.window_event(&key, &window_touch(TouchPhase::Cancel, 1, 0.0, 0.0));
+    assert!(state.take_drag_start().is_none());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn configure_resize_reclamps_pan_and_fingerprint_tracks_pan_and_scale() {
+    let dir = scratch("app", "pan-resize");
+    let (mut state, id) = zoomed_photo_app(&dir);
+    let key = format!("media-{id}");
+    state.window_event(
+        &key,
+        &window_pointer_serial(PointerKind::Press(0x110), 300.0, 150.0, 21),
+    );
+    state.window_event(
+        &key,
+        &window_pointer_serial(PointerKind::Motion, 310.0, 155.0, 21),
+    );
+    let before = state.render_fingerprint();
+    state.window_event(
+        &key,
+        &window_pointer_serial(PointerKind::Motion, 330.0, 165.0, 21),
+    );
+    assert_ne!(state.render_fingerprint(), before);
+    state.window_event(
+        &key,
+        &window_pointer_serial(PointerKind::Release(0x110), 330.0, 165.0, 21),
+    );
+    let pan = state.window_state(id).unwrap().pan;
+    assert!(pan.x > 0.0 && pan.y > 0.0);
+    state.window_event(
+        &key,
+        &WindowEvent::Configure {
+            window: tinshell_app::WindowId(1),
+            width: 800,
+            height: 500,
+        },
+    );
+    assert_eq!(
+        state.window_state(id).unwrap().pan,
+        crate::zoom::PanOffset::default()
+    );
+    assert!(!state.window_state(id).unwrap().can_pan());
+
+    state
+        .window_state_mut(id)
+        .unwrap()
+        .set_zoom(crate::zoom::ZoomAction::Actual);
+    let surface = state.render_window(&key, 670, 380, 2.0).unwrap();
+    assert_eq!((surface.width(), surface.height()), (1340, 760));
+    assert_eq!(state.window_state(id).unwrap().device_scale, 2.0);
+    let picture = state
+        .window_state(id)
+        .unwrap()
+        .current_picture_rect()
+        .unwrap();
+    assert_eq!((picture.width, picture.height), (160.0, 100.0));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn video_frame_pans_like_viewer_content_and_keeps_drag_out_at_fit() {
+    let dir = scratch("app", "video-pan");
+    let track = audio(&dir, "clip.mp4");
+    let mut state = app(&dir);
+    state.open_path(Some(&track)).unwrap();
+    let id = state.active_window_id().unwrap();
+    let key = format!("media-{id}");
+    let window = state.window_state_mut(id).unwrap();
+    window.configure(670.0, 380.0, 1.0);
+    window.apply_video_frame(Some(crate::pipeline::Frame::solid(
+        320,
+        200,
+        [255, 0, 0, 255],
+    )));
+    assert!(state.set_active_zoom(crate::zoom::ZoomAction::In));
+    assert!(state.window_state(id).unwrap().can_pan());
+    state.window_event(
+        &key,
+        &window_pointer_serial(PointerKind::Press(0x110), 300.0, 150.0, 31),
+    );
+    state.window_event(
+        &key,
+        &window_pointer_serial(PointerKind::Motion, 320.0, 170.0, 31),
+    );
+    assert_eq!(
+        state.window_state(id).unwrap().pan,
+        crate::zoom::PanOffset { x: 20.0, y: 20.0 }
+    );
+    assert!(state.take_drag_start().is_none());
+    state.window_event(
+        &key,
+        &window_pointer_serial(PointerKind::Release(0x110), 320.0, 170.0, 31),
+    );
     let _ = std::fs::remove_dir_all(dir);
 }

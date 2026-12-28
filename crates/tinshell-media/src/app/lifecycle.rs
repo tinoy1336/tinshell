@@ -77,6 +77,16 @@ impl MediaApp {
             state.ring.len().hash(&mut hasher);
             state.ring_index.hash(&mut hasher);
             state.zoom_label().hash(&mut hasher);
+            match state.zoom {
+                Zoom::Fit => 0u8.hash(&mut hasher),
+                Zoom::Scaled(scale) => {
+                    1u8.hash(&mut hasher);
+                    scale.to_bits().hash(&mut hasher);
+                }
+            }
+            state.pan.x.to_bits().hash(&mut hasher);
+            state.pan.y.to_bits().hash(&mut hasher);
+            state.device_scale.to_bits().hash(&mut hasher);
             state.img_w.hash(&mut hasher);
             state.img_h.hash(&mut hasher);
             state.vid_w.hash(&mut hasher);

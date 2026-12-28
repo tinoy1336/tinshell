@@ -90,6 +90,7 @@ impl MediaApp {
 
     pub(super) fn load_into(&mut self, id: usize, path: &str) {
         self.loads.retain(|load| load.window_id != id);
+        self.cancel_window_gestures(id);
         let transport = !crate::classify::is_still_image(path);
         let now = self.now_ms;
         let auto_hide = self.auto_hide_ms();
@@ -149,6 +150,7 @@ impl MediaApp {
         ring_request: bool,
     ) -> Result<(), String> {
         self.loads.retain(|load| load.window_id != id);
+        self.cancel_window_gestures(id);
         let Some(window) = self.window_mut(id) else {
             return Err("media window is not open".to_string());
         };
@@ -503,6 +505,7 @@ impl MediaApp {
             self.record_closed_window(payload, geometry);
         }
         self.loads.retain(|load| load.window_id != id);
+        self.cancel_window_gestures(id);
         let mut window = self.windows.remove(index);
         window.state.torn = true;
         window.state.stop_animation();
@@ -580,6 +583,13 @@ impl MediaApp {
             Some(surface) => Some(surface),
             None => still_path.and_then(|path| self.cached_still(&path).ok()),
         };
+        if scale > 0.0 && scale.is_finite() {
+            let state = &mut self.windows[index].state;
+            if state.device_scale != scale {
+                state.device_scale = scale;
+                let _ = state.clamp_pan_to_view();
+            }
+        }
         let style = &self.render_style;
         let ui = &self.ui_style;
         let width_f = f64::from(width.max(1));

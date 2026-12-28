@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::rc::Rc;
@@ -49,6 +49,7 @@ use crate::window::{
     KeyOutcome, MEDIA_TITLE_STEM, MediaWindowMode, MediaWindowSpec, MediaWindowState, RingLoad,
     Target, resolve_target, ring_for, window_title,
 };
+use crate::zoom::{PinchAnchor, Zoom};
 use tinshell_services::media_preview::{PreviewMode, PreviewSettings, PreviewStore};
 use tinshell_ui::{HeadlessSurface, Key, Modifiers, RenderTarget, UiStyle};
 
@@ -172,6 +173,45 @@ struct MediaDrag {
     requested: bool,
 }
 
+/// Active pointer pan captured on primary press over a zoomed picture.
+#[derive(Debug, Clone, Copy)]
+struct MediaPanDrag {
+    window_id: usize,
+    last_x: f64,
+    last_y: f64,
+}
+
+/// Single-contact touch action tracked until release or a second contact.
+#[derive(Debug, Clone)]
+enum SingleTouch {
+    Content { last_x: f64, last_y: f64 },
+    Scrub,
+    Button { x: f64, y: f64, moved: bool },
+}
+
+/// One window's touch gesture arbitration state.
+#[derive(Debug, Clone, Default)]
+enum MediaTouchMode {
+    #[default]
+    Idle,
+    Single {
+        contact: i32,
+        kind: SingleTouch,
+    },
+    Pinch {
+        first: i32,
+        second: i32,
+        anchor: PinchAnchor,
+    },
+    Suppressed,
+}
+
+#[derive(Debug, Default)]
+struct MediaTouchState {
+    contacts: Vec<(i32, f64, f64)>,
+    mode: MediaTouchMode,
+}
+
 /// One open media window: state, pipeline and the pipeline event queue.
 pub struct MediaWindow {
     pub id: usize,
@@ -212,6 +252,18 @@ fn title_index_from_title(title: &str) -> Option<usize> {
     }
     let number = title.strip_prefix("media-")?.parse::<usize>().ok()?;
     (number >= 2).then_some(number - 1)
+}
+
+fn rect_holds(rect: Rect, x: f64, y: f64) -> bool {
+    x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom()
+}
+
+/// True when a point falls on the viewer footer or visible transport controls.
+fn media_point_on_overlay(layout: &MediaLayout, state: &MediaWindowState, x: f64, y: f64) -> bool {
+    if layout.footer.is_some_and(|rect| rect_holds(rect, x, y)) {
+        return true;
+    }
+    state.controls.visible && layout.controls.is_some_and(|rect| rect_holds(rect, x, y))
 }
 
 fn file_backed_path(path: &str) -> Option<String> {
@@ -357,6 +409,8 @@ pub struct MediaApp {
     picker_focus: Box<dyn FnMut(&FileChooserPrompt) -> bool>,
     pending_drag_start: Option<DragStartRequest>,
     media_drag: Option<MediaDrag>,
+    pointer_pan: Option<MediaPanDrag>,
+    touch: HashMap<usize, MediaTouchState>,
     poll_interval_ms: f64,
     next_poll_ms: f64,
     pending_mpris_state: bool,
@@ -384,6 +438,7 @@ struct MediaPointerContext {
     now: f64,
     auto_hide: f64,
     seek: Option<Rect>,
+    overlay: bool,
 }
 
 impl MediaApp {
@@ -442,6 +497,8 @@ impl MediaApp {
             }),
             pending_drag_start: None,
             media_drag: None,
+            pointer_pan: None,
+            touch: HashMap::new(),
             poll_interval_ms: poll,
             next_poll_ms: poll,
             pending_mpris_state: false,
@@ -544,7 +601,20 @@ impl WindowApplication for MediaApp {
         let Some(layout) = self.layout_for(id) else {
             return tinshell_ui::CursorRole::Default;
         };
-        if media_hit_map(&layout).hit(Point::new(x, y)) == Some(NAME_BUTTON) {
+        if self.pointer_pan.is_some_and(|pan| pan.window_id == id) {
+            return tinshell_ui::CursorRole::Grabbing;
+        }
+        let hit = media_hit_map(&layout).hit(Point::new(x, y));
+        if hit == Some(NAME_BUTTON) {
+            return tinshell_ui::CursorRole::Grab;
+        }
+        let Some(window) = self.window(id) else {
+            return tinshell_ui::CursorRole::Default;
+        };
+        if hit.is_none()
+            && !media_point_on_overlay(&layout, &window.state, x, y)
+            && window.state.can_pan()
+        {
             tinshell_ui::CursorRole::Grab
         } else {
             tinshell_ui::CursorRole::Default
@@ -628,8 +698,14 @@ impl WindowApplication for MediaApp {
             } => {
                 self.handle_media_pointer(id, *kind, *x, *y, *serial, true);
             }
-            WindowEvent::Touch { phase, x, y, .. } => {
-                self.handle_media_touch(id, *phase, *x, *y);
+            WindowEvent::Touch {
+                phase,
+                id: contact_id,
+                x,
+                y,
+                ..
+            } => {
+                self.handle_media_touch(id, *phase, *contact_id, *x, *y);
             }
             WindowEvent::DragSourceFinished { .. } => {
                 self.media_drag = None;

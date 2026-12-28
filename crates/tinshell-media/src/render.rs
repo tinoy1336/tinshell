@@ -13,14 +13,13 @@ use tinshell_ui::loading;
 use tinshell_ui::text::style_text;
 use tinshell_ui::{
     HeadlessSurface, HitMap, HitRegion, LayoutMetrics, RenderTarget, TextAlign, UiError, UiStyle,
-    WidgetId, fit_rect, paint_image, paint_image_with_matrix, try_paint_rgba_gpu,
+    WidgetId, paint_image, paint_image_with_matrix, try_paint_rgba_gpu,
 };
 
 use crate::animated::AnimationFrame;
 use crate::cache::{FrameKey, FrameSlot};
 use crate::pipeline::Frame;
 use crate::window::{MediaWindowMode, MediaWindowState};
-use crate::zoom::{Zoom, zoomed_extent};
 use tinshell_ui::style::CardStyle;
 
 /// Hit id for the viewer filename button.
@@ -679,29 +678,7 @@ fn draw_zoom_controls(
 }
 
 fn picture_dest(source_w: f64, source_h: f64, state: &MediaWindowState, viewport: Rect) -> Rect {
-    match state.zoom {
-        Zoom::Fit => fit_rect(source_w, source_h, viewport),
-        Zoom::Scaled(scale) => {
-            let scale_factor = if state.device_scale > 0.0 {
-                state.device_scale
-            } else {
-                1.0
-            };
-            let width = zoomed_extent(source_w, scale, scale_factor);
-            let height = zoomed_extent(source_h, scale, scale_factor);
-            let x = if width >= viewport.width {
-                viewport.x
-            } else {
-                viewport.x + (viewport.width - width) / 2.0
-            };
-            let y = if height >= viewport.height {
-                viewport.y
-            } else {
-                viewport.y + (viewport.height - height) / 2.0
-            };
-            Rect::new(x, y, width, height)
-        }
-    }
+    state.picture_rect_for(source_w, source_h, viewport)
 }
 
 fn premultiplied_surface(width: u32, height: u32, rgba: &[u8]) -> Option<ImageSurface> {

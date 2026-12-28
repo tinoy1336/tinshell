@@ -52,6 +52,7 @@ pub use window::{
     Target, resolve_target, ring_for, window_title,
 };
 pub use zoom::{
-    ZOOM_MAX, ZOOM_MIN, ZOOM_STEP, Zoom, ZoomAction, ZoomLabel, fit_scale, parse_zoom_action,
-    stepped_zoom, zoom_label, zoomed_extent,
+    PanOffset, PictureSpace, PinchAnchor, ZOOM_MAX, ZOOM_MIN, ZOOM_STEP, Zoom, ZoomAction,
+    ZoomLabel, fit_scale, pan_limits, parse_zoom_action, picture_rect, pinch_transform,
+    stepped_zoom, zoom_label, zoom_pan_for_anchor, zoomed_extent,
 };

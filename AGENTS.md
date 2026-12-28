@@ -1680,6 +1680,40 @@ Notes, files, annotate and media:
   premultiply path; CPU fallback caches one
   premultiplied ARGB32 surface per slot (video, art, current animation frame)
   keyed by frame identity and cleared when frames are replaced.
+- Media viewport pan and zoom: `zoom::picture_rect` centres the picture in the
+  window and adds a logical-pixel `PanOffset` clamped to half the picture
+  overflow on each axis. `Zoom::Fit` centres the fitted rectangle and resets
+  pan; `Zoom::Scaled(scale)` is physical screen pixels per image pixel, divided
+  by the output device scale (the render scale reported by the host, adopted by
+  `render_window_surface`). The render fingerprint includes exact zoom bits, pan
+  bits and device scale. Zoom steps, `100` and Fit reset or re-clamp pan through
+  `zoom_pan_for_anchor`; wheel scroll and touchpad `ScrollAxis` zoom about the
+  pointer, while keys, commands and the footer zoom button zoom about the
+  viewport centre so the image point in view stays put. Wheel notches and
+  touchpad smooth pixels each accumulate 15 logical pixels per zoom step, and
+  the touchpad axis stop frame clears the partial accumulator. When the zoomed
+  picture overflows the window, primary pointer drag and one-finger touch drag
+  pan it with Grab/Grabbing cursor roles and no file drag-out; at Fit or when
+  the picture fits both axes, primary pointer drag still starts the file
+  drag-out as before. Touch contacts carry their `wl_touch` id: one contact
+  scrubs in the transport region or pans a zoomed picture, two contacts pinch
+  continuously about the start midpoint image point and follow midpoint
+  movement without starting a drag or clicking footer controls, and lifting a
+  pinch finger suppresses the remaining contact until release. Touch footer
+  button taps defer to release and a second contact cancels them. Configure
+  resizes, image changes, mode switches, ring steps and restore re-clamp or
+  reset pan. Regression tests:
+  `tinshell-media/src/app_tests.rs::pointer_drag_pans_zoomed_viewer_and_clamps_at_edges`,
+  `tinshell-media/src/app_tests.rs::wheel_and_touchpad_axis_zoom_anchor_at_pointer_and_reset_accumulator`,
+  `tinshell-media/src/app_tests.rs::touch_pinch_scales_and_pans_and_cancels_pending_button_tap`,
+  `tinshell-media/src/app_tests.rs::single_touch_drag_pans_zoomed_viewer_within_bounds`,
+  `tinshell-media/src/app_tests.rs::configure_resize_reclamps_pan_and_fingerprint_tracks_pan_and_scale`,
+  `tinshell-media/src/window_tests.rs::scaled_pan_clamps_resets_on_fit_and_reclamps_on_resize`,
+  `tinshell-media/src/window_tests.rs::zoom_at_keeps_the_anchor_point_and_key_steps_keep_the_view_center`,
+  `tinshell-media/src/window_tests.rs::pinch_state_scales_about_midpoint_pans_and_resets_on_new_image`,
+  `tinshell-media/src/render_tests.rs::scaled_zoom_boxes_center_oversized_boxes_and_pan_clamps_to_edges`
+  and
+  `tinshell-media/src/zoom.rs::zoom_anchor_keeps_the_image_point_under_the_cursor`.
 - Media stills use `paint_image_with_matrix` with the Gtk f32 scale/origin
   matrix, and the CPU fallback uses the same Cairo matrix and filter. Media
   windows snapshot on change and restore paused at the saved position, never
