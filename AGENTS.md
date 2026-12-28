@@ -2287,3 +2287,85 @@ Commit messages use `type(scope): lowercase imperative subject`, at most 100
 columns, no trailing period. The body explains why the change is needed in
 terms of the code. One trailer only: `Co-Authored-By: deepseek-flash`. Never
 include a date, home path, hostname, credential or how the problem was found.
+
+## Code quality goals
+
+These are goals and suggestions for new code and refactors, not strict rules.
+Use judgement when a case does not fit. Existing behaviour contracts in this
+file still define what the shell does.
+
+Clarity and ownership:
+
+- Prefer clear code over clever code. A reader should be able to tell what a
+  function does from its name and types without tracing unrelated modules.
+- Give each type and function one clear responsibility. A function that needs
+  "and" in its name, or has to coordinate several unrelated layers, is a
+  candidate to split at a tested seam.
+- Keep functions readable and short where practical. When a parameter list
+  grows, pass a small options struct or introduce a named state type instead
+  of adding more booleans and flags. A boolean that changes behaviour is often
+  clearer as an enum with named variants.
+- Put shared code in the crate that owns the behaviour. If two apps need the
+  same directory rule or drawing helper, move it into the shared crate they
+  already depend on. An adapter is appropriate at a real external boundary,
+  such as another process, D-Bus or an FFI library, not as a facade that keeps
+  old call sites unchanged or mirrors another owner's interface.
+- Keep user-visible behaviour consistent across apps and surfaces. Reuse the
+  shared UI components and house conventions before adding a local variant.
+  Preserve deliberate reference paths, such as the GTK/Pango/Cairo comparison
+  renderer and `v1_reference_glyphs`, because they anchor parity checks.
+- Prefer deleting dead code and unused dependencies over keeping them for
+  possible future use. Avoid speculative abstractions for implementations or
+  callers that do not exist. Before adding a dependency, check whether the
+  standard library, an existing workspace crate or a few lines of code covers
+  the need. Keep dependencies minimal and patched; check for advisories and
+  stale versions when touching the lockfile.
+
+State and boundaries:
+
+- Make invalid states hard to represent. Parse config, saved state and IPC
+  payloads into validated types at the edge, then let domain code work with
+  values that already satisfy their invariants. Avoid passing raw strings,
+  sentinel numbers or loosely related booleans deep into the core.
+- Validate at trust boundaries: file paths, config and state files, clipboard
+  and drop payloads, IPC frames, D-Bus calls and external command output.
+  Handle errors explicitly with the error category and exit code the caller
+  expects. Do not discard a fallible result silently; an ignored error needs a
+  comment saying why the failure is harmless or an explicit fallback path.
+- Keep side effects and external services behind small traits or injected
+  values where tests need to substitute them. The host runner, timer queue and
+  service traits already show the pattern: tests pass fakes or explicit
+  timestamps rather than touching the live desktop.
+- Encapsulate `unsafe` behind a safe abstraction in the crate that owns the
+  dependency. Keep each block narrow, uphold its pointer, lifetime and thread
+  invariants, and write an accurate `// SAFETY:` comment that names the
+  guarantee. Ordinary application code should not need `unsafe` to reach the
+  same behaviour.
+- Suppress a lint rarely, and only after fixing the code shape. If a platform
+  constraint forces an exception, scope the `#[allow(...)]` to the smallest
+  item and explain why in a comment. Splitting a function or passing a struct
+  is usually better than adding a suppression such as
+  `#[allow(clippy::too_many_arguments)]`.
+
+Verification and performance:
+
+- Write deterministic tests that pin observable behaviour, not implementation
+  details. Use temp directories, injected clocks and event timestamps, fake
+  runners and explicit deadlines instead of sleeps and wall-clock races; a
+  timing assertion that depends on machine speed is likely to flake.
+- Add a regression test with each behaviour fix, named for the behaviour it
+  protects, as the existing `tinshell-files` and `tinshell-dock` tests do. For
+  visual changes, include a headless render or layout check that confirms
+  geometry, colours and text metrics at 1x and 2x where relevant.
+- Measure before optimizing. Keep idle paths event-driven and idle-cheap: wake
+  on input, service events or real deadlines rather than polling on a timer,
+  and avoid arming frame deadlines when nothing is animating. Use the GPU path
+  only where its output stays pixel-identical to Cairo, keep caches bounded and
+  key them on every input that changes the result, including size, scale and
+  modification time.
+- Keep docs and contracts in sync with behaviour. When a config key, state
+  field, IPC command, layout rule or interaction changes, update this file, the
+  crate's defaults and schema, help text and tests in the same change.
+- Run the repository's real checks locally before pushing: formatting, clippy,
+  workspace tests, script checks, path checks and the relevant build or palette
+  gates from Build, test and checks. A successful compile is not the whole gate.
