@@ -7,7 +7,7 @@ use crate::combiner::SourceContext;
 use crate::path_util::{expand_path_in, is_glob_query, is_path_shaped};
 use crate::types::{LauncherRow, LauncherSource, RowAction, RowCategory};
 
-use super::applications::{AppIndex, display_name, file_rows};
+use super::applications::{AppEntry, AppIndex, command_for, display_name, file_rows};
 use super::xdg_row::xdg_open_row;
 
 /// File kind used by the path source.
@@ -91,6 +91,42 @@ fn description(index: &AppIndex, is_directory: bool, content_type: Option<&str>)
     }
 }
 
+fn handler_accepts_file(entry: &AppEntry) -> bool {
+    entry.exec.split_whitespace().any(|token| {
+        token.contains("%f") || token.contains("%F") || token.contains("%u") || token.contains("%U")
+    })
+}
+
+fn default_handler_row(
+    index: &AppIndex,
+    path: &str,
+    is_directory: bool,
+    content_type: Option<&str>,
+) -> LauncherRow {
+    let description = description(index, is_directory, content_type);
+    let icon = if is_directory { "folder" } else { "file" };
+    if let Some(content_type) = content_type
+        && let Some(entry) = index.handler_for_mime(content_type)
+        && handler_accepts_file(entry)
+        && let Some(command) = command_for(entry, Some(path))
+    {
+        return LauncherRow::new(
+            format!("open:{path}"),
+            format!("Open — {path}"),
+            RowCategory::Path,
+        )
+        .description(description)
+        .icon(icon)
+        .action(RowAction::Launch {
+            command,
+            desktop_id: entry.desktop_id.clone(),
+            float: false,
+            prime: false,
+        });
+    }
+    xdg_open_row(path, None, description, icon, RowCategory::Path, false)
+}
+
 fn parent_of(path: &str) -> String {
     match path.rfind('/') {
         Some(index) if index > 0 => path[..index].to_string(),
@@ -167,27 +203,21 @@ pub fn path_rows(input: &str, ctx: &SourceContext<'_>) -> Vec<LauncherRow> {
         return create_rows(q, &path);
     };
     if kind == FileKind::Directory {
-        let description = description(ctx.apps, true, Some("inode/directory"));
-        let mut rows = vec![xdg_open_row(
+        let mut rows = vec![default_handler_row(
+            ctx.apps,
             &path,
-            None,
-            description,
-            "folder",
-            RowCategory::Path,
-            false,
+            true,
+            Some("inode/directory"),
         )];
         rows.extend(file_rows(ctx.apps, &path, Some("inode/directory")));
         return rows;
     }
     let content_type = content_type_for(&path);
-    let description = description(ctx.apps, false, content_type.as_deref());
-    let mut rows = vec![xdg_open_row(
+    let mut rows = vec![default_handler_row(
+        ctx.apps,
         &path,
-        None,
-        description,
-        "file",
-        RowCategory::Path,
         false,
+        content_type.as_deref(),
     )];
     rows.extend(file_rows(ctx.apps, &path, content_type.as_deref()));
     rows

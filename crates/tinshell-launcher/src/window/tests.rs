@@ -1,5 +1,6 @@
 use super::*;
 use crate::combiner::test_support::Fixture;
+use crate::sources::applications::{AppIndex, shell_quote};
 use crate::types::EmojiEntry;
 use tinshell_draw::Point;
 
@@ -32,6 +33,54 @@ fn app_row(index: usize) -> LauncherRow {
     row.run_prime = Some(Box::new(RowAction::Spawn(vec!["prime".into()])));
     row.run_stack = Some(Box::new(RowAction::Spawn(vec!["stack".into()])));
     row
+}
+
+#[test]
+fn enter_on_markdown_path_row_launches_default_handler_with_file() {
+    let mut fixture = Fixture::new("window-path-md-enter");
+    let apps = fixture.dir.join("apps");
+    std::fs::write(
+        apps.join("tinshell-notes.desktop"),
+        "[Desktop Entry]\nType=Application\nName=tinshell Notes\nMimeType=text/markdown;\nExec=/repo/scripts/ensure-notes-open.sh %f\n",
+    )
+    .unwrap();
+    let mimeapps = fixture.dir.join("mimeapps.list");
+    std::fs::write(
+        &mimeapps,
+        "[Default Applications]\ntext/markdown=tinshell-notes.desktop\n",
+    )
+    .unwrap();
+    fixture.apps = AppIndex::from_dir_with_mimeapps(&apps, &[mimeapps]);
+    let note = fixture.dir.join("home/handoff.md");
+    std::fs::write(&note, "# handoff\n").unwrap();
+    let ctx = fixture.context(&[]);
+    let mut window = LauncherWindow::new();
+    window.show(&ctx);
+    window.set_query("~/handoff.md", &ctx);
+    assert_eq!(window.results.len(), 1);
+    assert_eq!(
+        window.results[0].description.as_deref(),
+        Some("open with tinshell notes")
+    );
+    let outcome = window.handle_key(Key::Enter, Modifiers::default(), &ctx);
+    let KeyOutcome::Activate(activation) = outcome else {
+        panic!("Enter on markdown path row must activate");
+    };
+    assert!(activation.ran);
+    assert!(activation.hide);
+    assert_eq!(
+        activation.action,
+        RowAction::Launch {
+            command: format!(
+                "{} {}",
+                shell_quote("/repo/scripts/ensure-notes-open.sh"),
+                shell_quote(note.to_string_lossy().as_ref())
+            ),
+            desktop_id: "tinshell-notes.desktop".into(),
+            float: false,
+            prime: false,
+        }
+    );
 }
 
 #[test]
