@@ -535,6 +535,27 @@ lock_out="$(env -u TINSHELL_HOME -u TINSHELL_GREETER_BIN TINSHELL_GREETER_BIN="$
 assert_eq "mode:lock" "$lock_out" "lock entry sets lock mode"
 assert_contains "$(cat "$scripts/greeter/templates/tinshell-greeter-lock.sh")" \
   "/etc/greetd/tinshell-greeter.sh" "lock entry default deployed binary"
+lock_tree="$tmp/lock-tree"
+mkdir -p "$lock_tree/target/release"
+cp "$tmp/lock-probe" "$lock_tree/target/release/tinshell-greeter"
+printf '{"fingerprint": "old-stamp"}\n' >"$tmp/lock-deployed-stamp.json"
+printf '{"fingerprint": "new-stamp"}\n' >"$tmp/lock-build-stamp.json"
+lock_out="$(env -u TINSHELL_HOME -u TINSHELL_GREETER_BIN \
+  TINSHELL_GREETER_TREE="$lock_tree" \
+  TINSHELL_GREETER_STAMP="$tmp/lock-deployed-stamp.json" \
+  TINSHELL_BUILD_STAMP="$tmp/lock-build-stamp.json" \
+  "$greeter_root/etc/greetd/tinshell-lock.sh")"
+assert_eq "mode:lock" "$lock_out" "lock entry prefers workspace binary when deployed stamp is stale"
+set +e
+stale_err="$(env -u TINSHELL_HOME -u TINSHELL_GREETER_BIN \
+  TINSHELL_GREETER_TREE="$tmp/missing-lock-tree" \
+  TINSHELL_GREETER_STAMP="$tmp/lock-deployed-stamp.json" \
+  TINSHELL_BUILD_STAMP="$tmp/lock-build-stamp.json" \
+  "$greeter_root/etc/greetd/tinshell-lock.sh" 2>&1)"
+stale_rc=$?
+set -e
+assert_eq "127" "$stale_rc" "lock entry fails loudly when deployed stamp is stale and workspace missing"
+assert_contains "$stale_err" "deployed greeter is stale" "lock stale refusal names stale deploy"
 printf '{"user":"kept"}\n' >"$greeter_root/etc/greetd/tinshell-greeter/config.json"
 env "${greeter_env[@]}" "$scripts/install-greeter.sh" --no-build --no-boot >/dev/null
 assert_eq '{"user":"kept"}' "$(cat "$greeter_root/etc/greetd/tinshell-greeter/config.json")" "greeter config preserved"

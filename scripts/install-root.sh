@@ -194,6 +194,14 @@ if [ -z "$SYSROOT" ] && id greeter >/dev/null 2>&1; then
     run_cmd usermod -aG tinshell-greeter greeter
   fi
 fi
+session_groups="$(id -nG "$user" 2>/dev/null || true)"
+if [ -z "$SYSROOT" ] && id "$user" >/dev/null 2>&1; then
+  if [[ " $session_groups " == *" tinshell-greeter "* ]]; then
+    printf 'install-root: %s already in tinshell-greeter\n' "$user"
+  else
+    run_cmd usermod -aG tinshell-greeter "$user"
+  fi
+fi
 tmpfiles_dst="$(sysroot_path /etc/tmpfiles.d/tinshell-applets.conf)"
 install_rendered 644 "$root/systemd/tmpfiles.d/tinshell-applets.conf" "$tmpfiles_dst"
 if [ "$DRY_RUN" -eq 0 ] && [ -z "$SYSROOT" ]; then

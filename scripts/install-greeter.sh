@@ -169,11 +169,19 @@ fi
 deploy_payload "$templates/greetd.config.toml" "$(sysroot_path /etc/greetd/config.toml)"
 deploy_payload "$templates/greeter.lua" "$(sysroot_path /etc/greetd/greeter.lua)"
 install_file 755 "$templates/greeter-handoff.sh" "$(sysroot_path /etc/greetd/greeter-handoff.sh)"
-install_file 755 "$templates/tinshell-greeter-lock.sh" "$(sysroot_path /etc/greetd/tinshell-lock.sh)"
+install_rendered 755 "$templates/tinshell-greeter-lock.sh" "$(sysroot_path /etc/greetd/tinshell-lock.sh)"
 deploy_payload "$templates/pam.d.greetd" "$(sysroot_path /etc/pam.d/greetd)"
 
 if [ "$dry_run" -eq 0 ] && [ -z "$SYSROOT" ] && id greeter >/dev/null 2>&1; then
   chown -R greeter:greeter /etc/greetd/tinshell-greeter.sh /etc/greetd/tinshell-greeter
+fi
+if [ "$dry_run" -eq 0 ] && [ -z "$SYSROOT" ]; then
+  users_dir="/etc/greetd/tinshell-greeter/users"
+  mkdir -p "$users_dir"
+  chmod 2775 "$users_dir" 2>/dev/null || true
+  if getent group tinshell-greeter >/dev/null 2>&1; then
+    chgrp tinshell-greeter "$users_dir" 2>/dev/null || true
+  fi
 fi
 
 if [ "$no_boot" -eq 0 ]; then
