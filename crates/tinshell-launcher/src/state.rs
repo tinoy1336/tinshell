@@ -17,7 +17,7 @@ pub struct RecencyEntry {
 }
 
 /// Maximum query history entries kept in the launcher state file.
-pub const HISTORY_LIMIT: usize = 50;
+pub const HISTORY_LIMIT: usize = 20;
 
 fn is_history(value: &Value) -> bool {
     value
@@ -332,6 +332,47 @@ mod tests {
         let reloaded = HistoryStore::at_path(path.clone());
         assert_eq!(reloaded.queries().len(), HISTORY_LIMIT);
         assert_eq!(reloaded.queries()[0], "query 0");
+        assert_eq!(reloaded.queries()[HISTORY_LIMIT - 1], "query 19");
+        assert!(!reloaded.queries().iter().any(|entry| entry == "query 20"));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn persisted_history_over_limit_reads_newest_twenty_and_record_drops_oldest() {
+        let path = temp_file("history-rolloff");
+        let persisted: Vec<String> = (0..25).map(|index| format!("query {index}")).collect();
+        fs::write(
+            &path,
+            serde_json::json!({"version": 1, "history": persisted}).to_string(),
+        )
+        .unwrap();
+        let mut store = HistoryStore::at_path(path.clone());
+        let loaded = store.queries();
+        assert_eq!(loaded.len(), HISTORY_LIMIT);
+        assert_eq!(loaded.first().map(String::as_str), Some("query 0"));
+        assert_eq!(loaded.last().map(String::as_str), Some("query 19"));
+
+        assert!(store.record("query 20"));
+        let rolled = store.queries();
+        assert_eq!(rolled.len(), HISTORY_LIMIT);
+        assert_eq!(rolled.first().map(String::as_str), Some("query 20"));
+        assert!(!rolled.iter().any(|entry| entry == "query 19"));
+        assert_eq!(rolled.last().map(String::as_str), Some("query 18"));
+
+        assert!(store.record("query 5"));
+        let deduped = store.queries();
+        assert_eq!(deduped.len(), HISTORY_LIMIT);
+        assert_eq!(deduped.first().map(String::as_str), Some("query 5"));
+        assert_eq!(
+            deduped
+                .iter()
+                .filter(|entry| entry.as_str() == "query 5")
+                .count(),
+            1
+        );
+
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed["history"].as_array().unwrap().len(), HISTORY_LIMIT);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

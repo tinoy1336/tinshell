@@ -1297,7 +1297,8 @@ Launcher:
 - Query sources are apps, path, URL, time, units, calculator, bangs and emoji,
   with about 60 bangs. Pending async work is cancelled before early returns;
   debounce reads the current query when it fires.
-- Query history is deduplicated and recent-query rows suppress entries echoing
+- Query history is persisted newest first, capped at 20 entries, deduplicated
+  and recent-query rows suppress entries echoing
   the current query. A history query that resolves to an app renders that
   app's normal row (icon, display name, launch action) and is dropped when the
   app result is already present; non-app history rows commit directly on Enter
