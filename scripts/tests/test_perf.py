@@ -449,6 +449,32 @@ class PerfTests(unittest.TestCase):
         self.assertIn("Run delay", text)
         self.check_html_balanced(text)
 
+    def test_scan_html_report_uses_dark_theme_and_self_contained_assets(self):
+        out = self.tmp / "dark.html"
+        rc, output = self.run_scan(["scan", "0.05", "--headless", "--out", str(out)])
+        self.assertEqual(rc, 0)
+        text = out.read_text(encoding="utf-8")
+        self.check_html_balanced(text)
+        self.assertIn("color-scheme: dark", text)
+        self.assertIn("background: #0e131b", text)
+        self.assertIn("color: #e8eef5", text)
+        self.assertIn("background: #151d28", text)
+        self.assertIn("border: 1px solid #263244", text)
+        self.assertIn("tbody tr:nth-child(even)", text)
+        self.assertIn("tbody tr:hover", text)
+        self.assertIn('class="cards"', text)
+        self.assertEqual(text.count("<svg "), 2)
+        self.assertIn('fill="#5aa2f5"', text)
+        self.assertIn('stroke="#34d399"', text)
+        self.assertIn('stroke="#2a3648"', text)
+        self.assertIn('fill="#9fb0c4"', text)
+        self.assertIn("<table>", text)
+        self.assertIn("Per-second samples", text)
+        self.assertNotIn("http://", text)
+        self.assertNotIn("https://", text)
+        self.assertNotIn("<link", text)
+        self.assertNotIn("<script", text)
+
     def test_scan_no_html_and_format_text(self):
         rc, output = self.run_scan(["scan", "0.05", "--no-html"])
         self.assertEqual(rc, 0)

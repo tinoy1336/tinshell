@@ -1130,7 +1130,7 @@ def svg_cpu_chart(samples):
     if not samples:
         return (
             f'<svg viewBox="0 0 {w} {h}" role="img" aria-label="CPU per second">'
-            f'<text x="{w/2}" y="{h/2}" text-anchor="middle" fill="#667">no samples</text></svg>'
+            f'<text x="{w/2}" y="{h/2}" text-anchor="middle" fill="#9fb0c4">no samples</text></svg>'
         )
     peak = max(20.0, max(s["cpu_current"] for s in samples))
     peak = math.ceil(peak / 10.0) * 10.0
@@ -1138,22 +1138,22 @@ def svg_cpu_chart(samples):
     slot = plot_w / n
     parts = [
         f'<svg viewBox="0 0 {w} {h}" role="img" aria-label="CPU per second bars">',
-        f'<rect x="{left}" y="{top}" width="{plot_w}" height="{plot_h}" fill="none" stroke="#ccd"/>',
+        f'<rect x="{left}" y="{top}" width="{plot_w}" height="{plot_h}" fill="none" stroke="#2a3648"/>',
     ]
     mid_y = top + plot_h / 2
-    parts.append(f'<line x1="{left}" y1="{mid_y:.1f}" x2="{left+plot_w}" y2="{mid_y:.1f}" stroke="#e3e8ef"/>')
-    parts.append(f'<text x="{left-6}" y="{top+4}" text-anchor="end" font-size="10" fill="#556">{peak:.0f}%</text>')
-    parts.append(f'<text x="{left-6}" y="{top+plot_h}" text-anchor="end" font-size="10" fill="#556">0%</text>')
+    parts.append(f'<line x1="{left}" y1="{mid_y:.1f}" x2="{left+plot_w}" y2="{mid_y:.1f}" stroke="#2a3648"/>')
+    parts.append(f'<text x="{left-6}" y="{top+4}" text-anchor="end" font-size="10" fill="#9fb0c4">{peak:.0f}%</text>')
+    parts.append(f'<text x="{left-6}" y="{top+plot_h}" text-anchor="end" font-size="10" fill="#9fb0c4">0%</text>')
     for i, s in enumerate(samples):
         val = s["cpu_current"]
         bh = val / peak * plot_h
         x = left + i * slot + slot * 0.15
         bw = max(1.0, slot * 0.7)
         y = top + plot_h - bh
-        parts.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{bw:.1f}" height="{bh:.1f}" fill="#3b82f6"/>')
+        parts.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{bw:.1f}" height="{bh:.1f}" fill="#5aa2f5"/>')
         if n <= 14 or i % max(1, n // 10) == 0:
             parts.append(
-                f'<text x="{x+bw/2:.1f}" y="{h-6}" text-anchor="middle" font-size="9" fill="#667">{i+1}</text>'
+                f'<text x="{x+bw/2:.1f}" y="{h-6}" text-anchor="middle" font-size="9" fill="#9fb0c4">{i+1}</text>'
             )
     parts.append("</svg>")
     return "".join(parts)
@@ -1168,7 +1168,7 @@ def svg_memory_chart(samples):
     if not vals:
         return (
             f'<svg viewBox="0 0 {w} {h}" role="img" aria-label="cgroup memory current">'
-            f'<text x="{w/2}" y="{h/2}" text-anchor="middle" fill="#667">no samples</text></svg>'
+            f'<text x="{w/2}" y="{h/2}" text-anchor="middle" fill="#9fb0c4">no samples</text></svg>'
         )
     ys = [v for _, v in vals]
     lo, hi = min(ys), max(ys)
@@ -1187,18 +1187,18 @@ def svg_memory_chart(samples):
     poly = " ".join(f"{x:.1f},{y:.1f}" for x, y in points)
     parts = [
         f'<svg viewBox="0 0 {w} {h}" role="img" aria-label="cgroup memory current">',
-        f'<rect x="{left}" y="{top}" width="{plot_w}" height="{plot_h}" fill="none" stroke="#ccd"/>',
-        f'<polyline fill="none" stroke="#10b981" stroke-width="2" points="{poly}"/>',
+        f'<rect x="{left}" y="{top}" width="{plot_w}" height="{plot_h}" fill="none" stroke="#2a3648"/>',
+        f'<polyline fill="none" stroke="#34d399" stroke-width="2" points="{poly}"/>',
     ]
     for x, y in points:
-        parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.2" fill="#10b981"/>')
+        parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.2" fill="#34d399"/>')
     parts.append(
-        f'<text x="{left-6}" y="{top+4}" text-anchor="end" font-size="10" fill="#556">{fmt_mb(int(hi))}</text>'
+        f'<text x="{left-6}" y="{top+4}" text-anchor="end" font-size="10" fill="#9fb0c4">{fmt_mb(int(hi))}</text>'
     )
     parts.append(
-        f'<text x="{left-6}" y="{top+plot_h}" text-anchor="end" font-size="10" fill="#556">{fmt_mb(int(lo))}</text>'
+        f'<text x="{left-6}" y="{top+plot_h}" text-anchor="end" font-size="10" fill="#9fb0c4">{fmt_mb(int(lo))}</text>'
     )
-    parts.append(f'<text x="{w/2}" y="{h-6}" text-anchor="middle" font-size="10" fill="#667">seconds</text>')
+    parts.append(f'<text x="{w/2}" y="{h-6}" text-anchor="middle" font-size="10" fill="#9fb0c4">seconds</text>')
     parts.append("</svg>")
     return "".join(parts)
 
@@ -1299,24 +1299,26 @@ def write_html_report(samples, meta, out_path=None):
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>tinshell perf scan {esc(meta['timestamp'])}</title>
 <style>
-  :root {{ color-scheme: light dark; }}
-  body {{ font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; margin: 0; padding: 24px; background: #f6f8fb; color: #172033; }}
-  h1 {{ font-size: 1.35rem; margin: 0 0 4px; }}
-  h2 {{ font-size: 1rem; margin: 26px 0 8px; }}
-  .sub {{ margin: 0 0 18px; color: #5b6478; font-size: 0.86rem; }}
+  :root {{ color-scheme: dark; }}
+  body {{ font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; margin: 0; padding: 24px; background: #0e131b; color: #e8eef5; }}
+  h1 {{ font-size: 1.35rem; margin: 0 0 4px; color: #f3f7fb; }}
+  h2 {{ font-size: 1rem; margin: 26px 0 8px; color: #dbe6f2; }}
+  .sub {{ margin: 0 0 18px; color: #9fb0c4; font-size: 0.86rem; }}
   .cards {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }}
-  .card {{ background: #fff; border: 1px solid #dde3ec; border-radius: 10px; padding: 12px 14px; }}
-  .card .k {{ font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; color: #667085; }}
-  .card .v {{ font-size: 1.15rem; font-weight: 600; margin-top: 4px; }}
-  .card .s {{ font-size: 0.74rem; color: #667085; margin-top: 3px; }}
-  .chart {{ background: #fff; border: 1px solid #dde3ec; border-radius: 10px; padding: 10px; max-width: 660px; }}
+  .card {{ background: #151d28; border: 1px solid #263244; border-radius: 10px; padding: 12px 14px; }}
+  .card .k {{ font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; color: #9fb0c4; }}
+  .card .v {{ font-size: 1.15rem; font-weight: 600; margin-top: 4px; color: #f3f7fb; }}
+  .card .s {{ font-size: 0.74rem; color: #8fa1b5; margin-top: 3px; }}
+  .chart {{ background: #151d28; border: 1px solid #263244; border-radius: 10px; padding: 10px; max-width: 660px; }}
   .chart svg {{ width: 100%; height: auto; display: block; }}
-  table {{ border-collapse: collapse; width: 100%; background: #fff; border: 1px solid #dde3ec; border-radius: 10px; overflow: hidden; font-size: 0.82rem; }}
-  th, td {{ padding: 6px 8px; text-align: right; border-bottom: 1px solid #eef1f6; }}
-  th {{ background: #eef2f8; font-weight: 600; text-align: right; }}
+  table {{ border-collapse: collapse; width: 100%; background: #121922; border: 1px solid #263244; border-radius: 10px; overflow: hidden; font-size: 0.82rem; }}
+  th, td {{ padding: 6px 8px; text-align: right; border-bottom: 1px solid #1f2a38; }}
+  th {{ background: #1a2431; color: #e8eef5; font-weight: 600; text-align: right; }}
   th:first-child, td:first-child {{ text-align: left; }}
+  tbody tr:nth-child(even) {{ background: #161f2a; }}
+  tbody tr:hover {{ background: #1e2b3b; }}
   tr:last-child td {{ border-bottom: none; }}
-  footer {{ margin-top: 16px; color: #667085; font-size: 0.78rem; }}
+  footer {{ margin-top: 16px; color: #8fa1b5; font-size: 0.78rem; }}
 </style>
 </head>
 <body>
