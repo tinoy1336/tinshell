@@ -516,7 +516,9 @@ mod tests {
         assert!(!service.state.is_started());
         assert!(service.state.startup_error().is_some());
         let deadline = service.state.next_deadline_ms().unwrap();
-        assert_eq!(deadline, service.runtime.now_ms() + RETRY_INTERVAL_MS);
+        // attach_service schedules from the clock value it recorded; sampling
+        // runtime.now_ms() again can tick a millisecond and race the assert.
+        assert_eq!(deadline, service.state.clock_ms + RETRY_INTERVAL_MS);
         let _ = service.poll(Some(Duration::ZERO));
         assert!(service.state.next_deadline_ms().is_some());
         let _ = std::fs::remove_dir_all(&dir);
