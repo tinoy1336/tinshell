@@ -272,7 +272,7 @@ fn plain_annotate_entry_launches_and_bang_keeps_spawning_the_image() {
     std::fs::write(
         apps_dir.join("tinshell-annotate.desktop"),
         format!(
-            "[Desktop Entry]\nType=Application\nName=TINSHELL Annotate\nExec={} %f\n",
+            "[Desktop Entry]\nType=Application\nName=tinshell Annotate\nExec={} %f\n",
             script.display()
         ),
     )

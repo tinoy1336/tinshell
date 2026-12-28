@@ -115,8 +115,8 @@ rc=$?
 set -e
 assert_eq "0" "$rc" "screengrab handler exit"
 assert_not_contains "$out" "error" "screengrab handler output"
-assert_contains "$(cat "$tmp/notify.log")" "TINSHELL: screengrab failed" "notify-send miss"
-assert_contains "$(cat "$tmp/hyprctl.log")" "TINSHELL screengrab failed" "hyprctl miss"
+assert_contains "$(cat "$tmp/notify.log")" "tinshell: screengrab failed" "notify-send miss"
+assert_contains "$(cat "$tmp/hyprctl.log")" "tinshell screengrab failed" "hyprctl miss"
 
 # Deploy-config rules in a temporary directory.
 deploy_tmp="$tmp/deploy"

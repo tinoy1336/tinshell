@@ -368,7 +368,7 @@ pub static BANG_CATALOGUE: &[BangEntry] = &[
     BangEntry {
         prefix: "!n ",
         title: "!n <name>",
-        description: "open or create a note (TINSHELL notes app)",
+        description: "open or create a note (tinshell notes app)",
         icon: "text-x-generic",
         label: None,
         aliases: &[],
@@ -378,7 +378,7 @@ pub static BANG_CATALOGUE: &[BangEntry] = &[
     BangEntry {
         prefix: "!p ",
         title: "!p <path-or-url>",
-        description: "open media in the TINSHELL media app",
+        description: "open media in the tinshell media app",
         icon: "video-x-generic",
         label: None,
         aliases: &[],
@@ -398,7 +398,7 @@ pub static BANG_CATALOGUE: &[BangEntry] = &[
     BangEntry {
         prefix: "!a ",
         title: "!a <path>",
-        description: "annotate an image (TINSHELL annotate app)",
+        description: "annotate an image (tinshell annotate app)",
         icon: "applications-graphics",
         label: None,
         aliases: &[],

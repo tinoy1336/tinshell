@@ -2,9 +2,9 @@
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=TINSHELL Files
+Name=tinshell Files
 GenericName=File Manager
-Comment=TINSHELL file manager
+Comment=tinshell file manager
 Exec=__TREE__/scripts/ensure-files-open.sh %f
 Icon=system-file-manager
 Terminal=false

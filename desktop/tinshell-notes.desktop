@@ -2,9 +2,9 @@
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=TINSHELL Notes
+Name=tinshell Notes
 GenericName=Notes
-Comment=TINSHELL floating desktop notes
+Comment=tinshell floating desktop notes
 Exec=__TREE__/scripts/ensure-notes-open.sh %f
 Icon=accessories-text-editor
 Terminal=false

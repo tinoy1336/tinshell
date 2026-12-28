@@ -271,22 +271,22 @@ mod tests {
         .unwrap();
         std::fs::write(
             apps.join("tinshell-annotate.desktop"),
-            "[Desktop Entry]\nType=Application\nName=TINSHELL Annotate\nExec=/repo/scripts/ensure-annotate-open.sh %f\n",
+            "[Desktop Entry]\nType=Application\nName=tinshell Annotate\nExec=/repo/scripts/ensure-annotate-open.sh %f\n",
         )
         .unwrap();
         std::fs::write(
             apps.join("tinshell-files.desktop"),
-            "[Desktop Entry]\nType=Application\nName=TINSHELL Files\nMimeType=inode/directory;\nExec=/repo/scripts/ensure-files-open.sh %f\n",
+            "[Desktop Entry]\nType=Application\nName=tinshell Files\nMimeType=inode/directory;\nExec=/repo/scripts/ensure-files-open.sh %f\n",
         )
         .unwrap();
         std::fs::write(
             apps.join("tinshell-media.desktop"),
-            "[Desktop Entry]\nType=Application\nName=TINSHELL Media\nMimeType=image/png;audio/mpeg;video/mp4;\nExec=/repo/scripts/ensure-media-open.sh --new %f\n",
+            "[Desktop Entry]\nType=Application\nName=tinshell Media\nMimeType=image/png;audio/mpeg;video/mp4;\nExec=/repo/scripts/ensure-media-open.sh --new %f\n",
         )
         .unwrap();
         std::fs::write(
             apps.join("tinshell-notes.desktop"),
-            "[Desktop Entry]\nType=Application\nName=TINSHELL Notes\nMimeType=text/markdown;\nExec=/repo/scripts/ensure-notes-open.sh %f\n",
+            "[Desktop Entry]\nType=Application\nName=tinshell Notes\nMimeType=text/markdown;\nExec=/repo/scripts/ensure-notes-open.sh %f\n",
         )
         .unwrap();
         let mimeapps = fixture.dir.join("mimeapps.list");

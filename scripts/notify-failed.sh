@@ -18,9 +18,9 @@ if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
   fi
 fi
 
-notify-send -u normal -a TINSHELL "TINSHELL: $app failed" "log: $log" 2>/dev/null || true
+notify-send -u normal -a tinshell "tinshell: $app failed" "log: $log" 2>/dev/null || true
 
 if command -v hyprctl >/dev/null 2>&1 && [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
-  hyprctl notify 5000 0 "rgb(ff0000)" "TINSHELL $app failed - log: $log" >/dev/null 2>&1 || true
+  hyprctl notify 5000 0 "rgb(ff0000)" "tinshell $app failed - log: $log" >/dev/null 2>&1 || true
 fi
 exit 0

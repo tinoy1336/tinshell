@@ -17,7 +17,7 @@ use super::{Domain, DomainEvent, unknown};
 pub const STORE_APP: &str = "power";
 pub const STORE_KEY: &str = "sleepInhibit";
 pub const INHIBIT_WHO: &str = "tinshell-applets";
-pub const INHIBIT_WHY: &str = "TINSHELL applets backend: sleep inhibit";
+pub const INHIBIT_WHY: &str = "tinshell applets backend: sleep inhibit";
 pub const SESSION_CMD_TIMEOUT_MS: u64 = 5000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

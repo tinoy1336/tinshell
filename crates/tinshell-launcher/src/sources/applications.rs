@@ -761,22 +761,22 @@ mod tests {
         .unwrap();
         fs::write(
             apps.join("tinshell-annotate.desktop"),
-            "[Desktop Entry]\nType=Application\nName=TINSHELL Annotate\nExec=/repo/scripts/ensure-annotate-open.sh %f\n",
+            "[Desktop Entry]\nType=Application\nName=tinshell Annotate\nExec=/repo/scripts/ensure-annotate-open.sh %f\n",
         )
         .unwrap();
         fs::write(
             apps.join("tinshell-files.desktop"),
-            "[Desktop Entry]\nType=Application\nName=TINSHELL Files\nExec=/repo/scripts/ensure-files-open.sh %f\nMimeType=inode/directory;\n",
+            "[Desktop Entry]\nType=Application\nName=tinshell Files\nExec=/repo/scripts/ensure-files-open.sh %f\nMimeType=inode/directory;\n",
         )
         .unwrap();
         fs::write(
             apps.join("tinshell-media.desktop"),
-            "[Desktop Entry]\nType=Application\nName=TINSHELL Media\nExec=/repo/scripts/ensure-media-open.sh --new %f\nMimeType=image/png;audio/mpeg;video/mp4;\n",
+            "[Desktop Entry]\nType=Application\nName=tinshell Media\nExec=/repo/scripts/ensure-media-open.sh --new %f\nMimeType=image/png;audio/mpeg;video/mp4;\n",
         )
         .unwrap();
         fs::write(
             apps.join("tinshell-notes.desktop"),
-            "[Desktop Entry]\nType=Application\nName=TINSHELL Notes\nExec=/repo/scripts/ensure-notes-open.sh %f\nMimeType=text/markdown;\n",
+            "[Desktop Entry]\nType=Application\nName=tinshell Notes\nExec=/repo/scripts/ensure-notes-open.sh %f\nMimeType=text/markdown;\n",
         )
         .unwrap();
         let mimeapps = apps.parent().unwrap().join("mimeapps.list");
@@ -847,7 +847,7 @@ mod tests {
         let dir = fixture_dir();
         fs::write(
             dir.join("annotate.desktop"),
-            "[Desktop Entry]\nType=Application\nName=TINSHELL Annotate\nExec=/repo/scripts/ensure-annotate-open.sh %f\n",
+            "[Desktop Entry]\nType=Application\nName=tinshell Annotate\nExec=/repo/scripts/ensure-annotate-open.sh %f\n",
         )
         .unwrap();
         let index = AppIndex::from_dir(&dir);

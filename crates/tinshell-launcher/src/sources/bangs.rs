@@ -863,7 +863,7 @@ fn glob_rows(arg: &str, ctx: &SourceContext<'_>) -> Vec<LauncherRow> {
                     format!("Play: {path}"),
                     RowCategory::Bang,
                 )
-                .description("open in the TINSHELL media app")
+                .description("open in the tinshell media app")
                 .icon("video-x-generic")
                 .action(RowAction::Spawn(vec![
                     tree_script(ctx, "scripts/ensure-media-open.sh"),
@@ -897,7 +897,7 @@ fn annotate_rows(arg: &str, ctx: &SourceContext<'_>) -> Vec<LauncherRow> {
                         format!("Annotate: {path}"),
                         RowCategory::Bang,
                     )
-                    .description("open the image in the TINSHELL annotate app")
+                    .description("open the image in the tinshell annotate app")
                     .icon("applications-graphics")
                     .action(RowAction::Spawn(vec![
                         tree_script(ctx, "scripts/ensure-annotate-open.sh"),

@@ -64,7 +64,7 @@ mod tests {
             preview_submit_message(&lock),
             "Preview: unlock (PAM not invoked)"
         );
-        assert_eq!(PREVIEW_WINDOW_TITLE, "TINSHELL greeter (preview)");
+        assert_eq!(PREVIEW_WINDOW_TITLE, "tinshell greeter (preview)");
         assert_eq!((PREVIEW_WIDTH, PREVIEW_HEIGHT), (960.0, 640.0));
     }
 }

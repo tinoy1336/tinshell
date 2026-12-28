@@ -2,9 +2,9 @@
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=TINSHELL Media
+Name=tinshell Media
 GenericName=Media Viewer
-Comment=TINSHELL image viewer and media player
+Comment=tinshell image viewer and media player
 Exec=__TREE__/scripts/ensure-media-open.sh --new %f
 Icon=multimedia-player
 Terminal=false

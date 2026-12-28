@@ -544,7 +544,7 @@ impl NotificationsApp {
         let urgency = options.urgency.unwrap_or(Urgency::Normal);
         hints.insert("urgency".to_string(), HintValue::Byte(urgency.hint_byte()));
         let input = NotificationInput {
-            app_name: options.app_name.unwrap_or_else(|| "TINSHELL".to_string()),
+            app_name: options.app_name.unwrap_or_else(|| "tinshell".to_string()),
             summary: options.summary,
             body: options.body,
             hints,

@@ -555,7 +555,7 @@ fn notify_with_action_registers_in_process_handlers() {
         3_000,
     );
     let entry = app.store.entry(plain.id).unwrap();
-    assert_eq!(entry.app_name, "TINSHELL");
+    assert_eq!(entry.app_name, "tinshell");
     assert_eq!(entry.urgency, Urgency::Normal);
     let _ = std::fs::remove_dir_all(dir);
 }
