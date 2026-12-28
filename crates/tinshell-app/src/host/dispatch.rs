@@ -422,21 +422,29 @@ impl Dispatch<ext_session_lock_v1::ExtSessionLockV1, ()> for LoopData {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if matches!(event, ext_session_lock_v1::Event::Finished) {
-            let windows: Vec<WindowId> = {
-                let host = state.host.borrow();
-                host.windows
-                    .iter()
-                    .filter(|(_, window)| window.lock_surface.is_some())
-                    .map(|(id, _)| *id)
-                    .collect()
-            };
-            for window in windows {
-                state
-                    .events
-                    .borrow_mut()
-                    .push(RuntimeEvent::Window(WindowEvent::Close(window)));
+        match event {
+            ext_session_lock_v1::Event::Locked => {
+                let mut host = state.host.borrow_mut();
+                host.session_lock_locked = true;
             }
+            ext_session_lock_v1::Event::Finished => {
+                eprintln!("[host] session lock finished by compositor");
+                let windows: Vec<WindowId> = {
+                    let host = state.host.borrow();
+                    host.windows
+                        .iter()
+                        .filter(|(_, window)| window.lock_surface.is_some())
+                        .map(|(id, _)| *id)
+                        .collect()
+                };
+                for window in windows {
+                    state
+                        .events
+                        .borrow_mut()
+                        .push(RuntimeEvent::Window(WindowEvent::Close(window)));
+                }
+            }
+            _ => {}
         }
     }
 }

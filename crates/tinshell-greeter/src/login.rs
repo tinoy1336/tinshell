@@ -1,7 +1,7 @@
 //! Login and lock card state shared by the login, lock and preview screens.
 
 use tinshell_draw::Point;
-use tinshell_ui::{Key, Modifiers, SystemTextClipboard, TextInput, WidgetId};
+use tinshell_ui::{Key, Modifiers, SystemTextClipboard, TextCaretPulse, TextInput, WidgetId};
 
 use crate::config::GreeterSettings;
 use crate::render::{
@@ -78,6 +78,8 @@ pub struct LoginCardState {
     pub last_user: String,
     pub focus: CardFocus,
     pub hovered: Option<WidgetId>,
+    pub caret_pulse: TextCaretPulse,
+    pub pointer_field: Option<CardFocus>,
 }
 
 /// Account name for the lock screen, resolved from the password database.
@@ -121,7 +123,72 @@ impl LoginCardState {
             last_user: last_user.to_string(),
             focus,
             hovered: None,
+            caret_pulse: TextCaretPulse::default(),
+            pointer_field: None,
         }
+    }
+
+    /// Restart the caret blink after focus or edit input.
+    pub fn touch_caret(&mut self, now_ms: u64) {
+        self.caret_pulse.touch(now_ms);
+    }
+
+    pub fn caret_opacity(&self, now_ms: u64) -> f64 {
+        self.caret_pulse.opacity(now_ms)
+    }
+
+    pub fn caret_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        self.caret_pulse.next_deadline_ms(now_ms)
+    }
+
+    /// Start a pointer press on a field: focus it, place the caret and arm
+    /// drag selection. Returns true when a text field took the press.
+    pub fn pointer_press_field(&mut self, point: Point, layout: &CardLayout) -> bool {
+        if self.busy {
+            return false;
+        }
+        let map = hit_map(layout, self);
+        match map.hit(point).map(|id| id.0) {
+            Some(ID_USER) if !self.lock_mode => {
+                self.focus = CardFocus::User;
+                if let Some(rect) = layout.user_field {
+                    crate::render::field_press_at_x(&mut self.user, rect, point.x);
+                }
+                self.pointer_field = Some(CardFocus::User);
+                true
+            }
+            Some(ID_PASSWORD) => {
+                self.focus = CardFocus::Password;
+                crate::render::field_press_at_x(&mut self.password, layout.password_field, point.x);
+                self.pointer_field = Some(CardFocus::Password);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Extend an active field drag to pointer x.
+    pub fn pointer_drag_field(&mut self, point: Point, layout: &CardLayout) -> bool {
+        let Some(field) = self.pointer_field else {
+            return false;
+        };
+        match field {
+            CardFocus::User if !self.lock_mode => {
+                if let Some(rect) = layout.user_field {
+                    crate::render::field_drag_to_x(&mut self.user, rect, point.x);
+                }
+                true
+            }
+            CardFocus::Password => {
+                crate::render::field_drag_to_x(&mut self.password, layout.password_field, point.x);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn pointer_release_field(&mut self) -> bool {
+        self.pointer_field.take().is_some()
     }
 
     /// Build the login card state from live settings and last-user state.
@@ -181,7 +248,8 @@ impl LoginCardState {
         self.status = None;
     }
 
-    /// Wrong-password state: error text, red mask, focus returns to password.
+    /// Wrong-password state: error text, red mask, focus returns to password
+    /// with its contents selected like GtkEntry select-on-focus.
     pub fn auth_failed(&mut self, message: &str, detail: Option<&str>) {
         let text = if self.caps_lock {
             format!("{message} — Caps Lock is on")
@@ -190,7 +258,16 @@ impl LoginCardState {
         };
         self.set_status_detail(text, StatusKind::Error, detail.map(str::to_string));
         self.error_state = true;
-        self.focus = CardFocus::Password;
+        self.focus_field(CardFocus::Password);
+    }
+
+    fn focus_field(&mut self, target: CardFocus) {
+        self.focus = target;
+        match target {
+            CardFocus::User => self.user.select_all(),
+            CardFocus::Password => self.password.select_all(),
+            CardFocus::Submit => {}
+        }
     }
 
     /// First edit after a failure clears the red mask.
@@ -307,14 +384,19 @@ impl LoginCardState {
         caps_lock: bool,
         settings: &GreeterSettings,
     ) -> CardAction {
-        if self.busy {
-            return CardAction::None;
-        }
         if key == Key::Escape {
             self.escape();
             return CardAction::Escape;
         }
+        if self.busy {
+            return CardAction::None;
+        }
         let user_visible = !self.lock_mode && settings.user_field_visible;
+        if matches!(self.focus, CardFocus::Password | CardFocus::Submit)
+            || (self.focus == CardFocus::User && !user_visible)
+        {
+            self.set_caps_lock(caps_lock);
+        }
         match key {
             Key::Tab => {
                 let shift = modifiers.shift;
@@ -331,17 +413,17 @@ impl LoginCardState {
                 } else {
                     next
                 };
-                self.focus = next;
+                self.focus_field(next);
                 return CardAction::FocusChanged(next);
             }
             Key::Enter => {
                 return match self.focus {
                     CardFocus::User if user_visible => {
-                        self.focus = CardFocus::Password;
+                        self.focus_field(CardFocus::Password);
                         CardAction::FocusChanged(self.focus)
                     }
                     CardFocus::User => {
-                        self.focus = CardFocus::Password;
+                        self.focus_field(CardFocus::Password);
                         CardAction::FocusChanged(self.focus)
                     }
                     CardFocus::Password | CardFocus::Submit => CardAction::Submit,
@@ -359,7 +441,6 @@ impl LoginCardState {
                 CardAction::None
             }
             CardFocus::Password | CardFocus::User | CardFocus::Submit => {
-                self.set_caps_lock(caps_lock);
                 let changed =
                     self.password
                         .handle_key_with_clipboard(&key, modifiers, &mut clipboard);
@@ -457,6 +538,7 @@ mod tests {
             hovered: state.hovered,
             password_visible: state.password_visible(),
             unlocking: 0.0,
+            caret_opacity: 1.0,
         };
         layout_for_screen(&scene, 1440.0, 900.0)
     }
@@ -745,13 +827,14 @@ mod tests {
         assert!(!card.user.text().is_empty());
         card.password.set_text("wrong");
         card.auth_failed("Wrong password. Try again.", None);
+        assert_eq!(card.password.selection(), Some((0, 5)));
         let layout = layout_for(&card, &settings);
         let user_point = widget_centre(&layout, WidgetId(ID_USER)).unwrap();
         assert_eq!(card.click(user_point, &layout), CardAction::None);
         assert_eq!(card.focus, CardFocus::Password);
         let mods = Modifiers::default();
         card.handle_key(Key::Character('x'), &mods, false, &settings);
-        assert_eq!(card.password.text(), "wrongx");
+        assert_eq!(card.password.text(), "x");
         assert!(!card.error_state);
         card.auth_failed("Wrong password. Try again.", None);
         card.focus = CardFocus::User;
@@ -778,5 +861,29 @@ mod tests {
             SessionType::Wayland,
         ));
         assert!(one.picker_visible(&settings));
+    }
+
+    #[test]
+    fn pointer_drag_selects_text_and_caret_pulse_tracks_blinks() {
+        let settings = settings();
+        let mut card = LoginCardState::new(false, "", "alice", sample_sessions(), Some(0));
+        card.user.set_text("hello world");
+        let layout = layout_for(&card, &settings);
+        let user_rect = layout.user_field.unwrap();
+        let y = user_rect.y + user_rect.height / 2.0;
+        let x5 = crate::render::field_caret_x(&card.user, user_rect, 5);
+        let x0 = crate::render::field_caret_x(&card.user, user_rect, 0);
+        assert!(card.pointer_press_field(Point::new(x5, y), &layout));
+        assert_eq!(card.focus, CardFocus::User);
+        assert!(card.pointer_drag_field(Point::new(x0, y), &layout));
+        assert_eq!(card.user.selection(), Some((0, 5)));
+        assert!(card.pointer_release_field());
+        assert!(!card.pointer_release_field());
+
+        card.touch_caret(0);
+        assert_eq!(card.caret_opacity(0), 1.0);
+        assert_eq!(card.caret_deadline_ms(0), Some(900));
+        assert!(card.caret_opacity(1200).abs() < 1e-6);
+        assert_eq!(card.caret_deadline_ms(10_000), None);
     }
 }

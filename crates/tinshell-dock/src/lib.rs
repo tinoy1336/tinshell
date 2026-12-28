@@ -1,6 +1,7 @@
 //! Dock app: applet row host, dock commands, rendering and runtime state.
 
 pub mod app;
+pub mod applet_engine;
 pub mod applet_live;
 pub mod clock;
 pub mod commands;

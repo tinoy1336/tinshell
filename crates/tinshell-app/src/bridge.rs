@@ -618,14 +618,24 @@ impl WindowBridge {
             self.remove_window(presenter, id)?;
         }
         for (id, resolved) in updates {
-            let (size_changed, changed) = match self.windows.get(&id) {
+            let (size_changed, changed, only_content) = match self.windows.get(&id) {
                 Some(bound) => (
                     layer_dimensions(&bound.spec) != layer_dimensions(&resolved.binding.spec),
                     resolved.content_extent != bound.content_extent
                         || resolved.content_generation != bound.content_generation,
+                    resolved.binding.spec == bound.spec
+                        && resolved.content_extent == bound.content_extent,
                 ),
                 None => continue,
             };
+            if only_content {
+                if let Some(bound) = self.windows.get_mut(&id) {
+                    bound.content_generation = resolved.content_generation;
+                    bound.dirty = true;
+                    presenter.force_next_frame(id)?;
+                }
+                continue;
+            }
             if presenter.update_window_spec(id, &resolved.binding.spec)? {
                 if let Some(bound) = self.windows.get_mut(&id) {
                     bound.spec = resolved.binding.spec;

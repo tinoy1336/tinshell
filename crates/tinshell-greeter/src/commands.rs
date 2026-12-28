@@ -69,8 +69,11 @@ fn status(app: &mut GreeterApp, _args: &[String]) -> Reply {
         "sessionCount": card.sessions.len(),
         "selectedSession": card.selected_session,
         "dockApplets": app.settings.dock_applets,
-        "stripVisible": app.strip.state.visible_names(),
-        "stripTransportUp": app.strip.state.transport_up,
+        "stripApplets": app.strip.applets,
+        "stripVisible": app.strip.visible_names(),
+        "stripTransportUp": app.strip.transport_up(),
+        "stripPanel": app.strip.panel_name(),
+        "stripError": app.strip.last_error(),
         "handoffPending": app.handoff_requested,
         "quitRequested": app.quit_requested,
     }))

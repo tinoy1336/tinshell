@@ -65,6 +65,12 @@ pub trait PowerProvider: Send {
     fn run_session_command(&mut self, action: PowerAction) -> Result<(), String>;
     /// Start a detached systemctl action.
     fn spawn_action(&mut self, action: PowerAction);
+    /// Run one power action and report failure. Providers that can observe
+    /// the result override this; the default preserves detached spawning.
+    fn run_action(&mut self, action: PowerAction) -> Result<(), String> {
+        self.spawn_action(action);
+        Ok(())
+    }
 }
 
 /// Default provider driving `systemd-inhibit`, `systemctl` and `loginctl`.
@@ -237,10 +243,7 @@ impl PowerState {
                 Ok(())
             }
             PowerAction::Lock | PowerAction::Logout => self.provider.run_session_command(action),
-            other => {
-                self.provider.spawn_action(other);
-                Ok(())
-            }
+            other => self.provider.run_action(other),
         }
     }
 
@@ -250,6 +253,55 @@ impl PowerState {
             return;
         }
         self.begin_inhibit(false);
+    }
+}
+
+/// Power provider that runs logind manager calls synchronously and reports
+/// their result. Used by the greeter where there is no session polkit agent
+/// and a refused action must not look successful.
+#[derive(Default)]
+pub struct LogindPowerProvider;
+
+impl PowerProvider for LogindPowerProvider {
+    fn acquire_inhibit(&mut self) -> Result<u32, String> {
+        Err("sleep inhibit needs the user session".to_string())
+    }
+
+    fn release_inhibit(&mut self, _handle: u32) {}
+
+    fn run_session_command(&mut self, _action: PowerAction) -> Result<(), String> {
+        Err("session lock and logout need the user session".to_string())
+    }
+
+    fn spawn_action(&mut self, _action: PowerAction) {}
+
+    fn run_action(&mut self, action: PowerAction) -> Result<(), String> {
+        let method = match action {
+            PowerAction::Sleep => "Suspend",
+            PowerAction::Hibernate => "Hibernate",
+            PowerAction::Reboot => "Reboot",
+            PowerAction::Shutdown => "PowerOff",
+            _ => return Err("action is not a logind power action".to_string()),
+        };
+        let args = [
+            "--system",
+            "call",
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            method,
+            "b",
+            "true",
+        ];
+        match run_bounded("busctl", &args, 5000) {
+            Ok(output) if output.success => Ok(()),
+            Ok(output) => Err(if output.stderr.is_empty() {
+                format!("busctl exited {:?}", output.exit_code)
+            } else {
+                output.stderr.clone()
+            }),
+            Err(error) => Err(error.to_string()),
+        }
     }
 }
 

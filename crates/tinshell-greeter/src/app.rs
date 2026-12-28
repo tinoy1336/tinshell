@@ -2,7 +2,6 @@
 //! dispatch.
 
 use cairo::ImageSurface;
-use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -18,11 +17,11 @@ use tinshell_services::auth::{Authenticator, PamAuthenticator};
 use tinshell_services::greetd::{GreetdClient, GreeterTransport};
 use tinshell_ui::{Key, Modifiers, UiError};
 
-use crate::auth::{LoginFlow, LoginOutcome};
+use crate::auth::{AuthOutcome, LoginFlow, submit_lock_card};
 use crate::clock::clock_strings;
 use crate::commands;
 use crate::config::{self, GreeterSettings};
-use crate::lock::{LockAuthOutcome, LockController, LockEffect, LockSurfacePlan, submit_lock_card};
+use crate::lock::{LockController, LockEffect, LockSurfacePlan};
 use crate::login::{CardAction, CardFocus, LoginCardState};
 use crate::mode::RunMode;
 use crate::render::{
@@ -30,12 +29,21 @@ use crate::render::{
 };
 use crate::sessions::{SessionEntry, load_sessions};
 use crate::state::{read_last_user, write_last_user};
-use crate::strip::{StripAction, StripHost, StripIconSample, StripRelease, local_backend};
+use crate::strip::StripHost;
 use crate::theme::GreeterPalette;
-use crate::window::{greeter_app_id, lock_window_spec, login_window_spec, preview_window_spec};
-use tinshell_applets::backend::BackendUpdate;
+use crate::wallpaper::{self, WallpaperSource};
+use crate::window::{
+    greeter_app_id, lock_window_spec, login_window_spec_with_blur, preview_window_spec,
+};
 
-type StripActionSink = Box<dyn FnMut(&StripAction)>;
+/// One lock attempt running on a worker thread.
+struct PendingLockAuth {
+    window: String,
+    rx: std::sync::mpsc::Receiver<tinshell_services::pam::PamReport>,
+}
+
+/// Window key used by the single login card and as the lock fallback.
+pub const PRIMARY_WINDOW_KEY: &str = "greeter-0";
 
 /// One greeter process: config, run mode, card state, strip backend and lock
 /// lifecycle.
@@ -46,18 +54,17 @@ pub struct GreeterApp {
     pub mode: RunMode,
     pub palette: GreeterPalette,
     pub dock_config: Option<ConfigStore>,
-    pub card: LoginCardState,
-    pub lock_cards: BTreeMap<String, LoginCardState>,
+    /// One shared card store for login (one entry) and lock (one per output).
+    pub cards: BTreeMap<String, LoginCardState>,
+    pub card_template: LoginCardState,
+    pub wallpapers: BTreeMap<String, Option<WallpaperSource>>,
     pub lock_surface_plans: BTreeMap<String, LockSurfacePlan>,
     #[cfg(test)]
     pub(crate) lock_render_failures: BTreeMap<String, String>,
     pub strip: StripHost,
-    pub backend: tinshell_applets::Backend,
-    pub session_socket: crate::strip::SessionSocketClient,
     pub auth_flow: LoginFlow,
     pub lock: LockController,
-    pub last_auth_outcome: Option<LoginOutcome>,
-    pub last_lock_outcome: Option<LockAuthOutcome>,
+    pub last_auth_outcome: Option<AuthOutcome>,
     pub handoff_requested: bool,
     pub quit_requested: bool,
     pub clock_time: String,
@@ -65,17 +72,14 @@ pub struct GreeterApp {
     clock_epoch_sec: i64,
     clock_mono_ms: Option<u64>,
     clock_next_deadline_ms: Option<u64>,
+    pub now_ms: u64,
     pub screen_size: (f64, f64),
     pub outputs: Vec<String>,
     pub window_sizes: BTreeMap<String, (f64, f64)>,
-    pub wallpaper_path: Option<std::path::PathBuf>,
-    pub last_local_poll_ms: Option<u64>,
-    last_volume_request_ms: Option<u64>,
-    strip_action_sink: Option<StripActionSink>,
-    pub(crate) strip_paths: crate::strip::StripPaths,
-    strip_config_cache: std::cell::RefCell<Option<(Option<Value>, DockConfig)>>,
-    #[cfg(test)]
-    pub(crate) strip_config_builds: std::cell::Cell<u64>,
+    pub render_generation: u64,
+    pub default_wallpaper_path: PathBuf,
+    auth_wake: Option<tinshell_app::RuntimeWake>,
+    pending_lock_auth: Option<PendingLockAuth>,
 }
 
 impl GreeterApp {
@@ -120,12 +124,6 @@ impl GreeterApp {
             .as_ref()
             .map(DockConfig::from_store)
             .unwrap_or_default();
-        let mut strip =
-            StripHost::with_applets(&settings.dock_applets, settings.dock_margin_bottom);
-        strip.state.set_config(strip_config);
-        let backend = local_backend(mode.is_lock());
-        let session_socket =
-            crate::strip::SessionSocketClient::new(env.paths.applets_socket.clone());
         let screen_size = if mode.is_preview() {
             (
                 crate::preview::PREVIEW_WIDTH,
@@ -134,6 +132,15 @@ impl GreeterApp {
         } else {
             (1440.0, 900.0)
         };
+        let strip = StripHost::new(
+            &env,
+            mode,
+            strip_config,
+            &settings.dock_applets,
+            settings.dock_margin_bottom,
+            screen_size,
+        );
+        let env_greeter_dir = env.paths.greeter_dir.clone();
         let clock_wall_ms = crate::clock::now_epoch_millis();
         let clock_epoch_sec = clock_wall_ms.div_euclid(1000);
         let (clock_time, clock_date) = clock_strings(
@@ -141,25 +148,23 @@ impl GreeterApp {
             &settings.time_format,
             &settings.date_format,
         );
-        Ok(Self {
+        let mut app = Self {
             env,
             config,
             settings,
             mode,
             palette,
             dock_config,
-            card,
-            lock_cards: BTreeMap::new(),
+            cards: BTreeMap::new(),
+            card_template: card.clone(),
+            wallpapers: BTreeMap::new(),
             lock_surface_plans: BTreeMap::new(),
             #[cfg(test)]
             lock_render_failures: BTreeMap::new(),
             strip,
-            backend,
-            session_socket,
             auth_flow: LoginFlow::new(),
             lock: LockController::new(),
             last_auth_outcome: None,
-            last_lock_outcome: None,
             handoff_requested: false,
             quit_requested: false,
             clock_time,
@@ -167,18 +172,20 @@ impl GreeterApp {
             clock_epoch_sec,
             clock_mono_ms: None,
             clock_next_deadline_ms: None,
+            now_ms: 0,
             screen_size,
             outputs: Vec::new(),
             window_sizes: BTreeMap::new(),
-            wallpaper_path: None,
-            last_local_poll_ms: None,
-            last_volume_request_ms: None,
-            strip_action_sink: None,
-            strip_paths: crate::strip::StripPaths::default(),
-            strip_config_cache: std::cell::RefCell::new(None),
-            #[cfg(test)]
-            strip_config_builds: std::cell::Cell::new(0),
-        })
+            render_generation: 0,
+            default_wallpaper_path: wallpaper::default_wallpaper_path(&env_greeter_dir),
+            auth_wake: None,
+            pending_lock_auth: None,
+        };
+        app.cards
+            .insert(PRIMARY_WINDOW_KEY.to_string(), app.card_template.clone());
+        let user = wallpaper_user(&app.card_template);
+        app.refresh_wallpaper_for_user(&user);
+        Ok(app)
     }
 
     pub fn register_commands(&mut self) -> CommandRegistry<Self> {
@@ -192,62 +199,77 @@ impl GreeterApp {
         if self.mode == RunMode::Lock {
             let _ = self.prepare_lock_wallpaper();
         }
+        self.warm_wallpaper_images();
         let registry = self.register_commands();
         let mut service = Service::new(self, registry)?;
         service.set_hooks(Self::host_hooks());
         Ok(service)
     }
 
+    /// Pre-decode the active and fallback wallpapers before the compositor
+    /// lock request waits for the first frame.
+    fn warm_wallpaper_images(&self) {
+        if let Some(source) = self.wallpaper_for_card(self.status_card()) {
+            let _ = crate::image_cache::load_still(&source.path);
+        }
+        let _ = crate::image_cache::load_still(&self.default_wallpaper_path);
+    }
+
+    pub fn set_auth_wake(&mut self, wake: tinshell_app::RuntimeWake) {
+        self.auth_wake = Some(wake);
+    }
+
+    fn bump_generation(&mut self) {
+        self.render_generation = self.render_generation.wrapping_add(1);
+    }
+
     pub fn host_hooks() -> ServiceHooks<Self> {
         ServiceHooks::new()
-            .with_poll(|app: &mut Self| app.poll_local_backend())
             .with_deadline(|app: &Self| app.next_deadline_ms())
             .with_tick(|app, now_ms| {
-                app.tick_clock(now_ms);
-                app.advance_strip(now_ms);
-                app.refresh_local_strip(now_ms);
+                app.now_ms = now_ms;
+                app.poll_pending_lock_auth();
+                let clock_changed = app.tick_clock(now_ms);
+                let strip_changed = app.advance_strip(now_ms);
+                if clock_changed || strip_changed {
+                    app.bump_generation();
+                }
             })
     }
 
-    fn ensure_strip_config(&self, current: Option<&Value>) {
-        let cached = self
-            .strip_config_cache
-            .borrow()
-            .as_ref()
-            .is_some_and(|(key, _)| key.as_ref() == current);
-        if !cached {
-            let config = current.map(DockConfig::from_value).unwrap_or_default();
-            *self.strip_config_cache.borrow_mut() = Some((current.cloned(), config));
-            #[cfg(test)]
-            self.strip_config_builds
-                .set(self.strip_config_builds.get().saturating_add(1));
+    /// Advance the shared strip engine, live models and panel timelines.
+    pub fn advance_strip(&mut self, now_ms: u64) -> bool {
+        if let Some(value) = self.dock_config.as_ref().map(|store| store.config()) {
+            let config = DockConfig::from_value(value);
+            self.strip.set_config(config, now_ms);
         }
+        self.strip.tick(now_ms)
     }
 
-    /// Advance strip fades, eased values and readout ticks.
-    pub fn advance_strip(&mut self, now_ms: u64) -> bool {
-        let current = self.dock_config.as_ref().map(|store| store.config());
-        self.ensure_strip_config(current);
-        let borrow = self.strip_config_cache.borrow();
-        let config = &borrow.as_ref().expect("strip config cache populated").1;
-        self.strip.state.advance(now_ms, config)
+    /// Poll the strip backend without advancing animation timers.
+    pub fn refresh_local_strip(&mut self, now_ms: u64) -> bool {
+        self.strip.poll(now_ms)
     }
 
     /// Next strip animation, media progress or clock tick deadline.
     pub fn next_strip_deadline_ms(&self) -> Option<u64> {
-        let now = self.strip.state.now_ms();
-        let current = self.dock_config.as_ref().map(|store| store.config());
-        self.ensure_strip_config(current);
-        let borrow = self.strip_config_cache.borrow();
-        let config = &borrow.as_ref().expect("strip config cache populated").1;
-        self.strip.state.next_deadline_ms(now, config)
+        self.strip.next_deadline_ms()
     }
 
     pub fn next_deadline_ms(&self) -> Option<u64> {
-        [self.next_strip_deadline_ms(), self.clock_next_deadline_ms]
-            .into_iter()
-            .flatten()
-            .min()
+        let caret = self
+            .cards
+            .values()
+            .filter_map(|card| card.caret_deadline_ms(self.now_ms))
+            .min();
+        [
+            self.next_strip_deadline_ms(),
+            self.clock_next_deadline_ms,
+            caret,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     pub fn dock_config(&self) -> Option<ConfigStore> {
@@ -268,15 +290,26 @@ impl GreeterApp {
         self.outputs = outputs;
     }
 
-    /// Wallpaper image painted behind the lock card when readable.
-    pub fn set_wallpaper_path(&mut self, path: Option<std::path::PathBuf>) {
-        self.wallpaper_path = path;
+    fn refresh_wallpaper_for_user(&mut self, user: &str) {
+        let source = wallpaper::resolve_wallpaper(&self.env.paths.greeter_dir, Some(user));
+        let changed = self.wallpapers.get(user) != Some(&source);
+        self.wallpapers.insert(user.to_string(), source);
+        if changed {
+            self.render_generation = self.render_generation.wrapping_add(1);
+        }
     }
 
-    /// Query awww before locking, paint that image behind the card and sync it
-    /// in place as the next login screen's wallpaper.
+    fn wallpaper_for_card(&self, card: &LoginCardState) -> Option<&WallpaperSource> {
+        let user = wallpaper_user(card);
+        self.wallpapers
+            .get(&user)
+            .and_then(|source| source.as_ref())
+    }
+
+    /// Query awww before locking, publish the live image into the active
+    /// user's keyed wallpaper and paint the shared backdrop.
     pub fn prepare_lock_wallpaper(&mut self) -> Option<PathBuf> {
-        let source = crate::lock::query_awww_wallpaper();
+        let source = wallpaper::query_awww_wallpaper();
         self.apply_lock_wallpaper(source)
     }
 
@@ -285,7 +318,7 @@ impl GreeterApp {
         &mut self,
         runner: &mut dyn FnMut(&[&str]) -> Option<String>,
     ) -> Option<PathBuf> {
-        let source = crate::lock::query_awww_wallpaper_with(runner);
+        let source = wallpaper::query_awww_wallpaper_with(runner);
         self.apply_lock_wallpaper(source)
     }
 
@@ -293,18 +326,31 @@ impl GreeterApp {
         if self.mode != RunMode::Lock {
             return None;
         }
-        let source = source.map(PathBuf::from)?;
-        self.wallpaper_path = Some(source.clone());
-        let destination = crate::window::greeter_wallpaper_path(&self.env.paths);
-        if source != destination {
-            let _ = crate::lock::sync_wallpaper_in_place(&source, &destination);
+        let user = wallpaper_user(self.card_for_window(PRIMARY_WINDOW_KEY));
+        let queried = source.map(PathBuf::from);
+        let mut published = None;
+        if let Some(source) = queried.as_ref()
+            && source.is_file()
+            && let Ok(path) =
+                wallpaper::publish_user_wallpaper(&self.env.paths.greeter_dir, &user, source, None)
+        {
+            published = Some(path);
         }
-        Some(source)
+        self.refresh_wallpaper_for_user(&user);
+        self.bump_generation();
+        published.or_else(|| {
+            self.wallpapers
+                .get(&user)
+                .and_then(|source| source.as_ref())
+                .map(|source| source.path.clone())
+        })
     }
 
     pub fn sync_clock(&mut self) {
         let wall_ms = crate::clock::now_epoch_millis();
-        let _ = self.apply_clock_wall(wall_ms);
+        if self.apply_clock_wall(wall_ms) {
+            self.bump_generation();
+        }
         if let Some(now_ms) = self.clock_mono_ms {
             self.clock_next_deadline_ms =
                 Some(now_ms.saturating_add(crate::clock::millis_until_next_second(wall_ms)));
@@ -351,7 +397,10 @@ impl GreeterApp {
     pub fn window_specs(&self) -> Vec<tinshell_window::WindowSpec> {
         let identity = self.env.identity.window_identity();
         match self.mode {
-            RunMode::Login => vec![login_window_spec(identity)],
+            RunMode::Login => vec![login_window_spec_with_blur(
+                identity,
+                self.strip.engine.blur_region(),
+            )],
             RunMode::Lock => {
                 let count = self.outputs.len().max(1);
                 (0..count)
@@ -383,7 +432,7 @@ impl GreeterApp {
     }
 
     fn screen_scene_for(&self, width: f64, height: f64) -> ScreenScene<'_> {
-        self.screen_scene_with(&self.card, width, height)
+        self.screen_scene_with(self.status_card(), width, height)
     }
 
     fn screen_scene_with<'a>(
@@ -392,20 +441,14 @@ impl GreeterApp {
         width: f64,
         height: f64,
     ) -> ScreenScene<'a> {
-        let dock_config = self
-            .dock_config
-            .as_ref()
-            .map(DockConfig::from_store)
-            .unwrap_or_default();
-        let strip = if self.settings.dock_applets.is_empty() {
+        let strip = if self.strip.engine.row.applets().is_empty() {
             None
         } else {
             Some(StripRenderScene {
-                config: dock_config,
-                cells: self.strip.state.render_cells(),
-                margin_bottom: self.settings.dock_margin_bottom,
+                engine: &self.strip.engine,
             })
         };
+        let wallpaper = self.wallpaper_for_card(card);
         ScreenScene {
             card: CardScene {
                 state: card,
@@ -417,50 +460,40 @@ impl GreeterApp {
                 hovered: card.hovered,
                 password_visible: card.password_visible(),
                 unlocking: 0.0,
+                caret_opacity: card.caret_opacity(self.now_ms),
             },
             width,
             height,
-            lock_background: self.mode == RunMode::Lock,
-            wallpaper_path: self.wallpaper_path.as_deref(),
+            wallpaper_path: wallpaper.map(|source| source.path.as_path()),
+            wallpaper_fit: wallpaper.map(|source| source.fit).unwrap_or_default(),
+            fallback_wallpaper_path: Some(self.default_wallpaper_path.as_path()),
             strip,
         }
     }
 
     fn ensure_card(&mut self, key: &str) {
-        if self.mode == RunMode::Lock && !self.lock_cards.contains_key(key) {
-            let template = self.card.clone();
-            self.lock_cards.insert(key.to_string(), template);
+        if !self.cards.contains_key(key) {
+            let template = self.card_template.clone();
+            let user = wallpaper_user(&template);
+            self.refresh_wallpaper_for_user(&user);
+            self.cards.insert(key.to_string(), template);
         }
     }
 
     fn card_mut_for_key(&mut self, key: &str) -> &mut LoginCardState {
-        if self.mode == RunMode::Lock {
-            self.ensure_card(key);
-            self.lock_cards
-                .get_mut(key)
-                .expect("lock card exists after ensure")
-        } else {
-            &mut self.card
-        }
+        self.ensure_card(key);
+        self.cards.get_mut(key).expect("card exists after ensure")
     }
 
     pub fn card_for_window(&self, key: &str) -> &LoginCardState {
-        if self.mode == RunMode::Lock {
-            self.lock_cards.get(key).unwrap_or(&self.card)
-        } else {
-            &self.card
-        }
+        self.cards.get(key).unwrap_or(&self.card_template)
     }
 
     pub fn status_card(&self) -> &LoginCardState {
-        if self.mode == RunMode::Lock {
-            self.lock_cards
-                .get("greeter-0")
-                .or_else(|| self.lock_cards.values().next())
-                .unwrap_or(&self.card)
-        } else {
-            &self.card
-        }
+        self.cards
+            .get(PRIMARY_WINDOW_KEY)
+            .or_else(|| self.cards.values().next())
+            .unwrap_or(&self.card_template)
     }
 
     fn window_size_for(&self, key: &str) -> (f64, f64) {
@@ -482,13 +515,7 @@ impl GreeterApp {
         layout_for_screen(&scene.card, self.screen_size.0, self.screen_size.1)
     }
 
-    /// Route one key event through the focused card field. A Submit action is
-    /// returned to the host, which calls [`GreeterApp::submit_current`].
-    pub fn route_key(&mut self, key: Key, modifiers: &Modifiers, caps_lock: bool) -> CardAction {
-        self.card
-            .handle_key(key, modifiers, caps_lock, &self.settings)
-    }
-
+    /// Route one key event to a window's card and refresh username wallpaper.
     pub fn route_key_for(
         &mut self,
         window: &str,
@@ -497,45 +524,111 @@ impl GreeterApp {
         caps_lock: bool,
     ) -> CardAction {
         let settings = self.settings.clone();
-        self.card_mut_for_key(window)
-            .handle_key(key, modifiers, caps_lock, &settings)
+        let now = self.now_ms;
+        let user_changed;
+        let action = {
+            let card = self.card_mut_for_key(window);
+            let before = card.user.text().to_string();
+            let action = card.handle_key(key, modifiers, caps_lock, &settings);
+            card.touch_caret(now);
+            user_changed = card.user.text() != before;
+            action
+        };
+        if user_changed {
+            let user = wallpaper_user(self.card_for_window(window));
+            self.refresh_wallpaper_for_user(&user);
+        }
+        self.bump_generation();
+        action
     }
 
-    /// Route one pointer click through the current layout.
-    pub fn route_click(&mut self, point: Point) -> CardAction {
-        let layout = self.card_layout();
-        self.card.click(point, &layout)
-    }
-
+    /// Route one pointer click through one window's card layout.
     pub fn route_click_for(&mut self, window: &str, point: Point) -> CardAction {
         let layout = self.card_layout_for_key(window);
-        self.card_mut_for_key(window).click(point, &layout)
+        let now = self.now_ms;
+        let card = self.card_mut_for_key(window);
+        let action = card.click(point, &layout);
+        card.touch_caret(now);
+        if action != CardAction::None {
+            self.bump_generation();
+        }
+        action
+    }
+
+    pub fn pointer_press_field_for(&mut self, window: &str, point: Point) -> bool {
+        let layout = self.card_layout_for_key(window);
+        let now = self.now_ms;
+        let card = self.card_mut_for_key(window);
+        let pressed = card.pointer_press_field(point, &layout);
+        if pressed {
+            card.touch_caret(now);
+            self.bump_generation();
+        }
+        pressed
+    }
+
+    pub fn pointer_drag_field_for(&mut self, window: &str, point: Point) -> bool {
+        let layout = self.card_layout_for_key(window);
+        let now = self.now_ms;
+        let card = self.card_mut_for_key(window);
+        let dragged = card.pointer_drag_field(point, &layout);
+        if dragged {
+            card.touch_caret(now);
+            self.bump_generation();
+        }
+        dragged
+    }
+
+    pub fn pointer_release_field_for(&mut self, window: &str) -> bool {
+        let released = self.card_mut_for_key(window).pointer_release_field();
+        if released {
+            self.bump_generation();
+        }
+        released
     }
 
     /// Route pointer motion for hover state.
-    pub fn route_pointer_move(&mut self, point: Point) {
-        let layout = self.card_layout();
-        self.card.pointer_move(point, &layout);
-    }
-
     pub fn route_pointer_move_for(&mut self, window: &str, point: Point) {
         let layout = self.card_layout_for_key(window);
+        let hovered_before = self.card_for_window(window).hovered;
         self.card_mut_for_key(window).pointer_move(point, &layout);
-    }
-
-    pub fn route_pointer_leave(&mut self) {
-        self.card.pointer_leave();
+        if self.card_for_window(window).hovered != hovered_before {
+            self.bump_generation();
+        }
     }
 
     pub fn route_pointer_leave_for(&mut self, window: &str) {
-        self.card_mut_for_key(window).pointer_leave();
+        let card = self.card_mut_for_key(window);
+        let changed = card.pointer_release_field() || card.hovered.is_some();
+        card.pointer_leave();
+        if changed {
+            self.bump_generation();
+        }
+    }
+
+    fn sync_strip_window(&mut self, window: &str) -> u64 {
+        let (width, height) = self.window_size_for(window);
+        let now = self.strip.now_ms();
+        self.strip.set_screen_size(width, height, now);
+        now
+    }
+
+    pub fn strip_pointer_enter_for(&mut self, window: &str, point: Point) -> bool {
+        let now = self.sync_strip_window(window);
+        let changed = self.strip.pointer_enter(point.x, point.y, now);
+        if changed {
+            self.bump_generation();
+        }
+        changed
     }
 
     pub fn strip_pointer_move_for(&mut self, window: &str, point: Point) -> bool {
-        let (width, height) = self.window_size_for(window);
-        self.strip
-            .state
-            .pointer_move(point, width, height, self.settings.dock_margin_bottom)
+        let now = self.sync_strip_window(window);
+        let changed = self.strip.pointer_move(point.x, point.y, now);
+        if changed {
+            self.bump_generation();
+        }
+        changed
     }
 
     pub fn strip_pointer_press_for(
@@ -544,166 +637,36 @@ impl GreeterApp {
         point: Point,
         from_touch: bool,
     ) -> bool {
-        let (width, height) = self.window_size_for(window);
-        self.strip.state.pointer_press(
-            point,
-            width,
-            height,
-            self.settings.dock_margin_bottom,
-            from_touch,
-        )
+        let now = self.sync_strip_window(window);
+        let changed = self.strip.pointer_press(point.x, point.y, from_touch, now);
+        if changed {
+            self.bump_generation();
+        }
+        changed
     }
 
-    pub fn strip_pointer_release_for(&mut self, window: &str, point: Point) -> StripRelease {
-        let (width, height) = self.window_size_for(window);
-        self.strip
-            .state
-            .pointer_release(point, width, height, self.settings.dock_margin_bottom)
+    pub fn strip_pointer_release_for(&mut self, window: &str, point: Point) -> bool {
+        let now = self.sync_strip_window(window);
+        let changed = self.strip.pointer_release(point.x, point.y, now);
+        if changed {
+            self.bump_generation();
+        }
+        changed
     }
 
     pub fn strip_pointer_leave(&mut self) {
-        self.strip.state.pointer_leave();
+        let now = self.strip.now_ms();
+        self.strip.pointer_leave(now);
+        self.bump_generation();
     }
 
     pub fn strip_pointer_cancel(&mut self) {
-        self.strip.state.pointer_cancel();
+        let now = self.strip.now_ms();
+        self.strip.pointer_cancel(now);
+        self.bump_generation();
     }
 
-    /// Apply one selected strip action through the local domains or logind.
-    pub fn dispatch_strip_action(&mut self, action: StripAction) {
-        if let Some(sink) = self.strip_action_sink.as_mut() {
-            sink(&action);
-            return;
-        }
-        match action {
-            StripAction::Volume(value) => {
-                let _ = self
-                    .backend
-                    .call("volume", "setVolume", &[Value::from(value)]);
-            }
-            StripAction::Brightness(value) => {
-                let _ =
-                    self.backend
-                        .call("brightness", "setScreenBrightness", &[Value::from(value)]);
-            }
-            StripAction::Battery(value) => {
-                let cap = (value.round() as i64).clamp(0, 100);
-                let _ = self.backend.call(
-                    "fs",
-                    "writeFileAsync",
-                    &[
-                        Value::String(
-                            "/sys/class/power_supply/BAT0/charge_control_end_threshold".to_string(),
-                        ),
-                        Value::String(cap.to_string()),
-                    ],
-                );
-                let _ = self.backend.call(
-                    "battery",
-                    "chargeThresholdStore.set",
-                    &[
-                        Value::String("chargeThreshold".to_string()),
-                        Value::from(cap),
-                    ],
-                );
-                self.strip.state.set_battery_cap(Some(cap as f64));
-            }
-            StripAction::Performance(step) => match step {
-                0 => {
-                    let _ = self.backend.call(
-                        "power-profile",
-                        "profileStore.set",
-                        &[Value::String("autoProfile".to_string()), Value::Bool(true)],
-                    );
-                    let on_ac = matches!(
-                        self.backend.call(
-                            "fs",
-                            "readFileAsync",
-                            &[Value::String(
-                                "/sys/class/power_supply/AC0/online".to_string()
-                            )],
-                        ),
-                        tinshell_ipc::applets::AppletEnvelope::Ok(Value::String(ref text))
-                            if text.trim() == "1"
-                    );
-                    let target = if on_ac { "balanced" } else { "power-saver" };
-                    let _ = self.backend.call(
-                        "power-profile",
-                        "writeProfile",
-                        &[Value::String(target.to_string())],
-                    );
-                }
-                other => {
-                    let profile = match other {
-                        1 => "power-saver",
-                        2 => "balanced",
-                        _ => "performance",
-                    };
-                    let _ = self.backend.call(
-                        "power-profile",
-                        "profileStore.set",
-                        &[Value::String("autoProfile".to_string()), Value::Bool(false)],
-                    );
-                    let _ = self.backend.call(
-                        "power-profile",
-                        "profileStore.set",
-                        &[
-                            Value::String("profile".to_string()),
-                            Value::String(profile.to_string()),
-                        ],
-                    );
-                    let _ = self.backend.call(
-                        "power-profile",
-                        "writeProfile",
-                        &[Value::String(profile.to_string())],
-                    );
-                }
-            },
-            StripAction::Media(step) => {
-                let member = match step {
-                    0 => Some("playPause"),
-                    2 => Some("previous"),
-                    3 => Some("next"),
-                    _ => None,
-                };
-                if let Some(member) = member {
-                    let _ = self.session_socket.request("mpris", member, &[]);
-                }
-                if step == 0 {
-                    let playing = self.strip.state.media.playing;
-                    self.strip.state.media.playing = !playing;
-                    let glyph = if !playing { "pause" } else { "play" };
-                    self.strip.state.set_sample(
-                        "media",
-                        StripIconSample {
-                            available: true,
-                            percent: None,
-                            muted: false,
-                            glyph: Some(glyph.to_string()),
-                        },
-                    );
-                }
-            }
-            StripAction::Power(action) => {
-                let _ = crate::strip::execute_power_action(&action);
-            }
-        }
-    }
-
-    /// Handle a key event end to end, submitting when the card requests it.
-    pub fn handle_key_event(
-        &mut self,
-        key: Key,
-        modifiers: &Modifiers,
-        caps_lock: bool,
-    ) -> CardAction {
-        let action = self.route_key(key, modifiers, caps_lock);
-        if action == CardAction::Submit {
-            self.submit_current();
-        }
-        action
-    }
-
+    /// Handle one key event end to end, submitting when the card requests it.
     pub fn handle_key_event_for(
         &mut self,
         window: &str,
@@ -718,15 +681,8 @@ impl GreeterApp {
         action
     }
 
-    /// Handle a click end to end, submitting when the card requests it.
-    pub fn handle_click_event(&mut self, point: Point) -> CardAction {
-        let action = self.route_click(point);
-        if action == CardAction::Submit {
-            self.submit_current();
-        }
-        action
-    }
-
+    /// Handle one pointer click end to end, submitting when the card requests
+    /// it.
     pub fn handle_click_event_for(&mut self, window: &str, point: Point) -> CardAction {
         let action = self.route_click_for(window, point);
         if action == CardAction::Submit {
@@ -735,114 +691,230 @@ impl GreeterApp {
         action
     }
 
-    /// Submit the card using the active mode's backend.
-    pub fn submit_current(&mut self) {
+    /// Submit a window's card using the active mode's backend.
+    pub fn submit_current_for(&mut self, window: &str) {
         match self.mode {
             RunMode::PreviewLogin | RunMode::PreviewLock => {
-                let _ = self.submit_preview();
+                let _ = self.submit_preview_for(window);
             }
             RunMode::Lock => {
-                let mut auth = PamAuthenticator::lock();
-                let _ = self.submit_lock_with(&mut auth);
+                let _ = self.begin_lock_auth_for(window, Box::new(PamAuthenticator::lock()));
             }
             RunMode::Login => match GreetdClient::from_env() {
                 Ok(mut client) => {
-                    let _ = self.submit_login_with(&mut client);
+                    let _ = self.submit_login_for(window, &mut client);
                 }
                 Err(error) => {
-                    self.card.set_busy(false);
-                    self.card.set_status_detail(
+                    let card = self.card_mut_for_key(window);
+                    card.set_busy(false);
+                    card.set_status_detail(
                         "Login backend unavailable",
                         crate::login::StatusKind::Error,
                         Some(error.to_string()),
                     );
-                    self.last_auth_outcome = Some(LoginOutcome::TransportError {
+                    self.last_auth_outcome = Some(AuthOutcome::TransportError {
                         message: error.to_string(),
                     });
+                    self.bump_generation();
                 }
             },
         }
     }
 
-    /// Submit the card for one window using the active mode's backend.
-    pub fn submit_current_for(&mut self, window: &str) {
-        match self.mode {
-            RunMode::PreviewLogin | RunMode::PreviewLock => {
-                let _ = self.submit_preview();
-            }
-            RunMode::Lock => {
-                let mut auth = PamAuthenticator::lock();
-                let _ = self.submit_lock_for(window, &mut auth);
-            }
-            RunMode::Login => self.submit_current(),
-        }
-    }
-
     /// Submit a preview card; no greetd, PAM or session start runs.
-    pub fn submit_preview(&mut self) -> Option<String> {
-        let submission = self.card.submit()?;
+    pub fn submit_preview_for(&mut self, window: &str) -> Option<String> {
+        let card = self.card_mut_for_key(window);
+        let submission = card.submit()?;
         let message = crate::preview::preview_submit_message(&submission);
-        self.card.preview_submission_message(&submission);
+        card.preview_submission_message(&submission);
+        self.bump_generation();
         Some(message)
     }
 
-    /// Submit a login attempt through a greetd transport.
-    pub fn submit_login_with<T: GreeterTransport>(
+    /// Submit one window's login attempt through a greetd transport.
+    pub fn submit_login_for<T: GreeterTransport>(
         &mut self,
+        window: &str,
         transport: &mut T,
-    ) -> Option<LoginOutcome> {
+    ) -> Option<AuthOutcome> {
         if self.mode.is_lock() {
             return None;
         }
-        let submission = self.card.submit()?;
+        self.ensure_card(window);
+        let submission = self.cards.get_mut(window)?.submit()?;
         if self.mode.is_preview() {
             let message = crate::preview::preview_submit_message(&submission);
-            self.card.preview_submission_message(&submission);
-            return Some(LoginOutcome::Cancelled { text: message });
+            let card = self.cards.get_mut(window)?;
+            card.preview_submission_message(&submission);
+            return Some(AuthOutcome::Cancelled { text: message });
         }
         let _ = write_last_user(&self.env.paths, &submission.user);
-        self.card.last_user = submission.user.clone();
-        let outcome = self
-            .auth_flow
-            .submit(&mut self.card, &submission, transport);
-        if let LoginOutcome::SessionStarted { .. } = &outcome {
-            self.card
-                .set_status("Logging in...", crate::login::StatusKind::Info);
+        let outcome;
+        let mut refresh_user = None;
+        let mut started = false;
+        {
+            let card = self.cards.get_mut(window)?;
+            card.last_user = submission.user.clone();
+            let user = wallpaper_user(card);
+            outcome = self.auth_flow.submit(card, &submission, transport);
+            match &outcome {
+                AuthOutcome::SessionStarted { .. } => {
+                    card.set_status("Logging in...", crate::login::StatusKind::Info);
+                    started = true;
+                }
+                AuthOutcome::AuthFailed(_)
+                | AuthOutcome::Cancelled { .. }
+                | AuthOutcome::TransportError { .. } => {
+                    refresh_user = Some(user);
+                }
+                _ => {}
+            }
+        }
+        if started {
             self.handoff_requested = true;
         }
-        self.last_auth_outcome = Some(outcome.clone());
-        Some(outcome)
-    }
-
-    /// Submit a lock attempt through the supplied PAM authenticator.
-    pub fn submit_lock_with(&mut self, auth: &mut dyn Authenticator) -> Option<LockAuthOutcome> {
-        let outcome = submit_lock_card(&mut self.card, auth)?;
-        if outcome == LockAuthOutcome::Unlocked {
-            let _ = self.lock.on_unlocked();
+        if let Some(user) = refresh_user {
+            self.refresh_wallpaper_for_user(&user);
         }
-        self.last_lock_outcome = Some(outcome.clone());
+        self.last_auth_outcome = Some(outcome.clone());
+        self.bump_generation();
         Some(outcome)
     }
 
-    /// Submit the lock card belonging to one output window.
+    /// Submit one window's lock attempt through the supplied authenticator.
     pub fn submit_lock_for(
         &mut self,
         window: &str,
         auth: &mut dyn Authenticator,
-    ) -> Option<LockAuthOutcome> {
+    ) -> Option<AuthOutcome> {
         self.ensure_card(window);
         let outcome = {
             let card = self
-                .lock_cards
+                .cards
                 .get_mut(window)
-                .expect("lock card exists after ensure");
+                .expect("card exists after ensure");
             submit_lock_card(card, auth)?
         };
-        if outcome == LockAuthOutcome::Unlocked {
+        if outcome == AuthOutcome::Unlocked {
             let _ = self.lock.on_unlocked();
         }
-        self.last_lock_outcome = Some(outcome.clone());
+        self.last_auth_outcome = Some(outcome.clone());
+        self.bump_generation();
         Some(outcome)
+    }
+
+    /// Start one lock authentication attempt on a worker thread. The card
+    /// enters busy mode immediately; the result applies on the UI thread when
+    /// the worker wakes the loop or a later tick polls the channel.
+    pub fn begin_lock_auth_for(
+        &mut self,
+        window: &str,
+        auth: Box<dyn Authenticator + Send>,
+    ) -> bool {
+        if self.mode != RunMode::Lock {
+            return false;
+        }
+        self.ensure_card(window);
+        let (username, password) = {
+            let Some(card) = self.cards.get_mut(window) else {
+                return false;
+            };
+            let Some(submission) = card.submit() else {
+                self.bump_generation();
+                return false;
+            };
+            let username = if submission.user.trim().is_empty() {
+                crate::login::owner_user_name()
+            } else {
+                submission.user
+            };
+            (username, submission.password)
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = self.auth_wake.clone();
+        let spawned = std::thread::Builder::new()
+            .name("lock-pam-auth".to_string())
+            .spawn(move || {
+                let mut auth = auth;
+                let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    auth.authenticate(&username, &password)
+                }))
+                .unwrap_or_else(|_| tinshell_services::pam::PamReport {
+                    outcome: tinshell_services::pam::PamOutcome::SystemError,
+                    code: 4,
+                    message: "authentication worker panicked".to_string(),
+                });
+                let _ = tx.send(report);
+                if let Some(wake) = wake {
+                    wake.wake();
+                }
+            });
+        if spawned.is_err() {
+            if let Some(card) = self.cards.get_mut(window) {
+                card.set_busy(false);
+                card.set_status_detail(
+                    "Authentication unavailable",
+                    crate::login::StatusKind::Error,
+                    Some("auth worker failed to start".to_string()),
+                );
+            }
+            self.last_auth_outcome = Some(AuthOutcome::TransportError {
+                message: "auth worker failed to start".to_string(),
+            });
+            self.bump_generation();
+            return false;
+        }
+        self.pending_lock_auth = Some(PendingLockAuth {
+            window: window.to_string(),
+            rx,
+        });
+        self.bump_generation();
+        true
+    }
+
+    /// Apply a finished worker authentication report on the UI thread.
+    pub fn poll_pending_lock_auth(&mut self) {
+        let Some(pending) = self.pending_lock_auth.take() else {
+            return;
+        };
+        match pending.rx.try_recv() {
+            Ok(report) => self.apply_lock_report(&pending.window, report),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.pending_lock_auth = Some(pending);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let report = tinshell_services::pam::PamReport {
+                    outcome: tinshell_services::pam::PamOutcome::SystemError,
+                    code: 4,
+                    message: "authentication worker stopped".to_string(),
+                };
+                self.apply_lock_report(&pending.window, report);
+            }
+        }
+    }
+
+    fn apply_lock_report(&mut self, window: &str, report: tinshell_services::pam::PamReport) {
+        let outcome = if report.outcome.is_success() {
+            AuthOutcome::Unlocked
+        } else {
+            let failure = crate::auth_failure::describe_pam_report(&report, true);
+            let now = self.now_ms;
+            {
+                let card = self.card_mut_for_key(window);
+                card.set_busy(false);
+                card.auth_failed(&failure.text, failure.detail.as_deref());
+                card.touch_caret(now);
+            }
+            AuthOutcome::AuthFailed(failure)
+        };
+        if outcome == AuthOutcome::Unlocked {
+            eprintln!("[greeter] lock authenticated; unlocking session");
+            let _ = self.lock.on_unlocked();
+        } else if let AuthOutcome::AuthFailed(_) = &outcome {
+            eprintln!("[greeter] lock authentication failed");
+        }
+        self.last_auth_outcome = Some(outcome);
+        self.bump_generation();
     }
 
     /// Consume the deferred quit request after the unlock round-trip.
@@ -874,227 +946,33 @@ impl GreeterApp {
             .map(|_| ())
     }
 
-    /// Drain local domain events and apply them to the strip model.
-    pub fn poll_local_backend(&mut self) {
-        let updates = self.backend.poll_updates();
-        for update in updates {
-            self.apply_backend_update(&update);
-        }
-    }
-
-    /// Poll the local strip domains at most once per second and apply their
-    /// readings. Session and probe events drive updates in between.
-    pub fn refresh_local_strip(&mut self, now_ms: u64) -> bool {
-        if let Some(last) = self.last_local_poll_ms
-            && now_ms.saturating_sub(last) < 1000
-        {
-            return false;
-        }
-        self.last_local_poll_ms = Some(now_ms);
-        self.strip.state.set_now_ms(now_ms);
-        let battery_ready =
-            crate::strip::battery_capacity_readable(&self.strip_paths.battery_capacity);
-        let brightness_ready =
-            crate::strip::brightness_level_readable(&self.strip_paths.backlight_dir);
-        let performance_ready = crate::strip::performance_counters_readable(
-            &self.strip_paths.proc_stat,
-            &self.strip_paths.proc_meminfo,
-        );
-        let mut calls: Vec<(&str, &str, Vec<Value>)> = Vec::new();
-        if battery_ready {
-            calls.push(("battery", "batteryState", vec![]));
-            calls.push(("battery", "chargeThresholdStore.reload", vec![]));
-            calls.push((
-                "battery",
-                "chargeThresholdStore.get",
-                vec![Value::String("chargeThreshold".to_string())],
-            ));
-            calls.push((
-                "fs",
-                "readFileAsync",
-                vec![Value::String(
-                    self.strip_paths
-                        .battery_charge_threshold
-                        .to_string_lossy()
-                        .into_owned(),
-                )],
-            ));
-        }
-        if brightness_ready {
-            calls.push(("brightness", "brightnessState", vec![]));
-        }
-        if performance_ready {
-            calls.push(("cpu", "cpuUtilization", vec![]));
-            calls.push(("cpu", "ramUtilization", vec![]));
-            calls.push(("cpu", "cpuTemperature", vec![]));
-            calls.push(("system", "systemTick", vec![]));
-            calls.push(("system", "systemUptime", vec![]));
-        }
-        let volume_due = self
-            .last_volume_request_ms
-            .is_none_or(|last| now_ms.saturating_sub(last) >= crate::strip::VOLUME_SAFETY_POLL_MS);
-        if volume_due {
-            self.last_volume_request_ms = Some(now_ms);
-            calls.push(("volume", "volumeState", vec![]));
-        }
-        let mut results = Vec::with_capacity(calls.len());
-        for (domain, member, args) in calls {
-            let envelope = self.backend.call(domain, member, &args);
-            results.push((domain, member, envelope));
-        }
-        let mut stored_threshold = None;
-        let mut sysfs_threshold = None;
-        for (domain, member, envelope) in results {
-            let tinshell_ipc::applets::AppletEnvelope::Ok(value) = envelope else {
-                continue;
-            };
-            if domain == "battery" && member == "chargeThresholdStore.get" {
-                stored_threshold = value.as_f64();
-                continue;
-            }
-            if domain == "fs" && member == "readFileAsync" {
-                sysfs_threshold = value
-                    .as_str()
-                    .and_then(tinshell_applets::applets::battery::parse_sysfs_threshold);
-                continue;
-            }
-            self.apply_strip_value(domain, member, &value);
-        }
-        if let Some(cap) = sysfs_threshold.or(stored_threshold) {
-            self.strip.state.set_battery_cap(Some(cap));
-        }
-        true
-    }
-
-    /// Apply one backend update to strip cell samples.
-    pub fn apply_backend_update(&mut self, update: &BackendUpdate) {
-        self.apply_strip_value(&update.domain, &update.member, &update.value);
-    }
-
-    /// Apply one domain member value to the strip model.
-    pub fn apply_strip_value(&mut self, domain: &str, member: &str, value: &Value) {
-        match (domain, member) {
-            ("battery", "batteryState") => {
-                if let Some(percent) = value.get("percentage").and_then(Value::as_f64) {
-                    let status = value.get("status").and_then(Value::as_str).unwrap_or("");
-                    let wattage = value.get("wattage").and_then(Value::as_f64);
-                    self.strip.state.set_battery_state(percent, status, wattage);
-                }
-            }
-            ("battery", "chargeThresholdStore.get") => {
-                self.strip.state.set_battery_cap(value.as_f64());
-            }
-            ("battery", "chargeThresholdStore.changed") => {
-                self.strip
-                    .state
-                    .set_battery_cap(value.get("value").and_then(Value::as_f64));
-            }
-            ("brightness", "brightnessState") => {
-                if let Some(screen) = value.get("screen").and_then(Value::as_f64) {
-                    self.strip.state.set_brightness_state(screen);
-                }
-            }
-            ("cpu", "cpuUtilization") => {
-                if let Some(percent) = value.as_f64() {
-                    self.strip.state.set_sample(
-                        "performance",
-                        StripIconSample {
-                            available: true,
-                            percent: Some(percent),
-                            muted: false,
-                            glyph: None,
-                        },
-                    );
-                }
-            }
-            ("cpu" | "system", "ramUtilization") if value.as_f64().is_some() => {
-                if let Some(ram) = value.as_f64() {
-                    self.strip.state.set_performance_ram(ram);
-                }
-                self.strip.state.set_sample_ready("performance", true);
-            }
-            ("cpu", "cpuTemperature") => {
-                self.strip.state.set_performance_temp(value.as_f64());
-            }
-            ("system", "systemUptime") => {
-                if let Some(seconds) = value.as_f64() {
-                    self.strip.state.set_uptime(Some(
-                        tinshell_applets::applets::power::format_elapsed(seconds),
-                    ));
-                }
-            }
-            ("system", "systemTick") => {
-                if let Some(status) = value.get("gpuStatus").and_then(Value::as_str) {
-                    let envelope = self.backend.call(
-                        "system",
-                        "gpuColour",
-                        &[Value::String(status.to_string())],
-                    );
-                    if let tinshell_ipc::applets::AppletEnvelope::Ok(Value::String(colour)) =
-                        envelope
-                    {
-                        self.strip.state.set_performance_gpu_colour(&colour);
-                    }
-                }
-            }
-            ("volume", "volumeState") => {
-                let available = value
-                    .get("available")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let volume = value.get("volume").and_then(Value::as_f64).unwrap_or(0.0);
-                let muted = value.get("muted").and_then(Value::as_bool).unwrap_or(false);
-                let kind = value
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("speaker");
-                self.strip
-                    .state
-                    .set_volume_state(available, volume, muted, kind);
-            }
-            ("mpris", "mprisState") => {
-                let now_ms = self.strip.state.now_ms();
-                if let Some(media) = crate::strip::MediaStripState::from_envelope(value, now_ms) {
-                    self.strip.state.set_media_state(media);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Query the session applets socket once for the media reading.
-    pub fn poll_session_socket(&mut self) -> bool {
-        match crate::strip::probe_session_media(&mut self.session_socket) {
-            Ok(envelope) => {
-                match envelope {
-                    tinshell_ipc::applets::AppletEnvelope::Ok(value) => {
-                        self.apply_strip_value("mpris", "mprisState", &value);
-                    }
-                    tinshell_ipc::applets::AppletEnvelope::Error(error) => {
-                        if error.kind == tinshell_ipc::applets::AppletErrorKind::NoSample {
-                            self.strip.state.set_transport(true);
-                        } else {
-                            self.strip.state.set_transport(false);
-                        }
-                    }
-                }
-                true
-            }
-            Err(_) => {
-                self.strip.state.set_transport(false);
-                false
-            }
-        }
-    }
-
     pub fn greeter_app_id(&self) -> String {
         greeter_app_id(self.env.identity.window_identity())
     }
 
     /// Current focus target, kept for diagnostics and tests.
     pub fn focus(&self) -> CardFocus {
-        self.card.focus
+        self.status_card().focus
     }
+}
+
+/// Username whose wallpaper backs a card: the active session owner in lock
+/// mode, otherwise the username currently entered in the login box.
+fn wallpaper_user(card: &LoginCardState) -> String {
+    let entered = card.user.text().trim();
+    if card.lock_mode {
+        if !entered.is_empty() {
+            return entered.to_string();
+        }
+        return crate::login::owner_user_name();
+    }
+    if !entered.is_empty() {
+        return entered.to_string();
+    }
+    if !card.last_user.is_empty() {
+        return card.last_user.clone();
+    }
+    card.default_user.trim().to_string()
 }
 
 fn output_name(id: u32) -> String {
@@ -1123,7 +1001,7 @@ impl WindowApplication for GreeterApp {
                     .map(|id| format!("greeter-{}", id.saturating_sub(1)))
             }) {
                 self.window_sizes.remove(&key);
-                self.lock_cards.remove(&key);
+                self.cards.remove(&key);
                 self.lock_surface_plans.remove(&key);
             }
             return;
@@ -1152,6 +1030,10 @@ impl WindowApplication for GreeterApp {
             .collect()
     }
 
+    fn window_content_generation(&self, _key: &str) -> u64 {
+        self.render_generation
+    }
+
     fn pointer_cursor(&self, key: &str, x: f64, y: f64) -> tinshell_ui::CursorRole {
         let layout = self.card_layout_for_key(key);
         let card = self.card_for_window(key);
@@ -1166,102 +1048,23 @@ impl WindowApplication for GreeterApp {
         }
         match event {
             WindowEvent::Configure { width, height, .. } => {
-                let width = f64::from(*width);
-                let height = f64::from(*height);
-                if width > 0.0 && height > 0.0 {
-                    self.window_sizes.insert(key.to_string(), (width, height));
-                    self.screen_size = (width, height);
-                }
+                self.handle_configure_window_event(key, *width, *height)
             }
             WindowEvent::Close(_) => {
                 if self.mode.is_lock() {
+                    eprintln!("[greeter] session lock closed by compositor");
                     let _ = self.lock.on_lock_failed("session lock finished");
                 }
                 self.quit_requested = true;
             }
             WindowEvent::Focus { .. } => {}
             WindowEvent::Pointer { kind, x, y, .. } => {
-                let point = Point::new(*x, *y);
-                match kind {
-                    PointerKind::Motion | PointerKind::Enter => {
-                        if !self.strip_pointer_move_for(key, point) {
-                            self.route_pointer_move_for(key, point);
-                        }
-                    }
-                    PointerKind::Leave => {
-                        self.route_pointer_leave_for(key);
-                        self.strip_pointer_leave();
-                    }
-                    PointerKind::Press(button) if *button == 0x110 => {
-                        let _ = self.strip_pointer_press_for(key, point, false);
-                    }
-                    PointerKind::Release(button) if *button == 0x110 => {
-                        let release = self.strip_pointer_release_for(key, point);
-                        if let Some(action) = release.action {
-                            self.dispatch_strip_action(action);
-                        }
-                        if !release.handled {
-                            let _ = self.handle_click_event_for(key, point);
-                        }
-                    }
-                    PointerKind::Press(_)
-                    | PointerKind::Release(_)
-                    | PointerKind::Axis { .. }
-                    | PointerKind::ScrollAxis { .. } => {}
-                }
+                self.handle_pointer_window_event(key, kind, *x, *y)
             }
             WindowEvent::Touch { phase, x, y, .. } => {
-                let point = Point::new(*x, *y);
-                match phase {
-                    TouchPhase::Down => {
-                        if !self.strip_pointer_press_for(key, point, true) {
-                            self.route_pointer_move_for(key, point);
-                        }
-                    }
-                    TouchPhase::Motion => {
-                        if !self.strip_pointer_move_for(key, point) {
-                            self.route_pointer_move_for(key, point);
-                        }
-                    }
-                    TouchPhase::Up => {
-                        let release = self.strip_pointer_release_for(key, point);
-                        if let Some(action) = release.action {
-                            self.dispatch_strip_action(action);
-                        }
-                        if !release.handled {
-                            let _ = self.handle_click_event_for(key, point);
-                        }
-                    }
-                    TouchPhase::Cancel => {
-                        self.route_pointer_leave_for(key);
-                        self.strip_pointer_cancel();
-                    }
-                }
+                self.handle_touch_window_event(key, *phase, *x, *y)
             }
-            WindowEvent::Key {
-                keysym,
-                utf8,
-                pressed: true,
-                modifiers,
-                ..
-            } => {
-                let mapped_key = utf8
-                    .as_deref()
-                    .and_then(|text| text.chars().next())
-                    .filter(|ch| !ch.is_control())
-                    .map(Key::Character)
-                    .or_else(|| keysym.and_then(Key::from_keysym));
-                let Some(mapped_key) = mapped_key else {
-                    return;
-                };
-                let mods = Modifiers {
-                    shift: modifiers.shift,
-                    ctrl: modifiers.ctrl,
-                    alt: modifiers.alt,
-                    super_key: modifiers.super_key,
-                };
-                let _ = self.handle_key_event_for(key, mapped_key, &mods, modifiers.caps_lock);
-            }
+            WindowEvent::Key { pressed: true, .. } => self.handle_key_window_event(key, event),
             WindowEvent::Key { .. } => {}
             _ => {}
         }
@@ -1284,6 +1087,8 @@ impl WindowApplication for GreeterApp {
                 .unwrap_or((default_width, default_height))
         };
         self.ensure_card(key);
+        let now = self.strip.now_ms();
+        self.strip.set_screen_size(width, height, now);
         #[cfg(test)]
         if let Some(reason) = self.lock_render_failures.get(key).cloned() {
             return self.render_lock_fallback(key, width, height, scale, &reason);
@@ -1325,6 +1130,116 @@ impl GreeterApp {
         let palette = self.palette;
         crate::render::render_lock_fallback_surface(width, height, scale, &palette)
             .map_err(|error| error.to_string())
+    }
+}
+
+impl GreeterApp {
+    fn handle_configure_window_event(&mut self, key: &str, width: u32, height: u32) {
+        let width = f64::from(width);
+        let height = f64::from(height);
+        if width > 0.0 && height > 0.0 {
+            self.window_sizes.insert(key.to_string(), (width, height));
+            self.screen_size = (width, height);
+            let now = self.strip.now_ms();
+            self.strip.set_screen_size(width, height, now);
+            self.bump_generation();
+        }
+    }
+
+    fn handle_pointer_window_event(&mut self, key: &str, kind: &PointerKind, x: f64, y: f64) {
+        let point = Point::new(x, y);
+        match kind {
+            PointerKind::Enter => {
+                if !self.strip_pointer_enter_for(key, point) {
+                    self.route_pointer_move_for(key, point);
+                }
+            }
+            PointerKind::Motion => {
+                if !self.strip_pointer_move_for(key, point)
+                    && !self.pointer_drag_field_for(key, point)
+                {
+                    self.route_pointer_move_for(key, point);
+                }
+            }
+            PointerKind::Leave => {
+                self.route_pointer_leave_for(key);
+                self.strip_pointer_leave();
+            }
+            PointerKind::Press(button) if *button == 0x110 => {
+                if !self.strip_pointer_press_for(key, point, false) {
+                    let _ = self.pointer_press_field_for(key, point);
+                }
+            }
+            PointerKind::Release(button) if *button == 0x110 => {
+                if !self.strip_pointer_release_for(key, point)
+                    && !self.pointer_release_field_for(key)
+                {
+                    let _ = self.handle_click_event_for(key, point);
+                }
+            }
+            PointerKind::Press(_)
+            | PointerKind::Release(_)
+            | PointerKind::Axis { .. }
+            | PointerKind::ScrollAxis { .. } => {}
+        }
+    }
+
+    fn handle_touch_window_event(&mut self, key: &str, phase: TouchPhase, x: f64, y: f64) {
+        let point = Point::new(x, y);
+        match phase {
+            TouchPhase::Down => {
+                if !self.strip_pointer_press_for(key, point, true) {
+                    let _ = self.pointer_press_field_for(key, point);
+                }
+            }
+            TouchPhase::Motion => {
+                if !self.strip_pointer_move_for(key, point)
+                    && !self.pointer_drag_field_for(key, point)
+                {
+                    self.route_pointer_move_for(key, point);
+                }
+            }
+            TouchPhase::Up => {
+                if !self.strip_pointer_release_for(key, point)
+                    && !self.pointer_release_field_for(key)
+                {
+                    let _ = self.handle_click_event_for(key, point);
+                }
+            }
+            TouchPhase::Cancel => {
+                self.route_pointer_leave_for(key);
+                self.strip_pointer_cancel();
+            }
+        }
+    }
+
+    fn handle_key_window_event(&mut self, key: &str, event: &WindowEvent) {
+        let WindowEvent::Key {
+            keysym,
+            utf8,
+            pressed: true,
+            modifiers,
+            ..
+        } = event
+        else {
+            return;
+        };
+        let mapped_key = utf8
+            .as_deref()
+            .and_then(|text| text.chars().next())
+            .filter(|ch| !ch.is_control())
+            .map(Key::Character)
+            .or_else(|| keysym.and_then(Key::from_keysym));
+        let Some(mapped_key) = mapped_key else {
+            return;
+        };
+        let mods = Modifiers {
+            shift: modifiers.shift,
+            ctrl: modifiers.ctrl,
+            alt: modifiers.alt,
+            super_key: modifiers.super_key,
+        };
+        let _ = self.handle_key_event_for(key, mapped_key, &mods, modifiers.caps_lock);
     }
 }
 

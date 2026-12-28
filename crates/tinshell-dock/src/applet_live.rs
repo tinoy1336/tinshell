@@ -12,7 +12,11 @@ use tinshell_ipc::applets::AppletEnvelope;
 use tinshell_ui::TextBuffer;
 
 use crate::clock::ReadoutSource;
-use crate::config::{ConfigColour, DockConfig};
+use crate::config::{
+    APPLET_BATTERY, APPLET_BLUETOOTH, APPLET_KEYBOARD, APPLET_LOCK_SESSION, APPLET_MEDIA,
+    APPLET_PERFORMANCE, APPLET_POWER, APPLET_SCREENGRAB, APPLET_WIFI, APPLET_WORKSPACES,
+    ConfigColour, DockConfig,
+};
 use crate::input::PanelOrigin;
 use crate::layout::{Axis, DockGeometry};
 use crate::live::{
@@ -81,3 +85,46 @@ pub use applets::*;
 pub use continuous::*;
 pub use models::*;
 pub use step::*;
+
+pub fn poll_interval_ms(config: &DockConfig, key: &str) -> f64 {
+    config
+        .timing
+        .poll
+        .get(key)
+        .copied()
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(30_000.0)
+}
+
+/// Poll interval for one applet polling group.
+pub fn poll_job_interval_ms(config: &DockConfig, key: &str) -> f64 {
+    let poll = |name: &str| poll_interval_ms(config, name);
+    match key {
+        APPLET_PERFORMANCE => poll("cpu").min(poll("ram")).min(poll("temp")),
+        "performance.profile" => poll("tlp").min(poll("autoProfile")),
+        APPLET_BATTERY => poll("batteryPower"),
+        "battery.cap" => poll("chargeThreshold"),
+        APPLET_WORKSPACES => config.timing.workspace_poll.max(200.0),
+        APPLET_MEDIA => poll(APPLET_MEDIA),
+        APPLET_WIFI => poll(APPLET_WIFI),
+        "wifi.net" => 1500.0,
+        APPLET_BLUETOOTH => poll(APPLET_BLUETOOTH),
+        "bluetooth.net" => 1500.0,
+        APPLET_SCREENGRAB => 500.0,
+        APPLET_POWER => poll("uptime"),
+        APPLET_KEYBOARD => 5000.0,
+        APPLET_LOCK_SESSION => 1000.0,
+        "tablet" => 1000.0,
+        other => poll_interval_ms(config, other),
+    }
+}
+
+/// Apply one MPRIS state value through the shared live model.
+pub fn apply_media_update_value(
+    models: &mut LiveModels,
+    value: &serde_json::Value,
+    config: &DockConfig,
+    now: f64,
+) {
+    models.apply_media_update(value, config, now);
+}

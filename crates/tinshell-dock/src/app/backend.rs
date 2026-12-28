@@ -1,8 +1,7 @@
 use super::*;
 use crate::config::{
-    APPLET_BATTERY, APPLET_BLUETOOTH, APPLET_BRIGHTNESS, APPLET_KEYBOARD, APPLET_LOCK_SESSION,
-    APPLET_MEDIA, APPLET_OVERFLOW, APPLET_PERFORMANCE, APPLET_POWER, APPLET_SCREENGRAB,
-    APPLET_VOLUME, APPLET_WIFI, APPLET_WORKSPACES,
+    APPLET_BATTERY, APPLET_BLUETOOTH, APPLET_BRIGHTNESS, APPLET_OVERFLOW, APPLET_PERFORMANCE,
+    APPLET_POWER, APPLET_SCREENGRAB, APPLET_VOLUME, APPLET_WIFI, APPLET_WORKSPACES,
 };
 
 impl DockApp {
@@ -309,82 +308,35 @@ impl DockApp {
     }
     /// Apply a volume reading to the live volume applet state.
     pub fn apply_volume_state(&mut self, state: &VolumeState, now_ms: f64) {
-        if !self
-            .live_commits
-            .accept_reading(APPLET_VOLUME, state.volume, now_ms.max(0.0) as u64)
-        {
-            return;
-        }
         let config = self.typed_config.clone();
-        let panel_open = self.live.panel_open(APPLET_VOLUME);
-        let panel_closing = self.live.is_closing(APPLET_VOLUME);
-        match self.live.applet_mut(APPLET_VOLUME) {
-            Some(applet) => applet.apply_reading(
-                state.volume,
-                state.muted,
-                state.available,
-                state.kind.as_str(),
-                now_ms,
-                &config,
-                panel_open,
-                panel_closing,
-            ),
-            None => {
-                let mut applet = LiveApplet::from_volume(state, now_ms, &config);
-                if panel_open {
-                    applet.apply_reading(
-                        state.volume,
-                        state.muted,
-                        state.available,
-                        state.kind.as_str(),
-                        now_ms,
-                        &config,
-                        panel_open,
-                        panel_closing,
-                    );
-                }
-                self.live.applets.insert(APPLET_VOLUME.to_string(), applet);
-            }
+        if crate::applet_engine::apply_volume_reading(
+            &mut self.live,
+            &mut self.live_commits,
+            state,
+            now_ms,
+            &config,
+        ) {
+            self.refresh_live_samples();
         }
-        self.refresh_live_samples();
     }
     /// Apply a brightness reading to the live brightness applet state.
     pub fn apply_brightness_screen(&mut self, screen: f64, now_ms: f64) {
-        if !self
-            .live_commits
-            .accept_reading(APPLET_BRIGHTNESS, screen, now_ms.max(0.0) as u64)
-        {
-            return;
-        }
         let config = self.typed_config.clone();
-        let panel_open = self.live.panel_open(APPLET_BRIGHTNESS);
-        let panel_closing = self.live.is_closing(APPLET_BRIGHTNESS);
-        match self.live.applet_mut(APPLET_BRIGHTNESS) {
-            Some(applet) => applet.apply_reading(
-                screen,
-                false,
-                true,
-                "",
-                now_ms,
-                &config,
-                panel_open,
-                panel_closing,
-            ),
-            None => {
-                let applet = LiveApplet::from_brightness(screen, now_ms, &config);
-                self.live
-                    .applets
-                    .insert(APPLET_BRIGHTNESS.to_string(), applet);
-            }
+        if crate::applet_engine::apply_brightness_reading(
+            &mut self.live,
+            &mut self.live_commits,
+            screen,
+            now_ms,
+            &config,
+        ) {
+            self.refresh_live_samples();
         }
-        self.refresh_live_samples();
     }
     /// Rebuild render samples for every applet from the current live frame.
     pub fn refresh_live_samples(&mut self) {
         self.sample_refresh_count = self.sample_refresh_count.wrapping_add(1);
         let now = self.current_host_now_ms();
         let config = &self.typed_config;
-        let geometry = self.row.geometry();
         let panel_growth_for = |key: &str| {
             let row_open = self.row.entry(key).is_some_and(|entry| entry.panel_open);
             if row_open {
@@ -393,60 +345,13 @@ impl DockApp {
                 None
             }
         };
-        let mut fresh = Vec::with_capacity(self.live.applets.len() + self.row.applets().len() + 1);
-        for (key, applet) in &self.live.applets {
-            let panel_growth = panel_growth_for(key.as_str());
-            let panel_open = panel_growth.is_some();
-            let growth = panel_growth.unwrap_or(0.0);
-            let oh = growth_oh(config, growth);
-            let sample = applet.sample(panel_open, growth, oh, config, geometry);
-            fresh.push((key.clone(), AppletSample::live(sample)));
-        }
-        for key in self.row.applets() {
-            let panel_growth = panel_growth_for(key.as_str());
-            let panel_open = panel_growth.is_some();
-            let panel_growth = panel_growth.unwrap_or(0.0);
-            let sample = match key.as_str() {
-                APPLET_VOLUME | APPLET_BRIGHTNESS => None,
-                APPLET_BATTERY => {
-                    let mut sample = self.models.battery_sample(config, geometry, panel_open);
-                    if panel_open {
-                        sample.growth = panel_growth;
-                        sample.ring_fill = crate::live::ring_fill_for(
-                            config,
-                            geometry,
-                            growth_oh(config, panel_growth),
-                            sample.value,
-                        );
-                    }
-                    Some(AppletSample::visual(crate::render::LiveVisual::Battery(
-                        sample,
-                    )))
-                }
-                APPLET_WORKSPACES => {
-                    let mut sample = self.models.workspaces_sample(panel_open);
-                    if panel_open {
-                        sample.growth = panel_growth;
-                    }
-                    Some(AppletSample::visual(crate::render::LiveVisual::Workspaces(
-                        sample,
-                    )))
-                }
-                other => {
-                    if self.models.step_live(other).is_none() {
-                        None
-                    } else {
-                        Some(AppletSample::visual(crate::render::LiveVisual::Step(
-                            self.models
-                                .step_sample(other, config, now as f64, panel_growth, None),
-                        )))
-                    }
-                }
-            };
-            if let Some(sample) = sample {
-                fresh.push((key.clone(), sample));
-            }
-        }
+        let mut fresh = crate::applet_engine::collect_live_samples(
+            &self.row,
+            &self.live,
+            &self.models,
+            config,
+            now as f64,
+        );
         let overflow_growth = panel_growth_for(APPLET_OVERFLOW);
         let overflow_open = overflow_growth.is_some();
         fresh.push((
@@ -461,38 +366,5 @@ impl DockApp {
         self.scene_dirty = false;
         self.refresh_scene_fingerprints();
         self.refresh_bindings_revision();
-    }
-}
-
-pub(super) fn poll_interval_ms(config: &DockConfig, key: &str) -> f64 {
-    config
-        .timing
-        .poll
-        .get(key)
-        .copied()
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .unwrap_or(30_000.0)
-}
-
-/// Poll interval for one applet polling group.
-pub(super) fn poll_job_interval_ms(config: &DockConfig, key: &str) -> f64 {
-    let poll = |name: &str| poll_interval_ms(config, name);
-    match key {
-        APPLET_PERFORMANCE => poll("cpu").min(poll("ram")).min(poll("temp")),
-        "performance.profile" => poll("tlp").min(poll("autoProfile")),
-        APPLET_BATTERY => poll("batteryPower"),
-        "battery.cap" => poll("chargeThreshold"),
-        APPLET_WORKSPACES => config.timing.workspace_poll.max(200.0),
-        APPLET_MEDIA => poll(APPLET_MEDIA),
-        APPLET_WIFI => poll(APPLET_WIFI),
-        "wifi.net" => 1500.0,
-        APPLET_BLUETOOTH => poll(APPLET_BLUETOOTH),
-        "bluetooth.net" => 1500.0,
-        APPLET_SCREENGRAB => 500.0,
-        APPLET_POWER => poll("uptime"),
-        APPLET_KEYBOARD => 5000.0,
-        APPLET_LOCK_SESSION => 1000.0,
-        "tablet" => 1000.0,
-        other => poll_interval_ms(config, other),
     }
 }

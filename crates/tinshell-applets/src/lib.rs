@@ -5,6 +5,7 @@ pub mod applets;
 pub mod backend;
 pub mod commands;
 pub mod domains;
+pub mod remote;
 pub mod socket;
 
 #[cfg(test)]

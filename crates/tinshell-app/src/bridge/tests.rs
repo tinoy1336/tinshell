@@ -223,6 +223,11 @@ impl WindowApplication for FakeApp {
                         layer = layer.blur_region(blur.clone());
                     }
                     WindowSpec::layer(layer)
+                } else if key == "lock" {
+                    WindowSpec::session_lock(tinshell_window::SessionLockSpec::new(
+                        "test.lock",
+                        Vec::new(),
+                    ))
                 } else {
                     let _ = index;
                     xdg_spec(key)
@@ -1353,4 +1358,42 @@ fn bridge_error_variants_display_their_cause() {
     assert!(runtime_error.to_string().contains("closed"));
     let event = RuntimeEvent::Timer(1);
     assert!(matches!(event, RuntimeEvent::Timer(1)));
+}
+
+#[test]
+fn session_lock_content_generation_change_marks_dirty_without_recreating_surface() {
+    let mut presenter = FakePresenter::new();
+    let mut bridge = WindowBridge::new(1.0);
+    let mut app = FakeApp::new(&["lock"]);
+    bridge.sync(&mut presenter, &app).unwrap();
+    let id = bridge.window_id("lock").unwrap();
+    bridge
+        .handle_event(
+            &mut presenter,
+            &mut app,
+            &WindowEvent::Configure {
+                window: id,
+                width: 80,
+                height: 40,
+            },
+        )
+        .unwrap();
+    assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+    assert_eq!(presenter.created.len(), 1);
+
+    app.content_generation = 7;
+    bridge.sync(&mut presenter, &app).unwrap();
+    assert_eq!(
+        presenter.created.len(),
+        1,
+        "lock surface must not be recreated"
+    );
+    assert!(presenter.updated.is_empty());
+    assert!(presenter.destroyed.is_empty());
+    assert!(bridge.has_dirty());
+    assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+    assert_eq!(
+        app.rendered_generations.last(),
+        Some(&("lock".into(), 80, 40, 1.0, 7))
+    );
 }

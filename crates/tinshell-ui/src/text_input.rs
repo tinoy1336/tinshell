@@ -9,6 +9,7 @@ use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight
 use crate::input::{Key, Modifiers};
 use crate::style::UiStyle;
 use crate::text::{TextAlign, draw_text, style_text};
+use crate::text_buffer::TextBuffer;
 use crate::text_edit_menu::TextClipboard;
 
 /// Character index at the start of the word before `cursor`, skipping any
@@ -152,12 +153,19 @@ pub fn layout_index_at_x(layout: &pango::Layout, text: &str, x: f64) -> usize {
 mod paint;
 pub use paint::*;
 
+/// Focus, caret visibility and colours for caret and selection painting.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaretPaint {
+    pub focused: bool,
+    pub caret_visible: bool,
+    pub caret_colour: Paint,
+    pub selection_colour: Paint,
+}
+
 /// Single-line editable text field.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextInput {
-    text: String,
-    cursor: usize,
-    anchor: Option<usize>,
+    buffer: TextBuffer,
     /// Horizontal scroll held across pointer clicks and drags so the clicked
     /// glyph boundary stays under the pointer after the cursor moves.
     pointer_scroll: Cell<Option<f64>>,
@@ -169,9 +177,7 @@ pub struct TextInput {
 impl Default for TextInput {
     fn default() -> Self {
         Self {
-            text: String::new(),
-            cursor: 0,
-            anchor: None,
+            buffer: TextBuffer::new(),
             pointer_scroll: Cell::new(None),
             masked: false,
             mask_char: '\u{2022}',
@@ -186,84 +192,56 @@ impl TextInput {
     }
 
     pub fn with_text(text: impl Into<String>) -> Self {
-        let text = text.into();
-        let cursor = text.chars().count();
         Self {
-            text,
-            cursor,
-            anchor: None,
-            pointer_scroll: Cell::new(None),
-            masked: false,
-            mask_char: '\u{2022}',
-            placeholder: String::new(),
+            buffer: TextBuffer::with_text(text),
+            ..Self::default()
         }
     }
 
     pub fn text(&self) -> &str {
-        &self.text
+        self.buffer.text()
     }
 
     pub fn cursor(&self) -> usize {
-        self.cursor
+        self.buffer.cursor()
     }
 
     /// Ordered selection endpoints in character indices.
     pub fn selection(&self) -> Option<(usize, usize)> {
-        let anchor = self.anchor?;
-        if anchor == self.cursor {
-            None
-        } else if anchor < self.cursor {
-            Some((anchor, self.cursor))
-        } else {
-            Some((self.cursor, anchor))
-        }
+        self.buffer.selection()
     }
 
     pub fn select_all(&mut self) {
-        self.anchor = Some(0);
-        self.cursor = self.char_count();
+        self.buffer.select_all();
     }
 
     /// Selected text in character order.
     pub fn selected_text(&self) -> Option<String> {
-        let (start, end) = self.selection()?;
-        let text: String = self.text.chars().skip(start).take(end - start).collect();
-        (!text.is_empty()).then_some(text)
+        self.buffer.selected_text()
     }
 
     /// Insert existing text at the cursor, replacing any selection.
     pub fn insert_text(&mut self, text: &str) {
-        if self.selection().is_some() {
-            self.delete_selection();
-        }
-        let index = self.byte_index(self.cursor);
-        self.text.insert_str(index, text);
-        self.cursor += text.chars().count();
-        self.anchor = None;
+        self.buffer.insert_str(text);
     }
 
     /// Cut the selection, returning the removed text.
     pub fn cut_selection(&mut self) -> Option<String> {
-        let text = self.selected_text()?;
-        self.delete_selection();
-        Some(text)
+        self.buffer.cut_selection()
     }
 
     pub fn set_cursor(&mut self, cursor: usize) {
-        self.cursor = cursor.min(self.char_count());
-        self.anchor = None;
+        self.buffer.set_cursor(cursor);
         self.pointer_scroll.set(None);
     }
 
     pub fn set_selection(&mut self, anchor: usize, cursor: usize) {
-        let count = self.char_count();
-        self.anchor = Some(anchor.min(count));
-        self.cursor = cursor.min(count);
+        self.buffer.set_selection(anchor, cursor);
         self.pointer_scroll.set(None);
     }
 
     pub fn clear_selection(&mut self) {
-        self.anchor = None;
+        self.buffer.clear_selection();
     }
 
     /// Horizontal scroll offset for this field's painted text and cursor.
@@ -271,7 +249,7 @@ impl TextInput {
         let display = self.visible_text();
         let layout = canvas.pango_layout_logical(&display, style);
         let total_width = canvas.layout_metrics(&layout).logical_width;
-        let cursor = self.cursor.min(display.chars().count());
+        let cursor = self.buffer.cursor().min(display.chars().count());
         let cursor_x = layout_caret_x(&layout, &display, cursor);
         if let Some(stored) = self.pointer_scroll.get() {
             let max_scroll = (total_width - viewport_width).max(0.0);
@@ -300,7 +278,7 @@ impl TextInput {
 
     /// Surface x of the caret in `inner`, applying the current scroll.
     pub fn caret_x(&self, canvas: &Canvas, inner: Rect, style: &TextStyle) -> f64 {
-        self.char_x(canvas, inner, style, self.cursor)
+        self.char_x(canvas, inner, style, self.buffer.cursor())
     }
 
     /// Character index under a surface x in the painted field `inner`.
@@ -314,14 +292,12 @@ impl TextInput {
     /// Place the caret at a known character boundary and anchor a drag there.
     pub fn begin_pointer_selection(&mut self, index: usize) {
         let index = index.min(self.char_count());
-        self.cursor = index;
-        self.anchor = Some(index);
+        self.buffer.set_selection(index, index);
     }
 
     /// Extend the active pointer selection drag to a known boundary.
     pub fn extend_pointer_selection(&mut self, index: usize) {
-        let anchor = self.anchor.unwrap_or(self.cursor);
-        self.set_selection(anchor, index);
+        self.buffer.move_cursor_to(index, true);
     }
 
     /// Place the caret at a pointer x and anchor a selection drag there.
@@ -334,8 +310,7 @@ impl TextInput {
     ) -> usize {
         let scroll = self.scroll_offset(canvas, inner.width, style);
         let index = self.index_at_x(canvas, inner, style, x);
-        self.cursor = index;
-        self.anchor = Some(index);
+        self.buffer.set_selection(index, index);
         self.pointer_scroll.set(Some(scroll));
         index
     }
@@ -350,224 +325,76 @@ impl TextInput {
     ) -> usize {
         let scroll = self.scroll_offset(canvas, inner.width, style);
         let index = self.index_at_x(canvas, inner, style, x);
-        let anchor = self.anchor.unwrap_or(self.cursor);
-        self.set_selection(anchor, index);
+        self.buffer.move_cursor_to(index, true);
         self.pointer_scroll.set(Some(scroll));
         index
     }
 
     pub fn delete_selection(&mut self) -> bool {
-        let Some((start, end)) = self.selection() else {
-            return false;
-        };
-        let start_byte = self.byte_index(start);
-        let end_byte = self.byte_index(end);
-        self.text.replace_range(start_byte..end_byte, "");
-        self.cursor = start;
-        self.anchor = None;
-        true
+        self.buffer.delete_selection()
     }
 
     pub fn set_text(&mut self, text: impl Into<String>) {
-        self.text = text.into();
-        self.cursor = self.text.chars().count();
-        self.anchor = None;
+        self.buffer.set_text(text);
         self.pointer_scroll.set(None);
     }
 
     pub fn clear(&mut self) {
-        self.text.clear();
-        self.cursor = 0;
-        self.anchor = None;
+        self.buffer.set_text("");
         self.pointer_scroll.set(None);
     }
 
     pub fn char_count(&self) -> usize {
-        self.text.chars().count()
-    }
-
-    fn byte_index(&self, char_index: usize) -> usize {
-        self.text
-            .char_indices()
-            .nth(char_index)
-            .map(|(index, _)| index)
-            .unwrap_or(self.text.len())
+        self.buffer.char_count()
     }
 
     /// Insert one character at the cursor, replacing any selection.
     pub fn insert_char(&mut self, ch: char) {
-        if self.selection().is_some() {
-            self.delete_selection();
-        }
-        let index = self.byte_index(self.cursor);
-        self.text.insert(index, ch);
-        self.cursor += 1;
-        self.anchor = None;
+        self.buffer.insert_char(ch);
     }
 
     /// Remove the character before the cursor.
     pub fn backspace(&mut self) -> bool {
-        if self.selection().is_some() {
-            return self.delete_selection();
-        }
-        if self.cursor == 0 {
-            return false;
-        }
-        self.cursor -= 1;
-        let index = self.byte_index(self.cursor);
-        self.text.remove(index);
-        true
+        self.buffer.backspace()
     }
 
     /// Remove the character after the cursor.
     pub fn delete(&mut self) -> bool {
-        if self.selection().is_some() {
-            return self.delete_selection();
-        }
-        if self.cursor >= self.char_count() {
-            return false;
-        }
-        let index = self.byte_index(self.cursor);
-        self.text.remove(index);
-        true
+        self.buffer.delete()
     }
 
     /// Remove the word before the cursor, or the selection.
     pub fn delete_word_backward(&mut self) -> bool {
-        if self.selection().is_some() {
-            return self.delete_selection();
-        }
-        let target = prev_word_boundary(&self.text, self.cursor);
-        if target == self.cursor {
-            return false;
-        }
-        let start = self.byte_index(target);
-        let end = self.byte_index(self.cursor);
-        self.text.replace_range(start..end, "");
-        self.cursor = target;
-        self.anchor = None;
-        true
+        self.buffer.delete_word_backward()
     }
 
     /// Remove the word after the cursor, or the selection.
     pub fn delete_word_forward(&mut self) -> bool {
-        if self.selection().is_some() {
-            return self.delete_selection();
-        }
-        let target = delete_word_forward_boundary(&self.text, self.cursor);
-        if target == self.cursor {
-            return false;
-        }
-        let start = self.byte_index(self.cursor);
-        let end = self.byte_index(target);
-        self.text.replace_range(start..end, "");
-        self.anchor = None;
-        true
+        self.buffer.delete_word_forward()
     }
 
     pub fn move_word_left(&mut self, extend: bool) -> bool {
-        if let Some((start, _)) = self.selection()
-            && !extend
-        {
-            self.cursor = start;
-            self.anchor = None;
-            return true;
-        }
-        let target = prev_word_boundary(&self.text, self.cursor);
-        if target == self.cursor {
-            return false;
-        }
-        self.set_anchor(extend);
-        self.cursor = target;
-        true
+        self.buffer.move_word_left(extend)
     }
 
     pub fn move_word_right(&mut self, extend: bool) -> bool {
-        if let Some((_, end)) = self.selection()
-            && !extend
-        {
-            self.cursor = end;
-            self.anchor = None;
-            return true;
-        }
-        let target = next_word_boundary(&self.text, self.cursor);
-        if target == self.cursor {
-            return false;
-        }
-        self.set_anchor(extend);
-        self.cursor = target;
-        true
+        self.buffer.move_word_right(extend)
     }
 
     pub fn move_left(&mut self) -> bool {
-        if self.cursor == 0 {
-            return false;
-        }
-        self.cursor -= 1;
-        true
+        self.buffer.move_left(false)
     }
 
     pub fn move_right(&mut self) -> bool {
-        if self.cursor >= self.char_count() {
-            return false;
-        }
-        self.cursor += 1;
-        true
+        self.buffer.move_right(false)
     }
 
     pub fn move_home(&mut self) -> bool {
-        let changed = self.cursor != 0;
-        self.cursor = 0;
-        changed
+        self.buffer.move_home(false)
     }
 
     pub fn move_end(&mut self) -> bool {
-        let end = self.char_count();
-        let changed = self.cursor != end;
-        self.cursor = end;
-        changed
-    }
-
-    fn set_anchor(&mut self, extend: bool) {
-        if extend {
-            if self.anchor.is_none() {
-                self.anchor = Some(self.cursor);
-            }
-        } else {
-            self.anchor = None;
-        }
-    }
-
-    fn extend_left(&mut self, extend: bool) -> bool {
-        if let Some((start, _)) = self.selection()
-            && !extend
-        {
-            self.cursor = start;
-            self.anchor = None;
-            return true;
-        }
-        if self.cursor == 0 {
-            return false;
-        }
-        self.set_anchor(extend);
-        self.cursor -= 1;
-        true
-    }
-
-    fn extend_right(&mut self, extend: bool) -> bool {
-        if let Some((_, end)) = self.selection()
-            && !extend
-        {
-            self.cursor = end;
-            self.anchor = None;
-            return true;
-        }
-        if self.cursor >= self.char_count() {
-            return false;
-        }
-        self.set_anchor(extend);
-        self.cursor += 1;
-        true
+        self.buffer.move_end(false)
     }
 
     /// Apply one editing key with clipboard shortcuts. Masked fields refuse
@@ -624,9 +451,11 @@ impl TextInput {
         if modifiers.ctrl {
             return match key {
                 Key::Character('a') | Key::Character('A') => {
-                    let before = (self.cursor, self.anchor);
+                    if self.buffer.selection() == Some((0, self.char_count())) {
+                        return false;
+                    }
                     self.select_all();
-                    before != (self.cursor, self.anchor)
+                    true
                 }
                 Key::Backspace => self.delete_word_backward(),
                 Key::Delete => self.delete_word_forward(),
@@ -643,21 +472,10 @@ impl TextInput {
             }
             Key::Backspace => self.backspace(),
             Key::Delete => self.delete(),
-            Key::Left => self.extend_left(extend),
-            Key::Right => self.extend_right(extend),
-            Key::Home | Key::Up => {
-                let changed = self.cursor != 0;
-                self.set_anchor(extend);
-                self.cursor = 0;
-                changed
-            }
-            Key::End | Key::Down => {
-                let end = self.char_count();
-                let changed = self.cursor != end;
-                self.set_anchor(extend);
-                self.cursor = end;
-                changed
-            }
+            Key::Left => self.buffer.move_left(extend),
+            Key::Right => self.buffer.move_right(extend),
+            Key::Home | Key::Up => self.buffer.move_home(extend),
+            Key::End | Key::Down => self.buffer.move_end(extend),
             _ => false,
         }
     }
@@ -677,21 +495,17 @@ impl TextInput {
         if self.masked {
             self.mask_char.to_string().repeat(self.char_count())
         } else {
-            self.text.clone()
+            self.buffer.text().to_string()
         }
     }
 
     /// Draw selection and caret through the shared overlay owner.
-    #[allow(clippy::too_many_arguments)]
     pub fn draw_caret_and_selection(
         &self,
         canvas: &Canvas,
         inner: Rect,
         style: &TextStyle,
-        focused: bool,
-        caret_visible: bool,
-        caret_colour: Paint,
-        selection_colour: Paint,
+        paint: &CaretPaint,
     ) {
         let display = self.visible_text();
         let scroll = self.scroll_offset(canvas, inner.width, style);
@@ -701,13 +515,13 @@ impl TextInput {
                 text: &display,
                 style,
                 inner,
-                cursor: self.cursor,
+                cursor: self.buffer.cursor(),
                 selection: self.selection(),
                 scroll,
-                focused,
-                caret_visible,
-                caret_colour,
-                selection_colour,
+                focused: paint.focused,
+                caret_visible: paint.caret_visible,
+                caret_colour: paint.caret_colour,
+                selection_colour: paint.selection_colour,
             },
         );
     }
@@ -735,7 +549,7 @@ impl TextInput {
         let text_style = style_text(style, style.body_size, style.ink, TextStyleWeight::Normal);
         let display = self.visible_text();
         let scroll = self.scroll_offset(canvas, inner.width, &text_style);
-        if self.text.is_empty() {
+        if self.buffer.text().is_empty() {
             if !self.placeholder.is_empty() {
                 let hint = style_text(
                     style,
@@ -761,10 +575,14 @@ impl TextInput {
         draw_text_caret_and_selection(
             canvas,
             &TextCaretSpec {
-                text: if self.text.is_empty() { "" } else { &display },
+                text: if self.buffer.text().is_empty() {
+                    ""
+                } else {
+                    &display
+                },
                 style: &text_style,
                 inner,
-                cursor: self.cursor,
+                cursor: self.buffer.cursor(),
                 selection: self.selection(),
                 scroll,
                 focused,
@@ -1109,7 +927,7 @@ mod tests {
             input.pointer_press_x(canvas, inner, &style, start_x);
             assert_eq!(input.pointer_drag_x(canvas, inner, &style, end_x), end);
             assert_eq!(input.selection(), Some((start, end)));
-            assert_eq!(input.anchor, Some(start));
+            assert_eq!(input.selection().map(|(start, _)| start), Some(start));
 
             input.pointer_press_x(canvas, inner, &style, start_x);
             let surface = Rect::new(0.0, 0.0, 180.0, 36.0);
@@ -1234,8 +1052,17 @@ mod tests {
             Rect::new(0.0, 0.0, 160.0, 32.0),
             None,
             |canvas| {
-                masked
-                    .draw_caret_and_selection(canvas, inner, &style, true, true, caret, selection);
+                masked.draw_caret_and_selection(
+                    canvas,
+                    inner,
+                    &style,
+                    &CaretPaint {
+                        focused: true,
+                        caret_visible: true,
+                        caret_colour: caret,
+                        selection_colour: selection,
+                    },
+                );
             },
         );
         let mut min_red_x = usize::MAX;

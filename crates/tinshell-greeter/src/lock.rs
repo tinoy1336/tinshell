@@ -1,19 +1,9 @@
-//! Lock screen fallback planning, PAM authentication and wallpaper sync.
-
-use std::path::Path;
-
-use tinshell_applets::domains::fs::run_bounded;
-use tinshell_services::auth::Authenticator;
-
-use crate::auth_failure::{AuthFailureMessage, describe_pam_report};
-use crate::login::LoginCardState;
+//! Lock session lifecycle and surface fallback planning.
 
 /// Marker class carried by the minimal lock surface.
 pub const LOCK_FALLBACK_CLASS: &str = "greeter-lock-fallback";
 pub const LOCK_MINIMAL_TITLE: &str = "Locked";
 pub const LOCK_MINIMAL_HINT: &str = "The lock screen failed to load.";
-/// Prefix on the wallpaper daemon query line carrying the image path.
-pub const AWWW_IMAGE_PREFIX: &str = "currently displaying: image: ";
 
 /// What a lock surface can build from its card and strip parts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,51 +38,6 @@ pub fn lock_surface_plan(card: Result<(), String>, strip: Result<(), String>) ->
         Ok(()) => LockSurfacePlan::Full,
         Err(_) => LockSurfacePlan::CardOnly,
     }
-}
-
-/// Result of one lock authentication attempt.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LockAuthOutcome {
-    Unlocked,
-    Failed(AuthFailureMessage),
-}
-
-/// Build and submit the lock card through the supplied PAM backend.
-pub fn submit_lock_card<A: Authenticator + ?Sized>(
-    card: &mut LoginCardState,
-    auth: &mut A,
-) -> Option<LockAuthOutcome> {
-    let submission = card.submit()?;
-    let username = if submission.user.trim().is_empty() {
-        crate::login::owner_user_name()
-    } else {
-        submission.user
-    };
-    Some(authenticate_lock(
-        auth,
-        card,
-        &username,
-        &submission.password,
-    ))
-}
-
-/// Authenticate the process owner for the lock screen through the supplied
-/// PAM backend and update the card on failure.
-pub fn authenticate_lock<A: Authenticator + ?Sized>(
-    auth: &mut A,
-    card: &mut LoginCardState,
-    username: &str,
-    password: &str,
-) -> LockAuthOutcome {
-    card.set_busy(true);
-    let report = auth.authenticate(username, password);
-    if report.outcome.is_success() {
-        return LockAuthOutcome::Unlocked;
-    }
-    let failure = describe_pam_report(&report, true);
-    card.set_busy(false);
-    card.auth_failed(&failure.text, failure.detail.as_deref());
-    LockAuthOutcome::Failed(failure)
 }
 
 /// Effect requested from the lock host after a lock lifecycle event.
@@ -149,51 +94,15 @@ impl LockController {
     }
 }
 
-/// Query command used before locking to learn the current wallpaper.
-pub const AWWW_QUERY_COMMAND: [&str; 2] = ["awww", "query"];
-
-/// Parse the wallpaper currently displayed by the wallpaper daemon.
-pub fn parse_awww_wallpaper(stdout: &str) -> Option<String> {
-    stdout.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix(AWWW_IMAGE_PREFIX)
-            .map(str::trim)
-            .filter(|path| !path.is_empty())
-            .map(str::to_string)
-    })
-}
-
-/// Run the awww query through an injected command runner and parse its path.
-pub fn query_awww_wallpaper_with(
-    runner: &mut dyn FnMut(&[&str]) -> Option<String>,
-) -> Option<String> {
-    let output = runner(&AWWW_QUERY_COMMAND)?;
-    parse_awww_wallpaper(&output)
-}
-
-/// Best-effort wallpaper query bounded to two seconds.
-pub fn query_awww_wallpaper() -> Option<String> {
-    let output = run_bounded(AWWW_QUERY_COMMAND[0], &AWWW_QUERY_COMMAND[1..], 2000).ok()?;
-    if !output.success {
-        return None;
-    }
-    parse_awww_wallpaper(&output.stdout)
-}
-
-/// Copy a wallpaper over the deployed greeter wallpaper in place.
-/// The lock runs as the session user while the greeter directory is owned by
-/// the greeter account, so the destination is truncated instead of renamed.
-pub fn sync_wallpaper_in_place(source: &Path, destination: &Path) -> std::io::Result<()> {
-    let bytes = std::fs::read(source)?;
-    std::fs::write(destination, bytes)
-}
-
 #[cfg(test)]
 mod tests {
+    use tinshell_services::auth::Authenticator;
     use tinshell_services::pam::{PamOutcome, PamReport};
 
     use super::*;
+    use crate::auth::{AuthOutcome, authenticate_lock};
     use crate::auth_failure::AuthFailureKind;
+    use crate::login::LoginCardState;
 
     struct StubAuth {
         report: PamReport,
@@ -245,7 +154,7 @@ mod tests {
         let mut card = LoginCardState::new(true, "", "", Vec::new(), None);
         let mut ok = StubAuth::new(PamOutcome::Success, "success");
         let outcome = authenticate_lock(&mut ok, &mut card, "owner", "secret");
-        assert_eq!(outcome, LockAuthOutcome::Unlocked);
+        assert_eq!(outcome, AuthOutcome::Unlocked);
         assert_eq!(ok.calls, vec![("owner".to_string(), "secret".to_string())]);
         assert!(card.busy);
 
@@ -253,7 +162,7 @@ mod tests {
         let mut fail = StubAuth::new(PamOutcome::AuthFailed, "Authentication failure");
         let outcome = authenticate_lock(&mut fail, &mut failed_card, "owner", "wrong");
         match outcome {
-            LockAuthOutcome::Failed(message) => {
+            AuthOutcome::AuthFailed(message) => {
                 assert_eq!(message.kind, AuthFailureKind::Credentials);
                 assert_eq!(message.text, "Wrong password. Try again.");
             }
@@ -268,7 +177,7 @@ mod tests {
         let mut expired = StubAuth::new(PamOutcome::NewAuthTokenRequired, "expired");
         let mut expired_card = LoginCardState::new(true, "", "", Vec::new(), None);
         match authenticate_lock(&mut expired, &mut expired_card, "owner", "secret") {
-            LockAuthOutcome::Failed(message) => {
+            AuthOutcome::AuthFailed(message) => {
                 assert_eq!(message.kind, AuthFailureKind::Expired);
             }
             other => panic!("expected expired failure, got {other:?}"),
@@ -289,30 +198,19 @@ mod tests {
     }
 
     #[test]
-    fn wallpaper_query_parses_displayed_image_and_sync_truncates_in_place() {
-        let output = "output: DP-1\ncurrently displaying: image: /tmp/wall one.png\n";
+    fn wallpaper_query_uses_shared_parser() {
+        let output =
+            ": eDP-1: 1440x900, scale: 2, currently displaying: image: /tmp/wall one.png\n";
         assert_eq!(
-            parse_awww_wallpaper(output).as_deref(),
+            crate::wallpaper::parse_awww_wallpaper(output).as_deref(),
             Some("/tmp/wall one.png")
         );
-        assert!(parse_awww_wallpaper("no image").is_none());
-        let queried = query_awww_wallpaper_with(&mut |argv| {
+        assert!(crate::wallpaper::parse_awww_wallpaper("no image").is_none());
+        let queried = crate::wallpaper::query_awww_wallpaper_with(&mut |argv| {
             assert_eq!(argv, ["awww", "query"]);
-            Some("currently displaying: image: /tmp/current.png\n".into())
+            Some(": eDP-1: 1x1, currently displaying: image: /tmp/current.png\n".into())
         });
         assert_eq!(queried.as_deref(), Some("/tmp/current.png"));
-        assert!(query_awww_wallpaper_with(&mut |_| None).is_none());
-
-        let dir =
-            std::env::temp_dir().join(format!("tinshell-greeter-wallpaper-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("source.png");
-        let destination = dir.join("wallpaper.png");
-        std::fs::write(&source, b"new-wallpaper").unwrap();
-        std::fs::write(&destination, b"old-longer-wallpaper-bytes").unwrap();
-        sync_wallpaper_in_place(&source, &destination).unwrap();
-        assert_eq!(std::fs::read(&destination).unwrap(), b"new-wallpaper");
-        let _ = std::fs::remove_dir_all(dir);
+        assert!(crate::wallpaper::query_awww_wallpaper_with(&mut |_| None).is_none());
     }
 }

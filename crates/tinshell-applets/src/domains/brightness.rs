@@ -299,6 +299,131 @@ impl Domain for BrightnessDomain {
     }
 }
 
+/// One backlight write through logind that reports the refusal.
+fn write_device_brightness_logind(device: &BrightnessDevice, raw: u32) -> Result<(), String> {
+    let raw_text = raw.to_string();
+    let args = [
+        "--system",
+        "call",
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1/session/auto",
+        "org.freedesktop.login1.Session",
+        "SetBrightness",
+        "ssu",
+        "backlight",
+        &device.name,
+        &raw_text,
+    ];
+    match run_bounded("busctl", &args, 2000) {
+        Ok(output) if output.success => Ok(()),
+        Ok(output) => Err(if output.stderr.is_empty() {
+            format!("busctl exited {:?}", output.exit_code)
+        } else {
+            output.stderr.clone()
+        }),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Backlight write that reports the logind result instead of queueing a blind
+/// background commit. Used by the greeter, where the process may have no
+/// active logind session and must surface the refusal.
+pub fn write_screen_brightness_logind(root: &str, pct: f64) -> Result<(), String> {
+    if !pct.is_finite() {
+        return Err("brightness must be finite".to_string());
+    }
+    let devices = discover_devices_in(root);
+    if devices.is_empty() {
+        return Err("no backlight device".to_string());
+    }
+    for device in &devices {
+        let raw =
+            ((pct.clamp(0.0, 100.0) / 100.0) * f64::from(device.max_brightness)).round() as u32;
+        write_device_brightness_logind(device, raw)?;
+    }
+    Ok(())
+}
+
+type BrightnessWriter = Arc<dyn Fn(&BrightnessDevice, u32) -> Result<(), String> + Send + Sync>;
+
+/// Brightness domain with a synchronous, result-reporting writer.
+pub struct ScopedBrightnessDomain {
+    root: String,
+    writer: BrightnessWriter,
+}
+
+impl ScopedBrightnessDomain {
+    pub fn system_logind() -> Self {
+        Self::with_root_writer(BACKLIGHT_ROOT, write_device_brightness_logind)
+    }
+
+    pub fn with_root_writer(
+        root: &str,
+        writer: impl Fn(&BrightnessDevice, u32) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            root: root.to_string(),
+            writer: Arc::new(writer),
+        }
+    }
+}
+
+impl Domain for ScopedBrightnessDomain {
+    fn name(&self) -> &'static str {
+        "brightness"
+    }
+
+    fn members(&self) -> &'static [&'static str] {
+        &["brightnessState", "setScreenBrightness"]
+    }
+
+    fn needs_poll(&self) -> bool {
+        false
+    }
+
+    fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
+        if !self.members().contains(&member) {
+            return unknown("brightness", member);
+        }
+        match member {
+            "brightnessState" => Ok(json!({"screen": read_screen_in(&self.root)})),
+            "setScreenBrightness" => {
+                let pct = args.first().and_then(Value::as_f64).ok_or_else(|| {
+                    tinshell_ipc::applets::AppletError {
+                        kind: tinshell_ipc::applets::AppletErrorKind::BadArg,
+                        message: "setScreenBrightness expects a number".to_string(),
+                    }
+                })?;
+                if !pct.is_finite() {
+                    return Err(tinshell_ipc::applets::AppletError {
+                        kind: tinshell_ipc::applets::AppletErrorKind::BadArg,
+                        message: "brightness must be finite".to_string(),
+                    });
+                }
+                let devices = discover_devices_in(&self.root);
+                if devices.is_empty() {
+                    return Err(tinshell_ipc::applets::AppletError {
+                        kind: tinshell_ipc::applets::AppletErrorKind::CallFailed,
+                        message: "brightness setScreenBrightness: no backlight device".to_string(),
+                    });
+                }
+                let clamped = pct.clamp(0.0, 100.0);
+                for device in &devices {
+                    let raw = ((clamped / 100.0) * f64::from(device.max_brightness)).round() as u32;
+                    (self.writer)(device, raw).map_err(|message| {
+                        tinshell_ipc::applets::AppletError {
+                            kind: tinshell_ipc::applets::AppletErrorKind::CallFailed,
+                            message: format!("brightness setScreenBrightness: {message}"),
+                        }
+                    })?;
+                }
+                Ok(Value::Null)
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

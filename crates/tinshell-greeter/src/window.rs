@@ -29,11 +29,21 @@ pub fn greeter_wallpaper_path(paths: &Paths) -> std::path::PathBuf {
 
 /// Fullscreen layer window for the login screen.
 pub fn login_window_spec(identity: &WindowIdentity) -> WindowSpec {
+    login_window_spec_with_blur(identity, tinshell_window::InputRegion::new())
+}
+
+/// Login window with the strip's pill-shaped blur region, matching the dock
+/// layer's per-pill frost instead of blurring the whole transparent surface.
+pub fn login_window_spec_with_blur(
+    identity: &WindowIdentity,
+    blur_region: tinshell_window::InputRegion,
+) -> WindowSpec {
     let namespace = identity.layer_namespace(LayerNamespace::Greeter);
     let spec = LayerSurfaceSpec::new(namespace, Layer::Overlay)
         .anchors(Anchors::FULLSCREEN)
         .keyboard(KeyboardInteractivity::Exclusive)
-        .exclusive_zone(-1);
+        .exclusive_zone(-1)
+        .blur_region(blur_region);
     WindowSpec::layer(spec)
 }
 

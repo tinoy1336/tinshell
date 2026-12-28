@@ -1,16 +1,12 @@
 //! Deterministic Cairo/Pango rendering for the login, lock and preview screens
 //! and the applet strip.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::image_cache::load_still;
 use cairo::ImageSurface;
 use tinshell_dock::clock::{ClockState, DialTime};
-use tinshell_dock::config::DockConfig;
-use tinshell_dock::layout::dock_geometry;
-use tinshell_dock::live::LiveSample;
-use tinshell_dock::render::{AppletSample, DockScene, LiveVisual, SceneEntry, draw_scene};
+use tinshell_dock::render::draw_scene;
 use tinshell_draw::{Canvas, CornerRadii, Paint, Point, Rect, TextStyle, TextStyleWeight};
 use tinshell_ui::glow::draw_text_shadow;
 use tinshell_ui::image::paint_image_region;
@@ -21,8 +17,8 @@ use tinshell_ui::{
 
 use crate::config::GreeterSettings;
 use crate::login::{CardFocus, LoginCardState, StatusKind};
-use crate::strip::StripIconSample;
 use crate::theme::GreeterPalette;
+use crate::wallpaper::WallpaperFit;
 
 /// Query path for the username entry.
 pub const ID_USER: u64 = 1;
@@ -89,70 +85,10 @@ pub const EYE_SHOWN_GLYPH: &str = "\u{f06e}";
 /// Submit glyph inside the password field.
 pub const SUBMIT_GLYPH: &str = "\u{f0cdf}";
 
-/// One stripped applet cell for a deterministic render.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StripRenderCell {
-    pub name: String,
-    pub sample: StripIconSample,
-    pub visible: bool,
-    pub visual: Option<LiveVisual>,
-    pub live: Option<LiveSample>,
-    pub appear: f64,
-    pub panel_open: bool,
-    pub growth: f64,
-}
-
-/// Strip render input.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StripRenderScene {
-    pub config: DockConfig,
-    pub cells: Vec<StripRenderCell>,
-    pub margin_bottom: f64,
-}
-
-/// Width of the visible icon row in logical pixels.
-pub(crate) fn visible_row_width(
-    visible: impl Iterator<Item = bool>,
-    icon_size: f64,
-    spacing: f64,
-) -> f64 {
-    let count = visible.filter(|visible| *visible).count();
-    if count == 0 {
-        return 0.0;
-    }
-    count as f64 * icon_size + (count as f64 - 1.0) * spacing
-}
-
-impl StripRenderScene {
-    /// Width of the visible icon row in logical pixels.
-    pub fn row_width(&self) -> f64 {
-        visible_row_width(
-            self.cells.iter().map(|cell| cell.visible),
-            self.config.layout.icon_size,
-            self.config.layout.spacing,
-        )
-    }
-
-    /// Height of the strip's dock band.
-    pub fn height(&self) -> f64 {
-        self.config.layout.pill_height
-    }
-
-    /// Visible cells paired with their side-by-side slots.
-    pub fn slots(&self) -> Vec<(usize, &StripRenderCell, f64)> {
-        let icon_size = self.config.layout.icon_size;
-        let spacing = self.config.layout.spacing;
-        let mut slot = 0.0;
-        let mut out = Vec::new();
-        for (index, cell) in self.cells.iter().enumerate() {
-            if !cell.visible {
-                continue;
-            }
-            out.push((index, cell, slot));
-            slot += icon_size + spacing;
-        }
-        out
-    }
+/// Strip render input backed by the shared dock applet engine.
+#[derive(Clone, Copy)]
+pub struct StripRenderScene<'a> {
+    pub engine: &'a tinshell_dock::applet_engine::AppletEngine,
 }
 
 /// Login, lock or preview card scene.
@@ -167,17 +103,18 @@ pub struct CardScene<'a> {
     pub hovered: Option<WidgetId>,
     pub password_visible: bool,
     pub unlocking: f64,
+    pub caret_opacity: f64,
 }
 
 /// Full screen scene with optional strip.
-#[derive(Debug, Clone, PartialEq)]
 pub struct ScreenScene<'a> {
     pub card: CardScene<'a>,
     pub width: f64,
     pub height: f64,
-    pub lock_background: bool,
     pub wallpaper_path: Option<&'a Path>,
-    pub strip: Option<StripRenderScene>,
+    pub wallpaper_fit: WallpaperFit,
+    pub fallback_wallpaper_path: Option<&'a Path>,
+    pub strip: Option<StripRenderScene<'a>>,
 }
 
 /// Logic geometry of one card frame.
@@ -423,48 +360,14 @@ mod card;
 use card::*;
 pub use card::{draw_card, field_caret_x, field_drag_to_x, field_index_at_x, field_press_at_x};
 
-/// Paint a strip at its top-left origin using the shared dock renderer.
-pub fn draw_strip(canvas: &Canvas, strip: &StripRenderScene, origin_x: f64, origin_y: f64) {
-    let width = strip.row_width();
-    if width <= 0.0 {
+/// Paint the shared applet strip scene at its screen placement.
+pub fn draw_strip(canvas: &Canvas, engine: &tinshell_dock::applet_engine::AppletEngine) {
+    let clock = ClockState::resting(DialTime::fixed(0, 0, 0));
+    let scene = engine.dock_scene(&clock);
+    if scene.entries.iter().all(|entry| entry.hidden) {
         return;
     }
-    let geometry = dock_geometry("bottom-middle", &strip.config.layout);
-    let mut entries = Vec::new();
-    let mut samples = BTreeMap::new();
-    for (_, cell, slot) in strip.slots() {
-        entries.push(SceneEntry {
-            name: cell.name.clone(),
-            slot,
-            hidden: false,
-            suppressed: false,
-            appear: cell.appear.clamp(0.0, 1.0),
-            panel_open: cell.panel_open,
-            panel_oh: tinshell_dock::live::growth_oh(&strip.config, cell.growth),
-        });
-        if let Some(visual) = &cell.visual {
-            samples.insert(cell.name.clone(), AppletSample::visual(visual.clone()));
-            continue;
-        }
-        if let Some(live) = &cell.live {
-            samples.insert(cell.name.clone(), AppletSample::live(live.clone()));
-            continue;
-        }
-        if !cell.sample.available {
-            continue;
-        }
-        let sample = if cell.name == "workspaces" {
-            let workspace = cell.sample.percent.unwrap_or(1.0).round() as i64;
-            AppletSample::label(workspace.clamp(1, 11).to_string())
-        } else if let Some(percent) = cell.sample.percent {
-            AppletSample::percent(percent)
-        } else {
-            AppletSample::default()
-        };
-        samples.insert(cell.name.clone(), sample);
-    }
-    let clock = ClockState::resting(DialTime::fixed(0, 0, 0));
-    let scene = DockScene::manual(&strip.config, &geometry, entries, &clock, &samples);
+    let (origin_x, origin_y) = engine.origin();
     let cr = canvas.context();
     let _ = cr.save();
     cr.translate(origin_x, origin_y);
@@ -561,12 +464,17 @@ pub fn render_card_png(scene: &ScreenScene<'_>, scale: f64) -> Result<Vec<u8>, U
     render_screen_png(scene, scale)
 }
 
-/// Render a strip alone to PNG bytes at its row size.
-pub fn render_strip_png(scene: &StripRenderScene, scale: f64) -> Result<Vec<u8>, UiError> {
-    let width = scene.row_width();
-    let height = scene.height();
+/// Render the shared strip scene alone to PNG bytes at its row size.
+pub fn render_strip_png(
+    engine: &tinshell_dock::applet_engine::AppletEngine,
+    scale: f64,
+) -> Result<Vec<u8>, UiError> {
+    let clock = ClockState::resting(DialTime::fixed(0, 0, 0));
+    let scene = engine.dock_scene(&clock);
+    let width = scene.width.max(1.0);
+    let height = scene.height.max(1.0);
     HeadlessSurface::render_png(RenderTarget::new(width, height, scale), |canvas| {
-        draw_strip(canvas, scene, 0.0, 0.0);
+        draw_scene(canvas, &scene);
     })
 }
 

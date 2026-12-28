@@ -181,6 +181,48 @@ impl Domain for FsDomain {
     }
 }
 
+/// Filesystem domain scoped for a host without user-file access, such as the
+/// greeter login user. System reads and sysfs writes stay available; user-file
+/// reads and writes answer as unavailable without touching the path.
+pub struct ScopedFsDomain {
+    inner: FsDomain,
+    allow_user_files: bool,
+}
+
+impl ScopedFsDomain {
+    pub fn new(allow_user_files: bool) -> Self {
+        Self {
+            inner: FsDomain,
+            allow_user_files,
+        }
+    }
+}
+
+impl Domain for ScopedFsDomain {
+    fn name(&self) -> &'static str {
+        "fs"
+    }
+
+    fn members(&self) -> &'static [&'static str] {
+        self.inner.members()
+    }
+
+    fn needs_poll(&self) -> bool {
+        false
+    }
+
+    fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
+        if !self.allow_user_files {
+            match member {
+                "readUserFileAsync" => return Ok(json!({"ok": false, "contents": ""})),
+                "writeUserFileAsync" => return Ok(Value::Bool(false)),
+                _ => {}
+            }
+        }
+        self.inner.call(member, args)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

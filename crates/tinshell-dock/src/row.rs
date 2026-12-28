@@ -96,6 +96,8 @@ pub struct DockRow {
     deactivated: BTreeSet<String>,
     panel_open: BTreeSet<String>,
     cursor_inside: BTreeSet<String>,
+    include_overflow: bool,
+    strip: bool,
     pending_hide: BTreeSet<String>,
     pending_visible: BTreeSet<String>,
     pending_appear: BTreeMap<String, PendingAppear>,
@@ -133,6 +135,13 @@ pub struct DockRow {
     caret_anim: Option<CaretAnim>,
 }
 
+/// Whether a row carries the dock overflow control or is a plain strip.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowShape {
+    Dock,
+    Strip,
+}
+
 impl DockRow {
     pub fn new(
         config: DockConfig,
@@ -157,6 +166,49 @@ impl DockRow {
         screen_w: f64,
         screen_h: f64,
     ) -> Self {
+        Self::with_options(
+            config,
+            applets,
+            position,
+            mode,
+            screen_w,
+            screen_h,
+            RowShape::Dock,
+        )
+    }
+    /// Build a linear applet strip with no overflow dial or reveal control.
+    /// Visibility follows explicit hidden/deactivated flags only; used by the
+    /// greeter so the shared live models and renderers drive its strip.
+    pub fn strip(
+        config: DockConfig,
+        applets: Vec<String>,
+        position: &str,
+        screen_w: f64,
+        screen_h: f64,
+    ) -> Self {
+        let mut row = Self::with_options(
+            config,
+            applets,
+            position,
+            OverflowMode::Show,
+            screen_w,
+            screen_h,
+            RowShape::Strip,
+        );
+        row.initial_layout();
+        row
+    }
+    fn with_options(
+        config: DockConfig,
+        applets: Vec<String>,
+        position: &str,
+        mode: OverflowMode,
+        screen_w: f64,
+        screen_h: f64,
+        shape: RowShape,
+    ) -> Self {
+        let include_overflow = matches!(shape, RowShape::Dock);
+        let strip = matches!(shape, RowShape::Strip);
         let geometry = dock_geometry(position, &config.layout);
         let caret_angles = overflow_caret_angles(&geometry);
         let icon_size = config.layout.icon_size;
@@ -173,16 +225,18 @@ impl DockRow {
                 appear: 1.0,
             })
             .collect();
-        entries.push(RowEntry {
-            name: APPLET_OVERFLOW.to_string(),
-            slot: 0.0,
-            hidden: false,
-            suppressed: false,
-            panel_open: false,
-            panel_oh: icon_size,
-            region_oh: icon_size,
-            appear: 1.0,
-        });
+        if include_overflow {
+            entries.push(RowEntry {
+                name: APPLET_OVERFLOW.to_string(),
+                slot: 0.0,
+                hidden: false,
+                suppressed: false,
+                panel_open: false,
+                panel_oh: icon_size,
+                region_oh: icon_size,
+                appear: 1.0,
+            });
+        }
         Self {
             config,
             geometry,
@@ -194,6 +248,8 @@ impl DockRow {
             deactivated: BTreeSet::new(),
             panel_open: BTreeSet::new(),
             cursor_inside: BTreeSet::new(),
+            include_overflow,
+            strip,
             pending_hide: BTreeSet::new(),
             pending_visible: BTreeSet::new(),
             pending_appear: BTreeMap::new(),
@@ -400,6 +456,9 @@ impl DockRow {
         if self.deactivated.contains(name) {
             return true;
         }
+        if self.strip {
+            return self.auto_hidden.get(name).copied().unwrap_or(false);
+        }
         match self.mode {
             OverflowMode::Show => false,
             OverflowMode::Hide => true,
@@ -416,6 +475,9 @@ impl DockRow {
     ) -> bool {
         if !ignore_deactivated && self.deactivated.contains(name) {
             return true;
+        }
+        if self.strip {
+            return self.auto_hidden.get(name).copied().unwrap_or(false);
         }
         match mode {
             OverflowMode::Show => false,
@@ -465,6 +527,47 @@ impl DockRow {
         let spacing = self.config.layout.spacing;
         let hidden = self.hidden_names_for(mode, ignore_deactivated);
         let visible = self.visible_names_for(mode, ignore_deactivated);
+        if !self.include_overflow {
+            let vis_offs = row_offsets(
+                geometry,
+                visible.len(),
+                self.screen_w,
+                self.screen_h,
+                &self.config.layout,
+            );
+            for (index, name) in visible.iter().enumerate() {
+                offsets.insert(name.clone(), vis_offs[index]);
+            }
+            let hidden_slot = vis_offs
+                .last()
+                .copied()
+                .or_else(|| {
+                    row_offsets(
+                        geometry,
+                        1,
+                        self.screen_w,
+                        self.screen_h,
+                        &self.config.layout,
+                    )
+                    .first()
+                    .copied()
+                })
+                .unwrap_or(0.0);
+            for name in &hidden {
+                offsets.insert(name.clone(), hidden_slot);
+            }
+            if revealed {
+                let mut next = vis_offs
+                    .last()
+                    .map(|slot| slot + size + spacing)
+                    .unwrap_or(hidden_slot);
+                for name in &hidden {
+                    offsets.insert(name.clone(), next);
+                    next += size + spacing;
+                }
+            }
+            return offsets;
+        }
         // Show mode has no hidden fan, so the overflow clock stays after the
         // applet list on end-aligned docks. Auto and hide keep the inboard
         // overflow slot so revealed entries fan away from the dock edge.

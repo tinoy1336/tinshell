@@ -463,11 +463,13 @@ impl Runtime {
             &mut shared,
             &qh,
             &self.shm_dir,
-            origin,
-            serial,
-            paths,
-            text,
-            icon,
+            host::DragRequest {
+                origin,
+                serial,
+                paths,
+                text,
+                icon,
+            },
         )
     }
 
@@ -527,6 +529,34 @@ impl Runtime {
     pub fn destroy_window(&mut self, window: WindowId) -> Result<(), HostError> {
         let mut shared = self.host.borrow_mut();
         host::surface::destroy_window(&mut shared, window)
+    }
+
+    /// Destroy the active session lock object with the destructor matching
+    /// whether the compositor sent `locked`, then roundtrip so the request
+    /// reaches the compositor before the client exits.
+    pub fn unlock_session_lock(&mut self) -> Result<bool, RuntimeError> {
+        let sent = {
+            let mut shared = self.host.borrow_mut();
+            host::release_session_lock(&mut shared)
+        };
+        if !sent {
+            return Ok(false);
+        }
+        self.roundtrip_wayland()?;
+        Ok(true)
+    }
+
+    /// Flush queued requests and wait for the compositor to process them.
+    pub fn roundtrip_wayland(&self) -> Result<(), RuntimeError> {
+        if let Some(connection) = &self.connection {
+            connection
+                .flush()
+                .map_err(|error| RuntimeError::Connect(error.to_string()))?;
+            connection
+                .roundtrip()
+                .map_err(|error| RuntimeError::Connect(error.to_string()))?;
+        }
+        Ok(())
     }
 
     /// Flush queued Wayland requests.

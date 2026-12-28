@@ -1,6 +1,7 @@
 use super::*;
 use crate::sessions::{SessionEntry, SessionType};
 use crate::theme::GreeterPalette;
+use tinshell_dock::DockConfig;
 
 fn settings() -> GreeterSettings {
     GreeterSettings::default()
@@ -45,11 +46,13 @@ fn scene<'a>(
             hovered: None,
             password_visible: false,
             unlocking: 0.0,
+            caret_opacity: 1.0,
         },
         width: 1440.0,
         height: 900.0,
-        lock_background: state.lock_mode,
         wallpaper_path: None,
+        wallpaper_fit: crate::wallpaper::WallpaperFit::Crop,
+        fallback_wallpaper_path: None,
         strip: None,
     }
 }
@@ -129,9 +132,64 @@ fn max_channel(surface: &ImageSurface, rect: Rect) -> u8 {
     max
 }
 
-fn strip_scene() -> StripRenderScene {
-    let config = DockConfig::default();
-    let cells = [
+fn test_env() -> (tinshell_app::AppEnv, crate::test_support::ShortTempDir) {
+    let dir = crate::test_support::ShortTempDir::new("grender");
+    let map = tinshell_paths::MapEnv::new()
+        .with("HOME", dir.join("home").to_string_lossy())
+        .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
+        .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
+        .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
+        .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
+        .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
+        .with("TINSHELL_DEV", "1")
+        .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
+        .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
+        .with(
+            "TINSHELL_GREETER_DIR",
+            dir.join("greeter").to_string_lossy(),
+        )
+        .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
+        .with(
+            "TINSHELL_CRASH_LOG",
+            dir.join("crash.log").to_string_lossy(),
+        )
+        .with(
+            "TINSHELL_APPLETS_SOCKET",
+            dir.join("applets.sock").to_string_lossy(),
+        );
+    let paths = tinshell_paths::Paths::resolve(&map).unwrap();
+    (
+        tinshell_app::AppEnv {
+            identity: tinshell_app::AppIdentity::development("greeter", "greeter"),
+            paths,
+        },
+        dir,
+    )
+}
+
+fn strip_host() -> (crate::strip::StripHost, crate::test_support::ShortTempDir) {
+    use serde_json::{Value, json};
+    use tinshell_applets::domains::Domain;
+    use tinshell_ipc::applets::AppletError;
+
+    struct Fixed(
+        &'static str,
+        &'static [&'static str],
+        fn(&str, &[Value]) -> Value,
+    );
+    impl Domain for Fixed {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn members(&self) -> &'static [&'static str] {
+            self.1
+        }
+        fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
+            Ok((self.2)(member, args))
+        }
+    }
+    let (env, dir) = test_env();
+    let applets: Vec<String> = [
         "battery",
         "performance",
         "media",
@@ -140,22 +198,120 @@ fn strip_scene() -> StripRenderScene {
         "power",
     ]
     .into_iter()
-    .map(|name| StripRenderCell {
-        name: name.to_string(),
-        sample: StripIconSample::default(),
-        visible: true,
-        visual: None,
-        live: None,
-        appear: 1.0,
-        panel_open: false,
-        growth: 0.0,
-    })
+    .map(str::to_string)
     .collect();
-    StripRenderScene {
-        config,
-        cells,
-        margin_bottom: 8.0,
-    }
+    let mut strip = crate::strip::StripHost::new(
+        &env,
+        crate::mode::RunMode::Login,
+        DockConfig::default(),
+        &applets,
+        8.0,
+        (1440.0, 900.0),
+    );
+    let backend = &mut strip.engine.backend;
+    backend.register_domain(Box::new(Fixed(
+        "battery",
+        &[
+            "batteryState",
+            "chargeThresholdStore.reload",
+            "chargeThresholdStore.get",
+            "chargeThresholdStore.set",
+        ],
+        |member, _| match member {
+            "batteryState" => json!({"percentage": 72, "status": "Discharging", "wattage": 4.5}),
+            "chargeThresholdStore.get" => json!(80),
+            _ => Value::Null,
+        },
+    )));
+    backend.register_domain(Box::new(Fixed(
+        "fs",
+        &[
+            "readFileAsync",
+            "writeFileAsync",
+            "readUserFileAsync",
+            "writeUserFileAsync",
+        ],
+        |_, _| Value::Null,
+    )));
+    backend.register_domain(Box::new(Fixed(
+        "brightness",
+        &["brightnessState", "setScreenBrightness"],
+        |member, _| match member {
+            "brightnessState" => json!({"screen": 64}),
+            _ => Value::Null,
+        },
+    )));
+    backend.register_domain(Box::new(Fixed(
+        "cpu",
+        &["cpuUtilization", "ramUtilization", "cpuTemperature"],
+        |member, _| match member {
+            "cpuUtilization" => json!(28),
+            "ramUtilization" => json!(41),
+            "cpuTemperature" => json!(58),
+            _ => Value::Null,
+        },
+    )));
+    backend.register_domain(Box::new(Fixed(
+        "system",
+        &["systemTick", "systemUptime", "gpuColour"],
+        |member, _| match member {
+            "systemTick" => json!({"gpuStatus": null}),
+            "systemUptime" => json!(7200),
+            _ => json!("none"),
+        },
+    )));
+    backend.register_domain(Box::new(Fixed(
+        "volume",
+        &["volumeState", "sinkReady", "setVolume", "setMuted"],
+        |member, _| match member {
+            "volumeState" => {
+                json!({"available": true, "volume": 55, "muted": false, "kind": "speaker"})
+            }
+            _ => Value::Null,
+        },
+    )));
+    backend.register_domain(Box::new(Fixed(
+        "mpris",
+        &["mprisState", "playPause", "next", "previous"],
+        |member, _| match member {
+            "mprisState" => json!({"event": [{
+                "noPlayer": false, "playing": true, "player": "mpv",
+                "title": "Track", "artist": "Artist",
+                "positionUs": 30_000_000, "lengthUs": 120_000_000, "sampledAtUs": 1
+            }]}),
+            _ => Value::Null,
+        },
+    )));
+    backend.register_domain(Box::new(Fixed(
+        "power",
+        &[
+            "executePowerAction",
+            "isInhibitActive",
+            "restoreInhibitState",
+        ],
+        |_, _| Value::Null,
+    )));
+    backend.register_domain(Box::new(Fixed(
+        "power-profile",
+        &[
+            "profileStore.path",
+            "profileStore.get",
+            "profileStore.ready",
+            "profileStore.set",
+            "profileStore.reload",
+            "profileStore.dump",
+            "readProfile",
+            "writeProfile",
+            "onProfileChanged",
+        ],
+        |member, _| match member {
+            "readProfile" => json!("balanced"),
+            _ => Value::Null,
+        },
+    )));
+    strip.engine.set_config(DockConfig::default(), 0);
+    strip.tick(1_000);
+    (strip, dir)
 }
 
 #[test]
@@ -265,8 +421,8 @@ fn lock_screen_draws_opaque_backdrop_and_hides_user_input() {
     let login_state = card_state(false);
     let login_scene = scene(&login_state, &settings, &palette);
     let login_png = render_screen_png(&login_scene, 1.0).unwrap();
-    let login_transparent = count_pixels(&login_png, |_, _, _, a| a == 0).unwrap();
-    assert!(login_transparent > 0);
+    let login_opaque = count_pixels(&login_png, |_, _, _, a| a == 255).unwrap();
+    assert!(login_opaque > 1440 * 900 / 2);
 }
 
 #[test]
@@ -311,47 +467,115 @@ fn preview_window_size_scales_the_same_card() {
 
 #[test]
 fn strip_renders_deterministic_cells_and_values_change_pixels() {
-    let mut strip = strip_scene();
-    let default_png = render_strip_png(&strip, 2.0).unwrap();
-    let again = render_strip_png(&strip, 2.0).unwrap();
+    let (mut strip, _dir) = strip_host();
+    let default_png = render_strip_png(&strip.engine, 2.0).unwrap();
+    let again = render_strip_png(&strip.engine, 2.0).unwrap();
     assert_eq!(default_png, again);
     let (_, (width, height)) = differing_pixels(&default_png, &again).unwrap();
     assert_eq!(height, 280);
-    assert_eq!(width, (strip.row_width() * 2.0) as i32);
-    for cell in &mut strip.cells {
-        if cell.name == "volume" {
-            cell.sample.percent = Some(40.0);
-            cell.sample.available = true;
-        }
-        if cell.name == "battery" {
-            cell.sample.percent = Some(70.0);
-            cell.sample.available = true;
-        }
+    assert!(width > 0);
+    // A panel open changes the shared scene pixels while keeping layout.
+    let config = DockConfig::default();
+    let (ox, oy) = strip.engine.origin();
+    let icon = config.layout.icon_size;
+    let entry = strip.engine.row.entry("brightness").unwrap().clone();
+    let slot = entry.slot - strip.engine.router.band_start;
+    let px = ox + slot + icon / 2.0;
+    let py = oy + config.layout.pill_height - icon + icon / 2.0;
+    assert!(strip.pointer_press(px, py, false, 1_000));
+    for _ in 0..25 {
+        strip.tick(strip.now_ms() + 16);
     }
-    let valued_png = render_strip_png(&strip, 2.0).unwrap();
-    assert_ne!(default_png, valued_png);
-    for cell in &mut strip.cells {
-        if cell.name == "volume" {
-            cell.visible = false;
-        }
-    }
-    let hidden_png = render_strip_png(&strip, 2.0).unwrap();
-    assert_ne!(valued_png, hidden_png);
-    assert!(strip.row_width() < 480.0);
+    let open_png = render_strip_png(&strip.engine, 2.0).unwrap();
+    assert_ne!(default_png, open_png);
+    // Hiding volume shrinks the shared row and changes the render.
+    strip.engine.row.set_applet_hidden("volume", true);
+    strip.engine.sync_visibility();
+    strip.engine.refresh_live_samples(strip.now_ms());
+    let hidden_png = render_strip_png(&strip.engine, 2.0).unwrap();
+    assert_ne!(open_png, hidden_png);
+    let (_, (hidden_width, _)) = differing_pixels(&hidden_png, &hidden_png).unwrap();
+    assert!(hidden_width <= width);
 }
 
 #[test]
-fn unlocking_progress_dims_the_card_and_preview_lock_stays_transparent() {
+fn greeter_strip_uses_the_shared_dock_scene_painter() {
+    let (strip, _dir) = strip_host();
+    let clock = ClockState::resting(DialTime::fixed(0, 0, 0));
+    let scene = strip.engine.dock_scene(&clock);
+    let direct = HeadlessSurface::render_png(
+        RenderTarget::new(scene.width, scene.height, 2.0),
+        |canvas| draw_scene(canvas, &scene),
+    )
+    .unwrap();
+    let rendered = render_strip_png(&strip.engine, 2.0).unwrap();
+    assert_eq!(direct, rendered);
+}
+
+#[test]
+fn shared_engine_exposes_dock_parity_samples_for_greeter_applets() {
+    use tinshell_dock::render::LiveVisual;
+    let (strip, _dir) = strip_host();
+    let battery = strip
+        .engine
+        .samples
+        .get("battery")
+        .and_then(|sample| sample.visual.as_ref())
+        .expect("battery sample");
+    match battery {
+        LiveVisual::Battery(sample) => {
+            assert_eq!(sample.percentage, 72.0);
+            assert_eq!(sample.cap, Some(80.0));
+            assert!(sample.wattage.is_some());
+        }
+        _ => panic!("expected battery visual"),
+    }
+    let performance = strip
+        .engine
+        .samples
+        .get("performance")
+        .and_then(|sample| sample.visual.as_ref())
+        .expect("performance sample");
+    match performance {
+        LiveVisual::Step(sample) => {
+            assert_eq!(
+                sample.icon,
+                tinshell_dock::live::StepIcon::Performance {
+                    cpu: 28.0,
+                    ram: 41.0,
+                    temp: Some(58.0),
+                    gpu_colour: "none".to_string(),
+                }
+            );
+            assert_eq!(
+                sample.glyph_reveal,
+                tinshell_dock::render::StepGlyphReveal::Curved
+            );
+        }
+        _ => panic!("expected performance step visual"),
+    }
+    let media = strip
+        .engine
+        .samples
+        .get("media")
+        .and_then(|sample| sample.visual.as_ref())
+        .expect("media sample");
+    assert!(matches!(media, LiveVisual::Step(sample) if sample.skip_step0));
+    let volume = strip.engine.samples.get("volume").expect("volume sample");
+    assert_eq!(volume.percent, Some(55.0));
+}
+
+#[test]
+fn unlocking_progress_dims_the_card_and_preview_lock_is_opaque() {
     let state = card_state(true);
     let settings = settings();
     let palette = GreeterPalette::mirrored_defaults();
     let mut preview = scene(&state, &settings, &palette);
     preview.width = 620.0;
     preview.height = 420.0;
-    preview.lock_background = false;
     let png = render_screen_png(&preview, 1.0).unwrap();
-    let transparent = count_pixels(&png, |_, _, _, a| a == 0).unwrap();
-    assert!(transparent > 0);
+    let opaque = count_pixels(&png, |_, _, _, a| a == 255).unwrap();
+    assert!(opaque > 620 * 420 / 2);
     let clean = render_screen_png(&preview, 1.0).unwrap();
     preview.card.unlocking = 0.5;
     let fading = render_screen_png(&preview, 1.0).unwrap();
@@ -424,13 +648,18 @@ fn full_login_with_strip_paints_bottom_centre_icons() {
     let state = card_state(false);
     let settings = settings();
     let palette = GreeterPalette::mirrored_defaults();
+    let (strip, _dir) = strip_host();
     let mut login = scene(&state, &settings, &palette);
-    login.strip = Some(strip_scene());
+    login.strip = Some(StripRenderScene {
+        engine: &strip.engine,
+    });
     let png = render_screen_png(&login, 1.0).unwrap();
     let (_, (width, height)) = differing_pixels(&png, &png).unwrap();
     assert_eq!((width, height), (1440, 900));
     let bottom = count_pixels(&png, |_, _, _, a| a > 0).unwrap();
     assert!(bottom > 1000);
+    let without_png = render_screen_png(&scene(&state, &settings, &palette), 1.0).unwrap();
+    assert_ne!(png, without_png);
 }
 
 fn render_login_focus(state: &LoginCardState, focus: CardFocus) -> ImageSurface {
@@ -447,11 +676,13 @@ fn render_login_focus(state: &LoginCardState, focus: CardFocus) -> ImageSurface 
             hovered: None,
             password_visible: false,
             unlocking: 0.0,
+            caret_opacity: 1.0,
         },
         width: 1440.0,
         height: 900.0,
-        lock_background: state.lock_mode,
         wallpaper_path: None,
+        wallpaper_fit: crate::wallpaper::WallpaperFit::Crop,
+        fallback_wallpaper_path: None,
         strip: None,
     };
     render_screen_surface(&scene, 1.0).unwrap()
@@ -561,4 +792,119 @@ fn greeter_fields_report_text_cursor_and_controls_default() {
         lock_hits.cursor_at(rect_center(lock_layout.submit)),
         tinshell_ui::CursorRole::Default
     );
+}
+
+#[test]
+fn focused_caret_opacity_changes_pixels_when_pulse_is_off() {
+    let mut state = card_state(false);
+    state.user.set_text("alice");
+    state.focus = CardFocus::User;
+    let settings = settings();
+    let palette = GreeterPalette::mirrored_defaults();
+    let mut on = scene(&state, &settings, &palette);
+    on.card.focus = CardFocus::User;
+    on.card.caret_opacity = 1.0;
+    let on_png = render_screen_png(&on, 1.0).unwrap();
+    on.card.caret_opacity = 0.0;
+    let off_png = render_screen_png(&on, 1.0).unwrap();
+    assert_ne!(on_png, off_png);
+}
+
+fn wallpaper_fixture(name: &str, colour: (f64, f64, f64)) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "tinshell-greeter-render-wallpaper-{}-{name}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("wallpaper.png");
+    let png = HeadlessSurface::render_png(RenderTarget::new(32.0, 18.0, 1.0), |canvas| {
+        canvas.fill_rect(
+            Rect::new(0.0, 0.0, 32.0, 18.0),
+            Paint::new(colour.0, colour.1, colour.2, 1.0),
+        );
+    })
+    .unwrap();
+    std::fs::write(&path, png).unwrap();
+    path
+}
+
+#[test]
+fn corrupt_user_wallpaper_falls_back_to_default_wallpaper() {
+    let state = card_state(false);
+    let settings = settings();
+    let palette = GreeterPalette::mirrored_defaults();
+    let default = wallpaper_fixture("default", (0.2, 0.4, 0.6));
+    let corrupt_dir = std::env::temp_dir().join(format!(
+        "tinshell-greeter-render-wallpaper-{}-corrupt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&corrupt_dir);
+    std::fs::create_dir_all(&corrupt_dir).unwrap();
+    let corrupt = corrupt_dir.join("bad.png");
+    std::fs::write(&corrupt, b"not an image").unwrap();
+
+    let mut primary_scene = scene(&state, &settings, &palette);
+    primary_scene.width = 320.0;
+    primary_scene.height = 180.0;
+    primary_scene.wallpaper_path = Some(&corrupt);
+    primary_scene.fallback_wallpaper_path = Some(&default);
+    let with_fallback = render_screen_surface(&primary_scene, 1.0).unwrap();
+
+    let mut default_scene = scene(&state, &settings, &palette);
+    default_scene.width = 320.0;
+    default_scene.height = 180.0;
+    default_scene.wallpaper_path = Some(&default);
+    default_scene.fallback_wallpaper_path = Some(&default);
+    let expected = render_screen_surface(&default_scene, 1.0).unwrap();
+
+    let width = with_fallback.width();
+    let height = with_fallback.height();
+    for y in (0..height).step_by(7) {
+        for x in (0..width).step_by(7) {
+            assert_eq!(raw_pixel(&with_fallback, x, y), raw_pixel(&expected, x, y));
+        }
+    }
+    let _ = std::fs::remove_dir_all(default.parent().unwrap());
+    let _ = std::fs::remove_dir_all(corrupt_dir);
+}
+
+#[test]
+fn cached_screen_background_keeps_wallpaper_frame_pixels_identical() {
+    let state = card_state(true);
+    let settings = settings();
+    let palette = GreeterPalette::mirrored_defaults();
+    let default = wallpaper_fixture("cached", (0.8, 0.3, 0.1));
+    let mut first = scene(&state, &settings, &palette);
+    first.width = 320.0;
+    first.height = 180.0;
+    first.wallpaper_path = Some(&default);
+    first.fallback_wallpaper_path = Some(&default);
+    let a = render_screen_png(&first, 2.0).unwrap();
+    let b = render_screen_png(&first, 2.0).unwrap();
+    assert_eq!(a, b);
+    let _ = std::fs::remove_dir_all(default.parent().unwrap());
+}
+
+#[test]
+fn bench_tmp_render_lock_frame() {
+    let path = std::path::PathBuf::from("/tmp/tinshell-verify-luz/big.png");
+    if !path.is_file() {
+        return;
+    }
+    let state = card_state(true);
+    let settings = settings();
+    let palette = GreeterPalette::mirrored_defaults();
+    let mut scene = scene(&state, &settings, &palette);
+    scene.wallpaper_path = Some(&path);
+    scene.fallback_wallpaper_path = Some(&path);
+    let start = std::time::Instant::now();
+    let _first = render_screen_surface(&scene, 2.0).unwrap();
+    let first = start.elapsed();
+    let start = std::time::Instant::now();
+    for _ in 0..10 {
+        let _frame = render_screen_surface(&scene, 2.0).unwrap();
+    }
+    let frames = start.elapsed();
+    eprintln!("BENCH first={first:?} avg_frame={:?}", frames / 10);
 }

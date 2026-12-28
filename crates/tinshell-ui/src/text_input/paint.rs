@@ -48,6 +48,47 @@ mod caret_pulse_tests {
     use super::*;
 
     #[test]
+    fn shared_input_style_keeps_ligatures_off_even_on_prose_style() {
+        let base = TextStyle::new(14.0, tinshell_draw::Paint::new(1.0, 1.0, 1.0, 1.0));
+        assert!(!base.ligatures);
+        assert!(!input_text_style(&base).ligatures);
+        let prose = base.with_ligatures();
+        assert!(prose.ligatures);
+        assert!(!input_text_style(&prose).ligatures);
+    }
+
+    #[test]
+    fn shared_input_paint_disables_contextual_ligatures() {
+        let (_surface, cr) = Canvas::new_surface(1, 1).unwrap();
+        let canvas = Canvas::new(&cr);
+        let mut prose =
+            TextStyle::new(14.0, tinshell_draw::Paint::new(1.0, 1.0, 1.0, 1.0)).with_ligatures();
+        prose.family = "JetBrainsMono Nerd Font".to_string();
+        let field = input_text_style(&prose);
+        let glyphs = |style: &TextStyle| -> Vec<u32> {
+            canvas
+                .pango_layout_logical("->", style)
+                .lines()
+                .iter()
+                .flat_map(|line| line.runs())
+                .flat_map(|run| {
+                    run.glyph_string()
+                        .glyph_info()
+                        .iter()
+                        .map(|info| info.glyph())
+                        .collect::<Vec<u32>>()
+                })
+                .collect()
+        };
+        assert_eq!(glyphs(&field).len(), 2);
+        assert_ne!(
+            glyphs(&field),
+            glyphs(&prose),
+            "input field style must disable calt ligatures on the paint style"
+        );
+    }
+
+    #[test]
     fn caret_pulse_timeline_matches_notes_blink_and_rearms_across_cycles() {
         let mut pulse = TextCaretPulse::default();
         assert_eq!(pulse.opacity(0), 1.0);
@@ -95,6 +136,11 @@ mod caret_pulse_tests {
 /// Shared pointer cursor role for editable text inputs.
 pub const fn text_input_cursor() -> CursorRole {
     CursorRole::Text
+}
+
+/// Shared single-line field style: OpenType ligatures stay off while typing.
+pub fn input_text_style(style: &TextStyle) -> TextStyle {
+    style.clone().without_ligatures()
 }
 
 /// Shared cursor role for an editable text input rectangle.
@@ -150,9 +196,11 @@ pub struct TextFieldPaint<'a> {
 /// Paint one single-line text field's text, placeholder, selection and caret
 /// using the shared text input and caret primitives. Returns the scroll clamp.
 pub fn draw_text_input(canvas: &Canvas, input: &TextInput, paint: &TextFieldPaint<'_>) -> f64 {
-    let text = input.text();
-    let style = paint.text_style;
-    if text.is_empty() {
+    let field_style = input_text_style(paint.text_style);
+    let style = &field_style;
+    let display = input.visible_text();
+    let text = display.as_str();
+    if input.text().is_empty() {
         if let Some(hint) = paint.placeholder {
             let mut hint_style = style.clone();
             hint_style.colour = paint.placeholder_colour;
@@ -173,10 +221,7 @@ pub fn draw_text_input(canvas: &Canvas, input: &TextInput, paint: &TextFieldPain
                 canvas.draw_layout_clipped(
                     paint.inner.x,
                     y,
-                    -1000.0,
-                    y + hint_metrics.ink_y + 0.2,
-                    4000.0,
-                    4000.0,
+                    tinshell_draw::Rect::new(-1000.0, y + hint_metrics.ink_y + 0.2, 4000.0, 4000.0),
                     &hint_layout,
                 );
             } else {
@@ -221,10 +266,7 @@ pub fn draw_text_input(canvas: &Canvas, input: &TextInput, paint: &TextFieldPain
         canvas.draw_layout_clipped(
             paint.inner.x - scroll,
             y,
-            -1000.0,
-            y + metrics.ink_y + 0.25,
-            4000.0,
-            4000.0,
+            tinshell_draw::Rect::new(-1000.0, y + metrics.ink_y + 0.25, 4000.0, 4000.0),
             &layout,
         );
     } else {

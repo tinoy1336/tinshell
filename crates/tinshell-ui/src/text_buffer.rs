@@ -77,6 +77,13 @@ impl TextBuffer {
         self.cursor = end.max(start);
     }
 
+    /// Set both selection endpoints directly, clamping each to the text.
+    pub fn set_selection(&mut self, anchor: usize, cursor: usize) {
+        let count = self.char_count();
+        self.anchor = Some(anchor.min(count));
+        self.cursor = cursor.min(count);
+    }
+
     /// Move the cursor to a character index, optionally extending selection.
     pub fn move_cursor_to(&mut self, index: usize, extend: bool) -> bool {
         let target = index.min(self.char_count());

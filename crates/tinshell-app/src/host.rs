@@ -129,7 +129,7 @@ mod keys;
 use dnd::*;
 use keys::*;
 
-pub(crate) use dnd::start_drag;
+pub(crate) use dnd::{DragRequest, start_drag};
 #[cfg(test)]
 pub(crate) use keys::arm_test_repeat;
 pub(crate) use keys::{emit_due_key_repeats, has_active_key_repeat, key_repeat_wait};
@@ -148,6 +148,8 @@ pub(crate) struct HostShared {
     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     cursor_shape: CursorShapeState,
     session_lock: Option<ext_session_lock_v1::ExtSessionLockV1>,
+    session_lock_locked: bool,
+    session_lock_unlock_sent: bool,
     seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -302,6 +304,25 @@ impl HostShared {
     }
 }
 
+/// Send the destructor matching whether the compositor sent `locked`.
+/// Returns true when a lock object existed and a request was sent.
+pub(crate) fn release_session_lock(shared: &mut HostShared) -> bool {
+    if shared.session_lock_unlock_sent {
+        return false;
+    }
+    let Some(lock) = shared.session_lock.take() else {
+        return false;
+    };
+    if shared.session_lock_locked {
+        lock.unlock_and_destroy();
+    } else {
+        lock.destroy();
+    }
+    shared.session_lock_locked = false;
+    shared.session_lock_unlock_sent = true;
+    true
+}
+
 impl Drop for HostShared {
     fn drop(&mut self) {
         if let Some(active) = self.active_drag_source.take() {
@@ -316,9 +337,7 @@ impl Drop for HostShared {
         if let Some(offer) = self.pending_offer.take() {
             offer.offer.destroy();
         }
-        if let Some(lock) = self.session_lock.take() {
-            lock.unlock_and_destroy();
-        }
+        release_session_lock(self);
         if let Some(seat) = self.seat.take()
             && seat.version() >= 5
         {
@@ -399,6 +418,8 @@ pub(crate) fn bind_globals(
         cursor_shape_device: None,
         cursor_shape: CursorShapeState::default(),
         session_lock: None,
+        session_lock_locked: false,
+        session_lock_unlock_sent: false,
         seat,
         pointer: None,
         keyboard: None,

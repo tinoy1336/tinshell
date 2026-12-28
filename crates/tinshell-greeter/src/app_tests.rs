@@ -1,13 +1,13 @@
 use super::*;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use tinshell_app::AppIdentity;
+use tinshell_dock::DockConfig;
 use tinshell_ipc::{Call, Reply, Request};
 use tinshell_paths::{MapEnv, Paths};
 use tinshell_services::greetd::{GreetdError, Request as GreetdRequest, Response};
 use tinshell_services::pam::{PamOutcome, PamReport};
-use tinshell_window::WindowKind;
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -65,131 +65,6 @@ impl GreeterTransport for FakeTransport {
         }
         Ok(self.responses.remove(0))
     }
-}
-
-struct FakeBatteryDomain {
-    percentage: f64,
-    stored: Option<f64>,
-}
-
-impl tinshell_applets::domains::Domain for FakeBatteryDomain {
-    fn name(&self) -> &'static str {
-        "battery"
-    }
-
-    fn members(&self) -> &'static [&'static str] {
-        &[
-            "batteryState",
-            "chargeThresholdStore.reload",
-            "chargeThresholdStore.get",
-        ]
-    }
-
-    fn call(
-        &mut self,
-        member: &str,
-        _args: &[Value],
-    ) -> Result<Value, tinshell_ipc::applets::AppletError> {
-        match member {
-            "batteryState" => Ok(json!({
-                "percentage": self.percentage,
-                "status": "Discharging",
-                "wattage": null
-            })),
-            "chargeThresholdStore.reload" => Ok(Value::Null),
-            "chargeThresholdStore.get" => Ok(self.stored.map(Value::from).unwrap_or(Value::Null)),
-            other => Err(tinshell_ipc::applets::AppletError {
-                kind: tinshell_ipc::applets::AppletErrorKind::BadArg,
-                message: format!("unexpected battery member {other}"),
-            }),
-        }
-    }
-}
-
-struct FakeFsDomain {
-    threshold: Option<String>,
-}
-
-impl tinshell_applets::domains::Domain for FakeFsDomain {
-    fn name(&self) -> &'static str {
-        "fs"
-    }
-
-    fn members(&self) -> &'static [&'static str] {
-        &[
-            "readFileAsync",
-            "writeFileAsync",
-            "readUserFileAsync",
-            "writeUserFileAsync",
-        ]
-    }
-
-    fn call(
-        &mut self,
-        member: &str,
-        _args: &[Value],
-    ) -> Result<Value, tinshell_ipc::applets::AppletError> {
-        match member {
-            "readFileAsync" => Ok(Value::String(self.threshold.clone().unwrap_or_default())),
-            "writeFileAsync" | "writeUserFileAsync" => Ok(Value::Bool(false)),
-            "readUserFileAsync" => Ok(json!({"ok": false, "contents": ""})),
-            other => Err(tinshell_ipc::applets::AppletError {
-                kind: tinshell_ipc::applets::AppletErrorKind::BadArg,
-                message: format!("unexpected fs member {other}"),
-            }),
-        }
-    }
-}
-
-struct FakeVolumeDomain;
-
-impl tinshell_applets::domains::Domain for FakeVolumeDomain {
-    fn name(&self) -> &'static str {
-        "volume"
-    }
-
-    fn members(&self) -> &'static [&'static str] {
-        &["volumeState", "sinkReady"]
-    }
-
-    fn call(
-        &mut self,
-        member: &str,
-        _args: &[Value],
-    ) -> Result<Value, tinshell_ipc::applets::AppletError> {
-        match member {
-            "volumeState" => {
-                Ok(json!({"available": false, "volume": 0, "muted": false, "kind": "speaker"}))
-            }
-            "sinkReady" => Ok(Value::Bool(false)),
-            other => Err(tinshell_ipc::applets::AppletError {
-                kind: tinshell_ipc::applets::AppletErrorKind::BadArg,
-                message: format!("unexpected volume member {other}"),
-            }),
-        }
-    }
-}
-
-fn isolate_strip_paths(app: &mut GreeterApp, dir: &std::path::Path) {
-    let capacity = dir.join("capacity");
-    std::fs::write(&capacity, "46\n").unwrap();
-    app.strip_paths.battery_capacity = capacity;
-    app.strip_paths.battery_charge_threshold = dir.join("charge_control_end_threshold");
-    app.strip_paths.backlight_dir = dir.join("backlight");
-    app.strip_paths.proc_stat = dir.join("stat");
-    app.strip_paths.proc_meminfo = dir.join("meminfo");
-}
-
-fn open_battery_sample(state: &crate::strip::StripState) -> tinshell_dock::render::BatterySample {
-    state
-        .render_cells()
-        .into_iter()
-        .find(|cell| cell.name == "battery")
-        .and_then(|cell| match cell.visual {
-            Some(tinshell_dock::render::LiveVisual::Battery(sample)) => Some(sample),
-            _ => None,
-        })
-        .expect("open battery sample")
 }
 
 struct FakeAuth {
@@ -298,10 +173,12 @@ fn preview_submit_reports_without_starting_a_session_or_writing_last_user() {
     let mut app =
         GreeterApp::mount_with_sessions(environment, RunMode::PreviewLogin, &[], vec![session()])
             .unwrap();
-    app.card.user.set_text("alice");
-    let message = app.submit_preview().unwrap();
+    app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY)
+        .user
+        .set_text("alice");
+    let message = app.submit_preview_for("greeter-0").unwrap();
     assert_eq!(message, "Preview: would start Hyprland as alice");
-    assert!(!app.card.busy);
+    assert!(!app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY).busy);
     assert!(!greeter_dir.join("last-user").exists());
     assert!(!app.take_handoff_request());
     let _ = std::fs::remove_dir_all(dir);
@@ -649,7 +526,7 @@ fn lock_close_event_marks_the_lock_failed_and_quits() {
 }
 
 #[test]
-fn lock_wallpaper_queries_syncs_in_place_and_paints_the_backdrop() {
+fn lock_wallpaper_queries_publishes_per_user_and_paints_the_backdrop() {
     let environment = env();
     let dir = environment
         .paths
@@ -659,24 +536,33 @@ fn lock_wallpaper_queries_syncs_in_place_and_paints_the_backdrop() {
         .to_path_buf();
     let paths = environment.paths.clone();
     std::fs::create_dir_all(&paths.greeter_dir).unwrap();
+    let users = crate::wallpaper::users_dir(&paths.greeter_dir);
+    std::fs::create_dir_all(&users).unwrap();
     let source = dir.join("current.png");
     std::fs::write(&source, b"new-wallpaper").unwrap();
-    let destination = crate::window::greeter_wallpaper_path(&paths);
-    std::fs::write(&destination, b"old-longer-wallpaper-bytes").unwrap();
     let mut app = GreeterApp::mount_with_sessions(environment, RunMode::Lock, &[], vec![]).unwrap();
+    let owner = crate::login::owner_user_name();
     let source_text = source.to_string_lossy().to_string();
     let queried = app.prepare_lock_wallpaper_with(&mut |argv| {
         assert_eq!(argv, ["awww", "query"]);
-        Some(format!("currently displaying: image: {source_text}\n"))
+        Some(format!(
+            ": eDP-1: 1440x900, scale: 2, currently displaying: image: {source_text}\n"
+        ))
     });
-    assert_eq!(queried.as_deref(), Some(source.as_path()));
-    assert_eq!(app.wallpaper_path.as_deref(), Some(source.as_path()));
-    assert_eq!(std::fs::read(&destination).unwrap(), b"new-wallpaper");
+    let expected = crate::wallpaper::user_wallpaper_path(&paths.greeter_dir, &owner).unwrap();
+    assert_eq!(queried.as_deref(), Some(expected.as_path()));
+    assert_eq!(std::fs::read(&expected).unwrap(), b"new-wallpaper");
+    let source_record = app
+        .wallpapers
+        .get(&owner)
+        .and_then(|source| source.as_ref())
+        .map(|source| source.path.clone());
+    assert_eq!(source_record.as_deref(), Some(expected.as_path()));
     let none = app.prepare_lock_wallpaper_with(&mut |_| None);
-    assert!(none.is_none());
+    assert_eq!(none.as_deref(), Some(expected.as_path()));
     let preview =
         GreeterApp::mount_with_sessions(env(), RunMode::PreviewLock, &[], vec![]).unwrap();
-    assert!(preview.wallpaper_path.is_none());
+    assert!(preview.wallpaper_for_card(preview.status_card()).is_none());
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -691,8 +577,10 @@ fn preview_lock_submit_reports_unlock_message_without_pam() {
         .to_path_buf();
     let mut app =
         GreeterApp::mount_with_sessions(environment, RunMode::PreviewLock, &[], vec![]).unwrap();
-    app.card.user.set_text("owner");
-    let message = app.submit_preview().unwrap();
+    app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY)
+        .user
+        .set_text("owner");
+    let message = app.submit_preview_for("greeter-0").unwrap();
     assert_eq!(message, "Preview: unlock (PAM not invoked)");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -709,8 +597,12 @@ fn login_submit_writes_last_user_and_sets_handoff_on_success() {
     let last_user_path = environment.paths.greeter_last_user_path();
     let mut app =
         GreeterApp::mount_with_sessions(environment, RunMode::Login, &[], vec![session()]).unwrap();
-    app.card.user.set_text("alice");
-    app.card.password.set_text("secret");
+    app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY)
+        .user
+        .set_text("alice");
+    app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY)
+        .password
+        .set_text("secret");
     let mut transport = FakeTransport {
         responses: vec![
             Response::AuthMessage {
@@ -722,16 +614,23 @@ fn login_submit_writes_last_user_and_sets_handoff_on_success() {
         ],
         requests: Vec::new(),
     };
-    let outcome = app.submit_login_with(&mut transport).unwrap();
-    assert!(matches!(outcome, LoginOutcome::SessionStarted { .. }));
+    let outcome = app.submit_login_for("greeter-0", &mut transport).unwrap();
+    assert!(matches!(outcome, AuthOutcome::SessionStarted { .. }));
     assert_eq!(std::fs::read_to_string(&last_user_path).unwrap(), "alice\n");
     assert_eq!(
-        app.card.status.as_ref().map(|status| status.text.as_str()),
+        app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY)
+            .status
+            .as_ref()
+            .map(|status| status.text.as_str()),
         Some("Logging in...")
     );
     assert!(app.take_handoff_request());
     assert!(!app.take_handoff_request());
-    assert_eq!(app.card.last_user, "alice");
+    assert_eq!(
+        app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY)
+            .last_user,
+        "alice"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -745,8 +644,12 @@ fn lock_submit_uses_injected_pam_and_defers_quit() {
         .unwrap()
         .to_path_buf();
     let mut app = GreeterApp::mount_with_sessions(environment, RunMode::Lock, &[], vec![]).unwrap();
-    app.card.user.set_text("owner");
-    app.card.password.set_text("wrong");
+    app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY)
+        .user
+        .set_text("owner");
+    app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY)
+        .password
+        .set_text("wrong");
     let mut auth = FakeAuth {
         report: PamReport {
             outcome: PamOutcome::AuthFailed,
@@ -754,11 +657,16 @@ fn lock_submit_uses_injected_pam_and_defers_quit() {
             message: "Authentication failure".into(),
         },
     };
-    let outcome = app.submit_lock_with(&mut auth).unwrap();
-    assert!(matches!(outcome, LockAuthOutcome::Failed(_)));
-    assert!(app.card.error_state);
-    assert!(!app.card.busy);
-    app.card.password.set_text("secret");
+    let outcome = app.submit_lock_for("greeter-0", &mut auth).unwrap();
+    assert!(matches!(outcome, AuthOutcome::AuthFailed(_)));
+    assert!(
+        app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY)
+            .error_state
+    );
+    assert!(!app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY).busy);
+    app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY)
+        .password
+        .set_text("secret");
     let mut ok = FakeAuth {
         report: PamReport {
             outcome: PamOutcome::Success,
@@ -766,12 +674,335 @@ fn lock_submit_uses_injected_pam_and_defers_quit() {
             message: "success".into(),
         },
     };
-    let outcome = app.submit_lock_with(&mut ok).unwrap();
-    assert_eq!(outcome, LockAuthOutcome::Unlocked);
+    let outcome = app.submit_lock_for("greeter-0", &mut ok).unwrap();
+    assert_eq!(outcome, AuthOutcome::Unlocked);
     assert_eq!(app.unlock_effect(), LockEffect::DeferQuit);
     assert!(app.take_deferred_quit());
     assert!(!app.env.paths.greeter_last_user_path().exists());
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[derive(Clone)]
+struct EngineFakes {
+    power_actions: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+struct GateBattery {
+    percentage: f64,
+    threshold: Option<f64>,
+}
+impl tinshell_applets::domains::Domain for GateBattery {
+    fn name(&self) -> &'static str {
+        "battery"
+    }
+    fn members(&self) -> &'static [&'static str] {
+        &[
+            "batteryState",
+            "chargeThresholdStore.reload",
+            "chargeThresholdStore.get",
+            "chargeThresholdStore.set",
+        ]
+    }
+    fn call(
+        &mut self,
+        member: &str,
+        args: &[Value],
+    ) -> Result<Value, tinshell_ipc::applets::AppletError> {
+        Ok(match member {
+            "batteryState" => json!({
+                "percentage": self.percentage,
+                "status": "Discharging",
+                "wattage": 4.5
+            }),
+            "chargeThresholdStore.reload" => Value::Null,
+            "chargeThresholdStore.get" => self.threshold.map(Value::from).unwrap_or(Value::Null),
+            "chargeThresholdStore.set" => {
+                self.threshold = args.get(1).and_then(Value::as_f64);
+                Value::Bool(true)
+            }
+            _ => Value::Null,
+        })
+    }
+}
+
+struct GateFs {
+    threshold: Option<String>,
+}
+impl tinshell_applets::domains::Domain for GateFs {
+    fn name(&self) -> &'static str {
+        "fs"
+    }
+    fn members(&self) -> &'static [&'static str] {
+        &[
+            "readFileAsync",
+            "writeFileAsync",
+            "readUserFileAsync",
+            "writeUserFileAsync",
+        ]
+    }
+    fn call(
+        &mut self,
+        member: &str,
+        _args: &[Value],
+    ) -> Result<Value, tinshell_ipc::applets::AppletError> {
+        Ok(match member {
+            "readFileAsync" => Value::String(self.threshold.clone().unwrap_or_default()),
+            "writeFileAsync" => Value::Bool(true),
+            "readUserFileAsync" => json!({"ok": false, "contents": ""}),
+            "writeUserFileAsync" => Value::Bool(false),
+            _ => Value::Null,
+        })
+    }
+}
+
+struct GateBrightness {
+    screen: f64,
+    error: Option<String>,
+    writes: Arc<std::sync::Mutex<Vec<f64>>>,
+}
+impl tinshell_applets::domains::Domain for GateBrightness {
+    fn name(&self) -> &'static str {
+        "brightness"
+    }
+    fn members(&self) -> &'static [&'static str] {
+        &["brightnessState", "setScreenBrightness"]
+    }
+    fn call(
+        &mut self,
+        member: &str,
+        args: &[Value],
+    ) -> Result<Value, tinshell_ipc::applets::AppletError> {
+        if member == "brightnessState" {
+            return Ok(json!({"screen": self.screen}));
+        }
+        let value = args.first().and_then(Value::as_f64).unwrap_or(0.0);
+        self.writes.lock().unwrap().push(value);
+        if let Some(message) = &self.error {
+            return Err(tinshell_ipc::applets::AppletError {
+                kind: tinshell_ipc::applets::AppletErrorKind::CallFailed,
+                message: message.clone(),
+            });
+        }
+        self.screen = value;
+        Ok(Value::Null)
+    }
+}
+
+struct GateCpu;
+impl tinshell_applets::domains::Domain for GateCpu {
+    fn name(&self) -> &'static str {
+        "cpu"
+    }
+    fn members(&self) -> &'static [&'static str] {
+        &["cpuUtilization", "ramUtilization", "cpuTemperature"]
+    }
+    fn call(
+        &mut self,
+        member: &str,
+        _args: &[Value],
+    ) -> Result<Value, tinshell_ipc::applets::AppletError> {
+        Ok(match member {
+            "cpuUtilization" => json!(25),
+            "ramUtilization" => json!(40),
+            "cpuTemperature" => json!(55),
+            _ => Value::Null,
+        })
+    }
+}
+
+struct GateSystem;
+impl tinshell_applets::domains::Domain for GateSystem {
+    fn name(&self) -> &'static str {
+        "system"
+    }
+    fn members(&self) -> &'static [&'static str] {
+        &["systemTick", "systemUptime", "gpuColour"]
+    }
+    fn call(
+        &mut self,
+        member: &str,
+        _args: &[Value],
+    ) -> Result<Value, tinshell_ipc::applets::AppletError> {
+        Ok(match member {
+            "systemTick" => json!({"gpuStatus": null}),
+            "systemUptime" => json!(3600),
+            "gpuColour" => json!("none"),
+            _ => Value::Null,
+        })
+    }
+}
+
+struct GateVolume {
+    available: bool,
+}
+impl tinshell_applets::domains::Domain for GateVolume {
+    fn name(&self) -> &'static str {
+        "volume"
+    }
+    fn members(&self) -> &'static [&'static str] {
+        &["volumeState", "sinkReady", "setVolume", "setMuted"]
+    }
+    fn call(
+        &mut self,
+        member: &str,
+        _args: &[Value],
+    ) -> Result<Value, tinshell_ipc::applets::AppletError> {
+        Ok(match member {
+            "volumeState" => json!({
+                "available": self.available,
+                "volume": 42,
+                "muted": false,
+                "kind": "speaker"
+            }),
+            "sinkReady" => json!(self.available),
+            _ => Value::Null,
+        })
+    }
+}
+
+struct GateMpris {
+    player: Arc<std::sync::Mutex<Option<Value>>>,
+}
+impl tinshell_applets::domains::Domain for GateMpris {
+    fn name(&self) -> &'static str {
+        "mpris"
+    }
+    fn members(&self) -> &'static [&'static str] {
+        &["mprisState", "playPause", "next", "previous"]
+    }
+    fn call(
+        &mut self,
+        member: &str,
+        _args: &[Value],
+    ) -> Result<Value, tinshell_ipc::applets::AppletError> {
+        if member != "mprisState" {
+            return Ok(Value::Null);
+        }
+        let state = self.player.lock().unwrap().clone();
+        Ok(match state {
+            Some(value) => json!({"event": [value]}),
+            None => json!({"event": [{
+                "noPlayer": true,
+                "playing": false,
+                "player": "",
+                "title": "",
+                "artist": "",
+                "positionUs": 0,
+                "lengthUs": 0,
+                "sampledAtUs": 1
+            }]}),
+        })
+    }
+}
+
+struct GatePower {
+    error: Option<String>,
+    actions: Arc<std::sync::Mutex<Vec<String>>>,
+}
+impl tinshell_applets::domains::Domain for GatePower {
+    fn name(&self) -> &'static str {
+        "power"
+    }
+    fn members(&self) -> &'static [&'static str] {
+        &[
+            "executePowerAction",
+            "isInhibitActive",
+            "restoreInhibitState",
+        ]
+    }
+    fn call(
+        &mut self,
+        member: &str,
+        args: &[Value],
+    ) -> Result<Value, tinshell_ipc::applets::AppletError> {
+        match member {
+            "executePowerAction" => {
+                if let Some(action) = args.first().and_then(Value::as_str) {
+                    self.actions.lock().unwrap().push(action.to_string());
+                }
+                match &self.error {
+                    Some(message) => Err(tinshell_ipc::applets::AppletError {
+                        kind: tinshell_ipc::applets::AppletErrorKind::CallFailed,
+                        message: message.clone(),
+                    }),
+                    None => Ok(Value::Null),
+                }
+            }
+            "isInhibitActive" => Ok(json!(false)),
+            _ => Ok(Value::Null),
+        }
+    }
+}
+
+struct GatePowerProfile {
+    profile: String,
+}
+impl tinshell_applets::domains::Domain for GatePowerProfile {
+    fn name(&self) -> &'static str {
+        "power-profile"
+    }
+    fn members(&self) -> &'static [&'static str] {
+        &[
+            "profileStore.path",
+            "profileStore.get",
+            "profileStore.ready",
+            "profileStore.set",
+            "profileStore.reload",
+            "profileStore.dump",
+            "readProfile",
+            "writeProfile",
+            "onProfileChanged",
+        ]
+    }
+    fn call(
+        &mut self,
+        member: &str,
+        _args: &[Value],
+    ) -> Result<Value, tinshell_ipc::applets::AppletError> {
+        Ok(match member {
+            "readProfile" => json!(self.profile),
+            "profileStore.get" => json!(false),
+            _ => Value::Null,
+        })
+    }
+}
+
+fn install_engine_fakes(
+    app: &mut GreeterApp,
+    player: Option<Value>,
+    power_error: Option<&str>,
+    brightness_error: Option<&str>,
+) -> EngineFakes {
+    let backend = &mut app.strip.engine.backend;
+    let power_actions = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let brightness_writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    backend.register_domain(Box::new(GateBattery {
+        percentage: 46.0,
+        threshold: Some(60.0),
+    }));
+    backend.register_domain(Box::new(GateFs {
+        threshold: Some("50\n".to_string()),
+    }));
+    backend.register_domain(Box::new(GateBrightness {
+        screen: 70.0,
+        error: brightness_error.map(str::to_string),
+        writes: Arc::clone(&brightness_writes),
+    }));
+    backend.register_domain(Box::new(GateCpu));
+    backend.register_domain(Box::new(GateSystem));
+    backend.register_domain(Box::new(GateVolume { available: true }));
+    backend.register_domain(Box::new(GateMpris {
+        player: Arc::new(std::sync::Mutex::new(player)),
+    }));
+    backend.register_domain(Box::new(GatePower {
+        error: power_error.map(str::to_string),
+        actions: Arc::clone(&power_actions),
+    }));
+    backend.register_domain(Box::new(GatePowerProfile {
+        profile: "balanced".to_string(),
+    }));
+    let _ = brightness_writes;
+    EngineFakes { power_actions }
 }
 
 #[test]
@@ -785,271 +1016,72 @@ fn backend_values_gate_strip_cells_and_keep_power_visible() {
         .to_path_buf();
     let mut app =
         GreeterApp::mount_with_sessions(environment, RunMode::Login, &[], vec![session()]).unwrap();
-    let visible = app.strip.state.visible_names();
-    assert!(visible.contains(&"power".to_string()));
-    assert!(!visible.contains(&"battery".to_string()));
-    app.apply_strip_value(
-        "battery",
-        "batteryState",
-        &json!({"percentage": 70, "status": "Discharging"}),
+    install_engine_fakes(&mut app, None, None, None);
+    app.advance_strip(1_000);
+    let visible = app.strip.visible_names();
+    assert_eq!(
+        visible,
+        vec!["battery", "performance", "brightness", "power"]
     );
-    app.apply_strip_value("brightness", "brightnessState", &json!({"screen": 60}));
-    let visible = app.strip.state.visible_names();
-    assert!(visible.contains(&"battery".to_string()));
-    assert!(visible.contains(&"brightness".to_string()));
-    app.apply_strip_value(
-        "mpris",
-        "mprisState",
-        &json!({"event": [{
-            "noPlayer": false,
-            "playing": true,
-            "player": "spotify",
-            "title": "Track One",
-            "artist": "Artist",
-            "positionUs": 30_000_000,
-            "lengthUs": 100_000_000,
-            "sampledAtUs": 1
-        }]}),
-    );
-    let visible = app.strip.state.visible_names();
+    assert!(!visible.contains(&"media".to_string()));
+    assert!(!visible.contains(&"volume".to_string()));
+
+    let player = json!({
+        "noPlayer": false,
+        "playing": true,
+        "player": "spotify",
+        "title": "Track One",
+        "artist": "Artist",
+        "positionUs": 30_000_000,
+        "lengthUs": 100_000_000,
+        "sampledAtUs": 1
+    });
+    app.strip
+        .engine
+        .backend
+        .register_domain(Box::new(GateMpris {
+            player: Arc::new(std::sync::Mutex::new(Some(player))),
+        }));
+    app.refresh_local_strip(2_000);
+    for step in 1..=60u64 {
+        app.advance_strip(2_000 + step * 16);
+    }
+    let visible = app.strip.visible_names();
     assert!(visible.contains(&"media".to_string()));
     assert!(visible.contains(&"volume".to_string()));
-    let media = app.strip.state.samples.get("media").unwrap();
-    assert!(media.available);
-    assert_eq!(media.glyph.as_deref(), Some("pause"));
-    assert_eq!(media.percent, Some(30.0));
-    assert_eq!(app.strip.state.media.player, "spotify");
-    assert_eq!(app.strip.state.media.title, "Track One");
-    assert!(app.strip.state.media.playing);
-    assert!(!app.strip.state.media.no_player);
-    let cells = app.strip.state.render_cells();
-    assert!(cells.iter().any(|cell| {
-        cell.name == "media"
-            && matches!(
-                cell.visual,
-                Some(tinshell_dock::render::LiveVisual::Step(ref step))
-                    if matches!(
-                        step.icon,
-                        tinshell_dock::live::StepIcon::Media { playing: true, .. }
-                    )
+    let media = app.strip.engine.samples.get("media").unwrap();
+    assert!(matches!(
+        media.visual,
+        Some(tinshell_dock::render::LiveVisual::Step(ref step))
+            if matches!(
+                step.icon,
+                tinshell_dock::live::StepIcon::Media { playing: true, .. }
             )
-    }));
-    app.apply_strip_value(
-        "mpris",
-        "mprisState",
-        &json!({"event": [{
-            "noPlayer": true,
-            "playing": false,
-            "player": "",
-            "title": "",
-            "artist": "",
-            "positionUs": 0,
-            "lengthUs": 0,
-            "sampledAtUs": 2
-        }]}),
-    );
-    let visible = app.strip.state.visible_names();
+    ));
+    assert_eq!(app.strip.engine.models.media.title, "Track One");
+    assert_eq!(app.strip.engine.models.media.player, "spotify");
+    let png = app.render_png(1.0).unwrap();
+    assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+
+    app.strip
+        .engine
+        .backend
+        .register_domain(Box::new(GateMpris {
+            player: Arc::new(std::sync::Mutex::new(None)),
+        }));
+    app.refresh_local_strip(3_000);
+    for step in 1..=60u64 {
+        app.advance_strip(3_000 + step * 16);
+    }
+    let visible = app.strip.visible_names();
     assert!(!visible.contains(&"media".to_string()));
     assert!(!visible.contains(&"volume".to_string()));
     assert!(visible.contains(&"power".to_string()));
-    assert!(app.strip.state.media.no_player);
-    assert_eq!(
-        app.strip
-            .state
-            .cells
-            .iter()
-            .find(|cell| cell.name == "media")
-            .map(|cell| cell.deactivated),
-        Some(true)
-    );
-    assert_eq!(
-        app.strip.state.samples.get("media").map(|s| s.available),
-        Some(false)
-    );
-    app.apply_strip_value("volume", "volumeState", &json!({"available": false}));
-    assert_eq!(
-        app.strip.state.samples.get("volume").map(|s| s.available),
-        Some(false)
-    );
-    let png = app.render_png(1.0).unwrap();
-    assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
-    assert!(app.refresh_local_strip(1_000));
-    assert!(!app.refresh_local_strip(1_500));
-    assert!(app.refresh_local_strip(2_000));
     let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
-fn poll_session_socket_unwraps_envelopes_for_no_player_and_playing() {
-    use std::os::unix::net::UnixListener;
-    use tinshell_ipc::applets::{AppletEnvelope, ClientFrame, ServerFrame};
-
-    let environment = env();
-    let dir = environment
-        .paths
-        .greeter_dir
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut app = GreeterApp::mount_with_sessions(environment, RunMode::Lock, &[], vec![]).unwrap();
-    let socket = dir.join("applets-test.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    let replies = [
-        json!({"event": [{
-            "noPlayer": true,
-            "playing": false,
-            "player": "",
-            "title": "",
-            "artist": "",
-            "positionUs": 0,
-            "lengthUs": 0,
-            "sampledAtUs": 1
-        }]}),
-        json!({"event": [{
-            "noPlayer": false,
-            "playing": true,
-            "player": "mpv",
-            "title": "Episode",
-            "artist": "Show",
-            "positionUs": 10_000_000,
-            "lengthUs": 40_000_000,
-            "sampledAtUs": 2
-        }]}),
-    ];
-    let server = std::thread::spawn(move || {
-        for reply in replies {
-            let (mut stream, _) = listener.accept().unwrap();
-            let hello = tinshell_ipc::read_frame::<_, ClientFrame>(
-                &mut stream,
-                tinshell_ipc::MAX_FRAME_BYTES,
-            )
-            .unwrap();
-            let ClientFrame::Hello { id, proto } = hello else {
-                panic!("expected hello");
-            };
-            tinshell_ipc::write_frame(
-                &mut stream,
-                &ServerFrame::Hello {
-                    id,
-                    proto,
-                    pid: 1,
-                    user: "greeter".into(),
-                    build: None,
-                },
-                tinshell_ipc::MAX_FRAME_BYTES,
-            )
-            .unwrap();
-            let request = tinshell_ipc::read_frame::<_, ClientFrame>(
-                &mut stream,
-                tinshell_ipc::MAX_FRAME_BYTES,
-            )
-            .unwrap();
-            let ClientFrame::Request {
-                id, domain, member, ..
-            } = request
-            else {
-                panic!("expected request");
-            };
-            assert_eq!((domain.as_str(), member.as_str()), ("mpris", "mprisState"));
-            tinshell_ipc::write_frame(
-                &mut stream,
-                &ServerFrame::Reply {
-                    id,
-                    envelope: AppletEnvelope::ok(reply),
-                },
-                tinshell_ipc::MAX_FRAME_BYTES,
-            )
-            .unwrap();
-        }
-    });
-    app.session_socket = crate::strip::SessionSocketClient::new(&socket)
-        .with_timeout(std::time::Duration::from_secs(3));
-
-    assert!(app.poll_session_socket());
-    assert!(app.strip.state.media.no_player);
-    assert!(
-        !app.strip
-            .state
-            .visible_names()
-            .contains(&"media".to_string())
-    );
-    assert!(
-        !app.strip
-            .state
-            .visible_names()
-            .contains(&"volume".to_string())
-    );
-    let media_cell = app
-        .strip
-        .state
-        .cells
-        .iter()
-        .find(|cell| cell.name == "media")
-        .unwrap();
-    assert!(media_cell.deactivated);
-
-    assert!(app.poll_session_socket());
-    assert!(!app.strip.state.media.no_player);
-    assert!(app.strip.state.media.playing);
-    assert_eq!(app.strip.state.media.player, "mpv");
-    assert_eq!(app.strip.state.media.title, "Episode");
-    let visible = app.strip.state.visible_names();
-    assert!(visible.contains(&"media".to_string()));
-    assert!(visible.contains(&"volume".to_string()));
-    server.join().unwrap();
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn volume_probe_is_requested_only_as_a_safety_poll() {
-    use tinshell_applets::domains::Domain;
-
-    struct CountingVolume {
-        calls: Arc<AtomicUsize>,
-    }
-    impl Domain for CountingVolume {
-        fn name(&self) -> &'static str {
-            "volume"
-        }
-        fn members(&self) -> &'static [&'static str] {
-            &["volumeState"]
-        }
-        fn call(
-            &mut self,
-            _member: &str,
-            _args: &[Value],
-        ) -> Result<Value, tinshell_ipc::applets::AppletError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(json!({"available": true, "volume": 40, "muted": false, "kind": "speaker"}))
-        }
-    }
-
-    let environment = env();
-    let dir = environment
-        .paths
-        .greeter_dir
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let mut app = GreeterApp::mount_with_sessions(environment, RunMode::Lock, &[], vec![]).unwrap();
-    let calls = Arc::new(AtomicUsize::new(0));
-    app.backend.register_domain(Box::new(CountingVolume {
-        calls: Arc::clone(&calls),
-    }));
-    assert!(app.refresh_local_strip(1_000));
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    for now in [2_000, 3_000, 4_000, 5_000] {
-        assert!(app.refresh_local_strip(now));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-    assert!(app.refresh_local_strip(6_000));
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn greeter_battery_reads_live_sysfs_threshold_over_stale_store() {
+fn greeter_battery_prefers_machine_store_over_sysfs() {
     let environment = env();
     let dir = environment
         .paths
@@ -1060,30 +1092,18 @@ fn greeter_battery_reads_live_sysfs_threshold_over_stale_store() {
     let mut app =
         GreeterApp::mount_with_sessions(environment, RunMode::PreviewLogin, &[], vec![session()])
             .unwrap();
-    app.backend.register_domain(Box::new(FakeBatteryDomain {
-        percentage: 46.0,
-        stored: Some(100.0),
-    }));
-    app.backend.register_domain(Box::new(FakeFsDomain {
-        threshold: Some("50\n".to_string()),
-    }));
-    app.backend.register_domain(Box::new(FakeVolumeDomain));
-    isolate_strip_paths(&mut app, &dir);
-
-    assert!(app.refresh_local_strip(1_000));
-    assert!(
-        app.strip
-            .state
-            .visible_names()
-            .contains(&"battery".to_string())
-    );
-    app.strip.state.open_panel("battery");
-    app.advance_strip(1_300);
-    let sample = open_battery_sample(&app.strip.state);
-    assert_eq!(sample.percentage, 46.0);
-    assert_eq!(sample.value, 50.0);
-    assert_eq!(sample.text_value, 50.0);
-    assert_eq!(sample.cap, Some(50.0));
+    install_engine_fakes(&mut app, None, None, None);
+    app.advance_strip(1_000);
+    assert!(app.strip.visible_names().contains(&"battery".to_string()));
+    let battery = app.strip.engine.samples.get("battery").unwrap();
+    match battery.visual.as_ref().expect("battery sample") {
+        tinshell_dock::render::LiveVisual::Battery(sample) => {
+            assert_eq!(sample.percentage, 46.0);
+            assert_eq!(sample.cap, Some(60.0));
+            assert!(sample.wattage.is_some());
+        }
+        _ => panic!("expected battery sample"),
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1099,27 +1119,24 @@ fn greeter_battery_threshold_falls_back_to_store_when_sysfs_unreadable() {
     let mut app =
         GreeterApp::mount_with_sessions(environment, RunMode::PreviewLogin, &[], vec![session()])
             .unwrap();
-    app.backend.register_domain(Box::new(FakeBatteryDomain {
-        percentage: 46.0,
-        stored: Some(60.0),
-    }));
-    app.backend
-        .register_domain(Box::new(FakeFsDomain { threshold: None }));
-    app.backend.register_domain(Box::new(FakeVolumeDomain));
-    isolate_strip_paths(&mut app, &dir);
-
-    assert!(app.refresh_local_strip(1_000));
-    app.strip.state.open_panel("battery");
-    app.advance_strip(1_300);
-    let sample = open_battery_sample(&app.strip.state);
-    assert_eq!(sample.value, 60.0);
-    assert_eq!(sample.text_value, 60.0);
-    assert_eq!(sample.cap, Some(60.0));
+    install_engine_fakes(&mut app, None, None, None);
+    app.strip
+        .engine
+        .backend
+        .register_domain(Box::new(GateFs { threshold: None }));
+    app.advance_strip(1_000);
+    let battery = app.strip.engine.samples.get("battery").unwrap();
+    match battery.visual.as_ref().expect("battery sample") {
+        tinshell_dock::render::LiveVisual::Battery(sample) => {
+            assert_eq!(sample.cap, Some(60.0));
+        }
+        _ => panic!("expected battery sample"),
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
-fn greeter_battery_threshold_defaults_unverified_when_sources_missing() {
+fn window_pointer_events_drive_strip_panels_and_keep_card_clicks() {
     let environment = env();
     let dir = environment
         .paths
@@ -1130,22 +1147,135 @@ fn greeter_battery_threshold_defaults_unverified_when_sources_missing() {
     let mut app =
         GreeterApp::mount_with_sessions(environment, RunMode::PreviewLogin, &[], vec![session()])
             .unwrap();
-    app.backend.register_domain(Box::new(FakeBatteryDomain {
-        percentage: 46.0,
-        stored: None,
-    }));
-    app.backend
-        .register_domain(Box::new(FakeFsDomain { threshold: None }));
-    app.backend.register_domain(Box::new(FakeVolumeDomain));
-    isolate_strip_paths(&mut app, &dir);
+    let fakes = install_engine_fakes(&mut app, None, None, None);
+    app.advance_strip(1_000);
+    let key = app.window_bindings()[0].key.clone();
+    let config = DockConfig::default();
+    let geometry = tinshell_dock::layout::dock_geometry("bottom-middle", &config.layout);
+    let icon = config.layout.icon_size;
+    let pill = config.layout.pill_height;
+    let (ox, oy) = app.strip.engine.origin();
+    let entry = app.strip.engine.row.entry("power").unwrap().clone();
+    let slot = entry.slot - app.strip.engine.router.band_start;
+    let power_x = ox + slot + icon / 2.0;
+    let power_y = oy + pill - icon + icon / 2.0;
+    let pointer = |kind: PointerKind, x: f64, y: f64| WindowEvent::Pointer {
+        window: tinshell_app::WindowId(1),
+        kind,
+        source: tinshell_app::InputSource::Pointer,
+        x,
+        y,
+        modifiers: Default::default(),
+        serial: None,
+    };
+    let closed_frame = app.render_png(1.0).unwrap();
+    app.window_event(&key, &pointer(PointerKind::Press(0x110), power_x, power_y));
+    assert_eq!(app.strip.panel_name(), Some("power"));
+    let start = app.strip.now_ms();
+    app.advance_strip(start + config.timing.pill_anim as u64 + 1);
+    let open_frame = app.render_png(1.0).unwrap();
+    assert_ne!(closed_frame, open_frame);
+    app.window_event(
+        &key,
+        &pointer(PointerKind::Release(0x110), power_x, power_y),
+    );
 
-    assert!(app.refresh_local_strip(1_000));
-    app.strip.state.open_panel("battery");
-    app.advance_strip(1_300);
-    let sample = open_battery_sample(&app.strip.state);
-    assert_eq!(sample.value, 100.0);
-    assert_eq!(sample.text_value, 100.0);
-    assert_eq!(sample.cap, None);
+    let shutdown_y =
+        oy + tinshell_dock::panels::value_to_icon_centre_y(&config, &geometry, 3.0, 0.0, 3.0);
+    app.window_event(
+        &key,
+        &pointer(PointerKind::Press(0x110), power_x, shutdown_y),
+    );
+    app.window_event(
+        &key,
+        &pointer(PointerKind::Release(0x110), power_x, shutdown_y),
+    );
+    for step in 1..=15 {
+        let now = app.strip.now_ms() + step * 16;
+        app.advance_strip(now);
+    }
+    assert_eq!(fakes.power_actions.lock().unwrap().as_slice(), ["shutdown"]);
+
+    let eye_point = crate::render::widget_centre(
+        &app.card_layout(),
+        tinshell_ui::WidgetId(crate::render::ID_EYE),
+    )
+    .unwrap();
+    let now = app.strip.now_ms();
+    app.advance_strip(now);
+    app.window_event(
+        &key,
+        &pointer(PointerKind::Release(0x110), eye_point.x, eye_point.y),
+    );
+    assert!(
+        app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY)
+            .password_visible()
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn strip_pointer_open_animates_panel_and_leave_grace_closes_it() {
+    let environment = env();
+    let dir = environment
+        .paths
+        .greeter_dir
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let mut app =
+        GreeterApp::mount_with_sessions(environment, RunMode::PreviewLogin, &[], vec![session()])
+            .unwrap();
+    install_engine_fakes(&mut app, None, None, None);
+    app.advance_strip(1_000);
+    let key = app.window_bindings()[0].key.clone();
+    let config = DockConfig::default();
+    let icon = config.layout.icon_size;
+    let pill = config.layout.pill_height;
+    let (ox, oy) = app.strip.engine.origin();
+    let entry = app.strip.engine.row.entry("power").unwrap().clone();
+    let slot = entry.slot - app.strip.engine.router.band_start;
+    let power_x = ox + slot + icon / 2.0;
+    let power_y = oy + pill - icon + icon / 2.0;
+    let pointer = |kind: PointerKind, x: f64, y: f64| WindowEvent::Pointer {
+        window: tinshell_app::WindowId(1),
+        kind,
+        source: tinshell_app::InputSource::Pointer,
+        x,
+        y,
+        modifiers: Default::default(),
+        serial: None,
+    };
+    let start = app.strip.now_ms();
+    app.window_event(&key, &pointer(PointerKind::Press(0x110), power_x, power_y));
+    assert_eq!(app.strip.panel_name(), Some("power"));
+    app.window_event(
+        &key,
+        &pointer(PointerKind::Release(0x110), power_x, power_y),
+    );
+    assert!(app.strip.engine.live.panel.is_animating());
+    let pill_anim = config.timing.pill_anim as u64;
+    let mut frames = 0usize;
+    while app.strip.engine.live.panel.is_animating() {
+        assert!(frames < 100, "open animation did not settle");
+        let next = app.strip.now_ms() + 16;
+        app.advance_strip(next);
+        frames += 1;
+    }
+    assert!(frames >= 17, "open frames {frames}");
+    assert!(app.strip.now_ms() >= start + pill_anim);
+    assert_eq!(app.strip.engine.live.panel.growth, 1.0);
+
+    app.window_event(&key, &pointer(PointerKind::Leave, power_x, 0.0));
+    assert!(app.strip.engine.live.panel.leave_deadline_ms.is_some());
+    let mut close_frames = 0usize;
+    while app.strip.panel_name().is_some() {
+        assert!(close_frames < 200, "close animation did not settle");
+        let next = app.strip.now_ms() + 16;
+        app.advance_strip(next);
+        close_frames += 1;
+    }
+    assert_eq!(app.strip.panel_name(), None);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1163,11 +1293,15 @@ fn window_specs_follow_the_run_mode_and_development_names() {
     let specs = login.window_specs();
     assert_eq!(specs.len(), 1);
     match &specs[0].kind {
-        WindowKind::Layer(layer) => {
+        tinshell_window::WindowKind::Layer(layer) => {
             assert!(layer.namespace.starts_with("tinshell-v2-dev-"));
             assert_eq!(
                 layer.keyboard,
                 tinshell_window::KeyboardInteractivity::Exclusive
+            );
+            assert!(
+                !layer.blur_region.is_empty(),
+                "login layer carries the strip pill blur region"
             );
         }
         other => panic!("expected layer window, got {other:?}"),
@@ -1177,12 +1311,15 @@ fn window_specs_follow_the_run_mode_and_development_names() {
     lock.set_outputs(vec!["DP-1".into(), "HDMI-A-1".into()]);
     let specs = lock.window_specs();
     assert_eq!(specs.len(), 2);
-    assert!(matches!(specs[0].kind, WindowKind::SessionLock(_)));
+    assert!(matches!(
+        specs[0].kind,
+        tinshell_window::WindowKind::SessionLock(_)
+    ));
     let preview =
         GreeterApp::mount_with_sessions(environment, RunMode::PreviewLogin, &[], vec![]).unwrap();
     let specs = preview.window_specs();
     match &specs[0].kind {
-        WindowKind::Xdg { app_id, title, .. } => {
+        tinshell_window::WindowKind::Xdg { app_id, title, .. } => {
             assert!(app_id.starts_with("io.Astal.greeter.v2dev."));
             assert_eq!(title, crate::window::PREVIEW_TITLE);
         }
@@ -1203,6 +1340,7 @@ fn window_application_exposes_bindings_renders_and_tracks_configure() {
     let mut app =
         GreeterApp::mount_with_sessions(environment, RunMode::PreviewLogin, &[], vec![session()])
             .unwrap();
+    install_engine_fakes(&mut app, None, None, None);
     let bindings = app.window_bindings();
     assert_eq!(bindings.len(), 1);
     assert_eq!(bindings[0].key, "greeter-0");
@@ -1217,6 +1355,7 @@ fn window_application_exposes_bindings_renders_and_tracks_configure() {
         },
     );
     assert_eq!(app.screen_size, (900.0, 620.0));
+    assert_eq!(app.strip.engine.screen_size(), (900.0, 620.0));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1232,181 +1371,40 @@ fn keyboard_and_pointer_events_route_through_card_actions() {
     let mut app =
         GreeterApp::mount_with_sessions(environment, RunMode::PreviewLogin, &[], vec![session()])
             .unwrap();
-    app.card.user.set_text("");
+    app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY)
+        .user
+        .set_text("");
     let mods = Modifiers::default();
     assert_eq!(
-        app.route_key(Key::Character('a'), &mods, false),
+        app.route_key_for("greeter-0", Key::Character('a'), &mods, false),
         CardAction::None
     );
-    assert_eq!(app.card.user.text(), "a");
+    assert_eq!(
+        app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY)
+            .user
+            .text(),
+        "a"
+    );
     let eye_point = crate::render::widget_centre(
         &app.card_layout(),
         tinshell_ui::WidgetId(crate::render::ID_EYE),
     )
     .unwrap();
     assert_eq!(
-        app.route_click(eye_point),
+        app.route_click_for("greeter-0", eye_point),
         CardAction::PasswordVisibility(true)
     );
-    app.route_pointer_move(eye_point);
+    app.route_pointer_move_for("greeter-0", eye_point);
     assert_eq!(
-        app.card.hovered,
+        app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY).hovered,
         Some(tinshell_ui::WidgetId(crate::render::ID_EYE))
     );
-    app.route_pointer_leave();
-    assert!(app.card.hovered.is_none());
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn window_pointer_events_drive_strip_panels_and_keep_card_clicks() {
-    let environment = env();
-    let dir = environment
-        .paths
-        .greeter_dir
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let mut app =
-        GreeterApp::mount_with_sessions(environment, RunMode::PreviewLogin, &[], vec![session()])
-            .unwrap();
-    let actions: Arc<std::sync::Mutex<Vec<StripAction>>> =
-        Arc::new(std::sync::Mutex::new(Vec::new()));
-    let captured = actions.clone();
-    app.strip_action_sink = Some(Box::new(move |action| {
-        captured.lock().unwrap().push(action.clone());
-    }));
-    let key = app.window_bindings()[0].key.clone();
-    let (width, height) = app.screen_size;
-    let margin = app.settings.dock_margin_bottom;
-    let (origin_x, origin_y) = app.strip.state.strip_origin(width, height, margin);
-    let config = DockConfig::default();
-    let geometry = tinshell_dock::layout::dock_geometry("bottom-middle", &config.layout);
-    let icon_size = config.layout.icon_size;
-    let power_x = origin_x + icon_size / 2.0;
-    let power_y = origin_y + (config.layout.pill_height - icon_size) + icon_size / 2.0;
-    let pointer = |kind: PointerKind, x: f64, y: f64| WindowEvent::Pointer {
-        window: tinshell_app::WindowId(1),
-        kind,
-        source: tinshell_app::InputSource::Pointer,
-        x,
-        y,
-        modifiers: Default::default(),
-        serial: None,
-    };
-    let closed_frame = app.render_png(1.0).unwrap();
-    app.window_event(&key, &pointer(PointerKind::Press(0x110), power_x, power_y));
-    assert_eq!(app.strip.state.panel_name(), Some("power"));
-    let start = app.strip.state.now_ms();
-    app.advance_strip(start + config.timing.pill_anim as u64 + 1);
-    let open_frame = app.render_png(1.0).unwrap();
-    assert_ne!(closed_frame, open_frame);
-    app.window_event(
-        &key,
-        &pointer(PointerKind::Release(0x110), power_x, power_y),
+    app.route_pointer_leave_for("greeter-0");
+    assert!(
+        app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY)
+            .hovered
+            .is_none()
     );
-    assert!(actions.lock().unwrap().is_empty());
-
-    let shutdown_y =
-        origin_y + tinshell_dock::panels::value_to_icon_centre_y(&config, &geometry, 2.0, 0.0, 3.0);
-    app.window_event(
-        &key,
-        &pointer(PointerKind::Press(0x110), power_x, shutdown_y),
-    );
-    app.window_event(
-        &key,
-        &pointer(PointerKind::Release(0x110), power_x, shutdown_y),
-    );
-    assert_eq!(
-        actions.lock().unwrap().as_slice(),
-        &[StripAction::Power("reboot".into())]
-    );
-
-    let eye_point = crate::render::widget_centre(
-        &app.card_layout(),
-        tinshell_ui::WidgetId(crate::render::ID_EYE),
-    )
-    .unwrap();
-    app.window_event(
-        &key,
-        &pointer(PointerKind::Release(0x110), eye_point.x, eye_point.y),
-    );
-    assert!(app.card.password_visible());
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn strip_pointer_open_schedules_strip_frame_deadlines_and_settles() {
-    let environment = env();
-    let dir = environment
-        .paths
-        .greeter_dir
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let mut app =
-        GreeterApp::mount_with_sessions(environment, RunMode::PreviewLogin, &[], vec![session()])
-            .unwrap();
-    let key = app.window_bindings()[0].key.clone();
-    let (width, height) = app.screen_size;
-    let margin = app.settings.dock_margin_bottom;
-    let (origin_x, origin_y) = app.strip.state.strip_origin(width, height, margin);
-    let config = DockConfig::default();
-    let icon_size = config.layout.icon_size;
-    let power_x = origin_x + icon_size / 2.0;
-    let power_y = origin_y + (config.layout.pill_height - icon_size) + icon_size / 2.0;
-    let pointer = |kind: PointerKind, x: f64, y: f64| WindowEvent::Pointer {
-        window: tinshell_app::WindowId(1),
-        kind,
-        source: tinshell_app::InputSource::Pointer,
-        x,
-        y,
-        modifiers: Default::default(),
-        serial: None,
-    };
-    let start = app.strip.state.now_ms();
-    app.window_event(&key, &pointer(PointerKind::Press(0x110), power_x, power_y));
-    assert_eq!(app.strip.state.panel_name(), Some("power"));
-    assert!(app.strip.state.panel.is_animating());
-    let mut deadline = app
-        .next_strip_deadline_ms()
-        .expect("strip open frame deadline");
-    assert!(deadline > start);
-    let mut frames = 0usize;
-    while app.strip.state.panel.is_animating() {
-        assert!(frames < 100, "open animation did not settle");
-        app.advance_strip(deadline);
-        frames += 1;
-        let growth = app.strip.state.panel.growth;
-        if app.strip.state.panel.is_animating() {
-            assert!(growth > 0.0 && growth < 1.0);
-            deadline = app
-                .next_strip_deadline_ms()
-                .expect("strip open frame deadline");
-        } else {
-            assert_eq!(growth, 1.0);
-        }
-    }
-    let open_end = start + config.timing.pill_anim as u64;
-    assert_eq!(deadline, open_end);
-    assert!(frames >= 17, "strip open frames {frames}");
-    assert_eq!(app.next_strip_deadline_ms(), None);
-
-    app.strip_pointer_leave();
-    assert!(app.strip.state.panel.closing);
-    let mut close_frames = 0usize;
-    while app.strip.state.panel_name().is_some() {
-        assert!(close_frames < 100, "close animation did not settle");
-        let next = app
-            .next_strip_deadline_ms()
-            .expect("strip close frame deadline");
-        assert!(next > open_end && next <= open_end + config.timing.pill_anim as u64);
-        app.advance_strip(next);
-        close_frames += 1;
-    }
-    assert!(close_frames >= 17, "strip close frames {close_frames}");
-    assert_eq!(app.strip.state.panel.growth, 0.0);
-    assert_eq!(app.next_strip_deadline_ms(), None);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1422,7 +1420,9 @@ fn login_card_ignores_modifier_key_events_and_keeps_typing() {
     let mut app =
         GreeterApp::mount_with_sessions(environment, RunMode::PreviewLogin, &[], vec![session()])
             .unwrap();
-    app.card.user.set_text("");
+    app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY)
+        .user
+        .set_text("");
     let key = app.window_bindings()[0].key.clone();
     for keysym in [0xffe1, 0xffe3, 0xffe5, 0xffe9, 0xffeb, 0xfe03, 0xff7e] {
         app.window_event(
@@ -1448,7 +1448,12 @@ fn login_card_ignores_modifier_key_events_and_keeps_typing() {
             },
         );
     }
-    assert_eq!(app.card.user.text(), "");
+    assert_eq!(
+        app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY)
+            .user
+            .text(),
+        ""
+    );
     app.window_event(
         &key,
         &WindowEvent::Key {
@@ -1460,9 +1465,19 @@ fn login_card_ignores_modifier_key_events_and_keeps_typing() {
             modifiers: tinshell_app::KeyModifiers::default(),
         },
     );
-    assert_eq!(app.card.user.text(), "");
+    assert_eq!(
+        app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY)
+            .user
+            .text(),
+        ""
+    );
     app.window_event(&key, &char_key_event('a'));
-    assert_eq!(app.card.user.text(), "a");
+    assert_eq!(
+        app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY)
+            .user
+            .text(),
+        "a"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1478,7 +1493,9 @@ fn password_and_credentials_never_appear_in_status_output() {
     let mut app =
         GreeterApp::mount_with_sessions(environment, RunMode::PreviewLogin, &[], vec![session()])
             .unwrap();
-    app.card.password.set_text("super-secret-value");
+    app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY)
+        .password
+        .set_text("super-secret-value");
     let registry = app.register_commands();
     let reply = registry.invoke(&mut app, &["greeter".into(), "status".into()]);
     let text = reply.stdout().unwrap_or_default();
@@ -1532,7 +1549,7 @@ fn clock_tick_aligns_deadline_and_recovers_after_wall_jump() {
 }
 
 #[test]
-fn strip_config_cache_reuses_builds_and_invalidates_on_store_change() {
+fn strip_config_reload_updates_engine_layout() {
     let environment = env();
     let dir = environment
         .paths
@@ -1543,38 +1560,261 @@ fn strip_config_cache_reuses_builds_and_invalidates_on_store_change() {
     let mut app =
         GreeterApp::mount_with_sessions(environment, RunMode::PreviewLogin, &[], vec![session()])
             .unwrap();
-    let _ = app.next_deadline_ms();
-    let _ = app.advance_strip(100);
-    let builds = app.strip_config_builds.get();
-    for step in 0..10u64 {
-        let _ = app.next_deadline_ms();
-        let _ = app.advance_strip(100 + step * 16);
-    }
-    assert_eq!(
-        app.strip_config_builds.get(),
-        builds,
-        "repeated ticks reuse cache"
-    );
+    install_engine_fakes(&mut app, None, None, None);
+    app.advance_strip(100);
+    assert_eq!(app.strip.engine.config.layout.icon_size, 34.0);
     let path = app.env.paths.config_file("dock");
-    app.dock_config = Some(tinshell_config::ConfigStore::new(
+    let store = tinshell_config::ConfigStore::new(
         path,
         tinshell_dock::config::schema(),
         tinshell_dock::config::defaults(),
-    ));
-    let _ = app.next_deadline_ms();
-    assert_eq!(app.strip_config_builds.get(), builds + 1);
+    );
+    app.dock_config = Some(store);
     app.dock_config
         .as_mut()
         .unwrap()
         .set("layout.iconSize", json!(20))
         .unwrap();
-    let _ = app.next_deadline_ms();
-    assert_eq!(
-        app.strip_config_builds.get(),
-        builds + 2,
-        "changed dock config rebuilds cached DockConfig"
+    app.advance_strip(400);
+    assert_eq!(app.strip.engine.config.layout.icon_size, 20.0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn login_wallpaper_follows_typed_username_and_lock_uses_owner_key() {
+    let environment = env();
+    let dir = environment
+        .paths
+        .greeter_dir
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let greeter_dir = environment.paths.greeter_dir.clone();
+    let users = crate::wallpaper::users_dir(&greeter_dir);
+    std::fs::create_dir_all(&users).unwrap();
+    std::fs::write(users.join("alice.png"), b"alice").unwrap();
+    std::fs::write(users.join("alice.json"), br#"{"fit":"fit"}"#).unwrap();
+    std::fs::write(users.join("bob.png"), b"bob").unwrap();
+    std::fs::write(
+        crate::wallpaper::default_wallpaper_path(&greeter_dir),
+        b"default",
+    )
+    .unwrap();
+    let mut app =
+        GreeterApp::mount_with_sessions(environment, RunMode::Login, &[], vec![session()]).unwrap();
+    app.card_mut_for_key(PRIMARY_WINDOW_KEY)
+        .user
+        .set_text("alic");
+    app.route_key_for(
+        PRIMARY_WINDOW_KEY,
+        Key::Character('e'),
+        &Modifiers::default(),
+        false,
     );
-    let _ = app.advance_strip(400);
-    assert_eq!(app.strip_config_builds.get(), builds + 2);
+    let alice = app
+        .wallpapers
+        .get("alice")
+        .and_then(|source| source.as_ref())
+        .expect("alice wallpaper resolved");
+    assert_eq!(alice.path, users.join("alice.png"));
+    assert_eq!(alice.fit, crate::wallpaper::WallpaperFit::Fit);
+    app.card_mut_for_key(PRIMARY_WINDOW_KEY)
+        .user
+        .set_text("bobx");
+    app.route_key_for(
+        PRIMARY_WINDOW_KEY,
+        Key::Backspace,
+        &Modifiers::default(),
+        false,
+    );
+    let bob = app
+        .wallpapers
+        .get("bob")
+        .and_then(|source| source.as_ref())
+        .expect("bob wallpaper resolved");
+    assert_eq!(bob.path, users.join("bob.png"));
+
+    let lock_env = env();
+    let lock_dir = lock_env.paths.greeter_dir.clone();
+    let lock_users = crate::wallpaper::users_dir(&lock_dir);
+    std::fs::create_dir_all(&lock_users).unwrap();
+    let owner = crate::login::owner_user_name();
+    let owner_path = lock_users.join(format!("{owner}.png"));
+    std::fs::write(&owner_path, b"owner").unwrap();
+    let lock = GreeterApp::mount_with_sessions(lock_env, RunMode::Lock, &[], vec![]).unwrap();
+    let source = lock
+        .wallpaper_for_card(lock.status_card())
+        .expect("lock owner wallpaper resolved");
+    assert_eq!(source.path, owner_path);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(lock_dir.parent().unwrap());
+}
+
+struct BlockingAuth {
+    release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    started: Arc<std::sync::atomic::AtomicBool>,
+    report: PamReport,
+}
+
+impl Authenticator for BlockingAuth {
+    fn authenticate(&mut self, _username: &str, _password: &str) -> PamReport {
+        self.started.store(true, Ordering::SeqCst);
+        let (lock, cvar) = &*self.release;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cvar.wait(released).unwrap();
+        }
+        self.report.clone()
+    }
+}
+
+#[test]
+fn slow_lock_pam_runs_off_the_ui_loop_and_keeps_v1_failure_state() {
+    let environment = env();
+    let dir = environment
+        .paths
+        .greeter_dir
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let mut app = GreeterApp::mount_with_sessions(environment, RunMode::Lock, &[], vec![]).unwrap();
+    app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY)
+        .password
+        .set_text("wrong");
+    let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let auth = BlockingAuth {
+        release: Arc::clone(&release),
+        started: Arc::clone(&started),
+        report: PamReport {
+            outcome: PamOutcome::AuthFailed,
+            code: 7,
+            message: "Authentication failure".into(),
+        },
+    };
+    let begin = std::time::Instant::now();
+    assert!(app.begin_lock_auth_for("greeter-0", Box::new(auth)));
+    assert!(
+        begin.elapsed() < std::time::Duration::from_millis(200),
+        "lock submit must return while PAM waits"
+    );
+    assert!(app.card_for_window("greeter-0").busy);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !started.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    app.poll_pending_lock_auth();
+    assert!(app.pending_lock_auth.is_some());
+    assert!(app.card_for_window("greeter-0").busy);
+
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while app.pending_lock_auth.is_some() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.poll_pending_lock_auth();
+    }
+    assert!(app.pending_lock_auth.is_none());
+    let card = app.card_for_window("greeter-0");
+    assert!(!card.busy);
+    assert!(card.error_state);
+    assert_eq!(card.focus, CardFocus::Password);
+    assert_eq!(card.password.text(), "wrong");
+    assert_eq!(card.password.selection(), Some((0, 5)));
+    assert!(matches!(
+        app.last_auth_outcome,
+        Some(AuthOutcome::AuthFailed(_))
+    ));
+    assert!(!app.lock.is_unlocked());
+    assert!(!app.take_deferred_quit());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn unknown_user_and_failed_lock_recovery_fall_back_to_default_wallpaper() {
+    let environment = env();
+    let dir = environment
+        .paths
+        .greeter_dir
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let greeter_dir = environment.paths.greeter_dir.clone();
+    std::fs::create_dir_all(crate::wallpaper::users_dir(&greeter_dir)).unwrap();
+    let default = crate::wallpaper::default_wallpaper_path(&greeter_dir);
+    std::fs::write(&default, b"default").unwrap();
+    let mut app =
+        GreeterApp::mount_with_sessions(environment, RunMode::Login, &[], vec![session()]).unwrap();
+    app.card_mut_for_key(crate::app::PRIMARY_WINDOW_KEY)
+        .user
+        .set_text("ghos");
+    app.route_key_for(
+        crate::app::PRIMARY_WINDOW_KEY,
+        Key::Character('t'),
+        &Modifiers::default(),
+        false,
+    );
+    let unknown = app
+        .wallpapers
+        .get("ghost")
+        .and_then(|source| source.as_ref())
+        .expect("unknown user resolves default wallpaper");
+    assert_eq!(unknown.path, default);
+
+    let lock_env = env();
+    let lock_dir = lock_env.paths.greeter_dir.clone();
+    let tmp = lock_dir.parent().unwrap().to_path_buf();
+    let users = crate::wallpaper::users_dir(&lock_dir);
+    std::fs::create_dir_all(&users).unwrap();
+    let lock_default = crate::wallpaper::default_wallpaper_path(&lock_dir);
+    std::fs::write(&lock_default, b"default").unwrap();
+    let owner = crate::login::owner_user_name();
+    let blocked = crate::wallpaper::user_wallpaper_path(&lock_dir, &owner).unwrap();
+    std::fs::create_dir_all(&blocked).unwrap();
+    let source = tmp.join("current.png");
+    std::fs::write(&source, b"wallpaper-bytes").unwrap();
+    let mut lock = GreeterApp::mount_with_sessions(lock_env, RunMode::Lock, &[], vec![]).unwrap();
+    let source_text = source.to_string_lossy().to_string();
+    let resolved = lock.prepare_lock_wallpaper_with(&mut |_| {
+        Some(format!(
+            ": eDP-1: 1440x900, scale: 2, currently displaying: image: {source_text}\n"
+        ))
+    });
+    assert_eq!(resolved.as_deref(), Some(lock_default.as_path()));
+    assert_eq!(
+        lock.wallpaper_for_card(lock.status_card())
+            .map(|source| source.path.clone()),
+        Some(lock_default.clone())
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn visual_generation_advances_on_edits_and_stays_stable_without_changes() {
+    let environment = env();
+    let dir = environment
+        .paths
+        .greeter_dir
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let mut app =
+        GreeterApp::mount_with_sessions(environment, RunMode::Login, &[], vec![session()]).unwrap();
+    let start = app.window_content_generation("greeter-0");
+    assert_eq!(app.window_content_generation("greeter-0"), start);
+    app.route_key_for(
+        "greeter-0",
+        Key::Character('a'),
+        &Modifiers::default(),
+        false,
+    );
+    let after_key = app.window_content_generation("greeter-0");
+    assert!(after_key > start);
+    app.tick_clock_at(1_000, 1_000);
+    assert!(app.window_content_generation("greeter-0") >= after_key);
     let _ = std::fs::remove_dir_all(dir);
 }

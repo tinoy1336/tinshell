@@ -7,6 +7,9 @@ use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use tinshell_ipc::applets::{
@@ -290,6 +293,8 @@ mod linux_peer_cred {
         gid: u32,
     }
 
+    // SAFETY: libc exports getsockopt with the standard POSIX signature and
+    // the option buffer is sized and aligned by the caller.
     unsafe extern "C" {
         fn getsockopt(
             fd: i32,
@@ -312,6 +317,8 @@ mod linux_peer_cred {
         let mut len = std::mem::size_of::<UCred>() as u32;
         // The standard library keeps peer_cred unstable; SO_PEERCRED is the
         // kernel interface for the same credentials.
+        // SAFETY: the stream owns a live fd, cred is a valid writable
+        // UCred, and len holds its size for the kernel to fill.
         let result = unsafe {
             getsockopt(
                 stream.as_raw_fd(),
@@ -422,6 +429,195 @@ impl Drop for AppletsListener {
             && metadata.ino() == self.inode
         {
             let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Wake callback shared with a host loop polling for queued socket requests.
+pub type SocketWake = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
+/// One decoded client request waiting for the owning backend thread.
+pub struct SocketRequest {
+    pub frame: ClientFrame,
+    pub peer_uid: Option<u32>,
+    pub reply: mpsc::Sender<ServerFrame>,
+}
+
+/// Thread that accepts applets socket connections and forwards each decoded
+/// request to the owning backend thread. Hello frames answer on the socket
+/// thread so peer checks stay on the request path.
+pub struct AppletsServer {
+    requests: mpsc::Receiver<SocketRequest>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+    path: PathBuf,
+    owner_uid: u32,
+}
+
+impl AppletsServer {
+    /// Start accepting on `listener`. The listener is moved to the thread and
+    /// removes its socket path when the server drops.
+    pub fn spawn(listener: AppletsListener, user: String, wake: SocketWake) -> Self {
+        let path = listener.path.clone();
+        let owner_uid = listener.owner_uid;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let (requests_tx, requests) = mpsc::channel();
+        let handle = thread::Builder::new()
+            .name("applets-socket".to_string())
+            .spawn(move || {
+                let _ = listener.set_nonblocking(true);
+                while !stop_thread.load(Ordering::SeqCst) {
+                    match listener.listener.accept() {
+                        Ok((stream, _)) => {
+                            let peer = peer_credentials(&stream);
+                            serve_socket_connection(
+                                &stream,
+                                peer.map(|credentials| credentials.uid),
+                                &user,
+                                &requests_tx,
+                                &wake,
+                                &stop_thread,
+                            );
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => thread::sleep(Duration::from_millis(20)),
+                    }
+                }
+            })
+            .ok();
+        Self {
+            requests,
+            stop,
+            handle,
+            path,
+            owner_uid,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn owner_uid(&self) -> u32 {
+        self.owner_uid
+    }
+
+    /// Take every queued request without blocking the host loop.
+    pub fn drain(&self) -> Vec<SocketRequest> {
+        let mut queued = Vec::new();
+        while let Ok(request) = self.requests.try_recv() {
+            queued.push(request);
+        }
+        queued
+    }
+}
+
+impl Drop for AppletsServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl AppletsListener {
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.listener.set_nonblocking(nonblocking)
+    }
+}
+
+fn serve_socket_connection(
+    stream: &UnixStream,
+    peer_uid: Option<u32>,
+    user: &str,
+    requests: &mpsc::Sender<SocketRequest>,
+    wake: &SocketWake,
+    stop: &AtomicBool,
+) {
+    if stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .is_err()
+        || stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .is_err()
+    {
+        return;
+    }
+    let Ok(mut reader) = stream.try_clone() else {
+        return;
+    };
+    let Ok(mut writer) = stream.try_clone() else {
+        return;
+    };
+    while !stop.load(Ordering::SeqCst) {
+        match read_frame::<_, ClientFrame>(&mut reader, MAX_APPLETS_FRAME_BYTES) {
+            Ok(ClientFrame::Hello { id, proto }) => {
+                let reply = match validate_hello(&id, proto) {
+                    Ok(()) => ServerFrame::Hello {
+                        id,
+                        proto: APPLETS_SOCKET_PROTO,
+                        pid: std::process::id(),
+                        user: user.to_string(),
+                        build: None,
+                    },
+                    Err(error) => ServerFrame::Reply {
+                        id: reply_id_for(&id),
+                        envelope: frame_error_envelope(error),
+                    },
+                };
+                if write_frame(&mut writer, &reply, MAX_APPLETS_FRAME_BYTES).is_err() {
+                    return;
+                }
+            }
+            Ok(frame) => {
+                let (reply_tx, reply_rx) = mpsc::channel();
+                if requests
+                    .send(SocketRequest {
+                        frame,
+                        peer_uid,
+                        reply: reply_tx,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                if let Some(notify) = wake.lock().ok().and_then(|slot| slot.clone()) {
+                    notify();
+                }
+                let reply = match reply_rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(reply) => reply,
+                    Err(_) => ServerFrame::Reply {
+                        id: UNCORRELATED_ID.to_string(),
+                        envelope: AppletEnvelope::error(
+                            AppletErrorKind::CallFailed,
+                            "applets backend did not answer",
+                        ),
+                    },
+                };
+                if write_frame(&mut writer, &reply, MAX_APPLETS_FRAME_BYTES).is_err() {
+                    return;
+                }
+            }
+            Err(FrameError::Closed) => return,
+            Err(
+                error @ (FrameError::InvalidJson(_)
+                | FrameError::TooLarge { .. }
+                | FrameError::EmptyFrame
+                | FrameError::Truncated),
+            ) => {
+                let reply = ServerFrame::Reply {
+                    id: UNCORRELATED_ID.to_string(),
+                    envelope: AppletEnvelope::error(AppletErrorKind::BadArg, error.to_string()),
+                };
+                let _ = write_frame(&mut writer, &reply, MAX_APPLETS_FRAME_BYTES);
+                return;
+            }
+            Err(_) => return,
         }
     }
 }

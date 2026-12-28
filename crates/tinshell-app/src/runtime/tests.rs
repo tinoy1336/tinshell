@@ -251,6 +251,8 @@ struct FakeAssertions {
     output_objects: Vec<u32>,
     bound_output_names: Vec<u32>,
     lock_surfaces: usize,
+    lock_destroy_requests: usize,
+    lock_unlock_requests: usize,
     lock_output: Option<u32>,
     lock_outputs: Vec<u32>,
     released_outputs: Vec<u32>,
@@ -353,6 +355,7 @@ struct FakeServer {
     stream: UnixStream,
     shared: Arc<FakeServerShared>,
     pending: Vec<u8>,
+    finish_before_locked: bool,
     objects: HashMap<u32, FakeObject>,
     surfaces: HashMap<u32, FakeSurface>,
     locks: HashMap<u32, FakeLockSurface>,
@@ -366,9 +369,23 @@ impl FakeServer {
         Self::start_with_outputs(stream, vec![(6, FakeOutputSpec::default())])
     }
 
+    fn start_finished_without_locked(
+        stream: UnixStream,
+    ) -> (Arc<FakeServerShared>, std::thread::JoinHandle<()>) {
+        Self::start_with_options(stream, vec![(6, FakeOutputSpec::default())], true)
+    }
+
     fn start_with_outputs(
         stream: UnixStream,
         outputs: Vec<(u32, FakeOutputSpec)>,
+    ) -> (Arc<FakeServerShared>, std::thread::JoinHandle<()>) {
+        Self::start_with_options(stream, outputs, false)
+    }
+
+    fn start_with_options(
+        stream: UnixStream,
+        outputs: Vec<(u32, FakeOutputSpec)>,
+        finish_before_locked: bool,
     ) -> (Arc<FakeServerShared>, std::thread::JoinHandle<()>) {
         let shared = Arc::new(FakeServerShared {
             assertions: Mutex::new(FakeAssertions::default()),
@@ -384,6 +401,7 @@ impl FakeServer {
                 stream,
                 shared: server_shared,
                 pending: Vec::new(),
+                finish_before_locked,
                 objects,
                 surfaces: HashMap::new(),
                 locks: HashMap::new(),
@@ -753,13 +771,19 @@ impl FakeServer {
                 1 => {
                     let lock = payload_u32(payload, 0);
                     self.objects.insert(lock, FakeObject::SessionLock);
-                    self.send(lock, 0, &[]);
+                    let event = if self.finish_before_locked { 1 } else { 0 };
+                    self.send(lock, event, &[]);
                 }
                 _ => {}
             },
             FakeObject::SessionLock => match opcode {
-                0 | 2 => {
+                0 => {
                     self.objects.remove(&object);
+                    self.shared.assertions.lock().unwrap().lock_destroy_requests += 1;
+                }
+                2 => {
+                    self.objects.remove(&object);
+                    self.shared.assertions.lock().unwrap().lock_unlock_requests += 1;
                 }
                 1 => {
                     let lock_surface = payload_u32(payload, 0);
@@ -986,6 +1010,86 @@ fn session_lock_surface_maps_and_presents_without_null_commit() {
     assert!(assertions.scale_requests.contains(&2));
     drop(assertions);
 
+    shared.stop.store(true, Ordering::Release);
+    drop(bridge);
+    drop(runtime);
+    handle.join().unwrap();
+}
+
+#[test]
+fn session_lock_unlock_sends_unlock_and_destroy_then_roundtrips() {
+    let (client, server) = UnixStream::pair().unwrap();
+    let (shared, handle) = FakeServer::start(server);
+    let connection = Connection::from_socket(client).unwrap();
+    let mut runtime = Runtime::new().unwrap();
+    runtime.connect_wayland_with_connection(connection).unwrap();
+    let mut bridge = WindowBridge::new(1.0);
+    let mut app = LockApp::default();
+    bridge.sync(&mut runtime, &app).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut configured = false;
+    while Instant::now() < deadline && !configured {
+        runtime.flush_wayland().unwrap();
+        let events = runtime.poll(Some(Duration::from_millis(50))).unwrap();
+        for event in events {
+            if let RuntimeEvent::Window(event) = event {
+                if matches!(event, WindowEvent::Configure { .. }) {
+                    configured = true;
+                }
+                bridge.handle_event(&mut runtime, &mut app, &event).unwrap();
+            }
+        }
+    }
+    assert!(configured);
+    assert_eq!(bridge.present_dirty(&mut runtime, &mut app).unwrap(), 1);
+    runtime.flush_wayland().unwrap();
+
+    assert!(runtime.unlock_session_lock().unwrap());
+    assert!(!runtime.unlock_session_lock().unwrap());
+    let assertions = shared.assertions.lock().unwrap();
+    assert_eq!(assertions.lock_unlock_requests, 1);
+    assert_eq!(assertions.lock_destroy_requests, 0);
+    drop(assertions);
+
+    bridge.destroy_all(&mut runtime).unwrap();
+    assert!(!runtime.unlock_session_lock().unwrap());
+
+    shared.stop.store(true, Ordering::Release);
+    drop(bridge);
+    drop(runtime);
+    handle.join().unwrap();
+}
+
+#[test]
+fn session_lock_finished_before_locked_uses_destroy_not_unlock() {
+    let (client, server) = UnixStream::pair().unwrap();
+    let (shared, handle) = FakeServer::start_finished_without_locked(server);
+    let connection = Connection::from_socket(client).unwrap();
+    let mut runtime = Runtime::new().unwrap();
+    runtime.connect_wayland_with_connection(connection).unwrap();
+    let mut bridge = WindowBridge::new(1.0);
+    let mut app = LockApp::default();
+    bridge.sync(&mut runtime, &app).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut closed = false;
+    while Instant::now() < deadline && !closed {
+        runtime.flush_wayland().unwrap();
+        let events = runtime.poll(Some(Duration::from_millis(50))).unwrap();
+        for event in events {
+            if let RuntimeEvent::Window(WindowEvent::Close(_)) = event {
+                closed = true;
+            }
+            if let RuntimeEvent::Window(event) = event {
+                bridge.handle_event(&mut runtime, &mut app, &event).unwrap();
+            }
+        }
+    }
+    assert!(closed, "finished event closes the lock window");
+    runtime.roundtrip_wayland().unwrap();
+    let assertions = shared.assertions.lock().unwrap();
+    assert_eq!(assertions.lock_destroy_requests, 1);
+    assert_eq!(assertions.lock_unlock_requests, 0);
+    drop(assertions);
     shared.stop.store(true, Ordering::Release);
     drop(bridge);
     drop(runtime);

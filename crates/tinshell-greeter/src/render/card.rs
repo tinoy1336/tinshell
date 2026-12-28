@@ -71,16 +71,6 @@ pub(super) fn draw_field(
     canvas.fill_gsk_border(rect, radii, 1.0, border);
 }
 
-pub(super) struct EntrySpec<'a> {
-    text: &'a str,
-    placeholder: &'a str,
-    size: f64,
-    colour: Paint,
-    focused: bool,
-    cursor_chars: usize,
-    selection: Option<(usize, usize)>,
-}
-
 pub(super) fn entry_inner_rect(rect: Rect) -> Rect {
     let inner_x = rect.x + 1.0 + FIELD_PAD_X;
     let glyph_zone = rect.width - 2.0 * (1.0 + FIELD_PAD_X) - EYE_BOX - SUBMIT_BOX;
@@ -93,11 +83,19 @@ pub(super) fn entry_inner_rect(rect: Rect) -> Rect {
 }
 
 pub(super) fn entry_measure_style() -> TextStyle {
-    body_text_style(
+    tinshell_ui::input_text_style(&body_text_style(
         ENTRY_SIZE,
         Paint::new(1.0, 1.0, 1.0, 1.0),
         TextStyleWeight::Normal,
-    )
+    ))
+}
+
+fn entry_paint_style(colour: Paint) -> TextStyle {
+    tinshell_ui::input_text_style(&body_text_style(
+        ENTRY_SIZE,
+        colour,
+        TextStyleWeight::Normal,
+    ))
 }
 
 pub(super) fn measure_entry<R>(draw: impl FnOnce(&Canvas) -> R) -> R {
@@ -130,85 +128,6 @@ pub fn field_caret_x(input: &TextInput, rect: Rect, index: usize) -> f64 {
     let style = entry_measure_style();
     let inner = entry_inner_rect(rect);
     measure_entry(|canvas| input.char_x(canvas, inner, &style, index))
-}
-
-pub(super) fn entry_text(
-    canvas: &Canvas,
-    rect: Rect,
-    palette: &GreeterPalette,
-    spec: &EntrySpec<'_>,
-) {
-    let inner = entry_inner_rect(rect);
-    let style = style_for(
-        palette,
-        spec.size,
-        if spec.text.is_empty() {
-            palette.text
-        } else {
-            spec.colour
-        },
-        TextStyleWeight::Normal,
-    );
-    let mut plain = style.clone();
-    plain.wrap_width = None;
-    let total = canvas.layout_metrics(&canvas.pango_layout_logical(spec.text, &plain));
-    let prefix: String = spec.text.chars().take(spec.cursor_chars).collect();
-    let prefix_metrics = canvas.layout_metrics(&canvas.pango_layout_logical(&prefix, &plain));
-    let scroll = tinshell_ui::entry_scroll_offset(
-        total.logical_width,
-        inner.width,
-        prefix_metrics.logical_width,
-    );
-    let _ = canvas.context().save();
-    canvas
-        .context()
-        .rectangle(inner.x, inner.y, inner.width, inner.height);
-    canvas.context().clip();
-    if spec.text.is_empty() {
-        if !spec.placeholder.is_empty() {
-            let mut fitted = style.clone();
-            fitted.wrap_width = Some(inner.width);
-            let layout = canvas.pango_layout_logical(spec.placeholder, &fitted);
-            let metrics = canvas.layout_metrics(&layout);
-            // Gtk centres entry text using its integer pixel height.
-            let text_height = metrics.logical_height.round();
-            let y = inner.y + (inner.height - text_height) / 2.0;
-            // Gtk draws placeholders with group opacity over the entry colour.
-            canvas.paint_group(0.55, |group| {
-                group.draw_layout(inner.x, y, &layout);
-            });
-        }
-    } else {
-        let mut fitted = style.clone();
-        fitted.wrap_width = if scroll > 0.0 {
-            None
-        } else {
-            Some(inner.width)
-        };
-        fitted.ellipsize = scroll <= 0.0;
-        let layout = canvas.pango_layout_logical(spec.text, &fitted);
-        let metrics = canvas.layout_metrics(&layout);
-        // Gtk centres entry text using its integer pixel height.
-        let text_height = metrics.logical_height.round();
-        let y = inner.y + (inner.height - text_height) / 2.0;
-        canvas.draw_layout(inner.x - scroll, y, &layout);
-    }
-    tinshell_ui::draw_text_caret_and_selection(
-        canvas,
-        &tinshell_ui::TextCaretSpec {
-            text: spec.text,
-            style: &style,
-            inner,
-            cursor: spec.cursor_chars,
-            selection: spec.selection,
-            scroll,
-            focused: spec.focused,
-            caret_visible: true,
-            caret_colour: spec.colour,
-            selection_colour: palette.accent.with_alpha(0.3),
-        },
-    );
-    let _ = canvas.context().restore();
 }
 
 #[derive(Clone, Copy)]
@@ -345,7 +264,7 @@ pub(super) fn draw_session_row(
 
 /// Paint one card into a scene positioned inside `screen`.
 pub fn draw_card(canvas: &Canvas, scene: &ScreenScene<'_>, layout: &CardLayout) {
-    draw_lock_background(canvas, scene);
+    draw_screen_background(canvas, scene);
     let card_scene = &scene.card;
     let state = card_scene.state;
     let palette = card_scene.palette;
@@ -401,54 +320,264 @@ pub fn draw_card(canvas: &Canvas, scene: &ScreenScene<'_>, layout: &CardLayout) 
     }
 
     if let Some(strip) = &scene.strip {
-        let width = strip.row_width();
-        let x = ((scene.width - width) / 2.0).max(0.0);
-        let y = (scene.height - strip.margin_bottom - strip.height()).max(0.0);
-        draw_strip(canvas, strip, x, y);
+        draw_strip(canvas, strip.engine);
     }
 }
 
-fn draw_lock_background(canvas: &Canvas, scene: &ScreenScene<'_>) {
-    if !scene.lock_background {
+#[derive(Clone, PartialEq, Eq)]
+struct BackgroundKey {
+    wallpaper: Option<(
+        std::path::PathBuf,
+        Option<tinshell_ui::image_cache::SourceKey>,
+    )>,
+    fallback: Option<(
+        std::path::PathBuf,
+        Option<tinshell_ui::image_cache::SourceKey>,
+    )>,
+    fit: WallpaperFit,
+    width_bits: u64,
+    height_bits: u64,
+    scale_bits: u64,
+    glass: [u8; 3],
+}
+
+impl BackgroundKey {
+    fn new(scene: &ScreenScene<'_>, scale: f64) -> Self {
+        let source = |path: Option<&std::path::Path>| {
+            path.map(|path| {
+                (
+                    path.to_path_buf(),
+                    tinshell_ui::image_cache::SourceKey::from_path(path, 0, 0),
+                )
+            })
+        };
+        let glass = scene.card.palette.glass;
+        let channel = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+        Self {
+            wallpaper: source(scene.wallpaper_path),
+            fallback: source(scene.fallback_wallpaper_path),
+            fit: scene.wallpaper_fit,
+            width_bits: scene.width.to_bits(),
+            height_bits: scene.height.to_bits(),
+            scale_bits: scale.to_bits(),
+            glass: [channel(glass.r), channel(glass.g), channel(glass.b)],
+        }
+    }
+}
+
+const BACKGROUND_CACHE_ENTRIES: usize = 4;
+const BACKGROUND_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+thread_local! {
+    static BACKGROUND_CACHE: std::cell::RefCell<Vec<(BackgroundKey, ImageSurface)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn surface_bytes(surface: &ImageSurface) -> usize {
+    (surface.width().max(0) as usize)
+        .saturating_mul(surface.height().max(0) as usize)
+        .saturating_mul(4)
+}
+
+fn cached_background(key: &BackgroundKey) -> Option<ImageSurface> {
+    BACKGROUND_CACHE.with(|cache| {
+        let entries = cache.borrow();
+        entries
+            .iter()
+            .find(|(entry_key, _)| entry_key == key)
+            .map(|(_, surface)| surface.clone())
+    })
+}
+
+fn store_background(key: BackgroundKey, surface: ImageSurface) {
+    let bytes = surface_bytes(&surface);
+    if bytes > BACKGROUND_CACHE_BYTES {
         return;
     }
-    let glass = scene.card.palette.glass;
-    let painted = scene.wallpaper_path.and_then(|path| {
-        let surface = load_still(path).ok()?;
-        let source_width = f64::from(surface.width());
-        let source_height = f64::from(surface.height());
-        if source_width <= 0.0 || source_height <= 0.0 {
-            return None;
+    BACKGROUND_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        if let Some(index) = entries.iter().position(|(entry_key, _)| *entry_key == key) {
+            entries.remove(index);
         }
-        let scale = (scene.width / source_width).max(scene.height / source_height);
-        let crop_width = (scene.width / scale).min(source_width);
-        let crop_height = (scene.height / scale).min(source_height);
-        let source = Rect::new(
-            (source_width - crop_width) / 2.0,
-            (source_height - crop_height) / 2.0,
-            crop_width,
-            crop_height,
-        );
-        paint_image_region(
-            canvas,
-            &surface,
-            source,
-            Rect::new(0.0, 0.0, scene.width, scene.height),
-            1.0,
-        );
-        canvas.fill_rect(
-            Rect::new(0.0, 0.0, scene.width, scene.height),
-            Paint::new(0.0, 0.0, 0.0, 0.25),
-        );
-        Some(())
+        while !entries.is_empty()
+            && (entries.len() >= BACKGROUND_CACHE_ENTRIES
+                || entries
+                    .iter()
+                    .map(|(_, entry)| surface_bytes(entry))
+                    .sum::<usize>()
+                    .saturating_add(bytes)
+                    > BACKGROUND_CACHE_BYTES)
+        {
+            entries.remove(0);
+        }
+        entries.push((key, surface));
     });
-    if painted.is_none() {
-        let round = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() / 255.0;
-        canvas.fill_rect(
-            Rect::new(0.0, 0.0, scene.width, scene.height),
-            Paint::new(round(glass.r), round(glass.g), round(glass.b), 1.0),
-        );
+}
+
+fn blit_background(canvas: &Canvas, surface: &ImageSurface) {
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.identity_matrix();
+    let _ = cr.set_source_surface(surface, 0.0, 0.0);
+    let _ = cr.paint();
+    let _ = cr.restore();
+}
+
+fn draw_screen_background(canvas: &Canvas, scene: &ScreenScene<'_>) {
+    let cr = canvas.context();
+    let ctm = cr.matrix();
+    let scale = if ctm.xy() == 0.0
+        && ctm.yx() == 0.0
+        && ctm.xx() > 0.0
+        && (ctm.xx() - ctm.yy()).abs() < 1e-6
+    {
+        ctm.xx()
+    } else {
+        1.0
+    };
+    let key = BackgroundKey::new(scene, scale);
+    if let Some(surface) = cached_background(&key) {
+        blit_background(canvas, &surface);
+        return;
     }
+    let (pixel_width, pixel_height) = RenderTarget::new(scene.width, scene.height, scale).pixels();
+    if let Ok(surface) = ImageSurface::create(cairo::Format::ARgb32, pixel_width, pixel_height)
+        && let Ok(bg_cr) = cairo::Context::new(&surface)
+    {
+        bg_cr.scale(scale, scale);
+        {
+            let bg_canvas = Canvas::new(&bg_cr);
+            draw_screen_background_uncached(&bg_canvas, scene);
+        }
+        drop(bg_cr);
+        surface.flush();
+        store_background(key, surface.clone());
+        blit_background(canvas, &surface);
+        return;
+    }
+    draw_screen_background_uncached(canvas, scene);
+}
+
+fn draw_screen_background_uncached(canvas: &Canvas, scene: &ScreenScene<'_>) {
+    let glass = scene.card.palette.glass;
+    let round = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() / 255.0;
+    canvas.fill_rect(
+        Rect::new(0.0, 0.0, scene.width, scene.height),
+        Paint::new(round(glass.r), round(glass.g), round(glass.b), 1.0),
+    );
+    let mut loaded: Option<(ImageSurface, WallpaperFit)> = None;
+    if let Some(path) = scene.wallpaper_path
+        && let Ok(surface) = load_still(path)
+    {
+        loaded = Some((surface, scene.wallpaper_fit));
+    }
+    if loaded.is_none()
+        && let Some(fallback) = scene.fallback_wallpaper_path
+        && scene.wallpaper_path != Some(fallback)
+        && let Ok(surface) = load_still(fallback)
+    {
+        loaded = Some((surface, WallpaperFit::Crop));
+    }
+    let Some((surface, fit)) = loaded else {
+        return;
+    };
+    let source_width = f64::from(surface.width());
+    let source_height = f64::from(surface.height());
+    if source_width <= 0.0 || source_height <= 0.0 {
+        return;
+    }
+    let screen = Rect::new(0.0, 0.0, scene.width, scene.height);
+    match fit {
+        WallpaperFit::Crop => {
+            let scale = (scene.width / source_width).max(scene.height / source_height);
+            let crop_width = (scene.width / scale).min(source_width);
+            let crop_height = (scene.height / scale).min(source_height);
+            let source = Rect::new(
+                (source_width - crop_width) / 2.0,
+                (source_height - crop_height) / 2.0,
+                crop_width,
+                crop_height,
+            );
+            paint_image_region(canvas, &surface, source, screen, 1.0);
+        }
+        WallpaperFit::Fit => {
+            let scale = (scene.width / source_width).min(scene.height / source_height);
+            let width = source_width * scale;
+            let height = source_height * scale;
+            let dest = Rect::new(
+                (scene.width - width) / 2.0,
+                (scene.height - height) / 2.0,
+                width,
+                height,
+            );
+            paint_image_region(
+                canvas,
+                &surface,
+                Rect::new(0.0, 0.0, source_width, source_height),
+                dest,
+                1.0,
+            );
+        }
+        WallpaperFit::Stretch => {
+            paint_image_region(
+                canvas,
+                &surface,
+                Rect::new(0.0, 0.0, source_width, source_height),
+                screen,
+                1.0,
+            );
+        }
+        WallpaperFit::No => {
+            let dest = Rect::new(
+                (scene.width - source_width) / 2.0,
+                (scene.height - source_height) / 2.0,
+                source_width,
+                source_height,
+            );
+            let cr = canvas.context();
+            let _ = cr.save();
+            cr.rectangle(0.0, 0.0, scene.width, scene.height);
+            cr.clip();
+            paint_image_region(
+                canvas,
+                &surface,
+                Rect::new(0.0, 0.0, source_width, source_height),
+                dest,
+                1.0,
+            );
+            let _ = cr.restore();
+        }
+    }
+    canvas.fill_rect(screen, Paint::new(0.0, 0.0, 0.0, 0.25));
+}
+
+struct EntryPaint<'a> {
+    placeholder: &'a str,
+    style: &'a TextStyle,
+    placeholder_colour: Paint,
+    caret_colour: Paint,
+    selection_colour: Paint,
+    focused: bool,
+    caret_opacity: f64,
+}
+
+fn paint_entry(canvas: &Canvas, rect: Rect, input: &TextInput, paint: &EntryPaint<'_>) {
+    let inner = entry_inner_rect(rect);
+    tinshell_ui::draw_text_input(
+        canvas,
+        input,
+        &tinshell_ui::TextFieldPaint {
+            text_style: paint.style,
+            inner,
+            placeholder: Some(paint.placeholder),
+            placeholder_colour: paint.placeholder_colour,
+            focused: paint.focused,
+            caret_visible: true,
+            caret_opacity: paint.caret_opacity,
+            caret_colour: paint.caret_colour,
+            selection_colour: paint.selection_colour,
+        },
+    );
 }
 
 fn draw_card_fields(
@@ -461,57 +590,50 @@ fn draw_card_fields(
     let field_accent = palette.field_accent();
     let focused = |focus: CardFocus, target: CardFocus| focus == target && !state.busy;
     if let Some(user_rect) = layout.user_field {
-        draw_field(
+        let user_focused = focused(card_scene.focus, CardFocus::User);
+        draw_field(canvas, user_rect, palette, field_accent, user_focused);
+        let style = entry_paint_style(palette.text);
+        paint_entry(
             canvas,
             user_rect,
-            palette,
-            field_accent,
-            focused(card_scene.focus, CardFocus::User),
-        );
-        entry_text(
-            canvas,
-            user_rect,
-            palette,
-            &EntrySpec {
-                text: state.user.text(),
+            &state.user,
+            &EntryPaint {
                 placeholder: "Username",
-                size: ENTRY_SIZE,
-                colour: palette.text,
-                focused: focused(card_scene.focus, CardFocus::User),
-                cursor_chars: state.user.cursor(),
-                selection: state.user.selection(),
+                style: &style,
+                placeholder_colour: palette.text.with_alpha(0.55),
+                caret_colour: palette.text,
+                selection_colour: palette.accent.with_alpha(0.3),
+                focused: user_focused,
+                caret_opacity: card_scene.caret_opacity,
             },
         );
     }
+    let password_focused = focused(card_scene.focus, CardFocus::Password);
     draw_field(
         canvas,
         layout.password_field,
         palette,
         field_accent,
-        focused(card_scene.focus, CardFocus::Password),
+        password_focused,
     );
-    let password_text = if card_scene.password_visible {
-        state.password.text().to_string()
-    } else {
-        state.password.visible_text()
-    };
     let password_colour = if state.error_state {
         palette.danger
     } else {
         palette.text
     };
-    entry_text(
+    let style = entry_paint_style(password_colour);
+    paint_entry(
         canvas,
         layout.password_field,
-        palette,
-        &EntrySpec {
-            text: &password_text,
+        &state.password,
+        &EntryPaint {
             placeholder: "Password",
-            size: ENTRY_SIZE,
-            colour: password_colour,
-            focused: focused(card_scene.focus, CardFocus::Password),
-            cursor_chars: state.password.cursor(),
-            selection: state.password.selection(),
+            style: &style,
+            placeholder_colour: palette.text.with_alpha(0.55),
+            caret_colour: password_colour,
+            selection_colour: palette.accent.with_alpha(0.3),
+            focused: password_focused,
+            caret_opacity: card_scene.caret_opacity,
         },
     );
     let white = Paint::new(1.0, 1.0, 1.0, 1.0);

@@ -53,6 +53,7 @@ pub fn run(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    tinshell_ui::image::warm_gpu_images();
     let mut service = match app.service() {
         Ok(service) => service,
         Err(error) => {
@@ -60,6 +61,8 @@ pub fn run(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let wake = service.runtime.wake_handle();
+    service.state.set_auth_wake(wake);
     let socket_path = service
         .state
         .env
@@ -73,6 +76,9 @@ pub fn run(args: &[String]) -> ExitCode {
     if wayland {
         present_greeter(&mut bridge, &mut service);
     }
+    if mode.is_lock() {
+        eprintln!("[greeter] lock mode starting");
+    }
     let mut last_second = Instant::now();
     loop {
         if service.state.quit_requested || !service.is_running() {
@@ -85,16 +91,22 @@ pub fn run(args: &[String]) -> ExitCode {
             eprintln!("tinshell-greeter: handoff spawn failed: {error}");
         }
         if service.state.take_deferred_quit() {
+            if wayland && let Err(error) = service.runtime.unlock_session_lock() {
+                eprintln!("tinshell-greeter: session unlock failed: {error}");
+            }
             break;
         }
         if last_second.elapsed() >= Duration::from_secs(1) {
             last_second = Instant::now();
             service.state.sync_clock();
-            if !service.state.settings.dock_applets.is_empty() {
-                let _ = service.state.poll_session_socket();
-            }
         }
-        match service.poll(Some(Duration::from_millis(100))) {
+        let poll_ms = service
+            .state
+            .next_deadline_ms()
+            .map(|deadline| deadline.saturating_sub(service.runtime.now_ms()).min(100))
+            .unwrap_or(100)
+            .max(1);
+        match service.poll(Some(Duration::from_millis(poll_ms))) {
             Ok(events) => {
                 if wayland {
                     for event in events {
@@ -127,6 +139,9 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     if wayland {
         let _ = bridge.destroy_all(&mut service.runtime);
+        if let Err(error) = service.runtime.roundtrip_wayland() {
+            eprintln!("tinshell-greeter: teardown roundtrip failed: {error}");
+        }
     }
     ExitCode::SUCCESS
 }

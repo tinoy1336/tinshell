@@ -206,107 +206,99 @@ pub fn epoch_seconds(time: SystemTime) -> i64 {
 /// greeter config uses.
 pub fn format_local(epoch: i64, offset: i64, format: &str) -> String {
     let civil = civil_from_epoch(epoch, offset);
-    let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    let months = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let mut out = String::new();
-    let mut chars = format.chars().peekable();
+    let mut chars = format.chars();
     while let Some(ch) = chars.next() {
         if ch != '%' {
             out.push(ch);
             continue;
         }
-        let mut no_pad = false;
-        let mut spec = match chars.next() {
-            Some(character) => character,
+        let (spec, no_pad) = match chars.next() {
+            Some('-') => match chars.next() {
+                Some(spec) => (spec, true),
+                None => {
+                    out.push_str("%-");
+                    break;
+                }
+            },
+            Some(spec) => (spec, false),
             None => {
                 out.push('%');
                 break;
             }
         };
-        if spec == '-' {
-            no_pad = true;
-            spec = match chars.next() {
-                Some(character) => character,
-                None => {
-                    out.push('%');
-                    out.push('-');
-                    break;
-                }
-            };
-        }
-        match spec {
-            'H' => out.push_str(&format!("{:02}", civil.hour)),
-            'M' => out.push_str(&format!("{:02}", civil.minute)),
-            'S' => out.push_str(&format!("{:02}", civil.second)),
-            'I' => {
-                let hour = civil.hour % 12;
-                out.push_str(&format!("{:02}", if hour == 0 { 12 } else { hour }));
-            }
-            'p' => out.push_str(if civil.hour < 12 { "AM" } else { "PM" }),
-            'a' => out.push_str(weekdays[civil.weekday as usize]),
-            'A' => out.push_str(match civil.weekday {
-                0 => "Sunday",
-                1 => "Monday",
-                2 => "Tuesday",
-                3 => "Wednesday",
-                4 => "Thursday",
-                5 => "Friday",
-                _ => "Saturday",
-            }),
-            'b' | 'h' => out.push_str(months[(civil.month - 1) as usize]),
-            'B' => out.push_str(match civil.month {
-                1 => "January",
-                2 => "February",
-                3 => "March",
-                4 => "April",
-                5 => "May",
-                6 => "June",
-                7 => "July",
-                8 => "August",
-                9 => "September",
-                10 => "October",
-                11 => "November",
-                _ => "December",
-            }),
-            'd' => out.push_str(&if no_pad {
-                format!("{}", civil.day)
-            } else {
-                format!("{:02}", civil.day)
-            }),
-            'e' => out.push_str(&if no_pad {
-                format!("{}", civil.day)
-            } else {
-                format!("{:2}", civil.day)
-            }),
-            'm' => out.push_str(&if no_pad {
-                format!("{}", civil.month)
-            } else {
-                format!("{:02}", civil.month)
-            }),
-            'Y' => out.push_str(&format!("{}", civil.year)),
-            'y' => out.push_str(&format!("{:02}", civil.year.rem_euclid(100))),
-            'F' => out.push_str(&format!(
-                "{:04}-{:02}-{:02}",
-                civil.year, civil.month, civil.day
-            )),
-            'R' => out.push_str(&format!("{:02}:{:02}", civil.hour, civil.minute)),
-            'T' => out.push_str(&format!(
-                "{:02}:{:02}:{:02}",
-                civil.hour, civil.minute, civil.second
-            )),
-            '%' => out.push('%'),
-            other => {
-                out.push('%');
-                if no_pad {
-                    out.push('-');
-                }
-                out.push(other);
-            }
-        }
+        format_spec(&civil, spec, no_pad, &mut out);
     }
     out
+}
+
+fn format_spec(civil: &Civil, spec: char, no_pad: bool, out: &mut String) {
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const FULL_WEEKDAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const FULL_MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    match spec {
+        'H' => out.push_str(&format!("{:02}", civil.hour)),
+        'M' => out.push_str(&format!("{:02}", civil.minute)),
+        'S' => out.push_str(&format!("{:02}", civil.second)),
+        'I' => {
+            let hour = civil.hour % 12;
+            out.push_str(&format!("{:02}", if hour == 0 { 12 } else { hour }));
+        }
+        'p' => out.push_str(if civil.hour < 12 { "AM" } else { "PM" }),
+        'a' => out.push_str(WEEKDAYS[civil.weekday as usize]),
+        'A' => out.push_str(FULL_WEEKDAYS[civil.weekday as usize]),
+        'b' | 'h' => out.push_str(MONTHS[(civil.month - 1) as usize]),
+        'B' => out.push_str(FULL_MONTHS[(civil.month - 1) as usize]),
+        'd' if no_pad => out.push_str(&format!("{}", civil.day)),
+        'd' => out.push_str(&format!("{:02}", civil.day)),
+        'e' if no_pad => out.push_str(&format!("{}", civil.day)),
+        'e' => out.push_str(&format!("{:2}", civil.day)),
+        'm' if no_pad => out.push_str(&format!("{}", civil.month)),
+        'm' => out.push_str(&format!("{:02}", civil.month)),
+        'Y' => out.push_str(&format!("{}", civil.year)),
+        'y' => out.push_str(&format!("{:02}", civil.year.rem_euclid(100))),
+        'F' => out.push_str(&format!(
+            "{:04}-{:02}-{:02}",
+            civil.year, civil.month, civil.day
+        )),
+        'R' => out.push_str(&format!("{:02}:{:02}", civil.hour, civil.minute)),
+        'T' => out.push_str(&format!(
+            "{:02}:{:02}:{:02}",
+            civil.hour, civil.minute, civil.second
+        )),
+        '%' => out.push('%'),
+        other => {
+            out.push('%');
+            if no_pad {
+                out.push('-');
+            }
+            out.push(other);
+        }
+    }
 }
 
 /// Current epoch seconds.

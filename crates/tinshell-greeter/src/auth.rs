@@ -1,10 +1,13 @@
 //! Greetd login conversation handling and failure notice precedence.
 
+use tinshell_services::auth::Authenticator;
 use tinshell_services::greetd::{
     AuthMessageType, ErrorType, GreetdSession, GreeterTransport, Response,
 };
 
-use crate::auth_failure::{AuthFailureKind, AuthFailureMessage, describe_auth_failure};
+use crate::auth_failure::{
+    AuthFailureKind, AuthFailureMessage, describe_auth_failure, describe_pam_report,
+};
 use crate::login::{LoginCardState, LoginSubmission, StatusKind};
 use crate::sessions::SessionEntry;
 
@@ -99,11 +102,13 @@ pub fn start_session_failure_message(error: &str) -> (String, String) {
     )
 }
 
-/// Result of one login submit against a greetd transport.
+/// Result of one login or lock submit.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LoginOutcome {
+pub enum AuthOutcome {
     /// Authentication and session start both succeeded.
     SessionStarted { session: SessionEntry },
+    /// The lock screen authenticated the owner; the lock session may unlock.
+    Unlocked,
     /// Authentication failed with a card-ready message.
     AuthFailed(AuthFailureMessage),
     /// Credentials were accepted but greetd rejected the session.
@@ -112,6 +117,44 @@ pub enum LoginOutcome {
     Cancelled { text: String },
     /// The greetd socket or client was unavailable.
     TransportError { message: String },
+}
+
+/// Build and submit the lock card through the supplied PAM backend.
+pub fn submit_lock_card<A: Authenticator + ?Sized>(
+    card: &mut LoginCardState,
+    auth: &mut A,
+) -> Option<AuthOutcome> {
+    let submission = card.submit()?;
+    let username = if submission.user.trim().is_empty() {
+        crate::login::owner_user_name()
+    } else {
+        submission.user
+    };
+    Some(authenticate_lock(
+        auth,
+        card,
+        &username,
+        &submission.password,
+    ))
+}
+
+/// Authenticate the process owner for the lock screen through the supplied
+/// PAM backend and update the card on failure.
+pub fn authenticate_lock<A: Authenticator + ?Sized>(
+    auth: &mut A,
+    card: &mut LoginCardState,
+    username: &str,
+    password: &str,
+) -> AuthOutcome {
+    card.set_busy(true);
+    let report = auth.authenticate(username, password);
+    if report.outcome.is_success() {
+        return AuthOutcome::Unlocked;
+    }
+    let failure = describe_pam_report(&report, true);
+    card.set_busy(false);
+    card.auth_failed(&failure.text, failure.detail.as_deref());
+    AuthOutcome::AuthFailed(failure)
 }
 
 /// One stateless-per-attempt greetd conversation driver.
@@ -138,12 +181,28 @@ impl LoginFlow {
         card: &mut LoginCardState,
         submission: &LoginSubmission,
         transport: &mut T,
-    ) -> LoginOutcome {
+    ) -> AuthOutcome {
         self.reset();
         card.set_busy(true);
         card.clear_status();
-        let lock = card.lock_mode;
         let mut session = GreetdSession::new(transport);
+        let outcome = self.attempt(card, submission, &mut session);
+        if !matches!(outcome, AuthOutcome::SessionStarted { .. }) {
+            // greetd 0.10.3 keeps its configuring slot until CancelSession, so
+            // a failed attempt would reject every retry without this cleanup.
+            let _ = session.cancel_session();
+            card.set_busy(false);
+        }
+        outcome
+    }
+
+    fn attempt<T: GreeterTransport>(
+        &mut self,
+        card: &mut LoginCardState,
+        submission: &LoginSubmission,
+        session: &mut GreetdSession<T>,
+    ) -> AuthOutcome {
+        let lock = card.lock_mode;
         let mut response = match session.create_session(&submission.user) {
             Ok(response) => response,
             Err(error) => return transport_error(card, &error.to_string()),
@@ -161,18 +220,17 @@ impl LoginFlow {
                     };
                     let start = session.start_session(&selected.exec, &selected.env);
                     return match start {
-                        Ok(Response::Success) => LoginOutcome::SessionStarted {
+                        Ok(Response::Success) => AuthOutcome::SessionStarted {
                             session: selected.clone(),
                         },
                         Ok(Response::Error { description, .. }) => {
                             let (text, detail) = start_session_failure_message(&description);
-                            card.set_busy(false);
                             card.set_status_detail(
                                 text.clone(),
                                 StatusKind::Error,
                                 Some(detail.clone()),
                             );
-                            LoginOutcome::SessionStartFailed { text, detail }
+                            AuthOutcome::SessionStartFailed { text, detail }
                         }
                         Ok(Response::AuthMessage {
                             auth_message_type,
@@ -180,9 +238,8 @@ impl LoginFlow {
                         }) => {
                             let raw = format!("{auth_message_type:?}: {auth_message}");
                             let failure = self.tracker.on_cancelled(&raw, lock);
-                            card.set_busy(false);
                             card.auth_failed(&failure.text, failure.detail.as_deref());
-                            LoginOutcome::AuthFailed(failure)
+                            AuthOutcome::AuthFailed(failure)
                         }
                         Err(error) => transport_error(card, &error.to_string()),
                     };
@@ -193,15 +250,13 @@ impl LoginFlow {
                 } => {
                     let raw = description.trim();
                     if raw.is_empty() {
-                        card.set_busy(false);
                         let text = "Authentication cancelled — try again".to_string();
                         card.set_status(text.clone(), StatusKind::Info);
-                        return LoginOutcome::Cancelled { text };
+                        return AuthOutcome::Cancelled { text };
                     }
                     let failure = self.tracker.on_cancelled(raw, lock);
-                    card.set_busy(false);
                     card.auth_failed(&failure.text, failure.detail.as_deref());
-                    return LoginOutcome::AuthFailed(failure);
+                    return AuthOutcome::AuthFailed(failure);
                 }
                 Response::AuthMessage {
                     auth_message_type,
@@ -216,7 +271,6 @@ impl LoginFlow {
                         }
                         AuthMessageType::Error => {
                             let failure = self.tracker.on_message(&auth_message, lock);
-                            card.set_busy(false);
                             card.auth_failed(&failure.text, failure.detail.as_deref());
                             None
                         }
@@ -231,11 +285,10 @@ impl LoginFlow {
     }
 }
 
-fn transport_error(card: &mut LoginCardState, message: &str) -> LoginOutcome {
-    card.set_busy(false);
+fn transport_error(card: &mut LoginCardState, message: &str) -> AuthOutcome {
     let text = "Login backend unavailable".to_string();
     card.set_status_detail(text, StatusKind::Error, Some(message.to_string()));
-    LoginOutcome::TransportError {
+    AuthOutcome::TransportError {
         message: message.to_string(),
     }
 }
@@ -268,6 +321,9 @@ mod tests {
     impl GreeterTransport for FakeTransport {
         fn request(&mut self, request: &Request) -> Result<Response, GreetdError> {
             self.requests.push(request.clone());
+            if matches!(request, Request::CancelSession) {
+                return Ok(Response::Success);
+            }
             if self.fail {
                 return Err(GreetdError::MissingSocket);
             }
@@ -275,6 +331,81 @@ mod tests {
                 return Err(GreetdError::MissingSocket);
             }
             Ok(self.responses.remove(0))
+        }
+    }
+
+    /// Models greetd 0.10.3's single configuring slot: an auth error leaves
+    /// the slot occupied until CancelSession arrives.
+    struct LatchTransport {
+        requests: Vec<Request>,
+        configuring: Option<String>,
+        awaiting_password: bool,
+        password: String,
+        reject_create: bool,
+    }
+
+    impl LatchTransport {
+        fn new(password: &str) -> Self {
+            Self {
+                requests: Vec::new(),
+                configuring: None,
+                awaiting_password: false,
+                password: password.to_string(),
+                reject_create: false,
+            }
+        }
+    }
+
+    impl GreeterTransport for LatchTransport {
+        fn request(&mut self, request: &Request) -> Result<Response, GreetdError> {
+            self.requests.push(request.clone());
+            match request {
+                Request::CancelSession => {
+                    self.configuring = None;
+                    self.awaiting_password = false;
+                    Ok(Response::Success)
+                }
+                Request::CreateSession { username } => {
+                    if self.reject_create || self.configuring.is_some() {
+                        return Ok(Response::Error {
+                            error_type: ErrorType::Error,
+                            description: "a session is already being configured".into(),
+                        });
+                    }
+                    self.configuring = Some(username.clone());
+                    self.awaiting_password = true;
+                    Ok(Response::AuthMessage {
+                        auth_message_type: AuthMessageType::Secret,
+                        auth_message: "Password:".into(),
+                    })
+                }
+                Request::PostAuthMessageResponse { response } => {
+                    if !self.awaiting_password {
+                        return Ok(Response::Error {
+                            error_type: ErrorType::Error,
+                            description: "session has no pending questions".into(),
+                        });
+                    }
+                    self.awaiting_password = false;
+                    if response.as_deref() == Some(self.password.as_str()) {
+                        Ok(Response::Success)
+                    } else {
+                        Ok(Response::Error {
+                            error_type: ErrorType::AuthError,
+                            description: "pam_authenticate: AUTH_ERR".into(),
+                        })
+                    }
+                }
+                Request::StartSession { .. } => {
+                    if self.configuring.take().is_none() {
+                        return Ok(Response::Error {
+                            error_type: ErrorType::Error,
+                            description: "no session active".into(),
+                        });
+                    }
+                    Ok(Response::Success)
+                }
+            }
         }
     }
 
@@ -357,7 +488,7 @@ mod tests {
         ]);
         let mut flow = LoginFlow::new();
         let outcome = flow.submit(&mut card, &submission, &mut transport);
-        assert!(matches!(outcome, LoginOutcome::SessionStarted { .. }));
+        assert!(matches!(outcome, AuthOutcome::SessionStarted { .. }));
         assert_eq!(
             transport.requests,
             vec![
@@ -403,7 +534,7 @@ mod tests {
         ]);
         let mut flow = LoginFlow::new();
         let outcome = flow.submit(&mut card, &submission, &mut transport);
-        assert!(matches!(outcome, LoginOutcome::SessionStarted { .. }));
+        assert!(matches!(outcome, AuthOutcome::SessionStarted { .. }));
         assert_eq!(
             transport.requests[1],
             Request::PostAuthMessageResponse {
@@ -445,7 +576,7 @@ mod tests {
         let mut flow = LoginFlow::new();
         let outcome = flow.submit(&mut card, &submission, &mut transport);
         match outcome {
-            LoginOutcome::AuthFailed(message) => {
+            AuthOutcome::AuthFailed(message) => {
                 assert_eq!(message.kind, AuthFailureKind::Locked);
             }
             other => panic!("expected auth failure, got {other:?}"),
@@ -480,7 +611,7 @@ mod tests {
         let outcome = flow.submit(&mut card, &first, &mut transport);
         assert_eq!(
             outcome,
-            LoginOutcome::AuthFailed(AuthFailureMessage {
+            AuthOutcome::AuthFailed(AuthFailureMessage {
                 kind: AuthFailureKind::Credentials,
                 text: "Wrong username or password. Try again.".into(),
                 detail: None,
@@ -495,6 +626,7 @@ mod tests {
                 Request::PostAuthMessageResponse {
                     response: Some("old".into())
                 },
+                Request::CancelSession,
             ]
         );
         assert_eq!(transport.responses.len(), 0);
@@ -510,13 +642,100 @@ mod tests {
         transport.responses.push(Response::Success);
         transport.responses.push(Response::Success);
         let outcome = flow.submit(&mut card, &second, &mut transport);
-        assert!(matches!(outcome, LoginOutcome::SessionStarted { .. }));
+        assert!(matches!(outcome, AuthOutcome::SessionStarted { .. }));
         assert_eq!(
-            transport.requests[3],
+            transport.requests[4],
             Request::PostAuthMessageResponse {
                 response: Some("new".into())
             }
         );
+    }
+
+    #[test]
+    fn latch_transport_rejects_retry_until_cancel_then_correct_password_starts() {
+        let mut card = card();
+        let wrong = LoginSubmission {
+            user: "alice".into(),
+            password: "old".into(),
+            session: Some(sessions()[0].clone()),
+        };
+        let mut transport = LatchTransport::new("correct");
+        let mut flow = LoginFlow::new();
+        let outcome = flow.submit(&mut card, &wrong, &mut transport);
+        assert!(matches!(outcome, AuthOutcome::AuthFailed(_)));
+        assert_eq!(
+            transport.requests.last(),
+            Some(&Request::CancelSession),
+            "auth failure must cancel greetd's configuring slot before returning"
+        );
+        assert!(transport.configuring.is_none());
+        assert!(!card.busy);
+
+        transport.requests.clear();
+        let correct = LoginSubmission {
+            user: "alice".into(),
+            password: "correct".into(),
+            session: Some(sessions()[0].clone()),
+        };
+        let outcome = flow.submit(&mut card, &correct, &mut transport);
+        assert!(matches!(outcome, AuthOutcome::SessionStarted { .. }));
+        assert_eq!(
+            transport.requests,
+            vec![
+                Request::CreateSession {
+                    username: "alice".into()
+                },
+                Request::PostAuthMessageResponse {
+                    response: Some("correct".into())
+                },
+                Request::StartSession {
+                    cmd: vec!["Hyprland".into()],
+                    env: vec![
+                        "XDG_SESSION_TYPE=wayland".into(),
+                        "XDG_SESSION_DESKTOP=Hyprland".into(),
+                        "XDG_CURRENT_DESKTOP=Hyprland".into(),
+                    ],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn latch_transport_rejects_create_while_configuring_and_create_error_cancels() {
+        let mut transport = LatchTransport::new("secret");
+        assert!(matches!(
+            transport.request(&Request::CreateSession {
+                username: "alice".into()
+            }),
+            Ok(Response::AuthMessage { .. })
+        ));
+        assert!(matches!(
+            transport.request(&Request::CreateSession {
+                username: "alice".into()
+            }),
+            Ok(Response::Error {
+                error_type: ErrorType::Error,
+                description,
+            }) if description == "a session is already being configured"
+        ));
+
+        let mut card = card();
+        let submission = LoginSubmission {
+            user: "alice".into(),
+            password: "secret".into(),
+            session: Some(sessions()[0].clone()),
+        };
+        transport.reject_create = true;
+        transport.requests.clear();
+        let mut flow = LoginFlow::new();
+        let outcome = flow.submit(&mut card, &submission, &mut transport);
+        assert!(matches!(outcome, AuthOutcome::AuthFailed(_)));
+        assert_eq!(
+            transport.requests.last(),
+            Some(&Request::CancelSession),
+            "a create_session error must still clear the configuring slot"
+        );
+        assert!(!card.busy);
     }
 
     #[test]
@@ -541,12 +760,13 @@ mod tests {
         let mut flow = LoginFlow::new();
         let outcome = flow.submit(&mut card, &submission, &mut transport);
         match outcome {
-            LoginOutcome::SessionStartFailed { text, detail } => {
+            AuthOutcome::SessionStartFailed { text, detail } => {
                 assert!(text.contains("login was accepted"));
                 assert_eq!(detail, "no such session");
             }
             other => panic!("expected session start failure, got {other:?}"),
         }
+        assert_eq!(transport.requests.last(), Some(&Request::CancelSession));
         assert!(!card.busy);
         let status = card.status.as_ref().unwrap();
         assert_eq!(status.kind, StatusKind::Error);
@@ -569,7 +789,7 @@ mod tests {
         let outcome = flow.submit(&mut cancel_card, &submission, &mut transport);
         assert_eq!(
             outcome,
-            LoginOutcome::Cancelled {
+            AuthOutcome::Cancelled {
                 text: "Authentication cancelled — try again".into()
             }
         );
@@ -578,13 +798,24 @@ mod tests {
             "Authentication cancelled — try again"
         );
         assert!(!cancel_card.error_state);
+        assert_eq!(transport.requests.last(), Some(&Request::CancelSession));
+        assert!(!cancel_card.busy);
 
         let mut failed_card = card();
         failed_card.set_busy(true);
         let mut transport = FakeTransport::new(Vec::new());
         transport.fail = true;
         let outcome = flow.submit(&mut failed_card, &submission, &mut transport);
-        assert!(matches!(outcome, LoginOutcome::TransportError { .. }));
+        assert!(matches!(outcome, AuthOutcome::TransportError { .. }));
+        assert_eq!(
+            transport.requests,
+            vec![
+                Request::CreateSession {
+                    username: "alice".into()
+                },
+                Request::CancelSession
+            ]
+        );
         assert_eq!(
             failed_card.status.as_ref().unwrap().text,
             "Login backend unavailable"
@@ -629,7 +860,7 @@ mod tests {
         let mut client = GreetdClient::new(&socket).with_timeout(Duration::from_secs(2));
         let mut flow = LoginFlow::new();
         let outcome = flow.submit(&mut card, &submission, &mut client);
-        assert!(matches!(outcome, LoginOutcome::SessionStarted { .. }));
+        assert!(matches!(outcome, AuthOutcome::SessionStarted { .. }));
         let seen = server.join().unwrap();
         assert_eq!(
             seen,

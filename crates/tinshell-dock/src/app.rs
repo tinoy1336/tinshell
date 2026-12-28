@@ -10,7 +10,7 @@ use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -24,11 +24,17 @@ use tinshell_window::LayerSurfaceSpec;
 
 use tinshell_applets::domains::brightness::brightness_screen_from_json;
 use tinshell_applets::domains::volume::{SpeakerKind, VolumeState, no_sink_state};
+use tinshell_applets::socket::{
+    AppletsListener, AppletsServer, SocketWake, handle_frame_with_peer,
+};
 use tinshell_applets::{Applet, Backend, BackendUpdate};
 use tinshell_ipc::applets::AppletEnvelope;
 use tinshell_ui::{Key as UiKey, Modifiers as UiModifiers};
 
-use crate::applet_live::{ClockLaneState, ClockTransient, LiveCommitQueue, LiveModels};
+use crate::applet_live::{
+    ClockLaneState, ClockTransient, LiveCommitQueue, LiveModels, poll_interval_ms,
+    poll_job_interval_ms,
+};
 use crate::clock::{
     ClockState, ClockTimeline, DialTextIdentity, DialTextState, DialTime, NotchBand, NotchLayer,
     NotchRunState, ReadoutSource, TextLayer,
@@ -39,7 +45,7 @@ use crate::fade::{FADE_MS, Fade};
 use crate::host::DockWindowRole;
 use crate::input::{PanelAutoClose, PanelHub, SurfaceRouter};
 use crate::layout::row_offsets;
-use crate::live::{ElementFade, LiveApplet, LiveState, growth_oh};
+use crate::live::{ElementFade, LiveState, growth_oh};
 use crate::panels::{content_height, menu_panel_rect};
 use crate::region::CaptureAxes;
 use crate::render::AppletSample;
@@ -323,6 +329,9 @@ pub struct DockApp {
     pub route_command: PathBuf,
     pub(crate) wl_copy_command: PathBuf,
     pub external: Arc<dyn ExternalRunner>,
+    pub applets_server: Option<AppletsServer>,
+    wake_notify: SocketWake,
+    socket_user: String,
 }
 
 impl DockApp {
@@ -427,7 +436,11 @@ impl DockApp {
             route_command: PathBuf::from("tinshell-route"),
             wl_copy_command: PathBuf::from("wl-copy"),
             external: Arc::new(SystemRunner),
+            applets_server: None,
+            wake_notify: Arc::new(Mutex::new(None)),
+            socket_user: String::new(),
         };
+        app.start_applets_socket();
         app.finish_mount();
         Ok(app)
     }
@@ -615,7 +628,51 @@ impl DockApp {
     }
     /// Install the host loop eventfd wake notifier for queued backend events.
     pub fn attach_wake_notifier(&mut self, notify: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut slot) = self.wake_notify.lock() {
+            *slot = Some(Arc::clone(&notify));
+        }
         self.backend.attach_wake_notifier(notify);
+    }
+    /// Bind the shared session applets socket when the runtime directory
+    /// permits it. Missing or busy paths leave the dock running without the
+    /// socket; the greeter reports media unavailable in that case.
+    pub fn start_applets_socket(&mut self) {
+        if self.applets_server.is_some() {
+            return;
+        }
+        let Ok(listener) = AppletsListener::bind_for_paths(&self.env.paths) else {
+            return;
+        };
+        let user = std::env::var("USER").unwrap_or_else(|_| "session".to_string());
+        self.socket_user = user.clone();
+        self.applets_server = Some(AppletsServer::spawn(
+            listener,
+            user,
+            Arc::clone(&self.wake_notify),
+        ));
+    }
+    /// Serve queued session applets socket requests on the owning thread.
+    pub fn poll_applets_socket(&mut self) -> bool {
+        let Some(server) = self.applets_server.as_ref() else {
+            return false;
+        };
+        let owner_uid = server.owner_uid();
+        let requests = server.drain();
+        if requests.is_empty() {
+            return false;
+        }
+        let user = self.socket_user.clone();
+        for request in requests {
+            let reply = handle_frame_with_peer(
+                &mut self.backend,
+                request.frame,
+                user.clone(),
+                request.peer_uid,
+                owner_uid,
+            );
+            let _ = request.reply.send(reply);
+        }
+        true
     }
     pub fn refresh_all_models(&mut self, now_ms: u64) {
         let config = self.typed_config.clone();
@@ -888,7 +945,6 @@ mod capture;
 mod menu;
 mod scene;
 
-use backend::{poll_interval_ms, poll_job_interval_ms};
 #[cfg(test)]
 pub(crate) use scene::MENU_CLOSED_FINGERPRINT;
 

@@ -25,6 +25,7 @@ const PROT_WRITE: i32 = 2;
 const MAP_SHARED: i32 = 1;
 
 #[allow(unsafe_code)]
+// SAFETY: signatures match the POSIX mmap and munmap ABI.
 unsafe extern "C" {
     fn mmap(
         addr: *mut std::ffi::c_void,
@@ -45,6 +46,7 @@ pub(super) struct ShmMapping {
 impl ShmMapping {
     #[allow(unsafe_code)]
     pub(super) fn map(file: &File, len: usize) -> Result<Self, HostError> {
+        // SAFETY: length covers the shared-memory file and MAP_FAILED is checked below.
         let ptr = unsafe {
             mmap(
                 std::ptr::null_mut(),
@@ -73,6 +75,7 @@ impl ShmMapping {
                 self.len
             )));
         }
+        // SAFETY: data.len() <= self.len bounds the mapping destination.
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr, data.len());
         }
@@ -101,6 +104,7 @@ impl ShmMapping {
         for chunk in chunks {
             let mut word = [0u8; 8];
             word.copy_from_slice(chunk);
+            // SAFETY: offset + 8 stays within data.len() <= self.len.
             unsafe {
                 std::ptr::copy_nonoverlapping(chunk.as_ptr(), self.ptr.add(offset), 8);
             }
@@ -110,6 +114,7 @@ impl ShmMapping {
             hash ^= hash >> 29;
         }
         if !remainder.is_empty() {
+            // SAFETY: offset + remainder.len() equals data.len() <= self.len.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     remainder.as_ptr(),
@@ -136,6 +141,7 @@ impl ShmMapping {
 impl Drop for ShmMapping {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
+        // SAFETY: unmaps the exact pointer and length returned by mmap.
         unsafe {
             munmap(self.ptr.cast(), self.len);
         }
@@ -464,6 +470,14 @@ pub(crate) fn destroy_window(shared: &mut HostShared, id: WindowId) -> Result<()
     if let Some(layer) = window.layer_surface {
         layer.destroy();
     }
+    let last_lock_surface = window.lock_surface.is_some()
+        && shared
+            .windows
+            .values()
+            .all(|other| other.lock_surface.is_none());
+    if last_lock_surface {
+        crate::host::release_session_lock(shared);
+    }
     if let Some(lock_surface) = window.lock_surface {
         lock_surface.destroy();
     }
@@ -478,13 +492,5 @@ pub(crate) fn destroy_window(shared: &mut HostShared, id: WindowId) -> Result<()
         let _ = fs::remove_file(slot.path);
     }
     window.surface.destroy();
-    if shared
-        .windows
-        .values()
-        .all(|window| window.lock_surface.is_none())
-        && let Some(lock) = shared.session_lock.take()
-    {
-        lock.unlock_and_destroy();
-    }
     Ok(())
 }

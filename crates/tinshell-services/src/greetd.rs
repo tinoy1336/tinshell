@@ -172,9 +172,9 @@ impl GreeterTransport for GreetdClient {
     }
 }
 
-/// Client transport that carries a session across connections. The greetd
-/// server keeps session state per peer credentials, so one connection per
-/// request behaves as one session.
+/// Client transport that carries a session across connections. greetd keeps
+/// one global configuring slot for its single greeter client, so one
+/// connection per request reaches that session.
 pub struct GreetdSession<T: GreeterTransport> {
     transport: T,
 }
