@@ -582,9 +582,9 @@ checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
 name = "image"
-version = "0.25.9"
+version = "0.25.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6506c6c10786659413faa717ceebcb8f70731c0a60cbae39795fdf114519c1a"
+checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
@@ -637,9 +637,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libloading"
@@ -721,9 +721,9 @@ dependencies = [
 
 [[package]]
 name = "moxcms"
-version = "0.7.11"
+version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac9557c559cd6fc9867e122e20d2cbefc9ca29d80d027a8e39310920ed2f0a97"
+checksum = "c43bc72de2af4ccf9054523f29f90a5d5358c7fa55b10cbed92de2208ba71191"
 dependencies = [
  "num-traits",
  "pxfm",
@@ -922,12 +922,9 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "pxfm"
-version = "0.1.27"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7186d3822593aa4393561d186d1393b3923e9d6163d3fbfd6e825e3e6cf3e6a8"
-dependencies = [
- "num-traits",
-]
+checksum = "740e594f0899d249fa3a476bb2bdb6e1854ab64aa7729113a19b16db138a0a1c"
 
 [[package]]
 name = "quick-error"
@@ -1037,10 +1034,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap",
  "itoa",
  "memchr",
@@ -1151,22 +1149,23 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -1204,7 +1203,6 @@ dependencies = [
  "tinshell-config",
  "tinshell-fs",
  "tinshell-ipc",
- "tinshell-log",
  "tinshell-paths",
  "tinshell-services",
  "tinshell-state",
@@ -1225,16 +1223,13 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tinshell-app",
- "tinshell-config",
  "tinshell-draw",
  "tinshell-fs",
  "tinshell-ipc",
  "tinshell-paths",
  "tinshell-services",
  "tinshell-state",
- "tinshell-theme",
  "tinshell-ui",
- "tinshell-window",
 ]
 
 [[package]]
@@ -1245,7 +1240,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "thiserror",
  "tinshell-annotate",
  "tinshell-app",
  "tinshell-clipboard",
@@ -1277,13 +1271,11 @@ dependencies = [
  "cairo-rs",
  "serde",
  "serde_json",
- "thiserror",
  "tinshell-app",
  "tinshell-config",
  "tinshell-draw",
  "tinshell-ipc",
  "tinshell-paths",
- "tinshell-state",
  "tinshell-theme",
  "tinshell-ui",
  "tinshell-window",
@@ -1307,7 +1299,6 @@ dependencies = [
  "cairo-rs",
  "serde",
  "serde_json",
- "thiserror",
  "tinshell-app",
  "tinshell-applets",
  "tinshell-config",
@@ -1315,7 +1306,6 @@ dependencies = [
  "tinshell-ipc",
  "tinshell-paths",
  "tinshell-state",
- "tinshell-theme",
  "tinshell-ui",
  "tinshell-window",
 ]
@@ -1337,7 +1327,6 @@ dependencies = [
  "cairo-rs",
  "serde",
  "serde_json",
- "thiserror",
  "tinshell-app",
  "tinshell-config",
  "tinshell-draw",
@@ -1361,7 +1350,6 @@ dependencies = [
  "cairo-rs",
  "serde",
  "serde_json",
- "thiserror",
  "tinshell-app",
  "tinshell-applets",
  "tinshell-config",
@@ -1391,7 +1379,6 @@ dependencies = [
  "cairo-rs",
  "serde",
  "serde_json",
- "thiserror",
  "tinshell-app",
  "tinshell-applets",
  "tinshell-config",
@@ -1412,7 +1399,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "thiserror",
  "tinshell-app",
  "tinshell-config",
  "tinshell-draw",
@@ -1426,9 +1412,6 @@ dependencies = [
 [[package]]
 name = "tinshell-log"
 version = "2.0.0"
-dependencies = [
- "tinshell-paths",
-]
 
 [[package]]
 name = "tinshell-media"
@@ -1474,9 +1457,7 @@ name = "tinshell-notifications"
 version = "2.0.0"
 dependencies = [
  "cairo-rs",
- "serde",
  "serde_json",
- "thiserror",
  "tinshell-app",
  "tinshell-config",
  "tinshell-ipc",
@@ -1514,7 +1495,6 @@ version = "2.0.0"
 dependencies = [
  "cairo-rs",
  "libc",
- "serde",
  "serde_json",
  "thiserror",
  "tinshell-app",
@@ -1542,9 +1522,7 @@ dependencies = [
  "tinshell-draw",
  "tinshell-ipc",
  "tinshell-paths",
- "tinshell-polkit",
  "tinshell-services",
- "tinshell-state",
  "tinshell-ui",
  "tinshell-window",
 ]
@@ -1565,8 +1543,6 @@ name = "tinshell-slice"
 version = "2.0.0"
 dependencies = [
  "cairo-rs",
- "pango",
- "pangocairo",
  "serde",
  "serde_json",
  "thiserror",
@@ -1585,7 +1561,6 @@ version = "2.0.0"
 dependencies = [
  "serde",
  "serde_json",
- "thiserror",
  "tinshell-fs",
  "tinshell-paths",
 ]
@@ -1621,9 +1596,7 @@ dependencies = [
 name = "tinshell-window"
 version = "2.0.0"
 dependencies = [
- "serde",
  "tinshell-paths",
- "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
 ]

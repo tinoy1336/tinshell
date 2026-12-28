@@ -14,7 +14,6 @@ thiserror.workspace = true
 tinshell-config = { path = "../tinshell-config" }
 tinshell-fs = { path = "../tinshell-fs" }
 tinshell-ipc = { path = "../tinshell-ipc" }
-tinshell-log = { path = "../tinshell-log" }
 tinshell-paths = { path = "../tinshell-paths" }
 tinshell-services = { path = "../tinshell-services" }
 tinshell-state = { path = "../tinshell-state" }

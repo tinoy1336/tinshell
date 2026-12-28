@@ -9,8 +9,6 @@ workspace = true
 
 [dependencies]
 cairo-rs.workspace = true
-pango.workspace = true
-pangocairo.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

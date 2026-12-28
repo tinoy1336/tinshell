@@ -14,13 +14,9 @@ tinshell-draw = { path = "../tinshell-draw" }
 tinshell-ipc = { path = "../tinshell-ipc" }
 tinshell-paths = { path = "../tinshell-paths" }
 tinshell-services = { path = "../tinshell-services" }
-tinshell-state = { path = "../tinshell-state" }
 tinshell-ui = { path = "../tinshell-ui" }
 cairo-rs = { workspace = true }
 tinshell-window = { path = "../tinshell-window" }
-
-[dev-dependencies]
-tinshell-polkit = { path = "../tinshell-polkit" }
 
 [lints]
 workspace = true
