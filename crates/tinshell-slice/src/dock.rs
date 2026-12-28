@@ -1,7 +1,7 @@
 //! Dock pill geometry, backdrop painting and applet drawing for the slice.
 
 use cairo::FillRule;
-use tinshell_draw::{Canvas, CornerRadii, LineCapStyle, Paint, Rect, RingSpec, TextStyleWeight};
+use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, RingSpec, TextStyleWeight};
 use tinshell_window::{
     Anchors, KeyboardInteractivity, Layer, LayerNamespace, LayerSurfaceSpec, SurfaceDimension,
     WindowIdentity,
@@ -241,7 +241,6 @@ fn draw_strip_applet(config: &SliceConfig, canvas: &Canvas, cx: f64, cy: f64, ap
                 thickness,
                 &[ring],
                 1.0,
-                LineCapStyle::Round,
             );
             let _ = canvas.draw_glyph(
                 cx,
@@ -270,7 +269,6 @@ fn draw_strip_applet(config: &SliceConfig, canvas: &Canvas, cx: f64, cy: f64, ap
                 thickness,
                 &[ring],
                 1.0,
-                LineCapStyle::Round,
             );
             let _ = canvas.draw_glyph(
                 cx,

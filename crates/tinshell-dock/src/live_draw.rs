@@ -7,7 +7,7 @@ use crate::config::{
 
 use cairo::{FillRule, FontSlant, FontWeight};
 use tinshell_draw::OverlapRing;
-use tinshell_draw::{Canvas, LineCapStyle, Paint, Point, Rect};
+use tinshell_draw::{Canvas, Paint, Point, Rect};
 
 use crate::clock::{ClockState, draw_clock_face};
 use crate::config::{ConfigColour, DockConfig};
@@ -112,7 +112,6 @@ pub fn draw_rings_at(
                 colour: *colour,
             }],
             rf,
-            LineCapStyle::Round,
         );
     }
 }

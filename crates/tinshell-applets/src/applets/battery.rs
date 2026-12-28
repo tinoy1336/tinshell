@@ -559,7 +559,6 @@ fn draw_battery_ring(
         thickness,
         &reserved,
         fill,
-        tinshell_draw::LineCapStyle::Round,
     );
     icon.canvas.draw_rings(
         tinshell_draw::Point::new(cx, cy),
@@ -571,7 +570,6 @@ fn draw_battery_ring(
             colour: level.colour,
         }],
         fill,
-        tinshell_draw::LineCapStyle::Round,
     );
 }
 

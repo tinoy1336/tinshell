@@ -172,7 +172,6 @@ pub fn draw_volume_icon(icon: &AppletIcon<'_>, state: &VolumeAppletState) {
                 colour: state.ring_colour(),
             }],
             fill,
-            tinshell_draw::LineCapStyle::Round,
         );
     }
     if fill > 0.001 {

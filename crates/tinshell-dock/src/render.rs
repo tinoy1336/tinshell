@@ -10,9 +10,7 @@ use std::collections::BTreeMap;
 use cairo::{FillRule, ImageSurface};
 use tinshell_applets::applets::brightness::format_brightness_readout;
 use tinshell_applets::applets::volume::format_volume_readout;
-use tinshell_draw::{
-    Canvas, CornerRadii, LineCapStyle, Paint, Point, Rect, RingSpec, TextStyleWeight,
-};
+use tinshell_draw::{Canvas, CornerRadii, Paint, Point, Rect, RingSpec, TextStyleWeight};
 use tinshell_ui::{HeadlessSurface, RenderTarget, UiError};
 
 use crate::clock::{ClockState, draw_clock_applet};
@@ -418,7 +416,6 @@ fn draw_live_entry_local(
                 thickness,
                 &[ring],
                 live.ring_fill,
-                LineCapStyle::Round,
             );
         }
     }
@@ -869,14 +866,7 @@ fn generic_entry_local(
                 end: percent.clamp(0.0, 100.0),
                 colour: ring_colour(config, &entry.name),
             };
-            canvas.draw_rings(
-                Point::new(cx, cy),
-                ring_radius,
-                thickness,
-                &[ring],
-                1.0,
-                LineCapStyle::Round,
-            );
+            canvas.draw_rings(Point::new(cx, cy), ring_radius, thickness, &[ring], 1.0);
             if let Some(glyph) = config.fallback_glyph(&entry.name) {
                 draw_glyph(
                     config,

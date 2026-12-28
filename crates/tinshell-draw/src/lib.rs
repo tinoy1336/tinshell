@@ -763,13 +763,12 @@ impl<'a> Canvas<'a> {
         thickness: f64,
         rings: &[RingSpec],
         ring_fill: f64,
-        cap: LineCapStyle,
     ) {
         if clamp01(ring_fill) < 0.001 {
             return;
         }
         self.cr.set_line_width(thickness);
-        self.cr.set_line_cap(cap.to_cairo());
+        self.cr.set_line_cap(LineCap::Butt);
         for ring in rings {
             if let Some((a1, a2)) = ring_angles(ring.start, ring.end, ring_fill, -PI / 2.0) {
                 ring.colour.apply(self.cr);

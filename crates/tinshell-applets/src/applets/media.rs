@@ -309,7 +309,6 @@ pub fn draw_media_icon(icon: &AppletIcon<'_>, state: &MediaState, ring_fill: f64
                     colour: state.ring_colour,
                 }],
                 fill,
-                tinshell_draw::LineCapStyle::Round,
             );
         }
     }

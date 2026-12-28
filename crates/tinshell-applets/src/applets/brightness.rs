@@ -88,7 +88,6 @@ pub fn draw_brightness_icon(icon: &AppletIcon<'_>, state: &BrightnessAppletState
                 colour: brightness_ring_colour(),
             }],
             fill,
-            tinshell_draw::LineCapStyle::Round,
         );
     }
     if fill > 0.001 {
