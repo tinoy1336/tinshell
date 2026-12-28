@@ -9,7 +9,9 @@ cairo-rs.workspace = true
 image.workspace = true
 pango.workspace = true
 pangocairo.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+tinshell-config = { path = "../tinshell-config" }
 tinshell-draw = { path = "../tinshell-draw" }
 tinshell-theme = { path = "../tinshell-theme" }
 tinshell-window = { path = "../tinshell-window" }
