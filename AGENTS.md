@@ -1709,7 +1709,11 @@ Notes, files, annotate and media:
   stack, unified undo/redo history steps (strokes and image replacements),
   active tool, colour, line width, dirty flag, tool scroll and live size
   with geometry/output/workspace through the shared session and placement
-  tracker. Restored unsaved editors keep strokes and redo intact and dirty;
+  tracker. New strokes scale the chosen tool width by the shorter image side
+  against a 1080 px reference, so the same chosen width covers the same
+  fraction of small and large images; strokes persist image-space pixel
+  widths, so existing state and legacy absolute-width strokes render
+  unchanged. Restored unsaved editors keep strokes and redo intact and dirty;
   transient save-as prompts and the colour popover never restore. Restore falls back
   to an existing working target as a clean image, clamps missing outputs to
   primary and missing workspaces to current, and gives unique titles and stable

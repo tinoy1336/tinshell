@@ -115,6 +115,74 @@ fn set_up(name: &str) -> (PathBuf, Paths, ConfigStore, AnnotateState) {
     (dir, paths, config, state)
 }
 
+fn stroke_width_of(stroke: &Stroke) -> f64 {
+    match stroke {
+        Stroke::Freehand { width, .. }
+        | Stroke::Arrow { width, .. }
+        | Stroke::Rect { width, .. }
+        | Stroke::Text { width, .. } => *width,
+    }
+}
+
+fn drag_horizontal_line(editor: &mut EditorWindow, config: &ConfigStore) {
+    editor.set_mode(ToolMode::Freehand);
+    editor.set_colour("#ff0000");
+    let body = editor.layout(630.0, 450.0).body;
+    let (bx, by) = (body.x + body.width / 2.0, body.y + body.height / 2.0);
+    editor.drag_begin(bx - 60.0, by, 630.0, 450.0, config);
+    editor.drag_update(120.0, 0.0, 630.0, 450.0);
+    editor.drag_end();
+}
+
+fn column_ink_coverage(surface: &ImageSurface, x: i32, y_start: i32, y_end: i32) -> f64 {
+    let stride = surface.stride();
+    let mut coverage = 0.0;
+    let _ = surface.with_data(|data| {
+        for y in y_start..y_end {
+            let offset = (y * stride + x * 4) as usize;
+            let red = f64::from(data[offset + 2]);
+            coverage += ((red - 30.0) / 225.0).clamp(0.0, 1.0);
+        }
+    });
+    coverage
+}
+
+fn draw_each_tool_width(
+    image: &Path,
+    config: &mut ConfigStore,
+    state: &mut AnnotateState,
+) -> Vec<f64> {
+    let mut editor = EditorWindow::new(1, config, state);
+    editor.load(Some(image));
+    let body = editor.layout(630.0, 450.0).body;
+    let (bx, by) = (body.x + body.width / 2.0, body.y + body.height / 2.0);
+    let mut widths = Vec::new();
+    for mode in [
+        ToolMode::Freehand,
+        ToolMode::Highlight,
+        ToolMode::Arrow,
+        ToolMode::Rect,
+        ToolMode::Ellipse,
+    ] {
+        editor.set_mode(mode);
+        editor.drag_begin(bx - 40.0, by, 630.0, 450.0, config);
+        editor.drag_update(30.0, 10.0, 630.0, 450.0);
+        editor.drag_end();
+        widths.push(stroke_width_of(editor.strokes.last().unwrap()));
+    }
+    editor.set_mode(ToolMode::Freehand);
+    editor.click_pressed();
+    editor.click_released(bx + 10.0, by + 10.0, 630.0, 450.0, config);
+    widths.push(stroke_width_of(editor.strokes.last().unwrap()));
+    editor.set_mode(ToolMode::Text);
+    editor.click_pressed();
+    editor.click_released(bx, by, 630.0, 450.0, config);
+    editor.text_push_str("x");
+    editor.commit_text(config);
+    widths.push(stroke_width_of(editor.strokes.last().unwrap()));
+    widths
+}
+
 #[test]
 fn load_reports_missing_and_corrupt_files_and_clears_on_none() {
     let (dir, _paths, config, mut state) = set_up("load");
@@ -1048,5 +1116,115 @@ fn save_as_gif_from_a_still_source_writes_a_valid_single_frame_gif() {
     assert_eq!(decoded.frames.len(), 1);
     assert_eq!(decoded.loop_count, None);
     assert_eq!((decoded.width, decoded.height), (40, 20));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn chosen_tool_width_scales_with_image_dimensions_for_every_stroke_type() {
+    let (dir, _paths, mut config, mut state) = set_up("relative-widths");
+    let small = fixture_png(&dir, "small.png", 108.0, 108.0);
+    let large = fixture_png(&dir, "large.png", 1080.0, 1080.0);
+    let small_widths = draw_each_tool_width(&small, &mut config, &mut state);
+    let large_widths = draw_each_tool_width(&large, &mut config, &mut state);
+    assert_eq!(small_widths.len(), 7);
+    assert_eq!(large_widths.len(), 7);
+    for width in &small_widths {
+        assert!(
+            (width - 0.9).abs() < 1e-9,
+            "108px image width {width} should be 0.9"
+        );
+    }
+    for width in &large_widths {
+        assert!(
+            (width - 9.0).abs() < 1e-9,
+            "1080px image width {width} should be 9.0"
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn restored_payload_keeps_scaled_and_legacy_stroke_widths_unchanged() {
+    let (dir, _paths, config, mut state) = set_up("relative-roundtrip");
+    let small = fixture_png(&dir, "small.png", 108.0, 108.0);
+    let mut editor = EditorWindow::new(1, &config, &mut state);
+    editor.load(Some(&small));
+    drag_horizontal_line(&mut editor, &config);
+    assert!((stroke_width_of(&editor.strokes[0]) - 0.9).abs() < 1e-9);
+    let payload = editor.snapshot_payload(&config);
+    assert!(payload.validate().is_ok());
+    let encoded = serde_json::to_string(&payload).unwrap();
+    let parsed: AnnotateWindowPayload = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(parsed.strokes, payload.strokes);
+    let before = editor.render_png(630.0, 450.0, 1.0, &config).unwrap();
+    let mut restored = EditorWindow::new(2, &config, &mut state);
+    restored.load(Some(&small));
+    restored.restore_snapshot(&parsed, 630.0);
+    assert_eq!(restored.strokes, editor.strokes);
+    assert!((stroke_width_of(&restored.strokes[0]) - 0.9).abs() < 1e-9);
+    let after = restored.render_png(630.0, 450.0, 1.0, &config).unwrap();
+    assert_eq!(before, after);
+
+    let mut legacy = payload.clone();
+    legacy.strokes = vec![Stroke::Freehand {
+        colour: "#ff0000".into(),
+        width: 9.0,
+        points: vec![[10.0, 10.0], [80.0, 80.0]],
+        highlighter: false,
+    }];
+    assert!(legacy.validate().is_ok());
+    let mut legacy_editor = EditorWindow::new(3, &config, &mut state);
+    legacy_editor.load(Some(&small));
+    legacy_editor.restore_snapshot(&legacy, 630.0);
+    assert!((stroke_width_of(&legacy_editor.strokes[0]) - 9.0).abs() < 1e-9);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn exported_and_copied_strokes_scale_thickness_with_image_size() {
+    let (dir, paths, config, mut state) = set_up("relative-export");
+    let small = fixture_png(&dir, "small.png", 108.0, 108.0);
+    let large = fixture_png(&dir, "large.png", 1080.0, 1080.0);
+    let recorded = Rc::new(RefCell::new(Recorded::default()));
+    let effects = FakeEffects(Rc::clone(&recorded));
+    let mut thicknesses = Vec::new();
+    for (name, path, side) in [("small", &small, 108), ("large", &large, 1080)] {
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.load(Some(path));
+        drag_horizontal_line(&mut editor, &config);
+        let saved = editor.save(&config, &effects);
+        assert!(saved.ok, "{:?}", saved.error);
+        let out = dir.join(format!("{name}-annotated.png"));
+        assert_eq!(saved.path.as_deref(), Some(out.as_path()));
+        let surface = crate::export::load_image(&out).unwrap();
+        assert_eq!((surface.width(), surface.height()), (side, side));
+        let saved_ink = column_ink_coverage(&surface, side / 2, 0, side);
+
+        let copied = editor.copy_image(&paths, &effects);
+        assert!(copied.ok, "{:?}", copied.error);
+        let scratch = paths.runtime_home.join("annotate-copy.png");
+        let copied_surface = crate::export::load_image(&scratch).unwrap();
+        let copied_ink = column_ink_coverage(&copied_surface, side / 2, 0, side);
+        assert!(
+            (saved_ink - copied_ink).abs() < 0.05,
+            "copy ink {copied_ink} should match saved ink {saved_ink}"
+        );
+        thicknesses.push(saved_ink);
+    }
+    assert!(
+        (thicknesses[0] - 0.9).abs() < 0.15,
+        "small export thickness {}",
+        thicknesses[0]
+    );
+    assert!(
+        (thicknesses[1] - 9.0).abs() < 0.5,
+        "large export thickness {}",
+        thicknesses[1]
+    );
+    assert!(
+        (thicknesses[1] / thicknesses[0] - 10.0).abs() < 0.5,
+        "export thickness ratio {}",
+        thicknesses[1] / thicknesses[0]
+    );
     let _ = std::fs::remove_dir_all(dir);
 }

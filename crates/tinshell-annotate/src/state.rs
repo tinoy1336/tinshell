@@ -18,6 +18,8 @@ pub const RECENT_COLOURS_MAX: usize = 6;
 pub const DEFAULT_COLOUR: &str = "#8ab5f7";
 /// Default line width when a payload omits one.
 pub const DEFAULT_LINE_WIDTH: f64 = 9.0;
+/// Upper bound for a persisted stroke width in image pixels.
+const MAX_STROKE_WIDTH: f64 = 1_000_000.0;
 
 fn default_mode() -> String {
     "freehand".to_string()
@@ -172,7 +174,7 @@ fn valid_stroke(stroke: &Stroke) -> bool {
             valid_colour(colour)
                 && width.is_finite()
                 && *width > 0.0
-                && *width <= 1024.0
+                && *width <= MAX_STROKE_WIDTH
                 && points.iter().all(valid_point)
         }
         Stroke::Arrow {
@@ -191,7 +193,7 @@ fn valid_stroke(stroke: &Stroke) -> bool {
             valid_colour(colour)
                 && width.is_finite()
                 && *width > 0.0
-                && *width <= 1024.0
+                && *width <= MAX_STROKE_WIDTH
                 && valid_point(from)
                 && valid_point(to)
         }
@@ -205,7 +207,7 @@ fn valid_stroke(stroke: &Stroke) -> bool {
             valid_colour(colour)
                 && width.is_finite()
                 && *width > 0.0
-                && *width <= 1024.0
+                && *width <= MAX_STROKE_WIDTH
                 && valid_point(pos)
                 && text.len() <= 1_000_000
                 && font_size.is_finite()
@@ -744,6 +746,28 @@ mod tests {
         bad_geometry.state.mode = "bogus".into();
         assert!(!state.set_closed(&[bad_geometry]));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stroke_width_validation_accepts_large_image_pixel_widths() {
+        let mut payload = sample_payload("/tmp/shot.png");
+        payload.strokes[0] = Stroke::Freehand {
+            colour: "#ffffff".into(),
+            width: 12_000.0,
+            points: vec![[1.0, 1.0], [2.0, 2.0]],
+            highlighter: false,
+        };
+        assert!(
+            payload.validate().is_ok(),
+            "large image width should persist"
+        );
+        payload.strokes[0] = Stroke::Freehand {
+            colour: "#ffffff".into(),
+            width: 1_000_001.0,
+            points: vec![[1.0, 1.0], [2.0, 2.0]],
+            highlighter: false,
+        };
+        assert!(payload.validate().is_err(), "out-of-range width is refused");
     }
 
     #[test]

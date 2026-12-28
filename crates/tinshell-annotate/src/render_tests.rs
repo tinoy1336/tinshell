@@ -835,3 +835,56 @@ fn undo_redo_states_render_their_control_ink() {
     assert!(changed, "undo control should change ink when enabled");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn on_screen_stroke_thickness_matches_across_image_sizes_and_scales() {
+    let dir = scratch("render", "relative-stroke");
+    let paths = env_paths(&dir);
+    let config = crate::config::open(&paths);
+    let mut state = crate::state::AnnotateState::for_paths(&paths);
+    let coverage = |surface: &ImageSurface, x: i32, y_start: i32, y_end: i32| -> f64 {
+        let stride = surface.stride();
+        let mut ink = 0.0;
+        let _ = surface.with_data(|data| {
+            for y in y_start..y_end {
+                let offset = (y * stride + x * 4) as usize;
+                let red = f64::from(data[offset + 2]);
+                ink += ((red - 30.0) / 225.0).clamp(0.0, 1.0);
+            }
+        });
+        ink
+    };
+    let expected = 9.0 * (379.0 / 1080.0);
+    for (name, side) in [("small", 108.0_f64), ("large", 1080.0_f64)] {
+        let bytes = HeadlessSurface::render_png(RenderTarget::new(side, side, 1.0), |canvas| {
+            canvas.fill_rect(
+                Rect::new(0.0, 0.0, side, side),
+                Paint::from_rgb8(30, 60, 90, 1.0),
+            );
+        })
+        .unwrap();
+        let path = dir.join(format!("{name}.png"));
+        std::fs::write(&path, bytes).unwrap();
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.load(Some(&path));
+        editor.set_colour("#ff0000");
+        let body = editor.layout(630.0, 450.0).body;
+        let (bx, by) = (body.x + body.width / 2.0, body.y + body.height / 2.0);
+        editor.drag_begin(bx - 60.0, by, 630.0, 450.0, &config);
+        editor.drag_update(120.0, 0.0, 630.0, 450.0);
+        editor.drag_end();
+        let one_x = editor.render(630.0, 450.0, 1.0, &config).unwrap();
+        let ink_one = coverage(&one_x, 315, 45, 424);
+        assert!(
+            (ink_one - expected).abs() < 0.45,
+            "{name} 1x ink {ink_one} should match {expected}"
+        );
+        let two_x = editor.render(630.0, 450.0, 2.0, &config).unwrap();
+        let ink_two = coverage(&two_x, 630, 90, 848);
+        assert!(
+            (ink_two / ink_one - 2.0).abs() < 0.15,
+            "{name} 2x ink {ink_two} should be twice 1x ink {ink_one}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

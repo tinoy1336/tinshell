@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 use tinshell_draw::{Canvas, Rect};
 use tinshell_ui::{pango, pangocairo};
 
-/// Arrowhead wing length in image-space pixels.
-pub const ARROW_WING: f64 = 14.0;
+/// Arrowhead wing length as a multiple of the stroke width.
+pub const ARROW_WING_WIDTH_MULT: f64 = 4.0;
+/// Shorter image side in pixels where the chosen tool width maps 1:1.
+pub const REFERENCE_STROKE_DIMENSION: f64 = 1080.0;
 /// Highlighter wash opacity.
 pub const HIGHLIGHT_ALPHA: f64 = 0.35;
 /// Highlighter width multiplier.
@@ -160,13 +162,41 @@ pub fn arrow_wings(from: [f64; 2], to: [f64; 2], width: f64) -> Option<[[f64; 2]
         return None;
     }
     let angle = dy.atan2(dx);
-    let wing = ARROW_WING.max(width * 4.0);
+    let wing = width * ARROW_WING_WIDTH_MULT;
     let mut ends = [[0.0, 0.0]; 2];
     for (index, sign) in [1.0_f64, -1.0].into_iter().enumerate() {
         let a = angle + sign * (PI / 6.0);
         ends[index] = [x1 - wing * a.cos(), y1 - wing * a.sin()];
     }
     Some(ends)
+}
+
+/// Scale chosen tool widths into image pixels by the shorter image side.
+/// Zero or non-finite dimensions keep the chosen width as image pixels.
+pub fn image_stroke_scale(image_width: f64, image_height: f64) -> f64 {
+    if !image_width.is_finite() || !image_height.is_finite() {
+        return 1.0;
+    }
+    let short_side = image_width.min(image_height);
+    if short_side <= 0.0 {
+        return 1.0;
+    }
+    let scale = short_side / REFERENCE_STROKE_DIMENSION;
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// Convert a chosen tool width into the image-space stroke width for an image.
+pub fn stroke_width_for_image(chosen_width: f64, image_width: f64, image_height: f64) -> f64 {
+    let chosen = if chosen_width.is_finite() && chosen_width > 0.0 {
+        chosen_width
+    } else {
+        1.0
+    };
+    chosen * image_stroke_scale(image_width, image_height)
 }
 
 /// Effective line width in image pixels after the highlighter multiplier.
@@ -248,7 +278,7 @@ fn draw_freehand(
         width
     };
     if points.len() == 1 {
-        draw_dot(canvas, points[0][0], points[0][1], (width / 2.0).max(1.0));
+        draw_dot(canvas, points[0][0], points[0][1], width / 2.0);
         return;
     }
     cr.set_line_width(width);
@@ -268,7 +298,7 @@ fn draw_arrow(canvas: &Canvas, cr: &cairo::Context, width: f64, from: [f64; 2], 
     cr.set_line_join(LineJoin::Round);
     let len = (to[0] - from[0]).hypot(to[1] - from[1]);
     if len < 1.0 {
-        draw_dot(canvas, to[0], to[1], (width / 2.0).max(1.0));
+        draw_dot(canvas, to[0], to[1], width / 2.0);
         return;
     }
     cr.new_path();
@@ -568,16 +598,35 @@ mod tests {
     }
 
     #[test]
-    fn arrow_wing_length_uses_the_larger_of_fourteen_and_four_widths() {
+    fn arrow_wing_length_scales_with_stroke_width() {
         let from = [0.0, 0.0];
         let to = [100.0, 0.0];
         let ends = arrow_wings(from, to, 2.0).unwrap();
-        assert!((ends[0][0] - (100.0 - 14.0 * (PI / 6.0).cos())).abs() < 1e-9);
-        assert!((ends[0][1] + 14.0 * (PI / 6.0).sin()).abs() < 1e-9);
-        assert!((ends[1][1] - 14.0 * (PI / 6.0).sin()).abs() < 1e-9);
+        assert!((ends[0][0] - (100.0 - 8.0 * (PI / 6.0).cos())).abs() < 1e-9);
+        assert!((ends[0][1] + 8.0 * (PI / 6.0).sin()).abs() < 1e-9);
+        assert!((ends[1][1] - 8.0 * (PI / 6.0).sin()).abs() < 1e-9);
         let wide = arrow_wings(from, to, 10.0).unwrap();
         assert!((wide[0][0] - (100.0 - 40.0 * (PI / 6.0).cos())).abs() < 1e-9);
         assert!(arrow_wings(from, from, 4.0).is_none());
+    }
+
+    #[test]
+    fn stroke_width_scales_with_the_shorter_image_side() {
+        assert_eq!(image_stroke_scale(1920.0, 1080.0), 1.0);
+        assert_eq!(image_stroke_scale(1080.0, 1920.0), 1.0);
+        assert!((image_stroke_scale(540.0, 960.0) - 0.5).abs() < 1e-12);
+        assert!((image_stroke_scale(2160.0, 3840.0) - 2.0).abs() < 1e-12);
+        assert!((stroke_width_for_image(9.0, 360.0, 640.0) - 3.0).abs() < 1e-12);
+        assert_eq!(image_stroke_scale(0.0, 1080.0), 1.0);
+        assert_eq!(image_stroke_scale(1080.0, 0.0), 1.0);
+        assert_eq!(image_stroke_scale(f64::NAN, 1080.0), 1.0);
+        assert_eq!(image_stroke_scale(f64::INFINITY, 1080.0), 1.0);
+        assert_eq!(stroke_width_for_image(9.0, 0.0, 0.0), 9.0);
+        assert_eq!(stroke_width_for_image(0.0, 1080.0, 1080.0), 1.0);
+        assert!(image_stroke_scale(16.0, 16.0) > 0.0);
+        assert!(
+            (image_stroke_scale(32.0, 32.0) / image_stroke_scale(16.0, 16.0) - 2.0).abs() < 1e-12
+        );
     }
 
     #[test]

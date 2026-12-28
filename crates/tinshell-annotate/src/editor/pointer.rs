@@ -2,6 +2,8 @@
 
 use super::*;
 
+use crate::tools::stroke_width_for_image;
+
 impl EditorWindow {
     /// Update hover state from a pointer position.
     pub fn pointer_move(&mut self, x: f64, y: f64, width: f64, height: f64) {
@@ -288,7 +290,11 @@ impl EditorWindow {
         self.drag = Some(DragState {
             last_start: (window_x, window_y),
         });
-        let line_width = AnnotateConfig::from_store(config).line_width;
+        let line_width = stroke_width_for_image(
+            AnnotateConfig::from_store(config).line_width,
+            image.width(),
+            image.height(),
+        );
         let stroke = match self.mode {
             ToolMode::Freehand | ToolMode::Highlight => Stroke::Freehand {
                 colour: self.colour.clone(),
@@ -420,7 +426,11 @@ impl EditorWindow {
                 self.text_popover = Some(TextPopover::new((window_x, window_y), point));
             }
             ToolMode::Freehand | ToolMode::Highlight => {
-                let line_width = AnnotateConfig::from_store(config).line_width;
+                let line_width = stroke_width_for_image(
+                    AnnotateConfig::from_store(config).line_width,
+                    image.width(),
+                    image.height(),
+                );
                 let stroke = Stroke::Freehand {
                     colour: self.colour.clone(),
                     width: line_width,
@@ -476,9 +486,15 @@ impl EditorWindow {
             return;
         }
         let values = AnnotateConfig::from_store(config);
+        let (image_width, image_height) = self
+            .image
+            .as_ref()
+            .map(|image| (image.width(), image.height()))
+            .unwrap_or((0.0, 0.0));
+        let width = stroke_width_for_image(values.line_width, image_width, image_height);
         self.push_stroke(Stroke::Text {
             colour: self.colour.clone(),
-            width: values.line_width,
+            width,
             pos: popover.img_pos,
             text,
             font_size: values.font_size,
