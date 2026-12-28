@@ -284,7 +284,7 @@ impl KeyboardApp {
             self.hide_keyboard();
             return;
         }
-        match config::show_mode(&self.config) {
+        match self.state.show_mode() {
             ShowMode::Hide => self.hide_keyboard(),
             ShowMode::Show => self.show_keyboard(),
             ShowMode::Auto => {

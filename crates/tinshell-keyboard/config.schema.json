@@ -134,15 +134,6 @@
       "type": "boolean",
       "x-tier": "restart"
     },
-    "showMode": {
-      "type": "string",
-      "enum": [
-        "auto",
-        "show",
-        "hide"
-      ],
-      "x-tier": "live"
-    },
     "autoTextApps": {
       "type": "array",
       "items": {

@@ -47,7 +47,6 @@
     }
   },
   "enabled": false,
-  "showMode": "hide",
   "autoTextApps": [
     "code",
     "code-oss",

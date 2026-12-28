@@ -174,7 +174,7 @@ fn drain_log(log: &Rc<RefCell<Vec<String>>>) -> Vec<String> {
 }
 
 #[test]
-fn enabled_mount_migrates_layout_and_start_runs_daemon_and_probe() {
+fn enabled_mount_migrates_layout_and_show_mode_and_start_runs_daemon_and_probe() {
     let mut h = harness(
         "migrate",
         Some(r#"{"enabled":true,"layout":"thumbs","showMode":"auto"}"#),
@@ -188,7 +188,10 @@ fn enabled_mount_migrates_layout_and_start_runs_daemon_and_probe() {
     assert!(h.app.enabled);
     assert_eq!(h.app.layout, Layout::Thumbs);
     assert_eq!(h.app.state.layout(), Layout::Thumbs);
+    assert_eq!(h.app.state.show_mode(), ShowMode::Auto);
+    assert_eq!(h.app.show_mode(), "auto");
     assert!(h.app.config.get("layout").is_none());
+    assert!(h.app.config.get("showMode").is_none());
     assert!(!*h.daemon.borrow());
     h.app.start();
     assert!(*h.daemon.borrow());
@@ -198,9 +201,15 @@ fn enabled_mount_migrates_layout_and_start_runs_daemon_and_probe() {
         serde_json::from_str(&fs::read_to_string(h.app.env.paths.config_file("keyboard")).unwrap())
             .unwrap();
     assert!(saved.get("layout").is_none());
-    assert_eq!(saved["showMode"], Value::from("auto"));
+    assert!(saved.get("showMode").is_none());
     h.app.config.reload().unwrap();
-    assert_eq!(h.app.config.get("showMode"), Some(&Value::from("auto")));
+    assert!(h.app.config.get("showMode").is_none());
+    let stored: Value = serde_json::from_str(
+        &fs::read_to_string(h.app.env.paths.state_file("keyboard", "state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stored["layout"], Value::from("thumbs"));
+    assert_eq!(stored["showMode"], Value::from("auto"));
 }
 
 #[test]

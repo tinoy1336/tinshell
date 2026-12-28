@@ -19,7 +19,7 @@ use tinshell_ui::{InputEvent, Key, Modifiers, PointerButton};
 
 use crate::backend::{KeyBackend, YdotoolBackend};
 use crate::commands;
-use crate::config::{self, ShowMode};
+use crate::config;
 use crate::geometry::{KeyTarget, KeyboardFrame, build_frame, effective_monitor_width};
 use crate::input::{KeyboardInput, KeyboardInputEvent};
 
@@ -27,7 +27,7 @@ mod events;
 use crate::layout::{KeyAction, KeyDef, LayoutLayer};
 use crate::render::KeyboardView;
 use crate::repeat::{RepeatPhase, RepeatState};
-use crate::state::{KeyboardState, Layout, adopt_layout};
+use crate::state::{KeyboardState, Layout, ShowMode, adopt_layout, adopt_show_mode};
 use crate::style;
 use crate::tablet::{TabletFallback, TabletOverride, TabletWatchdog};
 use tinshell_applets::domains::events::WakeFlag;
@@ -205,7 +205,9 @@ impl KeyboardApp {
         let enabled = config::enabled(&config);
         let mut state = KeyboardState::open(&env.paths);
         let layout = if enabled {
-            adopt_layout(&mut config, &mut state)
+            let layout = adopt_layout(&mut config, &mut state);
+            adopt_show_mode(&mut config, &mut state);
+            layout
         } else {
             Layout::Standard
         };
@@ -324,7 +326,7 @@ impl KeyboardApp {
     }
 
     pub fn show_mode(&self) -> &'static str {
-        config::show_mode(&self.config).as_str()
+        self.state.show_mode().as_str()
     }
 
     /// Current layout name.
@@ -389,14 +391,19 @@ impl KeyboardApp {
         let Some(mode) = ShowMode::parse(mode) else {
             return Err(format!("unknown showMode '{mode}' (auto|show|hide)"));
         };
-        config::set_show_mode(&mut self.config, mode).map_err(|error| error.to_string())?;
+        if !self.state.set_show_mode(mode) {
+            return Err(format!(
+                "could not write keyboard state for showMode '{}'",
+                mode.as_str()
+            ));
+        }
         self.apply_show_mode();
         Ok(format!("showMode={}", mode.as_str()))
     }
 
     /// Apply the current show policy.
     pub fn apply_show_mode(&mut self) {
-        match config::show_mode(&self.config) {
+        match self.state.show_mode() {
             ShowMode::Show => {
                 self.disarm_auto_show_check();
                 self.show_keyboard();
@@ -775,7 +782,7 @@ impl KeyboardApp {
         if let Some(deadline) = self.auto_show_deadline
             && now_ms >= deadline
         {
-            let mode = config::show_mode(&self.config);
+            let mode = self.state.show_mode();
             if mode != ShowMode::Auto || !self.tablet.effective_tablet() {
                 self.auto_show_deadline = None;
             } else {

@@ -352,6 +352,7 @@ mod tests {
             ),
             Reply::text("showMode=show")
         );
+        assert_eq!(app.state.show_mode(), crate::state::ShowMode::Show);
         assert!(app.visible);
         assert_eq!(
             invoke(&mut app, &registry, &["keyboard", "status"]),
@@ -468,13 +469,22 @@ mod tests {
             invoke(
                 &mut app,
                 &registry,
+                &["keyboard", "config", "get", "showMode"]
+            ),
+            Reply::error(ErrorKind::UnknownPath, "unknown path: showMode")
+        );
+        assert_eq!(
+            invoke(
+                &mut app,
+                &registry,
                 &["keyboard", "config", "set", "showMode", "auto"]
             ),
-            Reply::text("ok")
+            Reply::error(ErrorKind::InvalidValue, "showMode: unknown config path")
         );
-        assert_eq!(app.show_mode(), "auto");
+        assert_eq!(app.show_mode(), "hide");
         let all = invoke(&mut app, &registry, &["keyboard", "config", "all"]);
         assert!(all.stdout().unwrap().contains("\"enabled\":true"));
+        assert!(!all.stdout().unwrap().contains("showMode"));
         assert_eq!(
             invoke(&mut app, &registry, &["keyboard", "config", "reload"]),
             Reply::text("reloaded")

@@ -46,7 +46,7 @@ pub fn show_mode_step(mode: ShowMode) -> u8 {
     }
 }
 
-/// Initial step for a keyboard config. A missing `showMode` lands on auto.
+/// Initial step for a show mode string. Unknown or missing values land on auto.
 pub fn initial_step(show_mode: Option<&str>) -> u8 {
     match show_mode.and_then(ShowMode::parse) {
         Some(mode) => show_mode_step(mode),
@@ -77,12 +77,10 @@ impl KeyboardAppletSettings {
             .get("enabled")
             .and_then(Value::as_bool)
             .unwrap_or(defaults.enabled);
-        let show_mode = root
-            .get("showMode")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or(defaults.show_mode);
-        Self { enabled, show_mode }
+        Self {
+            enabled,
+            show_mode: defaults.show_mode,
+        }
     }
 }
 
@@ -394,7 +392,7 @@ mod tests {
             &serde_json::json!({"enabled": true, "showMode": "show"}),
         );
         assert!(parsed.enabled);
-        assert_eq!(parsed.show_mode, "show");
+        assert_eq!(parsed.show_mode, "hide");
         let broken = KeyboardAppletSettings::from_keyboard_config(
             &serde_json::json!({"enabled": "yes", "showMode": 3}),
         );
@@ -416,7 +414,7 @@ mod tests {
                 ]}
             }
         });
-        let keyboard = serde_json::json!({"enabled": true, "showMode": "auto"});
+        let keyboard = serde_json::json!({"enabled": true});
         let config = KeyboardAppletConfig::from_configs(&dock, &keyboard);
         assert_eq!(config.font_family, "Mono");
         assert_eq!(config.font_icon_size, 17.0);
@@ -425,7 +423,7 @@ mod tests {
         assert_eq!(config.icons.cycle, "C");
         assert_eq!(config.step_colours[0], Paint::new(1.0, 0.0, 0.0, 1.0));
         assert!(config.settings.enabled);
-        assert_eq!(config.settings.show_mode, "auto");
+        assert_eq!(config.settings.show_mode, "hide");
         let list = steps(&config);
         assert_eq!(list[0].label, "Hide");
         assert_eq!(list[0].emoji, "H");

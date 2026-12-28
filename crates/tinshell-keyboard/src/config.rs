@@ -1,7 +1,7 @@
 //! Keyboard config schema, defaults and live value helpers.
 
 use serde_json::Value;
-use tinshell_config::{ConfigError, ConfigStore};
+use tinshell_config::ConfigStore;
 
 tinshell_config::app_config!(
     "keyboard",
@@ -21,54 +21,12 @@ pub fn enabled_default() -> bool {
     false
 }
 
-/// Show policy for the keyboard window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ShowMode {
-    #[default]
-    Auto,
-    Show,
-    Hide,
-}
-
-impl ShowMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ShowMode::Auto => "auto",
-            ShowMode::Show => "show",
-            ShowMode::Hide => "hide",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "auto" => Some(ShowMode::Auto),
-            "show" => Some(ShowMode::Show),
-            "hide" => Some(ShowMode::Hide),
-            _ => None,
-        }
-    }
-}
-
 /// Startup gate value read from config.
 pub fn enabled(config: &ConfigStore) -> bool {
     config
         .get("enabled")
         .and_then(Value::as_bool)
         .unwrap_or(enabled_default())
-}
-
-/// Effective show policy. Unknown or missing values read as auto.
-pub fn show_mode(config: &ConfigStore) -> ShowMode {
-    match config.get("showMode").and_then(Value::as_str) {
-        Some("show") => ShowMode::Show,
-        Some("hide") => ShowMode::Hide,
-        _ => ShowMode::Auto,
-    }
-}
-
-/// Persist the show policy.
-pub fn set_show_mode(config: &mut ConfigStore, mode: ShowMode) -> Result<(), ConfigError> {
-    config.set("showMode", Value::from(mode.as_str()))
 }
 
 /// Key scale multiplier.
@@ -125,7 +83,7 @@ mod tests {
         assert_eq!(defaults["keyScale"], Value::from(0.375));
         assert_eq!(defaults["repeat"]["delayMs"], Value::from(400));
         assert_eq!(defaults["repeat"]["rateHz"], Value::from(30));
-        assert_eq!(defaults["showMode"], Value::from("hide"));
+        assert!(defaults.get("showMode").is_none());
         assert_eq!(defaults["appearance"]["panel"]["rgb"][0], Value::from(0.09));
         assert_eq!(defaults["appearance"]["panel"]["alpha"], Value::from(0.72));
         let apps = defaults["autoTextApps"].as_array().unwrap();
@@ -135,13 +93,13 @@ mod tests {
     }
 
     #[test]
-    fn schema_is_closed_at_the_root_and_has_no_layout_key() {
+    fn schema_is_closed_at_the_root_and_has_no_layout_or_show_mode_key() {
         let _ = schema();
         let schema_json: Value = serde_json::from_str(SCHEMA_JSON).unwrap();
         assert_eq!(schema_json["additionalProperties"], Value::Bool(false));
         assert!(schema_json["properties"].get("layout").is_none());
         assert!(schema_json["properties"].get("enabled").is_some());
-        assert!(schema_json["properties"].get("showMode").is_some());
+        assert!(schema_json["properties"].get("showMode").is_none());
         let repeat = &schema_json["properties"]["repeat"];
         assert_eq!(repeat["additionalProperties"], Value::Bool(false));
     }
@@ -157,13 +115,9 @@ mod tests {
             defaults(),
         );
         assert!(!enabled(&store));
-        assert_eq!(show_mode(&store), ShowMode::Hide);
         assert_eq!(key_scale(&store), 0.375);
         assert_eq!(repeat_delay_ms(&store), 400);
         assert_eq!(repeat_rate_hz(&store), 30.0);
         assert_eq!(auto_text_apps(&store).len(), 14);
-        assert_eq!(ShowMode::parse("auto"), Some(ShowMode::Auto));
-        assert_eq!(ShowMode::parse("bogus"), None);
-        assert_eq!(ShowMode::default(), ShowMode::Auto);
     }
 }

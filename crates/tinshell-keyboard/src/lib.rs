@@ -18,13 +18,13 @@ pub mod window;
 
 pub use app::{ActiveWindowInfo, HyprctlProbe, KeyboardApp, MonitorInfo, WindowProbe};
 pub use backend::{KeyBackend, YdotoolBackend};
-pub use config::{ShowMode, defaults, enabled_default, open, schema};
+pub use config::{defaults, enabled_default, open, schema};
 pub use input::{KeyboardInput, KeyboardInputEvent};
 pub use layout::{
     KeyAction, KeyAlign, KeyDef, LayoutDef, LayoutLayer, RowDef, get_layout, layout_names,
 };
 pub use render::{KeyboardView, draw_keyboard, render_png, render_surface};
 pub use repeat::{RepeatPhase, RepeatState};
-pub use state::{KeyboardState, Layout};
+pub use state::{KeyboardState, Layout, ShowMode};
 pub use style::{KeyVisualState, KeyboardStyle};
 pub use tablet::{TabletFallback, TabletOverride, TabletWatchdog};

@@ -191,7 +191,7 @@ paths, names or machine state.
 | `tinshell-launcher` | Launcher config, emoji recents state, query source modules under `src/sources/`, command routes and insertion path. |
 | `tinshell-notifications` | Notification daemon, popups, centre, config, DND state, live stack and history, inhibitor set and command routes. |
 | `tinshell-clipboard` | Clipboard capture loop, storage, thumbnails, picker window, config and strict command argument rules. |
-| `tinshell-keyboard` | Keyboard config with `enabled` default false, layout state, startup gate, on-screen keyboard window, key repeat and injection, command routes. |
+| `tinshell-keyboard` | Keyboard config with `enabled` default false, layout and show-mode state, startup gate, on-screen keyboard window, key repeat and injection, command routes. |
 | `tinshell-promptd` | Closed empty config schema, prompt payload models, dialog window for all prompt kinds, PAM password validation and command routes. |
 | `tinshell-polkit` | Polkit agent registration and helper socket conversation, `unix-session` subject replies, command routes and service names. |
 | `tinshell-portal` | Portal FileChooser implementation, option model, deferred D-Bus replies, chooser window and command routes. |
@@ -613,7 +613,8 @@ State rules:
   (`auto`, `show`, `hide`). Legacy `layout.position` migrates here and is
   pruned.
 - `~/.local/state/tinshell/apps/keyboard/state.json`: `layout` (`standard` or
-  `thumbs`). Legacy `layout` config key migrates here and is pruned.
+  `thumbs`) and `showMode` (`auto`, `show`, `hide`, default `hide`). Legacy
+  `layout` and `showMode` config keys migrate here and are pruned.
 - `~/.local/state/tinshell/apps/files/state.json`: `showHidden` and a
   validated `windows` `WindowSession` whose records hold `key`, `title`,
   shared geometry/workspace/output and per-window `state` (path, back/forward
@@ -2124,7 +2125,9 @@ Boot splash:
 Keyboard and installer:
 
 - `keyboard.enabled` defaults to false in config defaults and the keyboard gate
-  starts disabled.
+  starts disabled. On enabled mount the keyboard app adopts `layout` and
+  `showMode` from state, migrates the legacy config keys, and prunes them from
+  config so reload succeeds under the closed schema.
 - The keyboard app consumes the shared tablet helper stream, wakes the host on
   each helper line, and releases its subscription when disabled. Keyboard resize
   bindings keep the input region on the currently configured surface until
