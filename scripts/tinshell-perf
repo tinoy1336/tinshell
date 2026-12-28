@@ -947,8 +947,8 @@ def render_terminal(sample, elapsed, duration, pid, tty_output, first_frame, cpu
     red = "1;31"
     green = "32"
 
-    def hbar(n):
-        return style("─" * n, "2")
+    def border(text):
+        return style(text, "2")
 
     cpu_hist = list(cpu_history) if cpu_history is not None else [sample["cpu_current"]]
     mem_hist = list(mem_history) if mem_history is not None else ([sample["cgroup_bytes"]] if sample.get("cgroup_bytes") is not None else [])
@@ -1097,15 +1097,15 @@ def render_terminal(sample, elapsed, duration, pid, tty_output, first_frame, cpu
     if _vlen(title) > 68:
         title = title[:67] + "…"
     fill = FRAME_WIDTH - 5 - len(title)
-    lines.append(f"┌─ {style(title, accent)} {hbar(fill)}┐")
+    lines.append(f"{border('┌─')} {style(title, accent)} {border('─' * fill + '┐')}")
     for row in body:
         if row is None:
-            lines.append(f"├{hbar(FRAME_WIDTH - 2)}┤")
+            lines.append(border("├" + "─" * (FRAME_WIDTH - 2) + "┤"))
         else:
-            lines.append(f"│ {_fit(row, CONTENT_WIDTH)} │")
-    lines.append(f"├{hbar(FRAME_WIDTH - 2)}┤")
-    lines.append(f"│ {_fit(dim(hint), CONTENT_WIDTH)} │")
-    lines.append(f"└{hbar(FRAME_WIDTH - 2)}┘")
+            lines.append(f"{border('│')} {_fit(row, CONTENT_WIDTH)} {border('│')}")
+    lines.append(border("├" + "─" * (FRAME_WIDTH - 2) + "┤"))
+    lines.append(f"{border('│')} {_fit(dim(hint), CONTENT_WIDTH)} {border('│')}")
+    lines.append(border("└" + "─" * (FRAME_WIDTH - 2) + "┘"))
 
     out = []
     if first_frame:

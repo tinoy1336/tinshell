@@ -279,6 +279,50 @@ class PerfTests(unittest.TestCase):
         self.assertNotIn("\x1b[31m", tty_output)
         self.assertTrue(tty_output.strip().splitlines()[-1].endswith(".html"))
 
+    def test_terminal_dashboard_frame_lines_share_consistent_style(self):
+        module = self.load_module()
+        sample = {
+            "cpu_current": 1.0, "cpu_avg": 2.0, "cpu_peak": 3.0,
+            "host_cpu": 4.0, "host_cpu_avg": 5.0, "host_cpu_peak": 6.0,
+            "rss_kb": 1000, "rss_min_kb": 900, "rss_max_kb": 1100,
+            "cgroup_bytes": 2 * 1024 * 1024, "cgroup_min_bytes": 1024 * 1024,
+            "cgroup_max_bytes": 3 * 1024 * 1024, "threads": 10, "fds": 20,
+            "load": [1.0, 2.0, 3.0], "journal_errors": 0, "journal_error_delta": 0,
+            "anon_mib": 1.0, "file_mib": 2.0, "kernel_mib": 3.0, "slab_mib": 4.0,
+            "voluntary_ctxt_switches": 1, "nonvoluntary_ctxt_switches": 2,
+            "run_delay_ms": 3.0,
+        }
+        old_env = dict(os.environ)
+        output = TtyBuffer()
+        old_stdout = sys.stdout
+        try:
+            os.environ.update(self.env)
+            os.environ.pop("NO_COLOR", None)
+            os.environ["TERM"] = "xterm-256color"
+            sys.stdout = output
+            module.render_terminal(sample, 3.0, None, 123, True, True, unit="tinshell-shell.service")
+        finally:
+            sys.stdout = old_stdout
+            os.environ.clear()
+            os.environ.update(old_env)
+        ansi = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+        frame = re.compile(r"[\u2500-\u257f]")
+        rows = output.getvalue().split("\r\n")
+        self.assertEqual(len(rows), 21)
+        styles = set()
+        for row in rows:
+            self.assertEqual(len(ansi.sub("", row)), 78)
+            active = ""
+            for token in re.findall(r"\x1b\[[0-9;?]*[A-Za-z]|[^\x1b]", row):
+                if token.startswith("\x1b["):
+                    if token.endswith("m"):
+                        active = token
+                elif frame.match(token):
+                    styles.add(active)
+        self.assertEqual(styles, {"\x1b[2m"})
+        self.assertIn("\x1b[2m│", output.getvalue())
+        self.assertIn("\x1b[2m┌─", output.getvalue())
+
     def test_scan_samples_rss_and_cgroup_from_same_pid(self):
         module = self.load_module()
         pid = os.getpid()
