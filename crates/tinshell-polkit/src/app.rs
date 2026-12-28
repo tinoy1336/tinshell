@@ -286,9 +286,8 @@ impl PolkitApp {
 }
 
 /// Attach agent startup and retry scheduling to the shared service loop.
-///
-/// Hooks are installed before the startup attempt so a failed connection is
-/// retried on the loop deadline.
+/// Hooks install before the startup attempt so a failed connection retries on
+/// the loop deadline.
 pub fn attach_service(service: &mut Service<PolkitApp>) -> Result<(), AgentError> {
     let now_ms = service.runtime.now_ms();
     service.state.clock_ms = now_ms;

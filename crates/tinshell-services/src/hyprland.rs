@@ -1,8 +1,6 @@
 //! Hyprland command socket and event stream protocols.
-//!
-//! The command socket takes one command string and answers with text. The
-//! event socket streams lines; workspace applets listen for `workspace>>`,
-//! `focusedmon>>` and `configreload>>` events.
+//! The command socket takes one command string and answers with text; the event
+//! socket streams lines such as `workspace>>` and `focusedmon>>`.
 
 use std::io::{Read, Write};
 use std::net::Shutdown;

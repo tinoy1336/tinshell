@@ -449,38 +449,9 @@ impl DockApp {
                 }
                 Vec::new()
             }
-            WindowEvent::Close(window) => {
-                let role = self.windows.remove(window);
-                self.configured_windows.remove(window);
-                if self.focused_window == Some(*window) {
-                    self.focused_window = None;
-                }
-                if role.is_none() {
-                    return Vec::new();
-                }
-                let menu_open = self.menus.open.is_some();
-                if menu_open {
-                    self.close_menu(self.host_now_ms);
-                }
-                if self.panel_hub.is_open() {
-                    self.close_open_panel(now);
-                }
-                if self.row.is_overflow_panel_open() {
-                    self.close_overflow_panel(now);
-                }
-                Vec::new()
-            }
+            WindowEvent::Close(window) => self.handle_window_close(*window, now),
             WindowEvent::Focus { window, focused } => {
-                if *focused {
-                    self.focused_window = Some(*window);
-                } else if self.focused_window == Some(*window) {
-                    self.focused_window = None;
-                }
-                let role = self.window_role(*window);
-                let events = self
-                    .router
-                    .route_focus(*focused && role == Some(DockWindowRole::Pill), now);
-                self.apply_route_events(events, now)
+                self.handle_window_focus(*window, *focused, now)
             }
             WindowEvent::Pointer {
                 window,
@@ -489,137 +460,14 @@ impl DockApp {
                 x,
                 y,
                 ..
-            } => {
-                let role = self.window_role(*window);
-                let source = match source {
-                    RuntimeInputSource::Pointer => InputSource::Pointer,
-                    RuntimeInputSource::Touch => InputSource::Touch,
-                };
-                if role == Some(DockWindowRole::Pill) && source == InputSource::Touch {
-                    match kind {
-                        PointerKind::Press(PRIMARY_POINTER_BUTTON) => {
-                            self.set_touch_hold(i32::MIN, true, now)
-                        }
-                        PointerKind::Release(PRIMARY_POINTER_BUTTON) => {
-                            self.set_touch_hold(i32::MIN, false, now)
-                        }
-                        _ => {}
-                    }
-                }
-                if role == Some(DockWindowRole::Corner) {
-                    if matches!(kind, PointerKind::Press(PRIMARY_POINTER_BUTTON)) {
-                        self.corner_cancel(now);
-                    }
-                    return Vec::new();
-                }
-                if role == Some(DockWindowRole::Menu) {
-                    self.handle_menu_pointer(kind, *x, *y, source, now);
-                    return Vec::new();
-                }
-                if role != Some(DockWindowRole::Pill) {
-                    return Vec::new();
-                }
-                if self.handle_move_pointer(kind, *x, *y, now) {
-                    return Vec::new();
-                }
-                if self.handle_panel_pointer(kind, *x, *y, source, now) {
-                    return Vec::new();
-                }
-                let events = match kind {
-                    PointerKind::Enter => {
-                        self.router
-                            .route_enter(&self.row, &self.typed_config, *x, *y, source, now)
-                    }
-                    PointerKind::Motion => {
-                        self.router
-                            .route_motion(&self.row, &self.typed_config, *x, *y, source, now)
-                    }
-                    PointerKind::Leave => self.router.route_leave(source, now),
-                    PointerKind::Press(button) if *button == PRIMARY_POINTER_BUTTON => self
-                        .router
-                        .route_press(&self.row, &self.typed_config, *x, *y, source, now),
-                    PointerKind::Release(button) if *button == PRIMARY_POINTER_BUTTON => self
-                        .router
-                        .route_release(&self.row, &self.typed_config, *x, *y, source, now),
-                    PointerKind::Press(_)
-                    | PointerKind::Release(_)
-                    | PointerKind::Axis { .. }
-                    | PointerKind::ScrollAxis { .. } => Vec::new(),
-                };
-                self.apply_route_events(events, now)
-            }
+            } => self.handle_window_pointer(*window, kind, *source, *x, *y, now),
             WindowEvent::Touch {
                 window,
                 phase,
                 id,
                 x,
                 y,
-            } => {
-                let role = self.window_role(*window);
-                if role == Some(DockWindowRole::Pill) {
-                    match phase {
-                        TouchPhase::Down => self.set_touch_hold(*id, true, now),
-                        TouchPhase::Up | TouchPhase::Cancel => self.set_touch_hold(*id, false, now),
-                        TouchPhase::Motion => {}
-                    }
-                }
-                if role == Some(DockWindowRole::Corner) {
-                    if *phase == TouchPhase::Down {
-                        self.corner_cancel(now);
-                    }
-                    return Vec::new();
-                }
-                if role == Some(DockWindowRole::Menu) {
-                    if *phase == TouchPhase::Down {
-                        self.handle_menu_pointer(
-                            &PointerKind::Press(PRIMARY_POINTER_BUTTON),
-                            *x,
-                            *y,
-                            InputSource::Touch,
-                            now,
-                        );
-                        self.menus.text_drag = None;
-                    }
-                    return Vec::new();
-                }
-                if role != Some(DockWindowRole::Pill) {
-                    return Vec::new();
-                }
-                if self.handle_move_touch(phase, *x, *y, now) {
-                    return Vec::new();
-                }
-                if self.handle_panel_touch(phase, *x, *y, now) {
-                    return Vec::new();
-                }
-                let events = match phase {
-                    TouchPhase::Down => self.router.route_press(
-                        &self.row,
-                        &self.typed_config,
-                        *x,
-                        *y,
-                        InputSource::Touch,
-                        now,
-                    ),
-                    TouchPhase::Motion => self.router.route_motion(
-                        &self.row,
-                        &self.typed_config,
-                        *x,
-                        *y,
-                        InputSource::Touch,
-                        now,
-                    ),
-                    TouchPhase::Up => self.router.route_release(
-                        &self.row,
-                        &self.typed_config,
-                        *x,
-                        *y,
-                        InputSource::Touch,
-                        now,
-                    ),
-                    TouchPhase::Cancel => self.router.route_leave(InputSource::Touch, now),
-                };
-                self.apply_route_events(events, now)
-            }
+            } => self.handle_window_touch(*window, *phase, *id, *x, *y, now),
             WindowEvent::Key {
                 window,
                 keysym,
@@ -628,18 +476,207 @@ impl DockApp {
                 modifiers,
                 ..
             } => {
-                if *pressed && let Some(keysym) = *keysym {
-                    if self.menu_key_with(keysym, *modifiers, utf8.as_deref()) {
-                        return Vec::new();
-                    }
-                    if keysym == 0xff1b && self.window_role(*window).is_some() {
-                        self.close_keyboard_dismiss(now);
-                    }
-                }
-                Vec::new()
+                self.handle_window_key(*window, *keysym, utf8.as_deref(), *pressed, *modifiers, now)
             }
             _ => Vec::new(),
         }
+    }
+    fn handle_window_close(&mut self, window: WindowId, now: f64) -> Vec<RouteEvent> {
+        let role = self.windows.remove(&window);
+        self.configured_windows.remove(&window);
+        if self.focused_window == Some(window) {
+            self.focused_window = None;
+        }
+        if role.is_none() {
+            return Vec::new();
+        }
+        if self.menus.open.is_some() {
+            self.close_menu(self.host_now_ms);
+        }
+        if self.panel_hub.is_open() {
+            self.close_open_panel(now);
+        }
+        if self.row.is_overflow_panel_open() {
+            self.close_overflow_panel(now);
+        }
+        Vec::new()
+    }
+    fn handle_window_focus(
+        &mut self,
+        window: WindowId,
+        focused: bool,
+        now: f64,
+    ) -> Vec<RouteEvent> {
+        if focused {
+            self.focused_window = Some(window);
+        } else if self.focused_window == Some(window) {
+            self.focused_window = None;
+        }
+        let role = self.window_role(window);
+        let events = self
+            .router
+            .route_focus(focused && role == Some(DockWindowRole::Pill), now);
+        self.apply_route_events(events, now)
+    }
+    fn handle_window_pointer(
+        &mut self,
+        window: WindowId,
+        kind: &PointerKind,
+        runtime_source: RuntimeInputSource,
+        x: f64,
+        y: f64,
+        now: f64,
+    ) -> Vec<RouteEvent> {
+        let role = self.window_role(window);
+        let source = match runtime_source {
+            RuntimeInputSource::Pointer => InputSource::Pointer,
+            RuntimeInputSource::Touch => InputSource::Touch,
+        };
+        if role == Some(DockWindowRole::Pill) && source == InputSource::Touch {
+            match kind {
+                PointerKind::Press(PRIMARY_POINTER_BUTTON) => {
+                    self.set_touch_hold(i32::MIN, true, now)
+                }
+                PointerKind::Release(PRIMARY_POINTER_BUTTON) => {
+                    self.set_touch_hold(i32::MIN, false, now)
+                }
+                _ => {}
+            }
+        }
+        if role == Some(DockWindowRole::Corner) {
+            if matches!(kind, PointerKind::Press(PRIMARY_POINTER_BUTTON)) {
+                self.corner_cancel(now);
+            }
+            return Vec::new();
+        }
+        if role == Some(DockWindowRole::Menu) {
+            self.handle_menu_pointer(kind, x, y, source, now);
+            return Vec::new();
+        }
+        if role != Some(DockWindowRole::Pill) {
+            return Vec::new();
+        }
+        if self.handle_move_pointer(kind, x, y, now) {
+            return Vec::new();
+        }
+        if self.handle_panel_pointer(kind, x, y, source, now) {
+            return Vec::new();
+        }
+        let events = match kind {
+            PointerKind::Enter => {
+                self.router
+                    .route_enter(&self.row, &self.typed_config, x, y, source, now)
+            }
+            PointerKind::Motion => {
+                self.router
+                    .route_motion(&self.row, &self.typed_config, x, y, source, now)
+            }
+            PointerKind::Leave => self.router.route_leave(source, now),
+            PointerKind::Press(button) if *button == PRIMARY_POINTER_BUTTON => self
+                .router
+                .route_press(&self.row, &self.typed_config, x, y, source, now),
+            PointerKind::Release(button) if *button == PRIMARY_POINTER_BUTTON => self
+                .router
+                .route_release(&self.row, &self.typed_config, x, y, source, now),
+            PointerKind::Press(_)
+            | PointerKind::Release(_)
+            | PointerKind::Axis { .. }
+            | PointerKind::ScrollAxis { .. } => Vec::new(),
+        };
+        self.apply_route_events(events, now)
+    }
+    fn handle_window_touch(
+        &mut self,
+        window: WindowId,
+        phase: TouchPhase,
+        id: i32,
+        x: f64,
+        y: f64,
+        now: f64,
+    ) -> Vec<RouteEvent> {
+        let role = self.window_role(window);
+        if role == Some(DockWindowRole::Pill) {
+            match phase {
+                TouchPhase::Down => self.set_touch_hold(id, true, now),
+                TouchPhase::Up | TouchPhase::Cancel => self.set_touch_hold(id, false, now),
+                TouchPhase::Motion => {}
+            }
+        }
+        if role == Some(DockWindowRole::Corner) {
+            if phase == TouchPhase::Down {
+                self.corner_cancel(now);
+            }
+            return Vec::new();
+        }
+        if role == Some(DockWindowRole::Menu) {
+            if phase == TouchPhase::Down {
+                self.handle_menu_pointer(
+                    &PointerKind::Press(PRIMARY_POINTER_BUTTON),
+                    x,
+                    y,
+                    InputSource::Touch,
+                    now,
+                );
+                self.menus.text_drag = None;
+            }
+            return Vec::new();
+        }
+        if role != Some(DockWindowRole::Pill) {
+            return Vec::new();
+        }
+        if self.handle_move_touch(&phase, x, y, now) {
+            return Vec::new();
+        }
+        if self.handle_panel_touch(&phase, x, y, now) {
+            return Vec::new();
+        }
+        let events = match phase {
+            TouchPhase::Down => self.router.route_press(
+                &self.row,
+                &self.typed_config,
+                x,
+                y,
+                InputSource::Touch,
+                now,
+            ),
+            TouchPhase::Motion => self.router.route_motion(
+                &self.row,
+                &self.typed_config,
+                x,
+                y,
+                InputSource::Touch,
+                now,
+            ),
+            TouchPhase::Up => self.router.route_release(
+                &self.row,
+                &self.typed_config,
+                x,
+                y,
+                InputSource::Touch,
+                now,
+            ),
+            TouchPhase::Cancel => self.router.route_leave(InputSource::Touch, now),
+        };
+        self.apply_route_events(events, now)
+    }
+    fn handle_window_key(
+        &mut self,
+        window: WindowId,
+        keysym: Option<u32>,
+        utf8: Option<&str>,
+        pressed: bool,
+        modifiers: tinshell_app::KeyModifiers,
+        now: f64,
+    ) -> Vec<RouteEvent> {
+        if pressed && let Some(keysym) = keysym {
+            if self.menu_key_with(keysym, modifiers, utf8) {
+                return Vec::new();
+            }
+            if keysym == 0xff1b && self.window_role(window).is_some() {
+                self.close_keyboard_dismiss(now);
+            }
+        }
+        Vec::new()
     }
     pub fn focused_window(&self) -> Option<WindowId> {
         self.focused_window

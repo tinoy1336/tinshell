@@ -216,300 +216,340 @@ pub fn execute_step_action(
 ) {
     let now = now_ms as f64;
     match key {
-        APPLET_PERFORMANCE => match step {
-            0 => {
-                let _ = backend.call(
-                    "power-profile",
-                    "profileStore.set",
-                    &[Value::String("autoProfile".to_string()), Value::Bool(true)],
-                );
-                let on_ac = matches!(
-                    backend.call(
-                        "fs",
-                        "readFileAsync",
-                        &[Value::String("/sys/class/power_supply/AC0/online".to_string())],
-                    ),
-                    AppletEnvelope::Ok(Value::String(ref text)) if text.trim() == "1"
-                );
-                let target = if on_ac { "balanced" } else { "power-saver" };
-                let _ = backend.call(
-                    "power-profile",
-                    "writeProfile",
-                    &[Value::String(target.to_string())],
-                );
-                models.performance.auto_mode = true;
-                models.performance.profile = target.to_string();
-                models.performance.profile_restored = true;
-            }
-            other => {
-                let profile = match other {
-                    1 => "power-saver",
-                    2 => "balanced",
-                    _ => "performance",
-                };
-                let _ = backend.call(
-                    "power-profile",
-                    "profileStore.set",
-                    &[Value::String("autoProfile".to_string()), Value::Bool(false)],
-                );
-                let _ = backend.call(
-                    "power-profile",
-                    "profileStore.set",
+        APPLET_PERFORMANCE => step_action_performance(backend, models, step),
+        APPLET_MEDIA => step_action_media(backend, models, external, step),
+        APPLET_WIFI => step_action_wifi(backend, models, step, now),
+        APPLET_BLUETOOTH => step_action_bluetooth(backend, models, config, step, now),
+        APPLET_LOCK_SESSION => step_action_lock_session(backend, models, step),
+        APPLET_POWER => step_action_power(backend, step),
+        APPLET_KEYBOARD => step_action_keyboard(backend, models, step),
+        APPLET_SCREENGRAB => step_action_screengrab(config, external, home, step),
+        _ => {}
+    }
+}
+
+fn step_action_performance(backend: &mut Backend, models: &mut LiveModels, step: usize) {
+    match step {
+        0 => {
+            let _ = backend.call(
+                "power-profile",
+                "profileStore.set",
+                &[Value::String("autoProfile".to_string()), Value::Bool(true)],
+            );
+            let on_ac = matches!(
+                backend.call(
+                    "fs",
+                    "readFileAsync",
+                    &[Value::String("/sys/class/power_supply/AC0/online".to_string())],
+                ),
+                AppletEnvelope::Ok(Value::String(ref text)) if text.trim() == "1"
+            );
+            let target = if on_ac { "balanced" } else { "power-saver" };
+            let _ = backend.call(
+                "power-profile",
+                "writeProfile",
+                &[Value::String(target.to_string())],
+            );
+            models.performance.auto_mode = true;
+            models.performance.profile = target.to_string();
+            models.performance.profile_restored = true;
+        }
+        other => {
+            let profile = match other {
+                1 => "power-saver",
+                2 => "balanced",
+                _ => "performance",
+            };
+            let _ = backend.call(
+                "power-profile",
+                "profileStore.set",
+                &[Value::String("autoProfile".to_string()), Value::Bool(false)],
+            );
+            let _ = backend.call(
+                "power-profile",
+                "profileStore.set",
+                &[
+                    Value::String("profile".to_string()),
+                    Value::String(profile.to_string()),
+                ],
+            );
+            let _ = backend.call(
+                "power-profile",
+                "writeProfile",
+                &[Value::String(profile.to_string())],
+            );
+            models.performance.auto_mode = false;
+            models.performance.profile = profile.to_string();
+            models.performance.profile_restored = true;
+        }
+    }
+}
+
+fn step_action_media(
+    backend: &mut Backend,
+    models: &mut LiveModels,
+    external: &Arc<dyn ExternalRunner>,
+    step: usize,
+) {
+    match step {
+        0 => {
+            let _ = backend.call("mpris", "playPause", &[]);
+        }
+        1 => {
+            let hyprctl = |args: &[&str]| {
+                let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+                external.run(Path::new("hyprctl"), &args)
+            };
+            if let Some(output) = hyprctl(&["-j", "clients"]) {
+                let clients = String::from_utf8_lossy(&output.stdout).to_string();
+                if let AppletEnvelope::Ok(window) = backend.call(
+                    "media-window",
+                    "findMediaWindow",
                     &[
-                        Value::String("profile".to_string()),
-                        Value::String(profile.to_string()),
+                        Value::String(clients.clone()),
+                        Value::String(models.media.player.clone()),
+                        Value::String(models.media.title.clone()),
+                        Value::String(models.media.artist.clone()),
                     ],
-                );
-                let _ = backend.call(
-                    "power-profile",
-                    "writeProfile",
-                    &[Value::String(profile.to_string())],
-                );
-                models.performance.auto_mode = false;
-                models.performance.profile = profile.to_string();
-                models.performance.profile_restored = true;
-            }
-        },
-        APPLET_MEDIA => match step {
-            0 => {
-                let _ = backend.call("mpris", "playPause", &[]);
-            }
-            1 => {
-                let hyprctl = |args: &[&str]| {
-                    let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
-                    external.run(Path::new("hyprctl"), &args)
-                };
-                if let Some(output) = hyprctl(&["-j", "clients"]) {
-                    let clients = String::from_utf8_lossy(&output.stdout).to_string();
-                    if let AppletEnvelope::Ok(window) = backend.call(
-                        "media-window",
-                        "findMediaWindow",
-                        &[
-                            Value::String(clients.clone()),
-                            Value::String(models.media.player.clone()),
-                            Value::String(models.media.title.clone()),
-                            Value::String(models.media.artist.clone()),
-                        ],
-                    ) {
-                        if let Some(origin) = models.media.goto_origin.take() {
-                            let addr = origin.0.filter(|addr| clients.contains(addr));
-                            let dispatch = if let Some(addr) = addr {
-                                Some(("focuswindow", format!("address:{addr}")))
-                            } else {
-                                Some(("workspace", origin.1.to_string()))
-                            };
-                            if let Some((verb, arg)) = dispatch {
-                                let _ = hyprctl(&["dispatch", verb, &arg]);
-                            }
+                ) {
+                    if let Some(origin) = models.media.goto_origin.take() {
+                        let addr = origin.0.filter(|addr| clients.contains(addr));
+                        let dispatch = if let Some(addr) = addr {
+                            Some(("focuswindow", format!("address:{addr}")))
                         } else {
-                            let addr = window.get("addr").and_then(Value::as_str);
-                            let ws = window.get("ws").and_then(Value::as_i64);
-                            let origin_ws = hyprctl(&["-j", "activeworkspace"])
-                                .and_then(|out| {
-                                    serde_json::from_slice::<Value>(&out.stdout)
-                                        .ok()
-                                        .and_then(|v| v.get("id").and_then(Value::as_i64))
-                                })
-                                .unwrap_or(1);
-                            models.media.goto_origin = Some((addr.map(str::to_string), origin_ws));
-                            if let Some(addr) = addr {
-                                let _ = hyprctl(&[
-                                    "dispatch",
-                                    "focuswindow",
-                                    &format!("address:{addr}"),
-                                ]);
-                            } else if let Some(ws) = ws {
-                                let _ = hyprctl(&["dispatch", "workspace", &ws.to_string()]);
-                            }
+                            Some(("workspace", origin.1.to_string()))
+                        };
+                        if let Some((verb, arg)) = dispatch {
+                            let _ = hyprctl(&["dispatch", verb, &arg]);
+                        }
+                    } else {
+                        let addr = window.get("addr").and_then(Value::as_str);
+                        let ws = window.get("ws").and_then(Value::as_i64);
+                        let origin_ws = hyprctl(&["-j", "activeworkspace"])
+                            .and_then(|out| {
+                                serde_json::from_slice::<Value>(&out.stdout)
+                                    .ok()
+                                    .and_then(|v| v.get("id").and_then(Value::as_i64))
+                            })
+                            .unwrap_or(1);
+                        models.media.goto_origin = Some((addr.map(str::to_string), origin_ws));
+                        if let Some(addr) = addr {
+                            let _ =
+                                hyprctl(&["dispatch", "focuswindow", &format!("address:{addr}")]);
+                        } else if let Some(ws) = ws {
+                            let _ = hyprctl(&["dispatch", "workspace", &ws.to_string()]);
                         }
                     }
                 }
             }
-            2 => {
-                let _ = backend.call("mpris", "previous", &[]);
+        }
+        2 => {
+            let _ = backend.call("mpris", "previous", &[]);
+        }
+        3 => {
+            let _ = backend.call("mpris", "next", &[]);
+        }
+        _ => {}
+    }
+}
+
+fn step_action_wifi(backend: &mut Backend, models: &mut LiveModels, step: usize, now: f64) {
+    match step {
+        0 => {
+            let _ = backend.call(APPLET_WIFI, "setWifiEnabled", &[Value::Bool(false)]);
+        }
+        1 => {
+            let _ = backend.call(APPLET_WIFI, "setWifiEnabled", &[Value::Bool(true)]);
+        }
+        2 if models.wifi.enabled => {
+            if models.wifi.scanning {
+                models.wifi.scanning = false;
+                models.wifi.menu_scan = false;
+                models.wifi.scan_deadline_ms = None;
+                models.wifi.step.set_spin(2, false, now);
+            } else {
+                models.wifi.scanning = true;
+                let _ = backend.call(APPLET_WIFI, "rescanWifi", &[]);
+                models.wifi.scan_deadline_ms = Some(now + 2800.0);
+                models.wifi.step.set_spin(2, true, now);
             }
-            3 => {
-                let _ = backend.call("mpris", "next", &[]);
+        }
+        3 => {}
+        _ => {}
+    }
+}
+
+fn step_action_bluetooth(
+    backend: &mut Backend,
+    models: &mut LiveModels,
+    config: &DockConfig,
+    step: usize,
+    now: f64,
+) {
+    match step {
+        0 | 1 => {
+            let enable = step == 1;
+            if models.bluetooth.pending_toggle == Some(enable) {
+                return;
             }
-            _ => {}
-        },
-        APPLET_WIFI => match step {
-            0 => {
-                let _ = backend.call(APPLET_WIFI, "setWifiEnabled", &[Value::Bool(false)]);
+            if models.bluetooth.pending_toggle.is_none() {
+                models.bluetooth.pending_toggle_previous = Some(models.bluetooth.enabled);
             }
-            1 => {
-                let _ = backend.call(APPLET_WIFI, "setWifiEnabled", &[Value::Bool(true)]);
-            }
-            2 if models.wifi.enabled => {
-                if models.wifi.scanning {
-                    models.wifi.scanning = false;
-                    models.wifi.menu_scan = false;
-                    models.wifi.scan_deadline_ms = None;
-                    models.wifi.step.set_spin(2, false, now);
+            models.bluetooth.pending_toggle = Some(enable);
+            models.bluetooth.enabled = enable;
+            models.bluetooth.menu_error = None;
+            models.finish_bluetooth_refresh(config, now);
+            let result = backend.call(
+                APPLET_BLUETOOTH,
+                "setBluetoothEnabled",
+                &[Value::Bool(enable)],
+            );
+            let _ = backend.call(
+                APPLET_BLUETOOTH,
+                "bluetoothEnabledStore.set",
+                &[
+                    Value::String("bluetoothEnabled".to_string()),
+                    Value::Bool(enable),
+                ],
+            );
+            if !crate::app::action_is_pending(&result) {
+                let (ok, error) = crate::app::connect_result(result);
+                if ok {
+                    models.bluetooth.pending_toggle = None;
+                    models.bluetooth.pending_toggle_previous = None;
+                    models.finish_bluetooth_refresh(config, now);
                 } else {
-                    models.wifi.scanning = true;
-                    let _ = backend.call(APPLET_WIFI, "rescanWifi", &[]);
-                    models.wifi.scan_deadline_ms = Some(now + 2800.0);
-                    models.wifi.step.set_spin(2, true, now);
+                    models.bluetooth.rollback_toggle();
+                    models.bluetooth.menu_error =
+                        Some(error.unwrap_or_else(|| "Bluetooth toggle failed".into()));
+                    models.refresh_bluetooth(backend, config, now);
                 }
             }
-            3 => {}
-            _ => {}
-        },
-        APPLET_BLUETOOTH => match step {
-            0 | 1 => {
-                let enable = step == 1;
-                if models.bluetooth.pending_toggle == Some(enable) {
-                    return;
-                }
-                if models.bluetooth.pending_toggle.is_none() {
-                    models.bluetooth.pending_toggle_previous = Some(models.bluetooth.enabled);
-                }
-                models.bluetooth.pending_toggle = Some(enable);
-                models.bluetooth.enabled = enable;
-                models.bluetooth.menu_error = None;
-                models.finish_bluetooth_refresh(config, now);
-                let result = backend.call(
-                    APPLET_BLUETOOTH,
-                    "setBluetoothEnabled",
-                    &[Value::Bool(enable)],
-                );
-                let _ = backend.call(
-                    APPLET_BLUETOOTH,
-                    "bluetoothEnabledStore.set",
-                    &[
-                        Value::String("bluetoothEnabled".to_string()),
-                        Value::Bool(enable),
-                    ],
-                );
-                if !crate::app::action_is_pending(&result) {
-                    let (ok, error) = crate::app::connect_result(result);
-                    if ok {
-                        models.bluetooth.pending_toggle = None;
-                        models.bluetooth.pending_toggle_previous = None;
-                        models.finish_bluetooth_refresh(config, now);
-                    } else {
-                        models.bluetooth.rollback_toggle();
-                        models.bluetooth.menu_error =
-                            Some(error.unwrap_or_else(|| "Bluetooth toggle failed".into()));
-                        models.refresh_bluetooth(backend, config, now);
-                    }
-                }
+        }
+        2 if models.bluetooth.enabled => {
+            let discovering =
+                call_bool(backend, APPLET_BLUETOOTH, "adapterDiscovering", &[]).unwrap_or(false);
+            if discovering {
+                let _ = backend.call(APPLET_BLUETOOTH, "stopDiscovery", &[]);
+            } else {
+                let _ = backend.call(APPLET_BLUETOOTH, "startDiscovery", &[]);
             }
-            2 if models.bluetooth.enabled => {
-                let discovering = call_bool(backend, APPLET_BLUETOOTH, "adapterDiscovering", &[])
-                    .unwrap_or(false);
-                if discovering {
-                    let _ = backend.call(APPLET_BLUETOOTH, "stopDiscovery", &[]);
-                } else {
-                    let _ = backend.call(APPLET_BLUETOOTH, "startDiscovery", &[]);
-                }
+        }
+        3 => {}
+        _ => {}
+    }
+}
+
+fn step_action_lock_session(backend: &mut Backend, models: &mut LiveModels, step: usize) {
+    match step {
+        0 => {
+            let desired = !models.lock_session.inhibit;
+            if models.lock_session.pending_inhibit == Some(desired) {
+                return;
             }
-            3 => {}
-            _ => {}
-        },
-        APPLET_LOCK_SESSION => match step {
-            0 => {
-                let desired = !models.lock_session.inhibit;
-                if models.lock_session.pending_inhibit == Some(desired) {
-                    return;
-                }
-                if models.lock_session.pending_inhibit.is_none() {
-                    models.lock_session.pending_inhibit_previous =
-                        Some(models.lock_session.inhibit);
-                }
-                models.lock_session.pending_inhibit = Some(desired);
-                models.lock_session.inhibit = desired;
-                let result = backend.call(
-                    APPLET_POWER,
-                    "executePowerAction",
-                    &[Value::String("inhibit".to_string()), Value::Bool(true)],
-                );
-                if matches!(result, AppletEnvelope::Error(_)) {
-                    models.lock_session.rollback_inhibit();
-                }
+            if models.lock_session.pending_inhibit.is_none() {
+                models.lock_session.pending_inhibit_previous = Some(models.lock_session.inhibit);
             }
-            1 => {
-                let desired = !models.lock_session.dnd_enabled;
-                match backend.call("notifications", "setDnd", &[Value::Bool(desired)]) {
-                    AppletEnvelope::Ok(value) => {
-                        let reported = value.as_bool().unwrap_or(desired);
-                        models.lock_session.apply_dnd_state(reported);
-                    }
-                    AppletEnvelope::Error(_) => {}
+            models.lock_session.pending_inhibit = Some(desired);
+            models.lock_session.inhibit = desired;
+            let result = backend.call(
+                APPLET_POWER,
+                "executePowerAction",
+                &[Value::String("inhibit".to_string()), Value::Bool(true)],
+            );
+            if matches!(result, AppletEnvelope::Error(_)) {
+                models.lock_session.rollback_inhibit();
+            }
+        }
+        1 => {
+            let desired = !models.lock_session.dnd_enabled;
+            match backend.call("notifications", "setDnd", &[Value::Bool(desired)]) {
+                AppletEnvelope::Ok(value) => {
+                    let reported = value.as_bool().unwrap_or(desired);
+                    models.lock_session.apply_dnd_state(reported);
                 }
+                AppletEnvelope::Error(_) => {}
             }
-            2 => {
-                let _ = backend.call(
-                    APPLET_POWER,
-                    "executePowerAction",
-                    &[Value::String("lock".to_string()), Value::Bool(true)],
-                );
-            }
-            3 => {
-                let _ = backend.call(
-                    APPLET_POWER,
-                    "executePowerAction",
-                    &[Value::String("logout".to_string()), Value::Bool(true)],
-                );
-            }
-            _ => {}
-        },
-        APPLET_POWER => {
-            let action = match step {
-                0 => "sleep",
-                1 => "hibernate",
-                2 => "reboot",
-                _ => "shutdown",
-            };
+        }
+        2 => {
             let _ = backend.call(
                 APPLET_POWER,
                 "executePowerAction",
-                &[Value::String(action.to_string()), Value::Bool(true)],
+                &[Value::String("lock".to_string()), Value::Bool(true)],
             );
         }
-        APPLET_KEYBOARD => {
-            let enabled = call_bool(backend, APPLET_KEYBOARD, "enabled", &[]).unwrap_or(false);
-            if enabled && models.keyboard.tablet_active {
-                let mode = match step {
-                    0 => Some("hide"),
-                    1 => Some("show"),
-                    2 => Some("auto"),
-                    _ => None,
-                };
-                if let Some(mode) = mode {
-                    let _ = backend.call(
-                        APPLET_KEYBOARD,
-                        "setShowMode",
-                        &[Value::String(mode.to_string())],
-                    );
-                    models.keyboard.show_mode = mode.to_string();
-                    models.keyboard.step.set_direct(step);
-                    models.keyboard.step.target = step as f64;
-                } else if step == 3 {
-                    let _ = backend.call(APPLET_KEYBOARD, "nextLayout", &[]);
-                    models.keyboard.step.set_direct(3);
-                    models.keyboard.step.target = 3.0;
-                }
-            }
+        3 => {
+            let _ = backend.call(
+                APPLET_POWER,
+                "executePowerAction",
+                &[Value::String("logout".to_string()), Value::Bool(true)],
+            );
         }
-        APPLET_SCREENGRAB => match step {
-            0 | 1 | 3 => {}
-            2 => {
-                let dir = config.screengrab.dir.clone();
-                let home = home.to_path_buf();
-                let runner = external.clone();
-                std::thread::spawn(move || {
-                    let expanded = if let Some(rest) = dir.strip_prefix("~/") {
-                        home.join(rest).to_string_lossy().to_string()
-                    } else {
-                        dir
-                    };
-                    let _ = runner.run(Path::new("xdg-open"), &[expanded]);
-                });
-            }
-            _ => {}
-        },
+        _ => {}
+    }
+}
+
+fn step_action_power(backend: &mut Backend, step: usize) {
+    let action = match step {
+        0 => "sleep",
+        1 => "hibernate",
+        2 => "reboot",
+        _ => "shutdown",
+    };
+    let _ = backend.call(
+        APPLET_POWER,
+        "executePowerAction",
+        &[Value::String(action.to_string()), Value::Bool(true)],
+    );
+}
+
+fn step_action_keyboard(backend: &mut Backend, models: &mut LiveModels, step: usize) {
+    let enabled = call_bool(backend, APPLET_KEYBOARD, "enabled", &[]).unwrap_or(false);
+    if enabled && models.keyboard.tablet_active {
+        let mode = match step {
+            0 => Some("hide"),
+            1 => Some("show"),
+            2 => Some("auto"),
+            _ => None,
+        };
+        if let Some(mode) = mode {
+            let _ = backend.call(
+                APPLET_KEYBOARD,
+                "setShowMode",
+                &[Value::String(mode.to_string())],
+            );
+            models.keyboard.show_mode = mode.to_string();
+            models.keyboard.step.set_direct(step);
+            models.keyboard.step.target = step as f64;
+        } else if step == 3 {
+            let _ = backend.call(APPLET_KEYBOARD, "nextLayout", &[]);
+            models.keyboard.step.set_direct(3);
+            models.keyboard.step.target = 3.0;
+        }
+    }
+}
+
+fn step_action_screengrab(
+    config: &DockConfig,
+    external: &Arc<dyn ExternalRunner>,
+    home: &Path,
+    step: usize,
+) {
+    match step {
+        0 | 1 | 3 => {}
+        2 => {
+            let dir = config.screengrab.dir.clone();
+            let home = home.to_path_buf();
+            let runner = external.clone();
+            std::thread::spawn(move || {
+                let expanded = if let Some(rest) = dir.strip_prefix("~/") {
+                    home.join(rest).to_string_lossy().to_string()
+                } else {
+                    dir
+                };
+                let _ = runner.run(Path::new("xdg-open"), &[expanded]);
+            });
+        }
         _ => {}
     }
 }

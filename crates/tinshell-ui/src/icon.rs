@@ -207,9 +207,8 @@ fn draw_rsvg_file(canvas: &Canvas, rect: Rect, path: &Path) {
 }
 
 /// Draw an SVG icon file through Gtk's vector renderer into `rect`.
-///
-/// Gtk 4.24 rasterizes SVG files as Gsk paths, so the node is built from the
-/// same GtkSvg paintable and drawn under the canvas transform.
+/// Gtk rasterizes SVG files as Gsk paths, so the node is built from the same
+/// GtkSvg paintable and drawn under the canvas transform.
 #[allow(unsafe_code)]
 pub fn draw_svg_file(canvas: &Canvas, rect: Rect, path: &Path) {
     if rect.width <= 0.0 || rect.height <= 0.0 {

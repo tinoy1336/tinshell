@@ -501,23 +501,24 @@ pub fn draw_step_emojis(
     let _ = cr.restore();
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn draw_step_panel(
-    canvas: &Canvas,
+struct StepPanelLayout {
+    icon_size: f64,
+    pill_height: f64,
+    growth: f64,
+    oh: f64,
+    top: f64,
+    icon_top: f64,
+    dock_icon_top: f64,
+    centre_local: f64,
+}
+
+fn step_panel_layout(
     config: &DockConfig,
     geometry: &DockGeometry,
-    slot: f64,
     display: f64,
     count: usize,
     growth: f64,
-    options: &[(String, ConfigColour)],
-    skip_step0: bool,
-    icon: &crate::live::StepIcon,
-    key: &str,
-    spin_index: Option<usize>,
-    spin_angle: f64,
-    glyph_reveal: crate::render::StepGlyphReveal,
-) {
+) -> StepPanelLayout {
     let icon_size = config.layout.icon_size;
     let pill_height = config.layout.pill_height;
     let growth = growth.clamp(0.0, 1.0);
@@ -557,38 +558,89 @@ pub fn draw_step_panel(
     } else {
         oh - (icon_local + icon_size / 2.0)
     };
+    StepPanelLayout {
+        icon_size,
+        pill_height,
+        growth,
+        oh,
+        top,
+        icon_top,
+        dock_icon_top,
+        centre_local,
+    }
+}
+
+fn paint_step_panel_track(
+    canvas: &Canvas,
+    config: &DockConfig,
+    geometry: &DockGeometry,
+    slot: f64,
+    layout: &StepPanelLayout,
+) {
     let recording = cairo::RecordingSurface::create(
         cairo::Content::ColorAlpha,
-        Some(cairo::Rectangle::new(0.0, 0.0, icon_size, oh)),
+        Some(cairo::Rectangle::new(0.0, 0.0, layout.icon_size, layout.oh)),
     )
     .unwrap();
     {
         let cr = cairo::Context::new(&recording).unwrap();
         let local = Canvas::new(&cr);
-        step_pill_track(&local, config, 0.0, oh, centre_local);
+        step_pill_track(&local, config, 0.0, layout.oh, layout.centre_local);
     }
     let cr = canvas.context();
     let _ = cr.save();
     match geometry.grow_axis {
         Axis::Y => {
-            cr.translate(slot, top);
+            cr.translate(slot, layout.top);
             if geometry.grow_dir > 0 {
-                cr.translate(0.0, oh);
+                cr.translate(0.0, layout.oh);
                 cr.scale(1.0, -1.0);
             }
         }
         Axis::X => {
             if geometry.grow_dir < 0 {
-                cr.transform(cairo::Matrix::new(0.0, 1.0, 1.0, 0.0, top, slot));
+                cr.transform(cairo::Matrix::new(0.0, 1.0, 1.0, 0.0, layout.top, slot));
             } else {
-                cr.transform(cairo::Matrix::new(0.0, 1.0, -1.0, 0.0, top + oh, slot));
+                cr.transform(cairo::Matrix::new(
+                    0.0,
+                    1.0,
+                    -1.0,
+                    0.0,
+                    layout.top + layout.oh,
+                    slot,
+                ));
             }
         }
     }
     let _ = cr.set_source_surface(&recording, 0.0, 0.0);
     let _ = cr.paint();
     let _ = cr.restore();
+}
 
+#[allow(clippy::too_many_arguments)]
+fn draw_step_panel_options(
+    canvas: &Canvas,
+    config: &DockConfig,
+    geometry: &DockGeometry,
+    slot: f64,
+    display: f64,
+    options: &[(String, ConfigColour)],
+    skip_step0: bool,
+    icon: &crate::live::StepIcon,
+    key: &str,
+    spin_index: Option<usize>,
+    spin_angle: f64,
+    glyph_reveal: crate::render::StepGlyphReveal,
+    layout: &StepPanelLayout,
+) {
+    let StepPanelLayout {
+        icon_size,
+        pill_height,
+        growth,
+        oh,
+        top,
+        ..
+    } = *layout;
     let same_as_step0 = matches!(key, APPLET_MEDIA);
     let same_as_option0 = same_as_step0 && display.round() <= 0.0;
     let lock_same_option0 = key == APPLET_LOCK_SESSION
@@ -617,51 +669,16 @@ pub fn draw_step_panel(
     };
     let skip0 = (same_as_option0 && geometry.grow_axis == Axis::Y && skip_step0)
         || (lock_same_option0 && skip_step0);
-    let (ix, iy) = match geometry.grow_axis {
-        Axis::Y => (slot, icon_top),
-        Axis::X => (icon_top, slot),
-    };
     let settled_overflow = key == APPLET_OVERFLOW && growth >= 0.999;
     let (disc_icon, draw_glyph) = if settled_overflow {
         (&crate::live::StepIcon::None, false)
     } else {
         (icon, glyph_fill > 0.001)
     };
-    crate::render::paint_widget(canvas, ix, iy, icon_size, icon_size, |local| {
-        draw_step_icon(
-            local,
-            config,
-            key,
-            disc_icon,
-            icon_size / 2.0,
-            icon_size / 2.0,
-            icon_size,
-            ring_fill,
-            0.0,
-            false,
-        );
-    });
-    if draw_glyph {
-        let glyph_top = dock_icon_top;
-        let (gx, gy) = match geometry.grow_axis {
-            Axis::Y => (slot, glyph_top),
-            Axis::X => (glyph_top, slot),
-        };
-        crate::render::paint_widget(canvas, gx, gy, icon_size, icon_size, |local| {
-            draw_step_icon(
-                local,
-                config,
-                key,
-                icon,
-                icon_size / 2.0,
-                icon_size / 2.0,
-                icon_size,
-                0.0,
-                glyph_fill,
-                true,
-            );
-        });
-    }
+    paint_step_panel_icons(
+        canvas, config, geometry, slot, key, icon, disc_icon, draw_glyph, ring_fill, glyph_fill,
+        layout,
+    );
     let (pill_x, pill_y, pill_w, pill_h) = match geometry.grow_axis {
         Axis::Y => (slot, 0.0, icon_size, pill_height),
         Axis::X => (0.0, slot, pill_height, icon_size),
@@ -688,7 +705,98 @@ pub fn draw_step_panel(
             spin_angle,
         );
     });
-    let _ = (dock_icon_top, iy140);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_step_panel_icons(
+    canvas: &Canvas,
+    config: &DockConfig,
+    geometry: &DockGeometry,
+    slot: f64,
+    key: &str,
+    icon: &crate::live::StepIcon,
+    disc_icon: &crate::live::StepIcon,
+    draw_glyph: bool,
+    ring_fill: f64,
+    glyph_fill: f64,
+    layout: &StepPanelLayout,
+) {
+    let icon_size = layout.icon_size;
+    let (ix, iy) = match geometry.grow_axis {
+        Axis::Y => (slot, layout.icon_top),
+        Axis::X => (layout.icon_top, slot),
+    };
+    crate::render::paint_widget(canvas, ix, iy, icon_size, icon_size, |local| {
+        draw_step_icon(
+            local,
+            config,
+            key,
+            disc_icon,
+            icon_size / 2.0,
+            icon_size / 2.0,
+            icon_size,
+            ring_fill,
+            0.0,
+            false,
+        );
+    });
+    if draw_glyph {
+        let glyph_top = layout.dock_icon_top;
+        let (gx, gy) = match geometry.grow_axis {
+            Axis::Y => (slot, glyph_top),
+            Axis::X => (glyph_top, slot),
+        };
+        crate::render::paint_widget(canvas, gx, gy, icon_size, icon_size, |local| {
+            draw_step_icon(
+                local,
+                config,
+                key,
+                icon,
+                icon_size / 2.0,
+                icon_size / 2.0,
+                icon_size,
+                0.0,
+                glyph_fill,
+                true,
+            );
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_step_panel(
+    canvas: &Canvas,
+    config: &DockConfig,
+    geometry: &DockGeometry,
+    slot: f64,
+    display: f64,
+    count: usize,
+    growth: f64,
+    options: &[(String, ConfigColour)],
+    skip_step0: bool,
+    icon: &crate::live::StepIcon,
+    key: &str,
+    spin_index: Option<usize>,
+    spin_angle: f64,
+    glyph_reveal: crate::render::StepGlyphReveal,
+) {
+    let layout = step_panel_layout(config, geometry, display, count, growth);
+    paint_step_panel_track(canvas, config, geometry, slot, &layout);
+    draw_step_panel_options(
+        canvas,
+        config,
+        geometry,
+        slot,
+        display,
+        options,
+        skip_step0,
+        icon,
+        key,
+        spin_index,
+        spin_angle,
+        glyph_reveal,
+        &layout,
+    );
 }
 
 /// Draw one closed icon for a step applet.

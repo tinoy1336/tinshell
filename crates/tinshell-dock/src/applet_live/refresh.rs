@@ -196,6 +196,38 @@ impl LiveModels {
                 config,
             );
         }
+        self.refresh_battery_cap(backend);
+        let open = panel_open == Some(APPLET_BATTERY);
+        let closing = panel_closing == Some(APPLET_BATTERY);
+        let cap_value = self.battery.cap.unwrap_or(100.0);
+        self.battery
+            .slider
+            .apply(cap_value, now, config, open, closing);
+        let ac = battery_ac_state(&self.battery.status);
+        let idle = ac == Some("plugged");
+        self.refresh_battery_charge_counter(backend, idle);
+        let level = crate::live_draw::battery_level_colour(
+            config,
+            self.battery.percentage,
+            &self.battery.status,
+        );
+        self.battery.level_fade.set_state(
+            level,
+            now,
+            config.timing.fade_anim,
+            config.timing.fade_easing,
+        );
+        self.battery.level_fade.advance(now);
+        self.refresh_battery_low_warning(config);
+        let tlp = call_str(backend, "tlp", "tlpProfile", &[]).unwrap_or_default();
+        if !tlp.is_empty() {
+            self.battery.watt_colour =
+                call_str(backend, "tlp", "tlpProfileColour", &[Value::String(tlp)])
+                    .unwrap_or_else(|| "none".to_string());
+        }
+        let _ = ac;
+    }
+    fn refresh_battery_cap(&mut self, backend: &mut Backend) {
         let stored = match backend.call(
             APPLET_BATTERY,
             "chargeThresholdStore.get",
@@ -235,14 +267,8 @@ impl LiveModels {
             self.battery.cap = Some(stored.clamp(0.0, 100.0));
             self.battery.cap_verified = true;
         }
-        let open = panel_open == Some(APPLET_BATTERY);
-        let closing = panel_closing == Some(APPLET_BATTERY);
-        let cap_value = self.battery.cap.unwrap_or(100.0);
-        self.battery
-            .slider
-            .apply(cap_value, now, config, open, closing);
-        let ac = battery_ac_state(&self.battery.status);
-        let idle = ac == Some("plugged");
+    }
+    fn refresh_battery_charge_counter(&mut self, backend: &mut Backend, idle: bool) {
         if !self.battery.charge_loaded {
             let stored = match backend.call(
                 APPLET_BATTERY,
@@ -270,18 +296,8 @@ impl LiveModels {
         });
         self.battery.charge_counter = counter;
         self.battery.plugged_idle = self.battery.charge_counter.active();
-        let level = crate::live_draw::battery_level_colour(
-            config,
-            self.battery.percentage,
-            &self.battery.status,
-        );
-        self.battery.level_fade.set_state(
-            level,
-            now,
-            config.timing.fade_anim,
-            config.timing.fade_easing,
-        );
-        self.battery.level_fade.advance(now);
+    }
+    fn refresh_battery_low_warning(&mut self, config: &DockConfig) {
         if !self.battery.warned_loaded {
             self.battery.warned = read_low_battery_warned();
             self.battery.warned_loaded = true;
@@ -320,13 +336,6 @@ impl LiveModels {
             }
             tinshell_applets::applets::battery::LowWarningAction::Idle => {}
         }
-        let tlp = call_str(backend, "tlp", "tlpProfile", &[]).unwrap_or_default();
-        if !tlp.is_empty() {
-            self.battery.watt_colour =
-                call_str(backend, "tlp", "tlpProfileColour", &[Value::String(tlp)])
-                    .unwrap_or_else(|| "none".to_string());
-        }
-        let _ = ac;
     }
     pub(super) fn refresh_workspaces(
         &mut self,

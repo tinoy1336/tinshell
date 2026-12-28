@@ -1,12 +1,6 @@
 //! Optional wgpu compute path for painting scaled ARGB32 surfaces.
-//!
-//! Cairo's image compositor maps a surface pattern onto the CPU rasterizer.
-//! This module reproduces the same fixed-point sampling in a WGSL compute
-//! shader and writes the sampled pixels into a temporary Cairo surface that
-//! the caller composites through the normal Cairo path. Enabled by default;
-//! `TINSHELL_GPU_IMAGES=0` or `off` disables it and `=all` drops the source
-//! size threshold for exactness checks. Any init, shader, device or unsupported
-//! case falls back to Cairo.
+//! Reproduces Cairo's fixed-point sampling in WGSL into a Cairo surface;
+//! `TINSHELL_GPU_IMAGES=0` disables it, `=all` drops the size threshold.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};

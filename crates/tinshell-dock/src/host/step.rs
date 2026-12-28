@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::DockConfig;
 use crate::config::{
     APPLET_BATTERY, APPLET_BLUETOOTH, APPLET_BRIGHTNESS, APPLET_LOCK_SESSION, APPLET_OVERFLOW,
     APPLET_SCREENGRAB, APPLET_VOLUME, APPLET_WIFI, APPLET_WORKSPACES,
@@ -61,123 +62,31 @@ impl DockApp {
         let now = now_ms as f64;
         let panel_open = self.panel_hub.current() == Some(key);
         match key {
-            APPLET_WIFI => {
-                if step == 3 && panel_open {
-                    if self.menus.open == Some(crate::app::MenuKind::Wifi) {
-                        self.close_menu(now_ms);
-                    } else {
-                        let opened = self.menus.toggle_at(
-                            crate::app::MenuKind::Wifi,
-                            &config,
-                            1,
-                            config.appearance.menu.width,
-                            now,
-                        );
-                        if opened {
-                            self.prepare_menu(crate::app::MenuKind::Wifi, now_ms);
-                        }
-                    }
-                }
-                self.models.refresh_group(
-                    &mut self.backend,
-                    &config,
-                    APPLET_WIFI,
-                    now_ms,
-                    self.live.panel.name.as_deref(),
-                    None,
-                );
+            APPLET_WIFI => self.apply_step_menu_rule(
+                crate::app::MenuKind::Wifi,
+                APPLET_WIFI,
+                step,
+                panel_open,
+                &config,
+                now,
+                now_ms,
+            ),
+            APPLET_BLUETOOTH => self.apply_step_menu_rule(
+                crate::app::MenuKind::Bluetooth,
+                APPLET_BLUETOOTH,
+                step,
+                panel_open,
+                &config,
+                now,
+                now_ms,
+            ),
+            APPLET_SCREENGRAB => {
+                self.apply_step_screengrab_rule(step, panel_open, &config, now, now_ms);
             }
-            APPLET_BLUETOOTH => {
-                if step == 3 && panel_open {
-                    if self.menus.open == Some(crate::app::MenuKind::Bluetooth) {
-                        self.close_menu(now_ms);
-                    } else {
-                        let opened = self.menus.toggle_at(
-                            crate::app::MenuKind::Bluetooth,
-                            &config,
-                            1,
-                            config.appearance.menu.width,
-                            now,
-                        );
-                        if opened {
-                            self.prepare_menu(crate::app::MenuKind::Bluetooth, now_ms);
-                        }
-                    }
-                }
-                self.models.refresh_group(
-                    &mut self.backend,
-                    &config,
-                    APPLET_BLUETOOTH,
-                    now_ms,
-                    self.live.panel.name.as_deref(),
-                    None,
-                );
-            }
-            APPLET_SCREENGRAB => match step {
-                0 if panel_open => {
-                    self.toggle_capture_menu(false, now_ms);
-                }
-                1 => {
-                    if self.models.screengrab.recording {
-                        let _ = self.backend.call(APPLET_SCREENGRAB, "stopRecording", &[]);
-                        self.models.screengrab.recording = false;
-                        self.models.screengrab.start_ms = None;
-                        self.models.screengrab.hidden = true;
-                        self.models.screengrab.attention = false;
-                        self.capture_active = false;
-                        self.sync_capture_visibility(now);
-                    } else if panel_open {
-                        self.toggle_capture_menu(true, now_ms);
-                    }
-                }
-                2 => {}
-                3 if panel_open => {
-                    if self.menus.open == Some(crate::app::MenuKind::ScreengrabSettings) {
-                        self.close_menu(now_ms);
-                    } else {
-                        self.menus.toggle_at(
-                            crate::app::MenuKind::ScreengrabSettings,
-                            &config,
-                            1,
-                            320.0,
-                            now,
-                        );
-                        self.sync_open_menu_panel();
-                    }
-                }
-                _ => {}
-            },
             APPLET_LOCK_SESSION if matches!(step, 2 | 3) && panel_open => {
                 self.begin_close_open_panel(now);
             }
-            APPLET_OVERFLOW => match step {
-                0 => {
-                    self.apply_overflow_mode_at(crate::state::OverflowMode::Hide, now_ms);
-                    self.models.overflow.set_direct(0);
-                }
-                1 => {
-                    self.apply_overflow_mode_at(crate::state::OverflowMode::Show, now_ms);
-                    self.models.overflow.set_direct(1);
-                }
-                2 => {
-                    self.apply_overflow_mode_at(crate::state::OverflowMode::Auto, now_ms);
-                    self.models.overflow.set_direct(2);
-                }
-                3 => {
-                    self.move_pointer_down = false;
-                    self.move_drag_origin = None;
-                    self.move_last_press_ms = None;
-                    self.row.enter_move_mode(now_ms as f64);
-                    self.router.collapse_to_slot(
-                        &self.row,
-                        &self.typed_config,
-                        APPLET_OVERFLOW,
-                        now,
-                    );
-                    self.close_overflow_panel(now);
-                }
-                _ => {}
-            },
+            APPLET_OVERFLOW => self.apply_step_overflow_rule(step, now, now_ms),
             _ => {}
         }
         self.sync_screengrab_step(now_ms);
@@ -185,6 +94,107 @@ impl DockApp {
         self.sync_lock_session_step(now_ms);
         self.sync_model_visibility();
         self.refresh_live_samples();
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn apply_step_menu_rule(
+        &mut self,
+        kind: crate::app::MenuKind,
+        applet: &str,
+        step: usize,
+        panel_open: bool,
+        config: &DockConfig,
+        now: f64,
+        now_ms: u64,
+    ) {
+        if step == 3 && panel_open {
+            if self.menus.open == Some(kind) {
+                self.close_menu(now_ms);
+            } else {
+                let opened =
+                    self.menus
+                        .toggle_at(kind, config, 1, config.appearance.menu.width, now);
+                if opened {
+                    self.prepare_menu(kind, now_ms);
+                }
+            }
+        }
+        self.models.refresh_group(
+            &mut self.backend,
+            config,
+            applet,
+            now_ms,
+            self.live.panel.name.as_deref(),
+            None,
+        );
+    }
+    fn apply_step_screengrab_rule(
+        &mut self,
+        step: usize,
+        panel_open: bool,
+        config: &DockConfig,
+        now: f64,
+        now_ms: u64,
+    ) {
+        match step {
+            0 if panel_open => {
+                self.toggle_capture_menu(false, now_ms);
+            }
+            1 => {
+                if self.models.screengrab.recording {
+                    let _ = self.backend.call(APPLET_SCREENGRAB, "stopRecording", &[]);
+                    self.models.screengrab.recording = false;
+                    self.models.screengrab.start_ms = None;
+                    self.models.screengrab.hidden = true;
+                    self.models.screengrab.attention = false;
+                    self.capture_active = false;
+                    self.sync_capture_visibility(now);
+                } else if panel_open {
+                    self.toggle_capture_menu(true, now_ms);
+                }
+            }
+            2 => {}
+            3 if panel_open => {
+                if self.menus.open == Some(crate::app::MenuKind::ScreengrabSettings) {
+                    self.close_menu(now_ms);
+                } else {
+                    self.menus.toggle_at(
+                        crate::app::MenuKind::ScreengrabSettings,
+                        config,
+                        1,
+                        320.0,
+                        now,
+                    );
+                    self.sync_open_menu_panel();
+                }
+            }
+            _ => {}
+        }
+    }
+    fn apply_step_overflow_rule(&mut self, step: usize, now: f64, now_ms: u64) {
+        match step {
+            0 => {
+                self.apply_overflow_mode_at(crate::state::OverflowMode::Hide, now_ms);
+                self.models.overflow.set_direct(0);
+            }
+            1 => {
+                self.apply_overflow_mode_at(crate::state::OverflowMode::Show, now_ms);
+                self.models.overflow.set_direct(1);
+            }
+            2 => {
+                self.apply_overflow_mode_at(crate::state::OverflowMode::Auto, now_ms);
+                self.models.overflow.set_direct(2);
+            }
+            3 => {
+                self.move_pointer_down = false;
+                self.move_drag_origin = None;
+                self.move_last_press_ms = None;
+                self.row.enter_move_mode(now_ms as f64);
+                self.router
+                    .collapse_to_slot(&self.row, &self.typed_config, APPLET_OVERFLOW, now);
+                self.close_overflow_panel(now);
+            }
+            _ => {}
+        }
     }
     pub(super) fn toggle_capture_menu(&mut self, video: bool, now_ms: u64) {
         if self.menus.open == Some(crate::app::MenuKind::ScreengrabCapture) {

@@ -1,8 +1,6 @@
 //! Atomic file writes shared by config and state stores.
-//!
-//! A write goes to a temporary file in the destination directory and is
-//! renamed over the target, so a reader sees either the old bytes or the new
-//! bytes and never a partial file.
+//! Writes to a temporary file in the destination directory and renames over the
+//! target, so readers see either old or new bytes.
 
 use std::fs;
 use std::io::{self, Write};

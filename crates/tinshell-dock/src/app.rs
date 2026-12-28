@@ -428,29 +428,33 @@ impl DockApp {
             wl_copy_command: PathBuf::from("wl-copy"),
             external: Arc::new(SystemRunner),
         };
-        app.models.external = Some(app.external.clone());
+        app.finish_mount();
+        Ok(app)
+    }
+    fn finish_mount(&mut self) {
+        self.models.external = Some(self.external.clone());
         // The inhibitor handle dies with the process, so re-apply the stored
         // intent before the first model refresh reads the live state.
-        let _ = app.backend.call(APPLET_POWER, "restoreInhibitState", &[]);
+        let _ = self.backend.call(APPLET_POWER, "restoreInhibitState", &[]);
         for key in [APPLET_VOLUME, APPLET_BRIGHTNESS] {
-            app.refresh_applet_backend(key, 0);
-            let interval = poll_interval_ms(&app.typed_config, key).ceil().max(1.0) as u64;
-            app.backend_poll_deadlines.insert(key.to_string(), interval);
+            self.refresh_applet_backend(key, 0);
+            let interval = poll_interval_ms(&self.typed_config, key).ceil().max(1.0) as u64;
+            self.backend_poll_deadlines
+                .insert(key.to_string(), interval);
         }
-        app.refresh_all_models(0);
-        let _ = app.backend.call(
+        self.refresh_all_models(0);
+        let _ = self.backend.call(
             APPLET_SCREENGRAB,
             "syncShowDock",
-            &[Value::Bool(app.typed_config.screengrab.show_dock)],
+            &[Value::Bool(self.typed_config.screengrab.show_dock)],
         );
-        let _ = app.backend.call("tablet", "startTabletWatchdog", &[]);
-        app.schedule_all_polls(0);
-        app.seed_clock_lanes();
-        app.sync_model_visibility();
-        app.pin_allocation_band(0.0);
-        app.update_clock_dial(0.0);
-        app.refresh_live_samples();
-        Ok(app)
+        let _ = self.backend.call("tablet", "startTabletWatchdog", &[]);
+        self.schedule_all_polls(0);
+        self.seed_clock_lanes();
+        self.sync_model_visibility();
+        self.pin_allocation_band(0.0);
+        self.update_clock_dial(0.0);
+        self.refresh_live_samples();
     }
     /// Wrap the dock state in the shared app service loop with its host hooks.
     pub fn service(mut self) -> Result<Service<Self>, ServiceError> {

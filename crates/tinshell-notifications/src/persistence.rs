@@ -259,150 +259,161 @@ fn unwrap_variant(value: GValue) -> GValue {
     }
 }
 
+struct RecordScalars {
+    urgency: Urgency,
+    image: Option<String>,
+    desktop_entry: Option<String>,
+    category: Option<String>,
+    sound_name: Option<String>,
+    sound_file: Option<String>,
+    resident: bool,
+    transient: bool,
+    suppress_sound: bool,
+    x: i32,
+    y: i32,
+}
+
+fn dict_field<'a>(fields: &'a [(String, GValue)], name: &str) -> Option<&'a GValue> {
+    fields.iter().find_map(|(key, value)| {
+        let normalized = key.replace('-', "_");
+        (normalized == name).then_some(value)
+    })
+}
+
+fn dict_string(fields: &[(String, GValue)], name: &str) -> Option<String> {
+    dict_field(fields, name).and_then(|value| match unwrap_variant(value.clone()) {
+        GValue::String(text) => Some(text),
+        _ => None,
+    })
+}
+
+fn dict_i64(fields: &[(String, GValue)], name: &str) -> Option<i64> {
+    dict_field(fields, name).and_then(|value| match unwrap_variant(value.clone()) {
+        GValue::Int(number) => Some(number),
+        GValue::UInt(number) => i64::try_from(number).ok(),
+        GValue::Byte(number) => Some(i64::from(number)),
+        _ => None,
+    })
+}
+
+fn dict_bool(fields: &[(String, GValue)], name: &str) -> Option<bool> {
+    dict_field(fields, name).and_then(|value| match unwrap_variant(value.clone()) {
+        GValue::Bool(flag) => Some(flag),
+        _ => None,
+    })
+}
+
+fn parse_record_scalars(
+    fields: &[(String, GValue)],
+    hints: &BTreeMap<String, HintValue>,
+) -> RecordScalars {
+    let hint_string = |name: &str| {
+        hints
+            .get(name)
+            .and_then(HintValue::as_str)
+            .map(str::to_string)
+    };
+    let hint_int = |name: &str| hints.get(name).and_then(HintValue::as_i64);
+    let hint_bool = |name: &str| hints.get(name).and_then(HintValue::as_bool);
+    let urgency = dict_i64(fields, "urgency")
+        .or_else(|| hint_int("urgency"))
+        .or_else(|| {
+            hints
+                .get("urgency")
+                .and_then(|value| match value.as_str()? {
+                    "low" => Some(0),
+                    "critical" => Some(2),
+                    _ => Some(1),
+                })
+        })
+        .map(|value| match value {
+            0 => Urgency::Low,
+            2 => Urgency::Critical,
+            _ => Urgency::Normal,
+        })
+        .unwrap_or(Urgency::Normal);
+    let image = dict_string(fields, "image")
+        .or_else(|| dict_string(fields, "image_path"))
+        .or_else(|| hint_string("image-path"))
+        .filter(|s| !s.is_empty());
+    let desktop_entry = dict_string(fields, "desktop_entry")
+        .or_else(|| hint_string("desktop-entry"))
+        .filter(|s| !s.is_empty());
+    let category = dict_string(fields, "category")
+        .or_else(|| hint_string("category"))
+        .filter(|s| !s.is_empty());
+    let sound_name = dict_string(fields, "sound_name")
+        .or_else(|| hint_string("sound-name"))
+        .filter(|s| !s.is_empty());
+    let sound_file = dict_string(fields, "sound_file")
+        .or_else(|| hint_string("sound-file"))
+        .filter(|s| !s.is_empty());
+    let resident = dict_bool(fields, "resident")
+        .or_else(|| hint_bool("resident"))
+        .unwrap_or(false);
+    let transient = dict_bool(fields, "transient")
+        .or_else(|| hint_bool("transient"))
+        .unwrap_or(false);
+    let suppress_sound = dict_bool(fields, "suppress_sound")
+        .or_else(|| hint_bool("suppress-sound"))
+        .unwrap_or(false);
+    let x = dict_i64(fields, "x").or_else(|| hint_int("x")).unwrap_or(0) as i32;
+    let y = dict_i64(fields, "y").or_else(|| hint_int("y")).unwrap_or(0) as i32;
+    RecordScalars {
+        urgency,
+        image,
+        desktop_entry,
+        category,
+        sound_name,
+        sound_file,
+        resident,
+        transient,
+        suppress_sound,
+        x,
+        y,
+    }
+}
+
 fn record_from_value(value: &GValue) -> Option<NotificationEntry> {
     let GValue::Dict(fields) = value else {
         return None;
     };
-    let lookup = |name: &str| -> Option<&GValue> {
-        fields.iter().find_map(|(key, value)| {
-            let normalized = key.replace('-', "_");
-            (normalized == name).then_some(value)
-        })
-    };
-    let as_string = |name: &str| -> Option<String> {
-        lookup(name).and_then(|value| match unwrap_variant(value.clone()) {
-            GValue::String(text) => Some(text),
-            _ => None,
-        })
-    };
-    let as_i64 = |name: &str| -> Option<i64> {
-        lookup(name).and_then(|value| match unwrap_variant(value.clone()) {
-            GValue::Int(number) => Some(number),
-            GValue::UInt(number) => i64::try_from(number).ok(),
-            GValue::Byte(number) => Some(i64::from(number)),
-            _ => None,
-        })
-    };
-    let as_bool = |name: &str| -> Option<bool> {
-        lookup(name).and_then(|value| match unwrap_variant(value.clone()) {
-            GValue::Bool(flag) => Some(flag),
-            _ => None,
-        })
-    };
-    let id = as_i64("id")?;
+    let id = dict_i64(fields, "id")?;
     if id <= 0 || id > i64::from(u32::MAX) {
         return None;
     }
-    let actions = lookup("actions")
+    let actions = dict_field(fields, "actions")
         .map(|value| parse_actions(&unwrap_variant(value.clone())))
         .unwrap_or_default();
-    let hints = lookup("hints")
+    let hints = dict_field(fields, "hints")
         .map(|value| parse_hints(&unwrap_variant(value.clone())))
         .unwrap_or_default();
-    let (
-        urgency,
-        image,
-        desktop_entry,
-        category,
-        sound_name,
-        sound_file,
-        resident,
-        transient,
-        suppress_sound,
-        x,
-        y,
-    ) = {
-        let hint_string = |name: &str| {
-            hints
-                .get(name)
-                .and_then(HintValue::as_str)
-                .map(str::to_string)
-        };
-        let hint_int = |name: &str| hints.get(name).and_then(HintValue::as_i64);
-        let hint_bool = |name: &str| hints.get(name).and_then(HintValue::as_bool);
-        let urgency = as_i64("urgency")
-            .or_else(|| hint_int("urgency"))
-            .or_else(|| {
-                hints
-                    .get("urgency")
-                    .and_then(|value| match value.as_str()? {
-                        "low" => Some(0),
-                        "critical" => Some(2),
-                        _ => Some(1),
-                    })
-            })
-            .map(|value| match value {
-                0 => Urgency::Low,
-                2 => Urgency::Critical,
-                _ => Urgency::Normal,
-            })
-            .unwrap_or(Urgency::Normal);
-        let image = as_string("image")
-            .or_else(|| as_string("image_path"))
-            .or_else(|| hint_string("image-path"))
-            .filter(|s| !s.is_empty());
-        let desktop_entry = as_string("desktop_entry")
-            .or_else(|| hint_string("desktop-entry"))
-            .filter(|s| !s.is_empty());
-        let category = as_string("category")
-            .or_else(|| hint_string("category"))
-            .filter(|s| !s.is_empty());
-        let sound_name = as_string("sound_name")
-            .or_else(|| hint_string("sound-name"))
-            .filter(|s| !s.is_empty());
-        let sound_file = as_string("sound_file")
-            .or_else(|| hint_string("sound-file"))
-            .filter(|s| !s.is_empty());
-        let resident = as_bool("resident")
-            .or_else(|| hint_bool("resident"))
-            .unwrap_or(false);
-        let transient = as_bool("transient")
-            .or_else(|| hint_bool("transient"))
-            .unwrap_or(false);
-        let suppress_sound = as_bool("suppress_sound")
-            .or_else(|| hint_bool("suppress-sound"))
-            .unwrap_or(false);
-        let x = as_i64("x").or_else(|| hint_int("x")).unwrap_or(0) as i32;
-        let y = as_i64("y").or_else(|| hint_int("y")).unwrap_or(0) as i32;
-        (
-            urgency,
-            image,
-            desktop_entry,
-            category,
-            sound_name,
-            sound_file,
-            resident,
-            transient,
-            suppress_sound,
-            x,
-            y,
-        )
-    };
+    let scalars = parse_record_scalars(fields, &hints);
     Some(NotificationEntry {
         id: id as u32,
-        app_name: as_string("app_name").unwrap_or_default(),
-        app_icon: as_string("app_icon").unwrap_or_default(),
-        desktop_entry,
-        summary: as_string("summary").unwrap_or_default(),
-        body: as_string("body").unwrap_or_default(),
-        urgency,
+        app_name: dict_string(fields, "app_name").unwrap_or_default(),
+        app_icon: dict_string(fields, "app_icon").unwrap_or_default(),
+        desktop_entry: scalars.desktop_entry,
+        summary: dict_string(fields, "summary").unwrap_or_default(),
+        body: dict_string(fields, "body").unwrap_or_default(),
+        urgency: scalars.urgency,
         live: true,
-        time: as_i64("time").unwrap_or(0),
+        time: dict_i64(fields, "time").unwrap_or(0),
         actions,
         hints,
-        image,
-        resident,
-        transient,
-        expire_timeout: as_i64("expire_timeout")
-            .or_else(|| as_i64("expire-timeout"))
+        image: scalars.image,
+        resident: scalars.resident,
+        transient: scalars.transient,
+        expire_timeout: dict_i64(fields, "expire_timeout")
+            .or_else(|| dict_i64(fields, "expire-timeout"))
             .unwrap_or(-1) as i32,
         sender: None,
-        category,
-        sound_name,
-        sound_file,
-        suppress_sound,
-        x,
-        y,
+        category: scalars.category,
+        sound_name: scalars.sound_name,
+        sound_file: scalars.sound_file,
+        suppress_sound: scalars.suppress_sound,
+        x: scalars.x,
+        y: scalars.y,
     })
 }
 

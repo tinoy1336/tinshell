@@ -106,9 +106,7 @@ fn wait_child_status(mut child: Child, timeout: Duration) -> io::Result<i32> {
 }
 
 /// PAM validation against the `astal-auth` service for the current user.
-///
-/// The service defines no account stack, so validation stops at
-/// `pam_authenticate` like the v1 libastal-auth backend.
+/// The service defines no account stack, so validation stops at `pam_authenticate`.
 #[derive(Debug, Clone, Default)]
 pub struct PamPasswordValidator {
     pub service: String,

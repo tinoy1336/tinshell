@@ -49,9 +49,8 @@ pub trait SystemDispatcher {
 }
 
 /// Fixed two-thread pool running sudo probes and PAM validation off the loop.
-///
-/// Each job bounds itself to eight seconds through its own timeout. Jobs are
-/// bounded by the dialog state: one validation or probe at a time.
+/// Each job bounds itself to eight seconds; jobs are bounded by dialog state to
+/// one validation or probe at a time.
 #[derive(Debug)]
 pub struct BackgroundDispatcher {
     sender: Option<Sender<WorkerJob>>,

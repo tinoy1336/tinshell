@@ -63,6 +63,20 @@ pub struct ClockLaneState {
     pub transient_smoother: EasedValue,
 }
 
+struct TickVisibility {
+    performance: bool,
+    battery: bool,
+    workspaces: bool,
+    wifi: bool,
+    bluetooth: bool,
+    media: bool,
+    screengrab: bool,
+    power: bool,
+    keyboard: bool,
+    lock_session: bool,
+    overflow: bool,
+}
+
 impl LiveModels {
     pub fn new() -> Self {
         Self {
@@ -400,80 +414,84 @@ impl LiveModels {
     ) -> Vec<StepAction> {
         let now = now_ms as f64;
         self.now_ms = now;
+        let vis = TickVisibility {
+            performance: self.applet_visible(APPLET_PERFORMANCE),
+            battery: self.applet_visible(APPLET_BATTERY),
+            workspaces: self.applet_visible(APPLET_WORKSPACES),
+            wifi: self.applet_visible(APPLET_WIFI),
+            bluetooth: self.applet_visible(APPLET_BLUETOOTH),
+            media: self.applet_visible(APPLET_MEDIA),
+            screengrab: self.applet_visible(APPLET_SCREENGRAB),
+            power: self.applet_visible(APPLET_POWER),
+            keyboard: self.applet_visible(APPLET_KEYBOARD),
+            lock_session: self.applet_visible(APPLET_LOCK_SESSION),
+            overflow: self.applet_visible(APPLET_OVERFLOW),
+        };
+        let actions = self.tick_animated_steps(config, now, &vis);
+        self.tick_state_timers(config, now, &vis);
+        let _ = backend;
+        actions
+    }
+    fn tick_animated_steps(
+        &mut self,
+        config: &DockConfig,
+        now: f64,
+        vis: &TickVisibility,
+    ) -> Vec<StepAction> {
         let mut actions = Vec::new();
-
-        // Performance ring smoothers and readouts.
-        let performance_visible = self.applet_visible(APPLET_PERFORMANCE);
-        let battery_visible = self.applet_visible(APPLET_BATTERY);
-        let workspaces_visible = self.applet_visible(APPLET_WORKSPACES);
-        let wifi_visible = self.applet_visible(APPLET_WIFI);
-        let bluetooth_visible = self.applet_visible(APPLET_BLUETOOTH);
-        let media_visible = self.applet_visible(APPLET_MEDIA);
-        let screengrab_visible = self.applet_visible(APPLET_SCREENGRAB);
-        let power_visible = self.applet_visible(APPLET_POWER);
-        let keyboard_visible = self.applet_visible(APPLET_KEYBOARD);
-        let lock_visible = self.applet_visible(APPLET_LOCK_SESSION);
-        let overflow_visible = self.applet_visible(APPLET_OVERFLOW);
         let cpu_duration = config.timing.poll.get("cpu").copied().unwrap_or(3000.0);
         let ram_duration = config.timing.poll.get("ram").copied().unwrap_or(5000.0);
         self.performance
             .cpu_smoother
-            .tick(now, config, cpu_duration, performance_visible);
+            .tick(now, config, cpu_duration, vis.performance);
         self.performance
             .ram_smoother
-            .tick(now, config, ram_duration, performance_visible);
+            .tick(now, config, ram_duration, vis.performance);
         self.wifi
             .down_smoother
-            .tick(now, config, WIFI_RING_SMOOTH_MS, wifi_visible);
+            .tick(now, config, WIFI_RING_SMOOTH_MS, vis.wifi);
         self.wifi
             .up_smoother
-            .tick(now, config, WIFI_RING_SMOOTH_MS, wifi_visible);
+            .tick(now, config, WIFI_RING_SMOOTH_MS, vis.wifi);
         self.wifi.down_ring = self.wifi.down_smoother.value();
         self.wifi.up_ring = self.wifi.up_smoother.value();
         self.bluetooth
             .down_smoother
-            .tick(now, config, BLUETOOTH_RING_SMOOTH_MS, bluetooth_visible);
+            .tick(now, config, BLUETOOTH_RING_SMOOTH_MS, vis.bluetooth);
         self.bluetooth
             .up_smoother
-            .tick(now, config, BLUETOOTH_RING_SMOOTH_MS, bluetooth_visible);
+            .tick(now, config, BLUETOOTH_RING_SMOOTH_MS, vis.bluetooth);
         self.bluetooth.down_ring = self.bluetooth.down_smoother.value();
         self.bluetooth.up_ring = self.bluetooth.up_smoother.value();
-        self.performance.temp_tick.set_visible(performance_visible);
+        self.performance.temp_tick.set_visible(vis.performance);
         self.performance.temp_tick.advance(now, config);
-        self.battery.wattage_tick.set_visible(battery_visible);
+        self.battery.wattage_tick.set_visible(vis.battery);
         self.battery.wattage_tick.advance(now, config);
-        if performance_visible && let Some(value) = self.performance.profile_step() {
+        if vis.performance
+            && let Some(value) = self.performance.profile_step()
+        {
             self.performance
                 .step
                 .start_external(value, now, config.timing.external_change);
         }
-
         for (key, live, visible) in [
             (
                 APPLET_PERFORMANCE,
                 &mut self.performance.step,
-                performance_visible,
+                vis.performance,
             ),
-            (APPLET_MEDIA, &mut self.media.step, media_visible),
-            (APPLET_WIFI, &mut self.wifi.step, wifi_visible),
-            (
-                APPLET_BLUETOOTH,
-                &mut self.bluetooth.step,
-                bluetooth_visible,
-            ),
-            (
-                APPLET_SCREENGRAB,
-                &mut self.screengrab.step,
-                screengrab_visible,
-            ),
-            (APPLET_POWER, &mut self.power.step, power_visible),
-            (APPLET_KEYBOARD, &mut self.keyboard.step, keyboard_visible),
+            (APPLET_MEDIA, &mut self.media.step, vis.media),
+            (APPLET_WIFI, &mut self.wifi.step, vis.wifi),
+            (APPLET_BLUETOOTH, &mut self.bluetooth.step, vis.bluetooth),
+            (APPLET_SCREENGRAB, &mut self.screengrab.step, vis.screengrab),
+            (APPLET_POWER, &mut self.power.step, vis.power),
+            (APPLET_KEYBOARD, &mut self.keyboard.step, vis.keyboard),
             (
                 APPLET_LOCK_SESSION,
                 &mut self.lock_session.step,
-                lock_visible,
+                vis.lock_session,
             ),
-            (APPLET_OVERFLOW, &mut self.overflow, overflow_visible),
+            (APPLET_OVERFLOW, &mut self.overflow, vis.overflow),
         ] {
             if !visible {
                 continue;
@@ -485,13 +503,15 @@ impl LiveModels {
                 });
             }
         }
-
+        actions
+    }
+    fn tick_state_timers(&mut self, config: &DockConfig, now: f64, vis: &TickVisibility) {
         // Continuous sliders only advance while their applets are painted.
-        if battery_visible {
+        if vis.battery {
             self.battery.slider.tick(now, config);
             self.battery.level_fade.advance(now);
         }
-        if workspaces_visible {
+        if vis.workspaces {
             self.workspaces.slider.tick(now, config);
         }
 
@@ -534,7 +554,7 @@ impl LiveModels {
         }
 
         // Wifi scan window and menu scan re-arm.
-        if wifi_visible
+        if vis.wifi
             && let Some(deadline) = self.wifi.scan_deadline_ms
             && now >= deadline
         {
@@ -557,8 +577,6 @@ impl LiveModels {
             self.media.idle_overflowed = true;
             self.media.hidden = true;
         }
-        let _ = backend;
-        actions
     }
     pub fn next_deadline_ms(&self, now_ms: f64, config: &DockConfig) -> Option<f64> {
         let now = now_ms;

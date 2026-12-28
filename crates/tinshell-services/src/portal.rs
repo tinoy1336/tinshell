@@ -1,11 +1,6 @@
 //! XDG desktop portal FileChooser client.
-//!
-//! Media and Annotate call `org.freedesktop.portal.FileChooser.OpenFile` and
-//! `SaveFile` on the session bus; the desktop portal daemon routes the request
-//! to the configured backend (including
-//! `org.freedesktop.impl.portal.desktop.tinshell-portal`). The call returns a
-//! request object path and the answer arrives later as a
-//! `org.freedesktop.portal.Request.Response` signal.
+//! Media and Annotate call FileChooser.OpenFile and SaveFile on the session bus;
+//! the answer arrives later as a `org.freedesktop.portal.Request.Response` signal.
 
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -730,7 +725,6 @@ fn hyprctl_bounded(args: &[&str]) -> Option<Vec<u8>> {
 }
 
 /// Start one portal prompt worker and call `wake` when it finishes.
-///
 /// The worker thread never blocks the app loop; cancel with
 /// [`FileChooserPrompt::cancel`] when the requesting window closes.
 pub fn spawn_file_chooser_prompt(

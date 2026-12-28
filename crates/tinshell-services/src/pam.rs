@@ -1,8 +1,6 @@
 //! PAM authentication through system libpam.
-//!
-//! The lock screen and greeter link this wrapper against `/usr/lib/libpam.so`.
-//! The conversation callback answers echo-off prompts with the password, echo-on
-//! prompts with the user name and text prompts with no reply.
+//! The lock screen and greeter link this wrapper against libpam; the conversation
+//! callback answers echo-off prompts with the password and echo-on with the user.
 
 #![allow(unsafe_code)]
 
@@ -65,7 +63,6 @@ unsafe extern "C" {
 }
 
 /// Whether account management runs after a successful authentication.
-///
 /// A service whose PAM stack defines only `auth` lines has no account stack;
 /// calling `pam_acct_mgmt` falls through to `/etc/pam.d/other` and denies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

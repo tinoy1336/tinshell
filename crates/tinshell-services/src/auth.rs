@@ -9,7 +9,6 @@ pub const LOCK_PAM_SERVICE: &str = "astal-auth";
 pub const GREETER_LOGIN_SERVICE: &str = "greetd";
 
 /// Process owner's account name from the password database.
-///
 /// The lock screen authenticates the process owner rather than trusting the
 /// mutable `USER` environment variable.
 #[allow(unsafe_code)]
@@ -72,9 +71,8 @@ impl PamAuthenticator {
     }
 
     /// Account-stage policy for this PAM service.
-    ///
-    /// `astal-auth` carries only `auth include login`, so its account stage
-    /// falls through to `pam_deny`; greetd owns the full login stack.
+    /// `astal-auth` carries only `auth include login`, so its account stage falls
+    /// through to `pam_deny`; greetd owns the full login stack.
     pub fn account_check(&self) -> AccountCheck {
         if self.service == GREETER_LOGIN_SERVICE {
             AccountCheck::AfterAuth

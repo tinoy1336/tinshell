@@ -40,10 +40,9 @@ impl std::fmt::Display for ThumbError {
 
 impl std::error::Error for ThumbError {}
 
-/// Scale a decoded image surface to fit a square `max_px` box, keeping its
-/// aspect ratio. Cairo's good filter averages premultiplied pixels over each
-/// destination footprint, so large screenshots downsample without aliasing
-/// and transparent regions keep their alpha.
+/// Scale a decoded image surface to fit a square `max_px` box, keeping aspect.
+/// Cairo's good filter averages premultiplied pixels over each footprint, so
+/// large screenshots downsample without aliasing and transparency keeps alpha.
 pub fn scale_surface(
     source: &ImageSurface,
     max_px: i32,

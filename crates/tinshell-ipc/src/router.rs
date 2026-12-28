@@ -1,10 +1,6 @@
 //! Command routing: map order, live scan, cold start and exit-code outcomes.
-//!
-//! A request routes to the first live instance hosting its namespace. The
-//! route map lists preferred instances in priority order; any other live
-//! instance is checked next so a dynamic combination routes without a map
-//! edit. Only when nothing serves the app does the first map entry cold start.
-//! An app absent from the map is live-scan only and never cold-started.
+//! Routes to the first live instance, then any other live instance, and only
+//! cold-starts the first map entry when nothing serves the app.
 
 use std::collections::BTreeMap;
 use std::fmt;

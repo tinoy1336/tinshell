@@ -1,10 +1,6 @@
 //! Theme tokens and palette carrier checks for tinshell v2.
-//!
-//! Tokens come from the pinned house palette. `Theme::from_palette` derives
-//! every colour and geometry token from a palette document, and
-//! `Theme::builtin` holds the current token values. Carrier records carry the
-//! template, palette and output digests so the palette gate can report drift,
-//! a pin mismatch or a failed render with exit codes 1 and 2.
+//! Derives colour and geometry tokens from the pinned palette; carrier records
+//! carry template, palette and output digests with exit codes 1 and 2.
 
 use std::collections::BTreeMap;
 

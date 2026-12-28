@@ -1,12 +1,6 @@
 //! Window and layer-shell specifications for tinshell v2.
-//!
-//! Production layer namespaces and app ids match the names used by compositor
-//! rules. Development names carry a `tinshell-v2-dev-` prefix or `.v2dev.`
-//! segment so a development instance never claims a live name.
-//!
-//! This crate holds the shared descriptor types, input-region arithmetic,
-//! sizing rules and protocol name mappings. Surface creation lives in the
-//! Wayland host.
+//! Holds shared descriptors, input-region arithmetic, sizing rules and protocol
+//! names. Production names match compositor rules; development names carry a tag.
 
 use tinshell_paths::Deployment;
 
@@ -273,7 +267,6 @@ impl SurfaceDimension {
 }
 
 /// Content-derived logical extent for a content-sized surface.
-///
 /// A `None` axis leaves the declared layer dimension unchanged, so a
 /// full-width surface can report only its content height.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -39,9 +39,8 @@ pub fn load_still(path: &Path) -> Result<ImageSurface, ImageError> {
 }
 
 /// Scale a surface to fit `max_width` by `max_height`, preserving aspect.
-///
-/// This mirrors the capped still loader: the input is scaled up to the bound
-/// as well as down, so later display scaling samples the capped surface.
+/// Mirrors the capped still loader: the input scales up to the bound as well as
+/// down, so later display scaling samples the capped surface.
 pub fn scale_to_fit(
     surface: &ImageSurface,
     max_width: i32,

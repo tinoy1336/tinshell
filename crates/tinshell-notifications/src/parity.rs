@@ -269,10 +269,9 @@ fn sample_card_surface(
     Some(surface)
 }
 
-// Gtk draws the card backdrop through a blur node sized and offset in user
-// coordinates, then scales that surface onto the target. Reproduce the node:
-// the backdrop under the card bounds is reflected into the repeat bounds,
-// blurred in the node surface, and composited under the card's rounded clip.
+// Gtk draws the card backdrop through a blur node in user coordinates, then
+// scales it onto the target. The backdrop under the card bounds reflects into
+// the repeat bounds, blurs in the node surface and composites under the rounded clip.
 pub(crate) fn painted_backdrop_blur(canvas: &Canvas, rect: Rect, radius: f64, seam: bool) {
     let cr = canvas.context();
     let _ = cr.save();
@@ -369,31 +368,35 @@ pub(crate) fn painted_backdrop_blur(canvas: &Canvas, rect: Rect, radius: f64, se
         // GSK's blur node repeats the outer blur band for one logical pixel at
         // each inner band boundary. Snapshot the painted backdrop and copy
         // those columns across at device resolution.
-        let (tx, ty) = scene.transform_point(rect.x, rect.y);
-        let dev_w = (rect.width * scene.xx()).round().max(1.0) as i32;
-        let dev_h = (rect.height * scene.yy()).round().max(1.0) as i32;
-        let target = cr.target();
-        target.flush();
-        if let Some(device) = sample_card_surface(
-            &target,
-            cairo::Matrix::new(1.0, 0.0, 0.0, 1.0, tx, ty),
-            dev_w,
-            dev_h,
-        ) {
-            let _ = cr.save();
-            cr.identity_matrix();
-            cr.set_operator(cairo::Operator::Source);
-            for (src_px, dst_device_x) in [(60.0, tx + 147.0), (870.0, tx + 787.0)] {
-                let x0 = dst_device_x - src_px;
-                let _ = cr.set_source_surface(&device, x0, ty);
-                cr.rectangle(dst_device_x, ty, 2.0, (dev_h as f64 - 13.0).max(0.0));
-                let _ = cr.fill();
-            }
-            cr.set_operator(cairo::Operator::Over);
-            let _ = cr.restore();
-        }
+        copy_backdrop_seam(cr, rect, scene);
     }
     let _ = cr.restore();
+}
+
+fn copy_backdrop_seam(cr: &cairo::Context, rect: Rect, scene: cairo::Matrix) {
+    let (tx, ty) = scene.transform_point(rect.x, rect.y);
+    let dev_w = (rect.width * scene.xx()).round().max(1.0) as i32;
+    let dev_h = (rect.height * scene.yy()).round().max(1.0) as i32;
+    let target = cr.target();
+    target.flush();
+    if let Some(device) = sample_card_surface(
+        &target,
+        cairo::Matrix::new(1.0, 0.0, 0.0, 1.0, tx, ty),
+        dev_w,
+        dev_h,
+    ) {
+        let _ = cr.save();
+        cr.identity_matrix();
+        cr.set_operator(cairo::Operator::Source);
+        for (src_px, dst_device_x) in [(60.0, tx + 147.0), (870.0, tx + 787.0)] {
+            let x0 = dst_device_x - src_px;
+            let _ = cr.set_source_surface(&device, x0, ty);
+            cr.rectangle(dst_device_x, ty, 2.0, (dev_h as f64 - 13.0).max(0.0));
+            let _ = cr.fill();
+        }
+        cr.set_operator(cairo::Operator::Over);
+        let _ = cr.restore();
+    }
 }
 
 pub(crate) fn draw_circle(canvas: &Canvas, rect: Rect, colour: Paint) {
@@ -524,28 +527,7 @@ pub(crate) fn draw_card_layer_with(
         TextStyleWeight::Bold,
         0.5,
     );
-    if let Some(image_rect) = card.image {
-        rounded(
-            canvas,
-            image_rect,
-            style.body_image_radius,
-            Paint::new(1.0, 1.0, 1.0, 0.18),
-        );
-        if let Some(path) = image_path
-            && let Ok(surface) = crate::image_cache::load_still_capped(
-                path,
-                (style.thumbnail_size * 2.0) as i32,
-                (style.thumbnail_size * 2.0) as i32,
-            )
-        {
-            let cr = canvas.context();
-            let _ = cr.save();
-            canvas.rounded_rect_path(image_rect, CornerRadii::uniform(style.body_image_radius));
-            cr.clip();
-            tinshell_ui::image::paint_image(canvas, &surface, image_rect, 1.0);
-            let _ = cr.restore();
-        }
-    }
+    draw_card_image(canvas, style, card, image_path);
     canvas.paint_group(0.92, |group| {
         draw_wrapped(
             group,
@@ -556,8 +538,49 @@ pub(crate) fn draw_card_layer_with(
             TextStyleWeight::Normal,
         );
     });
-    for (index, (button, label)) in card.actions.iter().enumerate() {
-        let action_fill = if card.hovered_action == Some(index) {
+    draw_card_actions(canvas, style, &card.actions, card.hovered_action, ink);
+}
+
+fn draw_card_image(
+    canvas: &Canvas,
+    style: &NotificationStyle,
+    card: &CardSpec<'_>,
+    image_path: Option<&Path>,
+) {
+    let Some(image_rect) = card.image else {
+        return;
+    };
+    rounded(
+        canvas,
+        image_rect,
+        style.body_image_radius,
+        Paint::new(1.0, 1.0, 1.0, 0.18),
+    );
+    if let Some(path) = image_path
+        && let Ok(surface) = crate::image_cache::load_still_capped(
+            path,
+            (style.thumbnail_size * 2.0) as i32,
+            (style.thumbnail_size * 2.0) as i32,
+        )
+    {
+        let cr = canvas.context();
+        let _ = cr.save();
+        canvas.rounded_rect_path(image_rect, CornerRadii::uniform(style.body_image_radius));
+        cr.clip();
+        tinshell_ui::image::paint_image(canvas, &surface, image_rect, 1.0);
+        let _ = cr.restore();
+    }
+}
+
+fn draw_card_actions(
+    canvas: &Canvas,
+    style: &NotificationStyle,
+    actions: &[(Rect, &str)],
+    hovered_action: Option<usize>,
+    ink: Paint,
+) {
+    for (index, (button, label)) in actions.iter().enumerate() {
+        let action_fill = if hovered_action == Some(index) {
             style.hover_bg
         } else {
             style.action_bg
@@ -802,12 +825,83 @@ pub(crate) fn centre_card_with_actions(
     rounded_clipped(canvas, card, style.radius, fill);
     let ink = paint(style, style.ink);
     let muted = paint(style, style.muted);
-    let app_ink = Paint::new(1.0, 1.0, 1.0, 1.0);
     let body_ink = Paint::new(ink.r, ink.g, ink.b, 1.0);
     let header = centre_header_rects(y, app_name, summary, time_label);
+    let header_icon = centre_header_icon(icon, desktop_entry, image, 18);
+    let app_ink = Paint::new(1.0, 1.0, 1.0, 1.0);
+    draw_centre_card_header(
+        canvas,
+        style,
+        &header,
+        &header_icon,
+        app_name,
+        summary,
+        time_label,
+        ink,
+        muted,
+        app_ink,
+        close_hovered,
+    );
+    let shift = if image.is_some() {
+        crate::card::CENTRE_IMAGE_TEXT_SHIFT
+    } else {
+        0.0
+    };
+    draw_centre_sender_image(canvas, y, image);
+    let lines = crate::card::centre_body_lines(body, image.is_some());
+    let line_h = 16.0;
+    let body_width = crate::card::CENTRE_BODY_WIDTH - shift;
+    let body_rect = Rect::new(
+        40.0 + shift,
+        y + 38.0,
+        body_width,
+        line_h * lines.len().max(1) as f64,
+    );
+    draw_centre_body(canvas, body_rect, body, lines.len(), body_clip, body_ink);
+    for (index, action) in actions.iter().enumerate() {
+        let fill = if hovered_action == Some(index) {
+            style.hover_bg
+        } else {
+            style.action_bg
+        };
+        rounded(canvas, action.rect, 12.0, paint(style, fill));
+        draw_text(
+            canvas,
+            action.rect,
+            action.label,
+            DEFAULT_FONT_SIZE,
+            ink,
+            TextStyleWeight::Bold,
+            0.5,
+        );
+    }
+}
+
+fn centre_header_icon(
+    icon: &str,
+    desktop_entry: &str,
+    image: Option<&Path>,
+    size: i32,
+) -> crate::svg_icon::HeaderIcon {
     let skip_path = image.and_then(|path| path.to_str());
-    let header_icon = crate::svg_icon::resolve_header_icon(icon, desktop_entry, skip_path, 18);
-    crate::svg_icon::draw_header_icon(canvas, header.icon, &header_icon);
+    crate::svg_icon::resolve_header_icon(icon, desktop_entry, skip_path, size)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_centre_card_header(
+    canvas: &Canvas,
+    style: &NotificationStyle,
+    header: &CentreHeaderRects,
+    header_icon: &crate::svg_icon::HeaderIcon,
+    app_name: &str,
+    summary: &str,
+    time_label: &str,
+    ink: Paint,
+    muted: Paint,
+    app_ink: Paint,
+    close_hovered: bool,
+) {
+    crate::svg_icon::draw_header_icon(canvas, header.icon, header_icon);
     canvas.paint_group(0.75, |group| {
         if !app_name.trim().is_empty() {
             draw_text_group_fitted(
@@ -858,33 +952,34 @@ pub(crate) fn centre_card_with_actions(
         TextStyleWeight::Bold,
         0.5,
     );
-    let shift = if image.is_some() {
-        crate::card::CENTRE_IMAGE_TEXT_SHIFT
-    } else {
-        0.0
+}
+
+fn draw_centre_sender_image(canvas: &Canvas, y: f64, image: Option<&Path>) {
+    let Some(path) = image else {
+        return;
     };
-    if let Some(path) = image {
-        let rect = Rect::new(36.0, y + 38.0, 48.0, 48.0);
-        if let Ok(surface) = crate::image_cache::load_still_capped(path, 96, 96) {
-            let cr = canvas.context();
-            let _ = cr.save();
-            canvas.gsk_rounded_rect_path(rect, CornerRadii::uniform(24.0));
-            cr.clip();
-            tinshell_ui::image::paint_image(canvas, &surface, rect, 1.0);
-            let _ = cr.restore();
-        }
+    let rect = Rect::new(36.0, y + 38.0, 48.0, 48.0);
+    if let Ok(surface) = crate::image_cache::load_still_capped(path, 96, 96) {
+        let cr = canvas.context();
+        let _ = cr.save();
+        canvas.gsk_rounded_rect_path(rect, CornerRadii::uniform(24.0));
+        cr.clip();
+        tinshell_ui::image::paint_image(canvas, &surface, rect, 1.0);
+        let _ = cr.restore();
     }
-    let lines = crate::card::centre_body_lines(body, image.is_some());
+}
+
+fn draw_centre_body(
+    canvas: &Canvas,
+    body_rect: Rect,
+    body: &str,
+    line_count: usize,
+    body_clip: BodyClip,
+    body_ink: Paint,
+) {
     let line_h = 16.0;
-    let body_width = crate::card::CENTRE_BODY_WIDTH - shift;
-    let body_rect = Rect::new(
-        40.0 + shift,
-        y + 38.0,
-        body_width,
-        line_h * lines.len().max(1) as f64,
-    );
     canvas.paint_group(0.92, |group| {
-        if lines.len() <= 1 {
+        if line_count <= 1 {
             let rect = Rect::new(body_rect.x, body_rect.y, body_rect.width, line_h);
             match body_clip {
                 BodyClip::Never | BodyClip::Grouped => draw_text_group_clipped(
@@ -921,23 +1016,6 @@ pub(crate) fn centre_card_with_actions(
             &layout,
         );
     });
-    for (index, action) in actions.iter().enumerate() {
-        let fill = if hovered_action == Some(index) {
-            style.hover_bg
-        } else {
-            style.action_bg
-        };
-        rounded(canvas, action.rect, 12.0, paint(style, fill));
-        draw_text(
-            canvas,
-            action.rect,
-            action.label,
-            DEFAULT_FONT_SIZE,
-            ink,
-            TextStyleWeight::Bold,
-            0.5,
-        );
-    }
 }
 
 // Draws the pre-scroll centre panel and header at one pixel per scene unit

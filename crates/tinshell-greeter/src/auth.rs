@@ -131,9 +131,8 @@ impl LoginFlow {
     }
 
     /// Run one submission to completion, updating the card as responses land.
-    ///
-    /// Each submit refreshes the stored submission, so a retry posts the
-    /// current password instead of the first attempt's value.
+    /// Each submit refreshes the stored submission so a retry posts the current
+    /// password instead of the first attempt's value.
     pub fn submit<T: GreeterTransport>(
         &mut self,
         card: &mut LoginCardState,

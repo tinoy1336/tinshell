@@ -58,13 +58,8 @@ struct FlickSample {
 }
 
 /// Touchpad velocity tracker and kinetic glide state for one scroll surface.
-///
-/// Wheel events cancel any glide and never build velocity, keeping discrete
-/// notches stepwise. Touchpad samples accumulate positions over a short recent
-/// window and fit velocity by least squares, so frame batching jitter does not
-/// inflate release speed. On release the glide starts from that fitted
-/// velocity with exponential friction `dv/dt = -4 v` (GTK) and runs to the
-/// stop threshold on frame deadlines.
+/// Wheel events cancel glide and stay stepwise. Touchpad samples fit velocity by
+/// least squares; release glides with `dv/dt = -4 v` to the stop threshold.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FlickScroll {
     samples: Vec<FlickSample>,
@@ -113,9 +108,8 @@ impl FlickScroll {
     }
 
     /// Record one axis event. Non-touchpad sources cancel the glide and leave
-    /// the raw delta to the caller as a discrete step. Touchpad deltas update
-    /// the fitted velocity, and a stop event or idle deadline releases the
-    /// glide from the current velocity without an extra step.
+    /// the raw delta as a discrete step. Touchpad deltas update fitted velocity;
+    /// a stop event or idle deadline releases the glide without an extra step.
     pub fn input(&mut self, dx: f64, dy: f64, source: ScrollSource, stop: bool, timestamp_ms: u64) {
         let now = timestamp_ms as f64;
         if !source.is_touchpad() {

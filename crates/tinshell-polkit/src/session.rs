@@ -96,10 +96,8 @@ pub trait UserNameResolver: Send + Sync {
 }
 
 /// Resolve the polkit subject session id.
-///
-/// Ask logind for this process's own session first, then fall back to the
-/// user's active display session. polkitd rejects a subject that names a
-/// different session than the caller's own.
+/// Asks logind for this process's own session first, then the user's active
+/// display session; polkitd rejects a subject naming a different session.
 pub fn resolve_session(query: &dyn SessionQuery) -> Option<String> {
     if let Some(own) = query.own_session().filter(|id| valid_session_id(id)) {
         return Some(own);

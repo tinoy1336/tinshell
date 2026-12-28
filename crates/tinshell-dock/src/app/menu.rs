@@ -160,142 +160,16 @@ impl DockApp {
         }
         match action {
             crate::menu::MenuAction::WifiClick { ssid, security } => {
-                if self.models.wifi.connecting.is_some()
-                    || self.models.wifi.pending_action.is_some()
-                {
-                    return;
-                }
-                if self.models.wifi.password_for.as_deref() == Some(ssid.as_str()) {
-                    self.models.wifi.password_for = None;
-                    self.models.wifi.password_buffer.set_text("");
-                    self.models.wifi.password_visible = false;
-                    return;
-                }
-                self.models.wifi.connecting = Some(ssid.clone());
-                self.models.wifi.pending_action = Some("connect".to_string());
-                self.models.wifi.pending_ssid = Some(ssid.clone());
-                self.models.wifi.pending_security = security.clone();
-                self.models.wifi.pending_password = false;
-                self.models.wifi.menu_error = None;
-                let result = self.backend.call(
-                    APPLET_WIFI,
-                    "connectWifi",
-                    &[Value::String(ssid.clone()), Value::Null],
-                );
-                if action_is_pending(&result) {
-                    self.refresh_open_menu();
-                    self.refresh_live_samples();
-                    return;
-                }
-                self.models.wifi.pending_action = None;
-                self.models.wifi.pending_ssid = None;
-                self.models.wifi.pending_security.clear();
-                self.models.wifi.connecting = None;
-                let (ok, error) = connect_result(result);
-                if ok {
-                    self.models.refresh_wifi_menu(&mut self.backend);
-                } else if !security.is_empty() {
-                    self.models.wifi.password_for = Some(ssid);
-                    self.models.wifi.password_buffer.set_text("");
-                    self.models.wifi.password_visible = false;
-                } else {
-                    self.models.wifi.menu_error =
-                        Some(error.unwrap_or_else(|| "Connection failed".into()));
-                }
+                self.menu_wifi_click(ssid, security);
             }
             crate::menu::MenuAction::WifiDisconnect => {
-                if self.models.wifi.connecting.is_some()
-                    || self.models.wifi.pending_action.is_some()
-                {
-                    return;
-                }
-                self.models.wifi.connecting = Some(String::new());
-                self.models.wifi.pending_action = Some("disconnect".to_string());
-                self.models.wifi.pending_ssid = None;
-                self.models.wifi.pending_security.clear();
-                self.models.wifi.pending_password = false;
-                self.models.wifi.menu_error = None;
-                let result = self.backend.call(APPLET_WIFI, "disconnectWifi", &[]);
-                if action_is_pending(&result) {
-                    self.refresh_open_menu();
-                    self.refresh_live_samples();
-                    return;
-                }
-                self.models.wifi.pending_action = None;
-                self.models.wifi.connecting = None;
-                let (ok, error) = connect_result(result);
-                if ok {
-                    self.models.refresh_wifi_menu(&mut self.backend);
-                } else {
-                    self.models.wifi.menu_error =
-                        Some(error.unwrap_or_else(|| "Disconnect failed".into()));
-                }
+                self.menu_wifi_disconnect();
             }
             crate::menu::MenuAction::WifiForget { ssid } => {
-                if self.models.wifi.connecting.is_some()
-                    || self.models.wifi.pending_action.is_some()
-                {
-                    return;
-                }
-                self.models.wifi.pending_action = Some("forget".to_string());
-                self.models.wifi.pending_ssid = Some(ssid.clone());
-                self.models.wifi.pending_security.clear();
-                self.models.wifi.pending_password = false;
-                let result =
-                    self.backend
-                        .call(APPLET_WIFI, "forgetWifiNetwork", &[Value::String(ssid)]);
-                if action_is_pending(&result) {
-                    self.refresh_open_menu();
-                    self.refresh_live_samples();
-                    return;
-                }
-                self.models.wifi.pending_action = None;
-                self.models.wifi.pending_ssid = None;
-                let (ok, error) = connect_result(result);
-                if ok {
-                    self.models.refresh_wifi_menu(&mut self.backend);
-                } else {
-                    self.models.wifi.menu_error =
-                        Some(error.unwrap_or_else(|| "Forget failed".into()));
-                }
+                self.menu_wifi_forget(ssid);
             }
             crate::menu::MenuAction::WifiSubmit { ssid } => {
-                if self.models.wifi.connecting.is_some()
-                    || self.models.wifi.pending_action.is_some()
-                {
-                    return;
-                }
-                let password = self.models.wifi.password_buffer.text().to_string();
-                self.models.wifi.password_buffer.set_text("");
-                self.models.wifi.password_visible = false;
-                self.models.wifi.connecting = Some(ssid.clone());
-                self.models.wifi.pending_action = Some("connect".to_string());
-                self.models.wifi.pending_ssid = Some(ssid.clone());
-                self.models.wifi.pending_security.clear();
-                self.models.wifi.pending_password = true;
-                self.models.wifi.password_for = None;
-                self.models.wifi.menu_error = None;
-                let result = self.backend.call(
-                    APPLET_WIFI,
-                    "connectWifi",
-                    &[Value::String(ssid), Value::String(password)],
-                );
-                if action_is_pending(&result) {
-                    self.refresh_open_menu();
-                    self.refresh_live_samples();
-                    return;
-                }
-                self.models.wifi.pending_action = None;
-                self.models.wifi.pending_ssid = None;
-                self.models.wifi.pending_password = false;
-                self.models.wifi.connecting = None;
-                let (ok, error) = connect_result(result);
-                if ok {
-                    self.models.refresh_wifi_menu(&mut self.backend);
-                } else {
-                    self.models.wifi.menu_error =
-                        Some(error.unwrap_or_else(|| "Connection failed".into()));
-                }
+                self.menu_wifi_submit(ssid);
             }
             crate::menu::MenuAction::WifiCancelPassword => {
                 self.models.wifi.password_for = None;
@@ -310,103 +184,10 @@ impl DockApp {
                 connected,
                 paired,
             } => {
-                if self.models.bluetooth.busy_path.is_some()
-                    || self.models.bluetooth.pending_action.is_some()
-                {
-                    return;
-                }
-                self.models.bluetooth.busy_path = Some(path.clone());
-                self.models.bluetooth.menu_error = None;
-                let result = if connected {
-                    self.models.bluetooth.pending_action = Some("disconnectDevice".to_string());
-                    self.models.bluetooth.pending_path = Some(path.clone());
-                    self.models.bluetooth.pending_then_connect = false;
-                    self.backend.call(
-                        APPLET_BLUETOOTH,
-                        "disconnectDevice",
-                        &[Value::String(path.clone())],
-                    )
-                } else if paired {
-                    self.models.bluetooth.pending_action = Some("connectDevice".to_string());
-                    self.models.bluetooth.pending_path = Some(path.clone());
-                    self.models.bluetooth.pending_then_connect = false;
-                    self.backend.call(
-                        APPLET_BLUETOOTH,
-                        "connectDevice",
-                        &[Value::String(path.clone())],
-                    )
-                } else {
-                    self.models.bluetooth.pending_action = Some("pairDevice".to_string());
-                    self.models.bluetooth.pending_path = Some(path.clone());
-                    self.models.bluetooth.pending_then_connect = true;
-                    self.backend.call(
-                        APPLET_BLUETOOTH,
-                        "pairDevice",
-                        &[Value::String(path.clone())],
-                    )
-                };
-                if action_is_pending(&result) {
-                    self.refresh_open_menu();
-                    self.refresh_live_samples();
-                    return;
-                }
-                self.models.bluetooth.pending_action = None;
-                self.models.bluetooth.pending_path = None;
-                self.models.bluetooth.pending_then_connect = false;
-                let (ok, error) = connect_result(result);
-                if ok && !connected && !paired {
-                    self.models.bluetooth.pending_action = Some("connectDevice".to_string());
-                    self.models.bluetooth.pending_path = Some(path.clone());
-                    let connect = self.backend.call(
-                        APPLET_BLUETOOTH,
-                        "connectDevice",
-                        &[Value::String(path)],
-                    );
-                    if action_is_pending(&connect) {
-                        self.refresh_open_menu();
-                        self.refresh_live_samples();
-                        return;
-                    }
-                    self.models.bluetooth.pending_action = None;
-                    self.models.bluetooth.pending_path = None;
-                    let (ok, error) = connect_result(connect);
-                    if !ok {
-                        self.models.bluetooth.menu_error =
-                            Some(error.unwrap_or_else(|| "Connection failed".into()));
-                    }
-                } else if !ok {
-                    self.models.bluetooth.menu_error =
-                        Some(error.unwrap_or_else(|| "Connection failed".into()));
-                }
-                self.models.bluetooth.busy_path = None;
-                self.models.refresh_bluetooth_menu(&mut self.backend);
+                self.menu_bt_click(path, connected, paired);
             }
             crate::menu::MenuAction::BtForget { path } => {
-                if self.models.bluetooth.busy_path.is_some()
-                    || self.models.bluetooth.pending_action.is_some()
-                {
-                    return;
-                }
-                self.models.bluetooth.pending_action = Some("removeDevice".to_string());
-                self.models.bluetooth.pending_path = Some(path.clone());
-                self.models.bluetooth.pending_then_connect = false;
-                let result =
-                    self.backend
-                        .call(APPLET_BLUETOOTH, "removeDevice", &[Value::String(path)]);
-                if action_is_pending(&result) {
-                    self.refresh_open_menu();
-                    self.refresh_live_samples();
-                    return;
-                }
-                self.models.bluetooth.pending_action = None;
-                self.models.bluetooth.pending_path = None;
-                let (ok, error) = connect_result(result);
-                if ok {
-                    self.models.refresh_bluetooth_menu(&mut self.backend);
-                } else {
-                    self.models.bluetooth.menu_error =
-                        Some(error.unwrap_or_else(|| "Forget failed".into()));
-                }
+                self.menu_bt_forget(path);
             }
             crate::menu::MenuAction::SgCycle { key } => self.cycle_screengrab_setting(&key),
             crate::menu::MenuAction::SgToggle { key } => self.toggle_screengrab_setting(&key),
@@ -429,6 +210,232 @@ impl DockApp {
         }
         self.refresh_open_menu();
         self.refresh_live_samples();
+    }
+    fn wifi_busy(&self) -> bool {
+        self.models.wifi.connecting.is_some() || self.models.wifi.pending_action.is_some()
+    }
+    fn menu_wifi_click(&mut self, ssid: String, security: String) {
+        if self.wifi_busy() {
+            return;
+        }
+        if self.models.wifi.password_for.as_deref() == Some(ssid.as_str()) {
+            self.models.wifi.password_for = None;
+            self.models.wifi.password_buffer.set_text("");
+            self.models.wifi.password_visible = false;
+            return;
+        }
+        self.models.wifi.connecting = Some(ssid.clone());
+        self.models.wifi.pending_action = Some("connect".to_string());
+        self.models.wifi.pending_ssid = Some(ssid.clone());
+        self.models.wifi.pending_security = security.clone();
+        self.models.wifi.pending_password = false;
+        self.models.wifi.menu_error = None;
+        let result = self.backend.call(
+            APPLET_WIFI,
+            "connectWifi",
+            &[Value::String(ssid.clone()), Value::Null],
+        );
+        if action_is_pending(&result) {
+            self.refresh_open_menu();
+            self.refresh_live_samples();
+            return;
+        }
+        self.models.wifi.pending_action = None;
+        self.models.wifi.pending_ssid = None;
+        self.models.wifi.pending_security.clear();
+        self.models.wifi.connecting = None;
+        let (ok, error) = connect_result(result);
+        if ok {
+            self.models.refresh_wifi_menu(&mut self.backend);
+        } else if !security.is_empty() {
+            self.models.wifi.password_for = Some(ssid);
+            self.models.wifi.password_buffer.set_text("");
+            self.models.wifi.password_visible = false;
+        } else {
+            self.models.wifi.menu_error = Some(error.unwrap_or_else(|| "Connection failed".into()));
+        }
+    }
+    fn menu_wifi_disconnect(&mut self) {
+        if self.wifi_busy() {
+            return;
+        }
+        self.models.wifi.connecting = Some(String::new());
+        self.models.wifi.pending_action = Some("disconnect".to_string());
+        self.models.wifi.pending_ssid = None;
+        self.models.wifi.pending_security.clear();
+        self.models.wifi.pending_password = false;
+        self.models.wifi.menu_error = None;
+        let result = self.backend.call(APPLET_WIFI, "disconnectWifi", &[]);
+        if action_is_pending(&result) {
+            self.refresh_open_menu();
+            self.refresh_live_samples();
+            return;
+        }
+        self.models.wifi.pending_action = None;
+        self.models.wifi.connecting = None;
+        let (ok, error) = connect_result(result);
+        if ok {
+            self.models.refresh_wifi_menu(&mut self.backend);
+        } else {
+            self.models.wifi.menu_error = Some(error.unwrap_or_else(|| "Disconnect failed".into()));
+        }
+    }
+    fn menu_wifi_forget(&mut self, ssid: String) {
+        if self.wifi_busy() {
+            return;
+        }
+        self.models.wifi.pending_action = Some("forget".to_string());
+        self.models.wifi.pending_ssid = Some(ssid.clone());
+        self.models.wifi.pending_security.clear();
+        self.models.wifi.pending_password = false;
+        let result = self
+            .backend
+            .call(APPLET_WIFI, "forgetWifiNetwork", &[Value::String(ssid)]);
+        if action_is_pending(&result) {
+            self.refresh_open_menu();
+            self.refresh_live_samples();
+            return;
+        }
+        self.models.wifi.pending_action = None;
+        self.models.wifi.pending_ssid = None;
+        let (ok, error) = connect_result(result);
+        if ok {
+            self.models.refresh_wifi_menu(&mut self.backend);
+        } else {
+            self.models.wifi.menu_error = Some(error.unwrap_or_else(|| "Forget failed".into()));
+        }
+    }
+    fn menu_wifi_submit(&mut self, ssid: String) {
+        if self.wifi_busy() {
+            return;
+        }
+        let password = self.models.wifi.password_buffer.text().to_string();
+        self.models.wifi.password_buffer.set_text("");
+        self.models.wifi.password_visible = false;
+        self.models.wifi.connecting = Some(ssid.clone());
+        self.models.wifi.pending_action = Some("connect".to_string());
+        self.models.wifi.pending_ssid = Some(ssid.clone());
+        self.models.wifi.pending_security.clear();
+        self.models.wifi.pending_password = true;
+        self.models.wifi.password_for = None;
+        self.models.wifi.menu_error = None;
+        let result = self.backend.call(
+            APPLET_WIFI,
+            "connectWifi",
+            &[Value::String(ssid), Value::String(password)],
+        );
+        if action_is_pending(&result) {
+            self.refresh_open_menu();
+            self.refresh_live_samples();
+            return;
+        }
+        self.models.wifi.pending_action = None;
+        self.models.wifi.pending_ssid = None;
+        self.models.wifi.pending_password = false;
+        self.models.wifi.connecting = None;
+        let (ok, error) = connect_result(result);
+        if ok {
+            self.models.refresh_wifi_menu(&mut self.backend);
+        } else {
+            self.models.wifi.menu_error = Some(error.unwrap_or_else(|| "Connection failed".into()));
+        }
+    }
+    fn menu_bt_click(&mut self, path: String, connected: bool, paired: bool) {
+        if self.models.bluetooth.busy_path.is_some()
+            || self.models.bluetooth.pending_action.is_some()
+        {
+            return;
+        }
+        self.models.bluetooth.busy_path = Some(path.clone());
+        self.models.bluetooth.menu_error = None;
+        let result = if connected {
+            self.models.bluetooth.pending_action = Some("disconnectDevice".to_string());
+            self.models.bluetooth.pending_path = Some(path.clone());
+            self.models.bluetooth.pending_then_connect = false;
+            self.backend.call(
+                APPLET_BLUETOOTH,
+                "disconnectDevice",
+                &[Value::String(path.clone())],
+            )
+        } else if paired {
+            self.models.bluetooth.pending_action = Some("connectDevice".to_string());
+            self.models.bluetooth.pending_path = Some(path.clone());
+            self.models.bluetooth.pending_then_connect = false;
+            self.backend.call(
+                APPLET_BLUETOOTH,
+                "connectDevice",
+                &[Value::String(path.clone())],
+            )
+        } else {
+            self.models.bluetooth.pending_action = Some("pairDevice".to_string());
+            self.models.bluetooth.pending_path = Some(path.clone());
+            self.models.bluetooth.pending_then_connect = true;
+            self.backend.call(
+                APPLET_BLUETOOTH,
+                "pairDevice",
+                &[Value::String(path.clone())],
+            )
+        };
+        if action_is_pending(&result) {
+            self.refresh_open_menu();
+            self.refresh_live_samples();
+            return;
+        }
+        self.models.bluetooth.pending_action = None;
+        self.models.bluetooth.pending_path = None;
+        self.models.bluetooth.pending_then_connect = false;
+        let (ok, error) = connect_result(result);
+        if ok && !connected && !paired {
+            self.models.bluetooth.pending_action = Some("connectDevice".to_string());
+            self.models.bluetooth.pending_path = Some(path.clone());
+            let connect =
+                self.backend
+                    .call(APPLET_BLUETOOTH, "connectDevice", &[Value::String(path)]);
+            if action_is_pending(&connect) {
+                self.refresh_open_menu();
+                self.refresh_live_samples();
+                return;
+            }
+            self.models.bluetooth.pending_action = None;
+            self.models.bluetooth.pending_path = None;
+            let (ok, error) = connect_result(connect);
+            if !ok {
+                self.models.bluetooth.menu_error =
+                    Some(error.unwrap_or_else(|| "Connection failed".into()));
+            }
+        } else if !ok {
+            self.models.bluetooth.menu_error =
+                Some(error.unwrap_or_else(|| "Connection failed".into()));
+        }
+        self.models.bluetooth.busy_path = None;
+        self.models.refresh_bluetooth_menu(&mut self.backend);
+    }
+    fn menu_bt_forget(&mut self, path: String) {
+        if self.models.bluetooth.busy_path.is_some()
+            || self.models.bluetooth.pending_action.is_some()
+        {
+            return;
+        }
+        self.models.bluetooth.pending_action = Some("removeDevice".to_string());
+        self.models.bluetooth.pending_path = Some(path.clone());
+        self.models.bluetooth.pending_then_connect = false;
+        let result = self
+            .backend
+            .call(APPLET_BLUETOOTH, "removeDevice", &[Value::String(path)]);
+        if action_is_pending(&result) {
+            self.refresh_open_menu();
+            self.refresh_live_samples();
+            return;
+        }
+        self.models.bluetooth.pending_action = None;
+        self.models.bluetooth.pending_path = None;
+        let (ok, error) = connect_result(result);
+        if ok {
+            self.models.refresh_bluetooth_menu(&mut self.backend);
+        } else {
+            self.models.bluetooth.menu_error =
+                Some(error.unwrap_or_else(|| "Forget failed".into()));
+        }
     }
     /// Handle one key event while the menu has an active inline text entry.
     pub fn menu_key(&mut self, keysym: u32) -> bool {

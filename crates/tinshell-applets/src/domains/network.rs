@@ -1,9 +1,6 @@
 //! Network throughput domain.
-//!
-//! Reads `/proc/net/dev` for the first non-loopback interface and computes
-//! download and upload bit rates from counter deltas. Ring values scale against
-//! the windowed maximum of the last `windowSeconds` samples, with `floor` as
-//! the minimum ceiling.
+//! Reads `/proc/net/dev` for the first non-loopback interface and scales ring
+//! values against the windowed maximum with `floor` as the minimum ceiling.
 
 use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};

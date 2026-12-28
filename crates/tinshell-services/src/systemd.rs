@@ -1,8 +1,6 @@
 //! systemd user unit command builders.
-//!
-//! The host launcher spawns each instance as a transient user unit named
-//! `tinshell-<instance>` with `Restart=on-failure`. Stop sends the instance
-//! quit request before the unit is stopped and reset-failed.
+//! Spawns each instance as a transient user unit `tinshell-<instance>` with
+//! `Restart=on-failure`; stop sends the quit request before stopping the unit.
 
 /// Systemd service unit name for an instance.
 pub fn unit_name(instance: &str) -> String {

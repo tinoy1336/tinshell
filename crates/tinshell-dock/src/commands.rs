@@ -499,79 +499,10 @@ fn command_debug_overflow(app: &mut DockApp, args: &[String]) -> Reply {
             app.cancel_move_mode(0);
             Reply::text("ok")
         }
-        "move-drag" => {
-            let dx = args.get(1).and_then(|raw| raw.parse::<f64>().ok());
-            let dy = args.get(2).and_then(|raw| raw.parse::<f64>().ok());
-            let (Some(dx), Some(dy)) = (dx, dy) else {
-                return Reply::error(
-                    ErrorKind::Usage,
-                    "usage: debug overflow move-drag <dx> <dy>",
-                );
-            };
-            app.row.begin_move_drag(false, 0.0);
-            app.row.update_move_drag(dx, dy);
-            app.row.end_move_drag(0.0);
-            app.row.tick(app.row.config().timing.move_snap.max(0.0));
-            if let Some(pos) = app.row.move_snap_pos().map(ToString::to_string) {
-                app.state.set_position(&pos);
-            }
-            Reply::text("ok")
-        }
-        "dock" => {
-            let Some(value) = second else {
-                return Reply::error(ErrorKind::Usage, "usage: debug overflow dock <0|1>");
-            };
-            if value != "0" && value != "1" {
-                return Reply::error(ErrorKind::Usage, "usage: debug overflow dock <0|1>");
-            }
-            let visible = value == "1";
-            app.row.set_dock_visible(visible, 0.0);
-            app.router.set_ghosted(!visible, 0.0);
-            Reply::text("ok")
-        }
-        "auto" => {
-            let Some(name) = second else {
-                return Reply::error(ErrorKind::Usage, "usage: debug overflow auto <name> <0|1>");
-            };
-            let Some(value) = args.get(2).map(String::as_str) else {
-                return Reply::error(ErrorKind::Usage, "usage: debug overflow auto <name> <0|1>");
-            };
-            if value != "0" && value != "1" {
-                return Reply::error(ErrorKind::Usage, "usage: debug overflow auto <name> <0|1>");
-            }
-            app.row.set_applet_hidden(name, value == "1");
-            if app.row.is_revealing() {
-                app.router.recompute_band(&app.row, &app.typed_config, 0.0);
-            } else {
-                let _ = app.router.settle_band(&app.row, &app.typed_config, 0.0);
-            }
-            Reply::text("ok")
-        }
-        "route" => {
-            let Some(event) = second else {
-                let out = format!(
-                    "{}\n{}",
-                    app.router.route_state_debug(&app.row, &app.typed_config),
-                    app.clock_snapshot()
-                );
-                return Reply::text(out);
-            };
-            let x = args.get(2).and_then(|raw| raw.parse::<f64>().ok());
-            let y = args.get(3).and_then(|raw| raw.parse::<f64>().ok());
-            let (Some(x), Some(y)) = (x, y) else {
-                return Reply::error(
-                    ErrorKind::Usage,
-                    "usage: debug overflow route <enter|motion|leave|press|release> <x> <y>",
-                );
-            };
-            if route_event_for(app, event, x, y).is_none() {
-                return Reply::error(
-                    ErrorKind::Usage,
-                    "usage: debug overflow route <enter|motion|leave|press|release> <x> <y>",
-                );
-            }
-            Reply::text(format!("routed {event}({x},{y})"))
-        }
+        "move-drag" => command_debug_overflow_move_drag(app, args),
+        "dock" => command_debug_overflow_dock(app, second),
+        "auto" => command_debug_overflow_auto(app, second, args),
+        "route" => command_debug_overflow_route(app, second, args),
         other => {
             let _ = other;
             Reply::error(
@@ -580,6 +511,83 @@ fn command_debug_overflow(app: &mut DockApp, args: &[String]) -> Reply {
             )
         }
     }
+}
+
+fn command_debug_overflow_move_drag(app: &mut DockApp, args: &[String]) -> Reply {
+    let dx = args.get(1).and_then(|raw| raw.parse::<f64>().ok());
+    let dy = args.get(2).and_then(|raw| raw.parse::<f64>().ok());
+    let (Some(dx), Some(dy)) = (dx, dy) else {
+        return Reply::error(
+            ErrorKind::Usage,
+            "usage: debug overflow move-drag <dx> <dy>",
+        );
+    };
+    app.row.begin_move_drag(false, 0.0);
+    app.row.update_move_drag(dx, dy);
+    app.row.end_move_drag(0.0);
+    app.row.tick(app.row.config().timing.move_snap.max(0.0));
+    if let Some(pos) = app.row.move_snap_pos().map(ToString::to_string) {
+        app.state.set_position(&pos);
+    }
+    Reply::text("ok")
+}
+
+fn command_debug_overflow_dock(app: &mut DockApp, second: Option<&str>) -> Reply {
+    let Some(value) = second else {
+        return Reply::error(ErrorKind::Usage, "usage: debug overflow dock <0|1>");
+    };
+    if value != "0" && value != "1" {
+        return Reply::error(ErrorKind::Usage, "usage: debug overflow dock <0|1>");
+    }
+    let visible = value == "1";
+    app.row.set_dock_visible(visible, 0.0);
+    app.router.set_ghosted(!visible, 0.0);
+    Reply::text("ok")
+}
+
+fn command_debug_overflow_auto(app: &mut DockApp, second: Option<&str>, args: &[String]) -> Reply {
+    let Some(name) = second else {
+        return Reply::error(ErrorKind::Usage, "usage: debug overflow auto <name> <0|1>");
+    };
+    let Some(value) = args.get(2).map(String::as_str) else {
+        return Reply::error(ErrorKind::Usage, "usage: debug overflow auto <name> <0|1>");
+    };
+    if value != "0" && value != "1" {
+        return Reply::error(ErrorKind::Usage, "usage: debug overflow auto <name> <0|1>");
+    }
+    app.row.set_applet_hidden(name, value == "1");
+    if app.row.is_revealing() {
+        app.router.recompute_band(&app.row, &app.typed_config, 0.0);
+    } else {
+        let _ = app.router.settle_band(&app.row, &app.typed_config, 0.0);
+    }
+    Reply::text("ok")
+}
+
+fn command_debug_overflow_route(app: &mut DockApp, second: Option<&str>, args: &[String]) -> Reply {
+    let Some(event) = second else {
+        let out = format!(
+            "{}\n{}",
+            app.router.route_state_debug(&app.row, &app.typed_config),
+            app.clock_snapshot()
+        );
+        return Reply::text(out);
+    };
+    let x = args.get(2).and_then(|raw| raw.parse::<f64>().ok());
+    let y = args.get(3).and_then(|raw| raw.parse::<f64>().ok());
+    let (Some(x), Some(y)) = (x, y) else {
+        return Reply::error(
+            ErrorKind::Usage,
+            "usage: debug overflow route <enter|motion|leave|press|release> <x> <y>",
+        );
+    };
+    if route_event_for(app, event, x, y).is_none() {
+        return Reply::error(
+            ErrorKind::Usage,
+            "usage: debug overflow route <enter|motion|leave|press|release> <x> <y>",
+        );
+    }
+    Reply::text(format!("routed {event}({x},{y})"))
 }
 
 fn command_debug_region(app: &mut DockApp, args: &[String]) -> Reply {

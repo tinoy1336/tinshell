@@ -49,9 +49,8 @@ impl<'a> Canvas<'a> {
     }
 
     /// Draw a glyph centred with Cairo toy text metrics.
-    ///
-    /// Returns the text extents used for centring. Shadow is drawn first at
-    /// the same offset as the suite text shadow.
+    /// Returns the text extents used for centring; the shadow draws first at the
+    /// same offset as the suite text shadow.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_glyph(
         &self,
@@ -73,10 +72,8 @@ impl<'a> Canvas<'a> {
     }
 
     /// Draw a numeric readout centred on a fixed tabular cell.
-    ///
-    /// Digit ink widths vary with the glyph, so the horizontal origin comes
-    /// from a reference string of zeros with the same length. Non-digit text
-    /// falls back to ink centring.
+    /// The horizontal origin comes from a reference zero string of equal length;
+    /// non-digit text falls back to ink centring.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_digits(
         &self,
@@ -178,9 +175,8 @@ impl<'a> Canvas<'a> {
     }
 
     /// Draw a prepared Pango layout at `(x, y)`.
-    ///
-    /// The origin goes through the context matrix rather than a path point so
-    /// the glyph baseline is quantized once, as Gsk's Cairo renderer does.
+    /// The origin goes through the context matrix so the glyph baseline is
+    /// quantized once, as Gsk's Cairo renderer does.
     pub fn draw_layout(&self, x: f64, y: f64, layout: &Layout) {
         let options = pango_font_options();
         self.cr.set_font_options(&options);

@@ -1,6 +1,5 @@
 //! Shared preview preference store and pane helpers.
-//!
-//! Every host that mounts the media pane reads the same state file. Nothing
+//! Every host that mounts the media pane reads the same state file; nothing
 //! stored means off, pane mode and a 260 px side slot.
 
 use std::fs;
@@ -262,11 +261,9 @@ impl PreviewInner {
     }
 }
 
-/// Stored preview preference. Invalid values in the file are dropped on load.
-///
-/// A bounded watcher thread checks the shared file so a write from another
-/// process reaches subscribers without an explicit reload. Own writes emit
-/// once and leave the watcher with nothing new to report.
+/// Stored preview preference; invalid values are dropped on load.
+/// A bounded watcher thread checks the shared file so writes from another
+/// process reach subscribers without an explicit reload.
 #[derive(Clone)]
 pub struct PreviewStore {
     inner: Arc<PreviewInner>,
@@ -431,8 +428,7 @@ impl PreviewStore {
 }
 
 /// One window's show/hide switch, seeded from the stored value.
-///
-/// A flip writes the stored value as the default for the next window; it does
+/// A flip writes the stored value as the default for the next window and does
 /// not change another open window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreviewSession {

@@ -1,8 +1,6 @@
 //! greetd login protocol and Unix-socket client.
-//!
-//! Messages are a 4-byte native-endian length followed by a JSON document
-//! tagged with `type`. The client opens one connection per request, matching
-//! the greeting flow the login screen expects.
+//! Messages are a 4-byte native-endian length followed by a JSON document tagged
+//! with `type`; the client opens one connection per request.
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;

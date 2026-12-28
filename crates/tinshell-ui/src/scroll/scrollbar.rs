@@ -75,10 +75,8 @@ pub struct ScrollbarMetrics {
 }
 
 /// Site configuration for the shared thin-strip scrollbar.
-///
 /// The painted surface is only the rounded neutral thumb strip at
-/// `thin_width`/`thin_alpha`/`rest_radius`; proximity factor is retained for
-/// callers that schedule hover redraws but never widens or adds a track.
+/// `thin_width`/`thin_alpha`/`rest_radius`; proximity never widens or adds a track.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScrollbarSpec {
     pub orientation: ScrollbarOrientation,

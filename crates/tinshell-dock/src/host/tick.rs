@@ -157,36 +157,7 @@ impl DockApp {
         self.host_anchor_ms = now_ms;
         let capture_changed = self.tick_pending_capture(now_ms);
         let live_commits_changed = self.flush_due_live_commits(now_ms);
-        if self.typed_config.appearance.clock.enabled {
-            let reappeared = self.clock_timeline.reappear_pending()
-                && self
-                    .clock_timeline
-                    .reappear_at_ms()
-                    .is_some_and(|at| now >= at);
-            let due_clock = self
-                .clock_deadline_ms
-                .is_some_and(|deadline| now_ms >= deadline);
-            if due_clock {
-                self.clock_timeline
-                    .stamp(wall.unwrap_or_else(wall_dial_time));
-                let interval = self.typed_config.timing.clock_tick_ms.max(1.0) as u64;
-                self.clock_deadline_ms = Some(now_ms.saturating_add(interval));
-            } else if reappeared {
-                self.clock_timeline
-                    .stamp(wall.unwrap_or_else(wall_dial_time));
-            }
-            let active = self.clock_is_active();
-            let mut state = self.clock_timeline.advance(now, active, &self.typed_config);
-            state.panel_toggled = self.clock.panel_toggled;
-            state.cursor_in_overflow = self.clock.cursor_in_overflow;
-            state.notch = self.clock.notch.take();
-            state.notch_layers = self.clock.notch_layers.take();
-            state.text_layers = self.clock.text_layers.take();
-            state.recording_pulse = self.clock.recording_pulse;
-            self.clock = state;
-        } else {
-            self.clock_deadline_ms = None;
-        }
+        self.tick_clock_state(now, now_ms, wall);
         let routed = self.router.tick(&self.row, &self.typed_config, now);
         self.apply_route_events(routed, now);
         let recording_before = self.models.screengrab.recording;
@@ -199,6 +170,69 @@ impl DockApp {
         {
             self.live.cancel_leave(&name);
         }
+        let live_closed = self.tick_live_sessions(now, now_ms);
+        let actions_changed = self.tick_models_and_actions(now, now_ms, recording_before);
+        self.tick_panel_auto_close(now);
+        let action = self.row.tick(now);
+        let row_changed = !matches!(action, RowAction::None);
+        self.apply_row_action(action, now);
+        self.update_clock_readouts(now_ms);
+        let settled = self.sync_model_visibility();
+        self.apply_route_events(settled, now);
+        let menu_fade_changed = self.menus.tick(now);
+        let clock_changed = clock_before != self.clock_hash();
+        if had_due_deadline
+            || self.scene_dirty
+            || backend_changed
+            || menu_changed
+            || menu_flick_changed
+            || menu_scrollbar_changed
+            || menu_fade_changed
+            || capture_changed
+            || live_commits_changed
+            || actions_changed
+            || live_closed
+            || row_changed
+            || clock_changed
+        {
+            self.refresh_live_samples();
+        }
+        self.deadline_cache = self.compute_deadline_ms();
+        self.refresh_bindings_revision();
+    }
+    fn tick_clock_state(&mut self, now: f64, now_ms: u64, wall: Option<DialTime>) {
+        if !self.typed_config.appearance.clock.enabled {
+            self.clock_deadline_ms = None;
+            return;
+        }
+        let reappeared = self.clock_timeline.reappear_pending()
+            && self
+                .clock_timeline
+                .reappear_at_ms()
+                .is_some_and(|at| now >= at);
+        let due_clock = self
+            .clock_deadline_ms
+            .is_some_and(|deadline| now_ms >= deadline);
+        if due_clock {
+            self.clock_timeline
+                .stamp(wall.unwrap_or_else(wall_dial_time));
+            let interval = self.typed_config.timing.clock_tick_ms.max(1.0) as u64;
+            self.clock_deadline_ms = Some(now_ms.saturating_add(interval));
+        } else if reappeared {
+            self.clock_timeline
+                .stamp(wall.unwrap_or_else(wall_dial_time));
+        }
+        let active = self.clock_is_active();
+        let mut state = self.clock_timeline.advance(now, active, &self.typed_config);
+        state.panel_toggled = self.clock.panel_toggled;
+        state.cursor_in_overflow = self.clock.cursor_in_overflow;
+        state.notch = self.clock.notch.take();
+        state.notch_layers = self.clock.notch_layers.take();
+        state.text_layers = self.clock.text_layers.take();
+        state.recording_pulse = self.clock.recording_pulse;
+        self.clock = state;
+    }
+    fn tick_live_sessions(&mut self, now: f64, _now_ms: u64) -> bool {
         let live_tick = {
             let config = &self.typed_config;
             self.live.tick(now, config)
@@ -228,6 +262,9 @@ impl DockApp {
                 .slider
                 .release_settle_hold(now, &self.typed_config);
         }
+        live_closed
+    }
+    fn tick_models_and_actions(&mut self, now: f64, now_ms: u64, recording_before: bool) -> bool {
         self.models.performance.visible = self
             .row
             .entry(APPLET_PERFORMANCE)
@@ -260,53 +297,31 @@ impl DockApp {
             self.capture_active = false;
             self.sync_capture_visibility(now);
         }
-        if !self.touch_hold_active() && self.panel_auto_close.tick(now) {
-            let grace = self.typed_config.timing.leave_grace.max(0.0);
-            if self.panel_hub.is_open() {
-                let pinned = self
-                    .panel_hub
-                    .current()
-                    .is_some_and(|name| self.panel_pinned_by_menu(name));
-                if !pinned {
-                    if grace <= 0.0 {
-                        self.begin_close_open_panel(now);
-                    } else {
-                        self.live.schedule_auto_close_leave(now, grace);
-                    }
-                }
-            } else if self.row.is_overflow_panel_open() {
+        actions_changed
+    }
+    fn tick_panel_auto_close(&mut self, now: f64) {
+        if self.touch_hold_active() || !self.panel_auto_close.tick(now) {
+            return;
+        }
+        let grace = self.typed_config.timing.leave_grace.max(0.0);
+        if self.panel_hub.is_open() {
+            let pinned = self
+                .panel_hub
+                .current()
+                .is_some_and(|name| self.panel_pinned_by_menu(name));
+            if !pinned {
                 if grace <= 0.0 {
-                    self.close_overflow_panel(now);
+                    self.begin_close_open_panel(now);
                 } else {
                     self.live.schedule_auto_close_leave(now, grace);
                 }
             }
+        } else if self.row.is_overflow_panel_open() {
+            if grace <= 0.0 {
+                self.close_overflow_panel(now);
+            } else {
+                self.live.schedule_auto_close_leave(now, grace);
+            }
         }
-        let action = self.row.tick(now);
-        let row_changed = !matches!(action, RowAction::None);
-        self.apply_row_action(action, now);
-        self.update_clock_readouts(now_ms);
-        let settled = self.sync_model_visibility();
-        self.apply_route_events(settled, now);
-        let menu_fade_changed = self.menus.tick(now);
-        let clock_changed = clock_before != self.clock_hash();
-        if had_due_deadline
-            || self.scene_dirty
-            || backend_changed
-            || menu_changed
-            || menu_flick_changed
-            || menu_scrollbar_changed
-            || menu_fade_changed
-            || capture_changed
-            || live_commits_changed
-            || actions_changed
-            || live_closed
-            || row_changed
-            || clock_changed
-        {
-            self.refresh_live_samples();
-        }
-        self.deadline_cache = self.compute_deadline_ms();
-        self.refresh_bindings_revision();
     }
 }

@@ -1,8 +1,6 @@
 //! Cairo and Pango drawing primitives.
-//!
 //! Rings sweep clockwise from the top and overlapping rings split into
-//! non-overlapping screen-blended bands. Frost blur is compositor side;
-//! `fill_frost` paints the translucent fill.
+//! screen-blended bands; frost blur is compositor side.
 
 use std::f64::consts::{PI, TAU};
 
@@ -297,11 +295,8 @@ impl TextSpan {
 }
 
 /// Pango layout extents in pixels.
-///
-/// Horizontal fields are Pango ink and logical metrics. Vertical ink fields
-/// cover the layout line box and any ink overflow, rounded outward to whole
-/// logical pixels, so clipping to `y + ink_y .. y + ink_y + ink_height` keeps
-/// rasterized ascenders and descenders instead of cutting their top row.
+/// Horizontal fields are ink and logical metrics; vertical ink covers the line
+/// box and overflow, rounded outward so clipping keeps ascenders and descenders.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayoutMetrics {
     pub logical_x: f64,
@@ -391,9 +386,8 @@ pub fn blend_screen(colours: &[Paint]) -> Paint {
 }
 
 /// Decompose overlapping rings into per-radius non-overlapping segments.
-///
-/// Groups keep first-seen radius order. Within a same-radius group, rings
-/// sort by sweep value and each band carries the blend of rings reaching it.
+/// Groups keep first-seen radius order; within a radius, rings sort by sweep and
+/// each band carries the blend of rings reaching it.
 pub fn overlap_ring_groups(
     rings: &[OverlapRing],
     radius: f64,
@@ -554,10 +548,8 @@ impl<'a> Canvas<'a> {
     }
 
     /// Fill a rounded rectangle through an 8-bit coverage mask.
-    ///
-    /// Gsk rounds the clip coverage before it multiplies by the colour alpha.
-    /// Direct Cairo clipping keeps the fractional coverage and drops faint
-    /// corner fringe pixels to zero instead of one alpha step.
+    /// Gsk rounds clip coverage before multiplying by colour alpha; direct Cairo
+    /// clipping keeps fractional coverage and drops faint corner fringe to zero.
     pub fn fill_rounded_rect_masked(
         &self,
         rect: Rect,

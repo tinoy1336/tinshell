@@ -1,9 +1,6 @@
 //! Wayland host for the slice dock pill, dock menu and card window.
-//!
-//! The host connects to the compositor named by `WAYLAND_DISPLAY`, binds
-//! layer-shell and xdg-shell, uploads rendered Cairo buffers through wl_shm
-//! and maps all three windows. It is structured for an isolated live run; the
-//! deterministic PNG render paths do not open a connection.
+//! Connects to `WAYLAND_DISPLAY`, binds layer-shell and xdg-shell, uploads Cairo
+//! buffers through wl_shm and maps all three windows for isolated live runs.
 
 use std::fs::{self, File};
 use std::io::Write;

@@ -390,15 +390,7 @@ impl DockApp {
             return;
         };
         if open == crate::app::MenuKind::ScreengrabCapture {
-            let overlay = self.capture_overlay_geometry();
-            if matches!(kind, PointerKind::Press(PRIMARY_POINTER_BUTTON))
-                && let Some(index) =
-                    crate::menu::capture_overlay_button_at_in(x, y, overlay.width, overlay.height)
-            {
-                let choices = ["fullscreen", "window", "select", "cancel"];
-                let mode = choices[index].to_string();
-                self.apply_menu_action(crate::menu::MenuAction::Capture { mode }, self.host_now_ms);
-            }
+            self.handle_capture_overlay_pointer(kind, x, y);
             return;
         }
         let Some(model) = self.live_menu_model() else {
@@ -468,39 +460,7 @@ impl DockApp {
                 self.refresh_live_samples();
             }
             PointerKind::Press(button) if *button == PRIMARY_POINTER_BUTTON => {
-                self.menus.flick.cancel();
-                self.menus.pointer = Some((x, y));
-                self.update_menu_scrollbar_pointer(&rows, panel, x, y, pointer, now);
-                let row_at = self.update_menu_hover(&rows, panel, x, y, pointer, now);
-                let mut handled = false;
-                if let Some(index) = row_at {
-                    handled = self.press_menu_text_row(index, &rows, &bindings, panel, x, y);
-                    if !handled && let Some(binding) = bindings.get(index).cloned() {
-                        let row_width = self.menu_row_width(rows.len(), panel);
-                        let row_right = panel.x + crate::menu::MENU_PAD + row_width;
-                        let trailing_zone =
-                            row_right - crate::menu::ROW_R - crate::menu::ACTION_BOX;
-                        let action = if x >= trailing_zone {
-                            binding.trailing.or(binding.body)
-                        } else {
-                            binding.body.clone()
-                        };
-                        if let Some(action) = action {
-                            self.apply_menu_action(action, self.host_now_ms);
-                            handled = true;
-                        }
-                    }
-                }
-                if handled && self.menus.open.is_some() {
-                    self.sync_menu_panel();
-                    if let Some(model) = self.live_menu_model() {
-                        let rows = model.rows;
-                        let panel = crate::menu::shell_menu_panel(&self.typed_config, &rows)
-                            .unwrap_or(panel);
-                        self.update_menu_hover(&rows, panel, x, y, pointer, now);
-                    }
-                    self.refresh_live_samples();
-                }
+                self.handle_menu_pointer_press(&rows, &bindings, panel, x, y, pointer, now);
             }
             PointerKind::Release(button)
                 if *button == PRIMARY_POINTER_BUTTON && self.menus.text_drag.is_some() =>
@@ -509,6 +469,61 @@ impl DockApp {
                 self.refresh_live_samples();
             }
             _ => {}
+        }
+    }
+    fn handle_capture_overlay_pointer(&mut self, kind: &PointerKind, x: f64, y: f64) {
+        let overlay = self.capture_overlay_geometry();
+        if matches!(kind, PointerKind::Press(PRIMARY_POINTER_BUTTON))
+            && let Some(index) =
+                crate::menu::capture_overlay_button_at_in(x, y, overlay.width, overlay.height)
+        {
+            let choices = ["fullscreen", "window", "select", "cancel"];
+            let mode = choices[index].to_string();
+            self.apply_menu_action(crate::menu::MenuAction::Capture { mode }, self.host_now_ms);
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn handle_menu_pointer_press(
+        &mut self,
+        rows: &[crate::menu::Row],
+        bindings: &[crate::menu::MenuBinding],
+        panel: tinshell_draw::Rect,
+        x: f64,
+        y: f64,
+        pointer: bool,
+        now: f64,
+    ) {
+        self.menus.flick.cancel();
+        self.menus.pointer = Some((x, y));
+        self.update_menu_scrollbar_pointer(rows, panel, x, y, pointer, now);
+        let row_at = self.update_menu_hover(rows, panel, x, y, pointer, now);
+        let mut handled = false;
+        if let Some(index) = row_at {
+            handled = self.press_menu_text_row(index, rows, bindings, panel, x, y);
+            if !handled && let Some(binding) = bindings.get(index).cloned() {
+                let row_width = self.menu_row_width(rows.len(), panel);
+                let row_right = panel.x + crate::menu::MENU_PAD + row_width;
+                let trailing_zone = row_right - crate::menu::ROW_R - crate::menu::ACTION_BOX;
+                let action = if x >= trailing_zone {
+                    binding.trailing.or(binding.body)
+                } else {
+                    binding.body.clone()
+                };
+                if let Some(action) = action {
+                    self.apply_menu_action(action, self.host_now_ms);
+                    handled = true;
+                }
+            }
+        }
+        if handled && self.menus.open.is_some() {
+            self.sync_menu_panel();
+            if let Some(model) = self.live_menu_model() {
+                let rows = model.rows;
+                let panel =
+                    crate::menu::shell_menu_panel(&self.typed_config, &rows).unwrap_or(panel);
+                self.update_menu_hover(&rows, panel, x, y, pointer, now);
+            }
+            self.refresh_live_samples();
         }
     }
     pub(super) fn sync_menu_panel(&mut self) {

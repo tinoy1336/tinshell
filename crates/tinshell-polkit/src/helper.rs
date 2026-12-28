@@ -32,11 +32,8 @@ pub enum HelperError {
 }
 
 /// Connect to the helper socket and run the PAM prompt exchange.
-///
-/// The agent writes the user name and cookie, answers `PAM_PROMPT_ECHO_OFF`
-/// lines with the password, and waits for `SUCCESS` or `FAILURE`. An empty
-/// password is still written when the prompt is answered; a cancellation stops
-/// the exchange without writing one.
+/// Writes the user name and cookie, answers echo-off prompts with the password
+/// and waits for SUCCESS or FAILURE; cancellation stops without writing one.
 pub fn run_at(
     socket: &Path,
     user: &str,

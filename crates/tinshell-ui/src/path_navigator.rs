@@ -1,6 +1,5 @@
 //! Shared breadcrumb path navigator used by Files and the portal chooser.
-//!
-//! The layout, horizontal scrolling, edge indicators, thin overflow scrollbar,
+//! Layout, horizontal scrolling, edge indicators, thin overflow scrollbar,
 //! hover glow and hit boxes match the Files header path strip.
 
 use std::rc::Rc;

@@ -5,7 +5,7 @@ use tinshell_config::ConfigStore;
 
 tinshell_config::app_config!("media", "../config.schema.json", "../config.defaults.json");
 
-/// Drop appearance keys the closed schema no longer declares so a live config
+/// Drop legacy appearance keys the closed schema does not declare so a config
 /// carrying them still reloads. Writes nothing when none are present.
 pub fn prune_removed_keys(store: &mut ConfigStore) -> bool {
     let Some(appearance) = store.get("appearance").and_then(Value::as_object) else {

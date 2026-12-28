@@ -345,9 +345,8 @@ pub fn build_backdrop_blur(
     let fill_alpha = fill.a.clamp(0.0, 1.0);
     let underlay_alpha = underlay.a.clamp(0.0, 1.0);
     // The popup paints the shared panel token over the captured card surface,
-    // matching a promptd glass sheet over the files card. The tint base is
-    // constant, and blurred content only adds positive delta above the card
-    // baseline, so darker underlay never darkens the glass.
+    // matching a promptd glass sheet over the files card. Blurred content only
+    // adds positive delta above the card baseline, so a dark underlay never darkens it.
     let glass_alpha = glass_scale(fill, underlay);
     let out_alpha = (glass_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
     let max_channel = f64::from(out_alpha);

@@ -132,9 +132,8 @@ pub struct TextCaretSpec<'a> {
 }
 
 /// Shared paint configuration for one single-line editable text field.
-/// Callers own the border/background chrome; this paints the placeholder or
-/// text, its scroll offset, selection fill and caret through the shared caret
-/// spec.
+/// Callers own border/background chrome; this paints placeholder or text,
+/// scroll offset, selection fill and caret through the shared caret spec.
 pub struct TextFieldPaint<'a> {
     pub text_style: &'a TextStyle,
     pub inner: Rect,

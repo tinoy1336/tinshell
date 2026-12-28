@@ -486,10 +486,81 @@ pub fn layout_card(
     let mut cursor_y = head_layout.next_y;
 
     // Main row.
-    let main = Rect2::new(inner_x, cursor_y, content_width, MAIN_PAD * 2.0);
+    let main_layout = layout_card_main(
+        entry,
+        variant,
+        style,
+        inner_x,
+        cursor_y,
+        content_width,
+        body_size,
+        options.sender_image_present,
+    );
+    let main = main_layout.main;
+    let sender_image = main_layout.sender_image;
+    let text_box = main_layout.text_box;
+    let body = main_layout.body;
+    let progress = main_layout.progress;
+    cursor_y += main.height;
+
+    // Action row.
+    let buttons = card_action_buttons(entry, live, style);
+    let (actions, action_row_height) =
+        layout_card_actions(buttons, inner_x, content_width, cursor_y);
+    cursor_y += action_row_height;
+
+    let body_row_height = cursor_y - y;
+    let body_image = thumb.map(|(w, h)| Rect2::new(inner_x, y, w, h));
+    let content_height =
+        head_height_total(&head, &main, &actions, origin_y, variant) + action_row_height;
+    let _ = content_height;
+    let inner_height = body_row_height.max(thumb.map(|(_, h)| h).unwrap_or(0.0));
+    let card_height = inner_height + CARD_PAD_Y * 2.0;
+    let card = Rect2::new(origin_x, origin_y, card_width, card_height);
+    let head_rect = Rect2::new(head_x, head_y, head_width, headline_h);
+
+    CardLayout {
+        entry_id: entry.id,
+        card,
+        head: head_rect,
+        header_icon,
+        app_name,
+        summary,
+        time,
+        close,
+        main,
+        sender_image,
+        text_box,
+        body,
+        progress,
+        body_image,
+        actions,
+        variant,
+    }
+}
+
+struct CardMainLayout {
+    main: Rect2,
+    sender_image: Option<Rect2>,
+    text_box: Rect2,
+    body: Rect2,
+    progress: Option<Rect2>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_card_main(
+    entry: &NotificationEntry,
+    variant: CardVariant,
+    style: &NotificationStyle,
+    inner_x: f64,
+    cursor_y: f64,
+    content_width: f64,
+    body_size: f64,
+    sender_image_present: bool,
+) -> CardMainLayout {
     let main_inner_x = inner_x + MAIN_PAD;
     let main_inner_width = (content_width - MAIN_PAD * 2.0).max(1.0);
-    let artwork = (variant == CardVariant::Centre && options.sender_image_present)
+    let sender_image = (variant == CardVariant::Centre && sender_image_present)
         .then_some(())
         .and_then(|_| {
             entry.image.as_ref().map(|_| {
@@ -502,7 +573,7 @@ pub fn layout_card(
             })
         });
     let text_x = main_inner_x
-        + if artwork.is_some() {
+        + if sender_image.is_some() {
             style.icon_size + MAIN_SPACING
         } else {
             0.0
@@ -540,45 +611,15 @@ pub fn layout_card(
         rect
     });
     let text_content_height = text_cursor_y - (cursor_y + MAIN_PAD);
-    let artwork_height = artwork.map(|_| style.icon_size).unwrap_or(0.0);
+    let artwork_height = sender_image.map(|_| style.icon_size).unwrap_or(0.0);
     let main_inner_height = artwork_height.max(text_content_height);
     let main_height = main_inner_height + MAIN_PAD * 2.0;
-    let main = Rect2::new(main.x, main.y, main.width, main_height);
-    cursor_y += main_height;
-
-    // Action row.
-    let buttons = card_action_buttons(entry, live, style);
-    let (actions, action_row_height) =
-        layout_card_actions(buttons, inner_x, content_width, cursor_y);
-    cursor_y += action_row_height;
-
-    let body_row_height = cursor_y - y;
-    let body_image = thumb.map(|(w, h)| Rect2::new(inner_x, y, w, h));
-    let content_height =
-        head_height_total(&head, &main, &actions, origin_y, variant) + action_row_height;
-    let _ = content_height;
-    let inner_height = body_row_height.max(thumb.map(|(_, h)| h).unwrap_or(0.0));
-    let card_height = inner_height + CARD_PAD_Y * 2.0;
-    let card = Rect2::new(origin_x, origin_y, card_width, card_height);
-    let head_rect = Rect2::new(head_x, head_y, head_width, headline_h);
-
-    CardLayout {
-        entry_id: entry.id,
-        card,
-        head: head_rect,
-        header_icon,
-        app_name,
-        summary,
-        time,
-        close,
-        main,
-        sender_image: artwork,
+    CardMainLayout {
+        main: Rect2::new(inner_x, cursor_y, content_width, main_height),
+        sender_image,
         text_box: Rect2::new(text_box.x, text_box.y, text_box.width, text_content_height),
         body,
         progress,
-        body_image,
-        actions,
-        variant,
     }
 }
 

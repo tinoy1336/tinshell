@@ -639,6 +639,39 @@ fn paint_centre_with(
     cr.clip();
     let ink = paint(style, style.ink);
     let muted = paint(style, style.muted);
+    paint_centre_chrome(canvas, state, style, layout, ink, muted);
+    if history.is_empty() {
+        paint_centre_empty(canvas, layout, muted);
+    } else if layout.headers.is_empty() {
+        paint_centre_plain_list(cr, canvas, state, style, now_sec, layout, scene_height);
+    } else {
+        paint_centre_grouped_list(cr, canvas, state, style, now_sec, layout, scene_height);
+    }
+    let _ = cr.restore();
+}
+
+fn paint_centre_empty(canvas: &Canvas, layout: &CentreLayout, muted: Paint) {
+    canvas.paint_group(0.5, |group| {
+        crate::parity::draw_text(
+            group,
+            Rect::new(138.0, layout.list_top + 57.0, 224.0, 31.0),
+            "No Notifications",
+            crate::parity::DEFAULT_FONT_SIZE,
+            muted,
+            TextStyleWeight::Normal,
+            0.5,
+        );
+    });
+}
+
+fn paint_centre_chrome(
+    canvas: &Canvas,
+    state: &CentreState,
+    style: &NotificationStyle,
+    layout: &CentreLayout,
+    ink: Paint,
+    muted: Paint,
+) {
     if layout.inhibitors > 0 {
         crate::parity::draw_text(
             canvas,
@@ -698,129 +731,146 @@ fn paint_centre_with(
         if clear_hover { ink } else { muted },
         16.0,
     );
-    if history.is_empty() {
-        canvas.paint_group(0.5, |group| {
-            crate::parity::draw_text(
-                group,
-                Rect::new(138.0, layout.list_top + 57.0, 224.0, 31.0),
-                "No Notifications",
-                crate::parity::DEFAULT_FONT_SIZE,
-                muted,
-                TextStyleWeight::Normal,
-                0.5,
-            );
-        });
-    } else if layout.headers.is_empty() {
-        let scrolling = state.scroll.offset > 0.0;
-        let viewport_top = layout.list_top + state.scroll.offset;
-        let viewport_bottom = scene_height + state.scroll.offset;
-        let _ = cr.save();
-        cr.rectangle(
-            0.0,
-            layout.list_top,
-            CENTRE_SCENE_WIDTH,
-            (scene_height - layout.list_top).max(0.0),
-        );
-        cr.clip();
-        if scrolling {
-            cr.translate(0.0, -state.scroll.offset);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_centre_plain_list(
+    cr: &cairo::Context,
+    canvas: &Canvas,
+    state: &CentreState,
+    style: &NotificationStyle,
+    now_sec: i64,
+    layout: &CentreLayout,
+    scene_height: f64,
+) {
+    let scrolling = state.scroll.offset > 0.0;
+    let viewport_top = layout.list_top + state.scroll.offset;
+    let viewport_bottom = scene_height + state.scroll.offset;
+    let _ = cr.save();
+    cr.rectangle(
+        0.0,
+        layout.list_top,
+        CENTRE_SCENE_WIDTH,
+        (scene_height - layout.list_top).max(0.0),
+    );
+    cr.clip();
+    if scrolling {
+        cr.translate(0.0, -state.scroll.offset);
+    }
+    for card in &layout.cards {
+        if card.y + card.height <= viewport_top || card.y > viewport_bottom + 16.0 {
+            continue;
         }
-        for card in &layout.cards {
-            if card.y + card.height <= viewport_top || card.y > viewport_bottom + 16.0 {
-                continue;
-            }
-            let selected = state.selected_id == Some(card.entry.id) && !scrolling;
-            paint_centre_card(canvas, state, style, now_sec, card, selected, false);
-        }
-        let _ = cr.restore();
-    } else {
-        let scrolling = state.scroll.offset > 0.0;
-        let snapshot = if scrolling && (scene_height - 600.0).abs() < 0.5 {
-            render_scrolled_backdrop(style, layout.inhibitors).map(Rc::new)
-        } else {
-            None
-        };
-        BACKDROP_SNAPSHOT.with(|slot| *slot.borrow_mut() = snapshot);
-        let viewport_top = layout.list_top + state.scroll.offset;
-        let viewport_bottom = scene_height + state.scroll.offset;
-        let _ = cr.save();
-        cr.rectangle(
-            8.0,
-            layout.list_top,
-            CENTRE_SCENE_WIDTH - 16.0,
-            (scene_height - layout.list_top - 8.0).max(0.0),
-        );
-        cr.clip();
-        if scrolling {
-            cr.translate(0.0, -state.scroll.offset);
-        }
-        for header in &layout.headers {
-            if header.y + CENTRE_HEADER_H <= viewport_top || header.y > viewport_bottom + 16.0 {
-                continue;
-            }
-            let header_hovered = matches!(
-                &state.hovered_hit,
-                Some(CentreHit::GroupHeader(k)) | Some(CentreHit::GroupClear(k)) if *k == header.key
-            );
-            if header_hovered {
-                rounded(
-                    canvas,
-                    Rect::new(16.0, header.y, 468.0, CENTRE_HEADER_H),
-                    12.0,
-                    paint(style, style.hover_bg),
-                );
-            }
-            let clear_hovered =
-                matches!(&state.hovered_hit, Some(CentreHit::GroupClear(k)) if *k == header.key);
-            centre_group_header_at(
-                canvas,
-                style,
-                header.y,
-                &header.name,
-                &header.count,
-                &header.app_icon,
-                header.desktop_entry.as_deref().unwrap_or(""),
-                header.chevron_down,
-                clear_hovered,
-            );
-        }
-        for card in &layout.cards {
-            if card.y + card.height <= viewport_top || card.y > viewport_bottom + 16.0 {
-                continue;
-            }
-            let selected = state.selected_id == Some(card.entry.id) && !scrolling;
-            paint_centre_card(canvas, state, style, now_sec, card, selected, card.in_group);
-        }
-        let _ = cr.restore();
-        BACKDROP_SNAPSHOT.with(|slot| *slot.borrow_mut() = None);
-        let mut clip_closed = false;
-        if scrolling {
-            let _ = cr.restore();
-            clip_closed = true;
-            let page = scene_height - layout.list_top - 8.0;
-            let content = layout.list_box + 10.0;
-            if content > page {
-                let thumb_h = (page * page / content).round();
-                let thumb_y: f64 = (layout.list_top
-                    + (state.scroll.offset / (content - page)) * (page - thumb_h))
-                    .round();
-                crate::parity::rounded(
-                    canvas,
-                    Rect::new(490.0, thumb_y, 2.0, thumb_h),
-                    1.0,
-                    Paint::new(1.0, 1.0, 1.0, 0.22),
-                );
-                canvas.fill_rect(
-                    Rect::new(487.0, thumb_y + 5.0, 8.0, (thumb_h - 10.0).max(0.0)),
-                    Paint::new(0.0, 0.0, 0.0, 44.0 / 255.0),
-                );
-            }
-        }
-        if !clip_closed {
-            let _ = cr.restore();
-        }
+        let selected = state.selected_id == Some(card.entry.id) && !scrolling;
+        paint_centre_card(canvas, state, style, now_sec, card, selected, false);
     }
     let _ = cr.restore();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_centre_grouped_list(
+    cr: &cairo::Context,
+    canvas: &Canvas,
+    state: &CentreState,
+    style: &NotificationStyle,
+    now_sec: i64,
+    layout: &CentreLayout,
+    scene_height: f64,
+) {
+    let scrolling = state.scroll.offset > 0.0;
+    let snapshot = if scrolling && (scene_height - 600.0).abs() < 0.5 {
+        render_scrolled_backdrop(style, layout.inhibitors).map(Rc::new)
+    } else {
+        None
+    };
+    BACKDROP_SNAPSHOT.with(|slot| *slot.borrow_mut() = snapshot);
+    let viewport_top = layout.list_top + state.scroll.offset;
+    let viewport_bottom = scene_height + state.scroll.offset;
+    let _ = cr.save();
+    cr.rectangle(
+        8.0,
+        layout.list_top,
+        CENTRE_SCENE_WIDTH - 16.0,
+        (scene_height - layout.list_top - 8.0).max(0.0),
+    );
+    cr.clip();
+    if scrolling {
+        cr.translate(0.0, -state.scroll.offset);
+    }
+    for header in &layout.headers {
+        if header.y + CENTRE_HEADER_H <= viewport_top || header.y > viewport_bottom + 16.0 {
+            continue;
+        }
+        let header_hovered = matches!(
+            &state.hovered_hit,
+            Some(CentreHit::GroupHeader(k)) | Some(CentreHit::GroupClear(k)) if *k == header.key
+        );
+        if header_hovered {
+            rounded(
+                canvas,
+                Rect::new(16.0, header.y, 468.0, CENTRE_HEADER_H),
+                12.0,
+                paint(style, style.hover_bg),
+            );
+        }
+        let clear_hovered =
+            matches!(&state.hovered_hit, Some(CentreHit::GroupClear(k)) if *k == header.key);
+        centre_group_header_at(
+            canvas,
+            style,
+            header.y,
+            &header.name,
+            &header.count,
+            &header.app_icon,
+            header.desktop_entry.as_deref().unwrap_or(""),
+            header.chevron_down,
+            clear_hovered,
+        );
+    }
+    for card in &layout.cards {
+        if card.y + card.height <= viewport_top || card.y > viewport_bottom + 16.0 {
+            continue;
+        }
+        let selected = state.selected_id == Some(card.entry.id) && !scrolling;
+        paint_centre_card(canvas, state, style, now_sec, card, selected, card.in_group);
+    }
+    let _ = cr.restore();
+    BACKDROP_SNAPSHOT.with(|slot| *slot.borrow_mut() = None);
+    let mut clip_closed = false;
+    if scrolling {
+        let _ = cr.restore();
+        clip_closed = true;
+        paint_centre_scrollbar(canvas, state, layout, scene_height);
+    }
+    if !clip_closed {
+        let _ = cr.restore();
+    }
+}
+
+fn paint_centre_scrollbar(
+    canvas: &Canvas,
+    state: &CentreState,
+    layout: &CentreLayout,
+    scene_height: f64,
+) {
+    let page = scene_height - layout.list_top - 8.0;
+    let content = layout.list_box + 10.0;
+    if content <= page {
+        return;
+    }
+    let thumb_h = (page * page / content).round();
+    let thumb_y: f64 =
+        (layout.list_top + (state.scroll.offset / (content - page)) * (page - thumb_h)).round();
+    crate::parity::rounded(
+        canvas,
+        Rect::new(490.0, thumb_y, 2.0, thumb_h),
+        1.0,
+        Paint::new(1.0, 1.0, 1.0, 0.22),
+    );
+    canvas.fill_rect(
+        Rect::new(487.0, thumb_y + 5.0, 8.0, (thumb_h - 10.0).max(0.0)),
+        Paint::new(0.0, 0.0, 0.0, 44.0 / 255.0),
+    );
 }
 
 pub fn centre_render_size(

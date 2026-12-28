@@ -1,7 +1,4 @@
-//! Vertical slice for tinshell v2.
-//!
-//! The slice proves the dock pill with the clock applet, the dock menu and a
-//! floating card window on the shared drawing, theme, path and window crates.
+//! Vertical slice for tinshell v2: dock pill with clock, dock menu and a card.
 //! Deterministic PNG rendering and an isolated Wayland host entry live here.
 
 pub mod card;

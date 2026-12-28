@@ -1,9 +1,6 @@
 //! Versioned per-app state stores for tinshell v2.
-//!
-//! State lives at `~/.local/state/tinshell/apps/<app>/state.json` in
-//! production. Each store carries a format version and a fixed key table with
-//! validators. Invalid values are dropped on load and rejected on set. Writes
-//! are synchronous and atomic. A missing or unparseable file loads as empty.
+//! State lives at `~/.local/state/tinshell/apps/<app>/state.json` with a version
+//! and validators; invalid values drop or reject and writes are atomic.
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -181,10 +181,8 @@ pub fn query_awww_wallpaper() -> Option<String> {
 }
 
 /// Copy a wallpaper over the deployed greeter wallpaper in place.
-///
 /// The lock runs as the session user while the greeter directory is owned by
-/// the greeter account, so the destination is truncated in place instead of
-/// renamed through its directory.
+/// the greeter account, so the destination is truncated instead of renamed.
 pub fn sync_wallpaper_in_place(source: &Path, destination: &Path) -> std::io::Result<()> {
     let bytes = std::fs::read(source)?;
     std::fs::write(destination, bytes)

@@ -1,7 +1,6 @@
 //! Tagged logging for tinshell v2 apps and services.
-//!
 //! A logger carries the app tag and writes to stderr, an append-only file, or
-//! both. File errors are ignored so the logger cannot fail its caller.
+//! both; file errors are ignored so the logger cannot fail its caller.
 
 use std::fmt::Display;
 use std::fs::{self, OpenOptions};

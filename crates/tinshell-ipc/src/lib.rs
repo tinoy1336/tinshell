@@ -1,20 +1,6 @@
 //! Command, framing and routing protocol for tinshell v2.
-//!
-//! Every request and reply is one length-prefixed JSON frame on a Unix socket.
-//! Requests carry a
-//! version, a correlation id and a call; replies carry the same id and one of
-//! text, JSON or a structured error.
-//!
-//! Exit-code rules for CLI clients:
-//! - `Reply::Text` and `Reply::Json` exit 0. A JSON envelope keeps exit 0
-//!   even when its `ok` field is false.
-//! - `Reply::Error` prints `error: <message>` and exits 1.
-//! - Router misses: no live instance with `--no-start` exits 2; an unknown app
-//!   with no route-map entry exits 1 without spawning; cold-start failure,
-//!   transport failure and usage errors exit 1.
-//!
-//! The applets backend shares the framing and carries typed request and reply
-//! frames in [`applets`].
+//! Requests and replies are length-prefixed JSON frames on a Unix socket; CLI
+//! exits are 0 for text/JSON, 1 for errors or router misses, 2 for --no-start.
 
 pub mod applets;
 pub mod client;

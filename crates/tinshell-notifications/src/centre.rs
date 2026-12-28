@@ -56,6 +56,64 @@ pub fn compute_groups(history: &[NotificationEntry], grouped: bool) -> Vec<Centr
     groups
 }
 
+fn centre_content_hits(layout: &crate::v1_render::CentreLayout) -> Vec<HitRegion> {
+    let mut content_hits = Vec::new();
+    for header in &layout.headers {
+        content_hits.push(HitRegion {
+            rect: Rect2::new(16.0, header.y, 428.0, 48.0),
+            hit: CentreHit::GroupHeader(header.key.clone()),
+        });
+        content_hits.push(HitRegion {
+            rect: Rect2::new(444.0, header.y + 6.0, 28.0, 36.0),
+            hit: CentreHit::GroupClear(header.key.clone()),
+        });
+    }
+    for card in &layout.cards {
+        let id = card.entry.id;
+        let card_rect = Rect2::new(16.0, card.y, 468.0, card.height);
+        let row_height = card.height + if card.in_group { 4.0 } else { 8.0 };
+        content_hits.push(HitRegion {
+            rect: Rect2::new(16.0, card.y, 468.0, row_height),
+            hit: CentreHit::Row(id),
+        });
+        content_hits.push(HitRegion {
+            rect: card_rect,
+            hit: CentreHit::Card { id },
+        });
+        for (index, action) in card.actions.iter().enumerate() {
+            content_hits.push(HitRegion {
+                rect: action.rect,
+                hit: CentreHit::Action { id, index },
+            });
+        }
+        content_hits.push(HitRegion {
+            rect: Rect2::new(456.0, card.y + 6.0, 22.0, 22.0),
+            hit: CentreHit::Close(id),
+        });
+    }
+    content_hits
+}
+
+fn centre_fixed_hits(layout: &crate::v1_render::CentreLayout) -> Vec<HitRegion> {
+    let title_glyph_y = if layout.inhibitors > 0 { 72.0 } else { 20.0 };
+    let mut fixed_hits = Vec::new();
+    if layout.inhibitors > 0 {
+        fixed_hits.push(HitRegion {
+            rect: Rect2::new(448.0, 20.0, 28.0, 28.0),
+            hit: CentreHit::ClearInhibitors,
+        });
+    }
+    fixed_hits.push(HitRegion {
+        rect: Rect2::new(420.0, title_glyph_y, 28.0, 28.0),
+        hit: CentreHit::DndToggle,
+    });
+    fixed_hits.push(HitRegion {
+        rect: Rect2::new(448.0, title_glyph_y, 28.0, 28.0),
+        hit: CentreHit::ClearAll,
+    });
+    fixed_hits
+}
+
 /// Interactive regions in the centre.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CentreHit {
@@ -232,7 +290,26 @@ impl CentreState {
             self.clear_retained_height();
         }
         let next_groups = compute_groups(history, self.grouping_on);
-        for group in &next_groups {
+        self.expand_newest_group(&next_groups);
+        self.groups = next_groups;
+
+        if let Some(selected) = self.selected_id
+            && !history.iter().any(|entry| entry.id == selected)
+        {
+            self.selected_id = None;
+        }
+
+        let layout = crate::v1_render::centre_layout(self, history, style);
+        if !layout.cards.is_empty() {
+            self.retained_scene_height = None;
+            self.retained_history = None;
+        }
+        self.last_synced_history = history.to_vec();
+        self.apply_layout(&layout);
+    }
+
+    fn expand_newest_group(&mut self, next_groups: &[CentreGroup]) {
+        for group in next_groups {
             if group.items.len() <= 1 {
                 continue;
             }
@@ -251,20 +328,9 @@ impl CentreState {
             .iter()
             .map(|group| (group.key.clone(), group.items.len()))
             .collect();
-        self.groups = next_groups;
+    }
 
-        if let Some(selected) = self.selected_id
-            && !history.iter().any(|entry| entry.id == selected)
-        {
-            self.selected_id = None;
-        }
-
-        let layout = crate::v1_render::centre_layout(self, history, style);
-        if !layout.cards.is_empty() {
-            self.retained_scene_height = None;
-            self.retained_history = None;
-        }
-        self.last_synced_history = history.to_vec();
+    fn apply_layout(&mut self, layout: &crate::v1_render::CentreLayout) {
         let (target_width, target_height) =
             crate::v1_render::centre_target_size(layout.scene_height);
         let (sx, sy) = crate::v1_render::centre_scale(layout.scene_height);
@@ -310,58 +376,8 @@ impl CentreState {
             .iter()
             .map(|card| (card.entry.id, card.y, card.height))
             .collect();
-        let mut content_hits = Vec::new();
-        for header in &layout.headers {
-            content_hits.push(HitRegion {
-                rect: Rect2::new(16.0, header.y, 428.0, 48.0),
-                hit: CentreHit::GroupHeader(header.key.clone()),
-            });
-            content_hits.push(HitRegion {
-                rect: Rect2::new(444.0, header.y + 6.0, 28.0, 36.0),
-                hit: CentreHit::GroupClear(header.key.clone()),
-            });
-        }
-        for card in &layout.cards {
-            let id = card.entry.id;
-            let card_rect = Rect2::new(16.0, card.y, 468.0, card.height);
-            let row_height = card.height + if card.in_group { 4.0 } else { 8.0 };
-            content_hits.push(HitRegion {
-                rect: Rect2::new(16.0, card.y, 468.0, row_height),
-                hit: CentreHit::Row(id),
-            });
-            content_hits.push(HitRegion {
-                rect: card_rect,
-                hit: CentreHit::Card { id },
-            });
-            for (index, action) in card.actions.iter().enumerate() {
-                content_hits.push(HitRegion {
-                    rect: action.rect,
-                    hit: CentreHit::Action { id, index },
-                });
-            }
-            content_hits.push(HitRegion {
-                rect: Rect2::new(456.0, card.y + 6.0, 22.0, 22.0),
-                hit: CentreHit::Close(id),
-            });
-        }
-        self.content_hits = content_hits;
-        let title_glyph_y = if layout.inhibitors > 0 { 72.0 } else { 20.0 };
-        let mut fixed_hits = Vec::new();
-        if layout.inhibitors > 0 {
-            fixed_hits.push(HitRegion {
-                rect: Rect2::new(448.0, 20.0, 28.0, 28.0),
-                hit: CentreHit::ClearInhibitors,
-            });
-        }
-        fixed_hits.push(HitRegion {
-            rect: Rect2::new(420.0, title_glyph_y, 28.0, 28.0),
-            hit: CentreHit::DndToggle,
-        });
-        fixed_hits.push(HitRegion {
-            rect: Rect2::new(448.0, title_glyph_y, 28.0, 28.0),
-            hit: CentreHit::ClearAll,
-        });
-        self.fixed_hits = fixed_hits;
+        self.content_hits = centre_content_hits(layout);
+        self.fixed_hits = centre_fixed_hits(layout);
     }
 
     /// Map one v1 scene point into surface coordinates.

@@ -1,11 +1,6 @@
 //! Typed applets socket protocol.
-//!
-//! The applets backend socket keeps the length-prefixed JSON framing and one
-//! request/reply correlation per frame. A client sends one `Hello` frame per
-//! connection, then any number of `Request` frames, each carrying a client id
-//! that the server echoes. Replies use the structured envelope with the same
-//! error kinds: `unknown-path`, `bad-arg`,
-//! `call-failed`, `no-sample` and `denied`.
+//! Keeps length-prefixed JSON framing and one request/reply per frame. A client
+//! sends `Hello` then any number of `Request` frames; replies use the envelope.
 
 use serde::de::{self, Deserializer};
 use serde::ser::SerializeMap;

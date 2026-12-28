@@ -276,41 +276,16 @@ pub(crate) fn popup_card_layout(
     let row_width = (card_width - POPUP_CARD_PAD_X * 2.0).max(1.0);
     let content_width = (row_width - shift).max(1.0);
     let content_x = origin_x + POPUP_CARD_PAD_X + shift;
-    let head_x = content_x;
-    let head_y = origin_y + POPUP_CARD_PAD_Y;
-    let head = Rect2::new(head_x, head_y, content_width, POPUP_HEADER_HEIGHT);
-    let inner_x = content_x + POPUP_HEAD_PAD_X;
-    let header_icon = Rect2::new(
-        inner_x,
-        head_y + (POPUP_HEADER_HEIGHT - POPUP_HEADER_ICON) / 2.0,
-        POPUP_HEADER_ICON,
-        POPUP_HEADER_ICON,
+    let header = popup_card_header_layout(
+        entry,
+        style,
+        now_sec,
+        origin_x,
+        origin_y,
+        card_width,
+        content_x,
+        content_width,
     );
-
-    let app_label = popup_app_name(entry);
-    let mut cursor_x = inner_x + POPUP_HEADER_ICON + POPUP_HEAD_GAP;
-    let app_name = if app_label.is_empty() {
-        None
-    } else {
-        let width = popup_text_width(&app_label, 12.0, TextStyleWeight::Normal);
-        let rect = Rect2::new(cursor_x, head_y, width, POPUP_HEADER_HEIGHT);
-        cursor_x += width + POPUP_HEAD_GAP;
-        Some(rect)
-    };
-    let time_text = relative_time(now_sec, entry.time);
-    let time_width = popup_text_width(&time_text, style.time_font_size, TextStyleWeight::Normal);
-    let close_x = origin_x + card_width - 28.0;
-    let time_right = (origin_x + card_width - 28.0 - POPUP_HEAD_GAP).max(cursor_x);
-    let time_x = (time_right - time_width).max(cursor_x);
-    let time = Rect2::new(time_x, head_y, time_width, POPUP_HEADER_HEIGHT);
-    let summary_right = (time_x - POPUP_HEAD_GAP).max(cursor_x);
-    let summary = Rect2::new(
-        cursor_x,
-        head_y,
-        (summary_right - cursor_x).max(1.0),
-        POPUP_HEADER_HEIGHT,
-    );
-    let close = Rect2::new(close_x, origin_y + POPUP_CARD_PAD_Y, 22.0, 22.0);
 
     let main_y = origin_y + POPUP_MAIN_TOP;
     let body_width = (content_width - 24.0).max(1.0);
@@ -342,22 +317,7 @@ pub(crate) fn popup_card_layout(
         0.0
     };
     let actions_top = main_y + main_height;
-    let start_x = origin_x + POPUP_CARD_PAD_X + POPUP_ACTION_PAD_X + shift;
-    let mut actions = Vec::new();
-    for (line_index, row) in action_rows.iter().enumerate() {
-        let mut x = start_x;
-        let line_y = actions_top
-            + POPUP_ACTION_PAD_TOP
-            + line_index as f64 * (POPUP_BUTTON_HEIGHT + POPUP_ACTION_GAP);
-        for index in row {
-            let button = &buttons[*index];
-            actions.push(ActionLayout {
-                button: button.button.clone(),
-                rect: Rect2::new(x, line_y, button.width, POPUP_BUTTON_HEIGHT),
-            });
-            x += button.width + POPUP_ACTION_GAP;
-        }
-    }
+    let actions = popup_action_layouts(&buttons, &action_rows, origin_x, actions_top, shift);
     let content_height =
         POPUP_HEADER_HEIGHT + POPUP_HEAD_MARGIN_BOTTOM + main_height + action_row_height;
     let thumb_height = thumb.map(|(_, h)| h).unwrap_or(0.0);
@@ -376,12 +336,12 @@ pub(crate) fn popup_card_layout(
     CardLayout {
         entry_id: entry.id,
         card,
-        head,
-        header_icon,
-        app_name,
-        summary,
-        time,
-        close,
+        head: header.head,
+        header_icon: header.header_icon,
+        app_name: header.app_name,
+        summary: header.summary,
+        time: header.time,
+        close: header.close,
         main,
         sender_image: None,
         text_box: Rect2::new(body.x, body.y, body.width, body.height),
@@ -391,6 +351,96 @@ pub(crate) fn popup_card_layout(
         actions,
         variant: CardVariant::Popup,
     }
+}
+
+struct PopupCardHeaderLayout {
+    head: Rect2,
+    header_icon: Rect2,
+    app_name: Option<Rect2>,
+    summary: Rect2,
+    time: Rect2,
+    close: Rect2,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn popup_card_header_layout(
+    entry: &NotificationEntry,
+    style: &NotificationStyle,
+    now_sec: i64,
+    origin_x: f64,
+    origin_y: f64,
+    card_width: f64,
+    content_x: f64,
+    content_width: f64,
+) -> PopupCardHeaderLayout {
+    let head_x = content_x;
+    let head_y = origin_y + POPUP_CARD_PAD_Y;
+    let head = Rect2::new(head_x, head_y, content_width, POPUP_HEADER_HEIGHT);
+    let inner_x = content_x + POPUP_HEAD_PAD_X;
+    let header_icon = Rect2::new(
+        inner_x,
+        head_y + (POPUP_HEADER_HEIGHT - POPUP_HEADER_ICON) / 2.0,
+        POPUP_HEADER_ICON,
+        POPUP_HEADER_ICON,
+    );
+    let app_label = popup_app_name(entry);
+    let mut cursor_x = inner_x + POPUP_HEADER_ICON + POPUP_HEAD_GAP;
+    let app_name = if app_label.is_empty() {
+        None
+    } else {
+        let width = popup_text_width(&app_label, 12.0, TextStyleWeight::Normal);
+        let rect = Rect2::new(cursor_x, head_y, width, POPUP_HEADER_HEIGHT);
+        cursor_x += width + POPUP_HEAD_GAP;
+        Some(rect)
+    };
+    let time_text = relative_time(now_sec, entry.time);
+    let time_width = popup_text_width(&time_text, style.time_font_size, TextStyleWeight::Normal);
+    let close_x = origin_x + card_width - 28.0;
+    let time_right = (origin_x + card_width - 28.0 - POPUP_HEAD_GAP).max(cursor_x);
+    let time_x = (time_right - time_width).max(cursor_x);
+    let time = Rect2::new(time_x, head_y, time_width, POPUP_HEADER_HEIGHT);
+    let summary_right = (time_x - POPUP_HEAD_GAP).max(cursor_x);
+    let summary = Rect2::new(
+        cursor_x,
+        head_y,
+        (summary_right - cursor_x).max(1.0),
+        POPUP_HEADER_HEIGHT,
+    );
+    let close = Rect2::new(close_x, origin_y + POPUP_CARD_PAD_Y, 22.0, 22.0);
+    PopupCardHeaderLayout {
+        head,
+        header_icon,
+        app_name,
+        summary,
+        time,
+        close,
+    }
+}
+
+fn popup_action_layouts(
+    buttons: &[PopupButton],
+    action_rows: &[Vec<usize>],
+    origin_x: f64,
+    actions_top: f64,
+    shift: f64,
+) -> Vec<ActionLayout> {
+    let start_x = origin_x + POPUP_CARD_PAD_X + POPUP_ACTION_PAD_X + shift;
+    let mut actions = Vec::new();
+    for (line_index, row) in action_rows.iter().enumerate() {
+        let mut x = start_x;
+        let line_y = actions_top
+            + POPUP_ACTION_PAD_TOP
+            + line_index as f64 * (POPUP_BUTTON_HEIGHT + POPUP_ACTION_GAP);
+        for index in row {
+            let button = &buttons[*index];
+            actions.push(ActionLayout {
+                button: button.button.clone(),
+                rect: Rect2::new(x, line_y, button.width, POPUP_BUTTON_HEIGHT),
+            });
+            x += button.width + POPUP_ACTION_GAP;
+        }
+    }
+    actions
 }
 
 /// Pointer target inside the popup stack.
@@ -933,10 +983,8 @@ impl PopupSurfaceState {
 }
 
 /// Rounded-rectangle blur region for the visible popup cards.
-///
-/// The compositor blurs the whole layer-surface box on a rectangular layer;
-/// sending this region through `ext_background_effect_v1` limits the blur to
-/// the cards' painted rounded shapes without corner or gap backing.
+/// Sending this region through `ext_background_effect_v1` limits blur to the
+/// cards' painted rounded shapes without corner or gap backing.
 pub fn popup_blur_region(frame: &PopupFrame, radius: f64) -> InputRegion {
     let mut region = InputRegion::new();
     if !frame.visible {

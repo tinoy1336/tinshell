@@ -1,8 +1,6 @@
 //! Local wall-clock formatting for the greeter clock.
-//!
-//! strftime is not available in safe std, and the configured formats use a
-//! small set of keys. The timezone offset is read from the TZif file at
-//! `/etc/localtime` so the clock matches the system's local time.
+//! Reads the timezone offset from the TZif file at `/etc/localtime` so the clock
+//! matches system local time.
 
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};

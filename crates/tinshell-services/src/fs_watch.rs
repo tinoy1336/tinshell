@@ -1,9 +1,6 @@
 //! Minimal Linux inotify path watcher with bounded waits.
-//!
-//! Watches the target's parent directory and reports events that name the
-//! target entry, so atomic rename writes, direct writes and creat/delete are
-//! all observed without a polling loop. Callers keep a bounded safety poll so
-//! filesystems that do not emit change events still converge.
+//! Watches the target's parent directory for events naming the target entry so
+//! atomic rename writes, direct writes and creat/delete are observed.
 
 #![allow(unsafe_code)]
 

@@ -1,14 +1,6 @@
 //! Schema-driven app config store for tinshell v2.
-//!
-//! Config files live at `~/.config/tinshell/<app>.json` in production. The
-//! store merges live values over embedded defaults, validates batches and
-//! reloads atomically, and writes only keys the file already carried plus keys
-//! the session set. Closed schemas reject unknown keys; open schemas (annotate
-//! and notes) accept them at the root. Map objects stay open unless their
-//! schema sets `additionalProperties: false`.
-//!
-//! The live value tree keeps its shape: reads borrow `config()`, mutations
-//! return whether content changed, and no listener runs behind a borrow.
+//! Config files live at `~/.config/tinshell/<app>.json`. The store merges live
+//! values over defaults, validates atomically, and writes only carried or set keys.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -320,11 +312,8 @@ impl ConfigStore {
     }
 
     /// Write `source` reconciled against the file on disk.
-    ///
-    /// Keeps only paths the document records plus paths this session set,
-    /// preserving source key order. Touched objects are written whole. An
-    /// unparseable existing file is replaced by `source`. An absent file with
-    /// nothing touched is not created.
+    /// Keeps paths the document records plus paths this session set, in source
+    /// order. Unparseable files are replaced; absent untouched files are not created.
     pub fn queue_write(&mut self, source: &Value, set_paths: &[String]) -> Result<(), ConfigError> {
         for path in set_paths {
             self.session_sets.insert(path.clone());
@@ -358,11 +347,9 @@ impl ConfigStore {
     }
 }
 
-/// Define an app's config constants and wrappers from its schema and defaults files.
-///
+/// Define an app's config constants and wrappers from schema and defaults files.
 /// Expands to `APP`, `SCHEMA_JSON`, `DEFAULTS_JSON`, `schema()`, `defaults()` and
-/// `open(paths)`. Pass `path: |paths| ...` when the config file is not the app's
-/// default config path.
+/// `open(paths)`; pass `path: |paths| ...` for a non-default config path.
 #[macro_export]
 macro_rules! app_config {
     ($app:literal, $schema:literal, $defaults:literal) => {

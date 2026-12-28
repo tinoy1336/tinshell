@@ -1,8 +1,6 @@
 //! Length-prefixed JSON framing for command and applets sockets.
-//!
-//! Each frame is a 4-byte big-endian length followed by UTF-8 JSON. The length
-//! is checked before allocation so a hostile peer cannot reserve more than the
-//! frame limit.
+//! Each frame is a 4-byte big-endian length followed by UTF-8 JSON; length is
+//! checked before allocation against the frame limit.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;

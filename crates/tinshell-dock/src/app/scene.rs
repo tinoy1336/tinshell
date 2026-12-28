@@ -331,107 +331,7 @@ impl DockApp {
     pub fn update_clock_readouts(&mut self, now_ms: u64) {
         let now = now_ms as f64;
         let readout_mode = self.row.mode() != OverflowMode::Show;
-        let mut changed = false;
-        if readout_mode {
-            let volume = self
-                .live
-                .applet(APPLET_VOLUME)
-                .map(|applet| (applet.available, applet.reading, applet.kind.clone()));
-            if let Some((available, reading, kind)) = volume {
-                let device = available.then_some(kind.as_str());
-                let swapped = self.clock_lanes.volume_seen
-                    && device != self.clock_lanes.volume_device.as_deref();
-                if available {
-                    if self.clock_lanes.volume_device.as_deref() != Some(kind.as_str()) {
-                        self.clock_lanes.volume_device = Some(kind.clone());
-                    }
-                    self.clock_lanes.volume_seen = true;
-                    let colour = {
-                        let kind = SpeakerKind::parse(&kind).unwrap_or(SpeakerKind::Speaker);
-                        let colours = &self.typed_config.appearance.ring_colours;
-                        colours
-                            .volume_by_type
-                            .get(kind.as_str())
-                            .copied()
-                            .unwrap_or(colours.volume)
-                    };
-                    if swapped {
-                        self.clock_timeline.show_readout(
-                            reading,
-                            ReadoutSource::Volume,
-                            now,
-                            &self.typed_config,
-                        );
-                        self.clock_lanes.volume_baseline = Some(reading);
-                        self.arm_clock_transient(ReadoutSource::Volume, reading, colour, now_ms);
-                        changed = true;
-                    } else if self.clock_lanes.volume_baseline != Some(reading) {
-                        let first = self.clock_lanes.volume_baseline.is_none();
-                        self.clock_lanes.volume_baseline = Some(reading);
-                        if !first {
-                            self.clock_timeline.show_readout(
-                                reading,
-                                ReadoutSource::Volume,
-                                now,
-                                &self.typed_config,
-                            );
-                            self.arm_clock_transient(
-                                ReadoutSource::Volume,
-                                reading,
-                                colour,
-                                now_ms,
-                            );
-                            changed = true;
-                        }
-                    }
-                } else if self.clock_lanes.volume_device.is_some() {
-                    self.clock_lanes.volume_device = None;
-                }
-            }
-            if let Some(applet) = self.live.applet(APPLET_BRIGHTNESS) {
-                let reading = applet.reading;
-                match self.clock_lanes.brightness_baseline {
-                    None => self.clock_lanes.brightness_baseline = Some(reading),
-                    Some(previous) if (previous - reading).abs() < 0.001 => {}
-                    Some(_) => {
-                        self.clock_lanes.brightness_baseline = Some(reading);
-                        self.clock_timeline.show_readout(
-                            reading,
-                            ReadoutSource::Brightness,
-                            now,
-                            &self.typed_config,
-                        );
-                        let colour = self.typed_config.appearance.ring_colours.brightness;
-                        self.arm_clock_transient(
-                            ReadoutSource::Brightness,
-                            reading,
-                            colour,
-                            now_ms,
-                        );
-                        changed = true;
-                    }
-                }
-            }
-            let charged =
-                tinshell_applets::domains::battery::battery_ac_state(&self.models.battery.status);
-            if let Some(previous) = self.clock_lanes.last_ac.as_deref()
-                && let Some(current) = charged
-                && current != previous
-            {
-                self.clock_timeline.show_readout(
-                    self.models.battery.percentage,
-                    ReadoutSource::Battery,
-                    now,
-                    &self.typed_config,
-                );
-                changed = true;
-            }
-            if let Some(current) = charged
-                && self.clock_lanes.last_ac.as_deref() != Some(current)
-            {
-                self.clock_lanes.last_ac = Some(current.to_string());
-            }
-        }
+        let mut changed = readout_mode && self.update_clock_readout_sources(now, now_ms);
         self.advance_clock_notch_values(now_ms);
         if let Some(transient) = &self.clock_lanes.transient
             && now >= transient.until_ms
@@ -461,6 +361,115 @@ impl DockApp {
         state.notch_layers = self.clock.notch_layers.take();
         state.text_layers = self.clock.text_layers.take();
         state.recording_pulse = self.clock.recording_pulse;
+        let rebuild_text = self.apply_clock_text_fade(&state, now);
+        self.clock = state;
+        self.update_clock_dial(now);
+        if rebuild_text {
+            self.clock.text_layers = Some(
+                self.clock_text_fade
+                    .layers()
+                    .into_iter()
+                    .map(|(state, alpha)| TextLayer {
+                        lines: state.lines,
+                        alpha,
+                    })
+                    .collect(),
+            );
+        }
+    }
+    fn update_clock_readout_sources(&mut self, now: f64, now_ms: u64) -> bool {
+        let mut changed = false;
+        let volume = self
+            .live
+            .applet(APPLET_VOLUME)
+            .map(|applet| (applet.available, applet.reading, applet.kind.clone()));
+        if let Some((available, reading, kind)) = volume {
+            let device = available.then_some(kind.as_str());
+            let swapped =
+                self.clock_lanes.volume_seen && device != self.clock_lanes.volume_device.as_deref();
+            if available {
+                if self.clock_lanes.volume_device.as_deref() != Some(kind.as_str()) {
+                    self.clock_lanes.volume_device = Some(kind.clone());
+                }
+                self.clock_lanes.volume_seen = true;
+                let colour = {
+                    let kind = SpeakerKind::parse(&kind).unwrap_or(SpeakerKind::Speaker);
+                    let colours = &self.typed_config.appearance.ring_colours;
+                    colours
+                        .volume_by_type
+                        .get(kind.as_str())
+                        .copied()
+                        .unwrap_or(colours.volume)
+                };
+                if swapped {
+                    self.clock_timeline.show_readout(
+                        reading,
+                        ReadoutSource::Volume,
+                        now,
+                        &self.typed_config,
+                    );
+                    self.clock_lanes.volume_baseline = Some(reading);
+                    self.arm_clock_transient(ReadoutSource::Volume, reading, colour, now_ms);
+                    changed = true;
+                } else if self.clock_lanes.volume_baseline != Some(reading) {
+                    let first = self.clock_lanes.volume_baseline.is_none();
+                    self.clock_lanes.volume_baseline = Some(reading);
+                    if !first {
+                        self.clock_timeline.show_readout(
+                            reading,
+                            ReadoutSource::Volume,
+                            now,
+                            &self.typed_config,
+                        );
+                        self.arm_clock_transient(ReadoutSource::Volume, reading, colour, now_ms);
+                        changed = true;
+                    }
+                }
+            } else if self.clock_lanes.volume_device.is_some() {
+                self.clock_lanes.volume_device = None;
+            }
+        }
+        if let Some(applet) = self.live.applet(APPLET_BRIGHTNESS) {
+            let reading = applet.reading;
+            match self.clock_lanes.brightness_baseline {
+                None => self.clock_lanes.brightness_baseline = Some(reading),
+                Some(previous) if (previous - reading).abs() < 0.001 => {}
+                Some(_) => {
+                    self.clock_lanes.brightness_baseline = Some(reading);
+                    self.clock_timeline.show_readout(
+                        reading,
+                        ReadoutSource::Brightness,
+                        now,
+                        &self.typed_config,
+                    );
+                    let colour = self.typed_config.appearance.ring_colours.brightness;
+                    self.arm_clock_transient(ReadoutSource::Brightness, reading, colour, now_ms);
+                    changed = true;
+                }
+            }
+        }
+        let charged =
+            tinshell_applets::domains::battery::battery_ac_state(&self.models.battery.status);
+        if let Some(previous) = self.clock_lanes.last_ac.as_deref()
+            && let Some(current) = charged
+            && current != previous
+        {
+            self.clock_timeline.show_readout(
+                self.models.battery.percentage,
+                ReadoutSource::Battery,
+                now,
+                &self.typed_config,
+            );
+            changed = true;
+        }
+        if let Some(current) = charged
+            && self.clock_lanes.last_ac.as_deref() != Some(current)
+        {
+            self.clock_lanes.last_ac = Some(current.to_string());
+        }
+        changed
+    }
+    fn apply_clock_text_fade(&mut self, state: &ClockState, now: f64) -> bool {
         let identity = match self.clock_timeline.readout_source() {
             Some(source) => DialTextIdentity::Readout(source),
             None => DialTextIdentity::Time,
@@ -509,13 +518,13 @@ impl DockApp {
         let mut rebuild_text = state.text_layers.is_none() || self.clock_text_fade.is_animating();
         if same_identity {
             if !same_lines {
-                let lines = build_lines(&state);
+                let lines = build_lines(state);
                 self.clock_text_fade
                     .replace_state(DialTextState { lines, identity });
                 rebuild_text = true;
             }
         } else {
-            let lines = build_lines(&state);
+            let lines = build_lines(state);
             self.clock_text_fade.set_state(
                 DialTextState { lines, identity },
                 now,
@@ -528,20 +537,7 @@ impl DockApp {
             self.clock_text_fade.advance(now);
             rebuild_text = true;
         }
-        self.clock = state;
-        self.update_clock_dial(now);
-        if rebuild_text {
-            self.clock.text_layers = Some(
-                self.clock_text_fade
-                    .layers()
-                    .into_iter()
-                    .map(|(state, alpha)| TextLayer {
-                        lines: state.lines,
-                        alpha,
-                    })
-                    .collect(),
-            );
-        }
+        rebuild_text
     }
     /// Publish the dial rim bands for the current mode and transient lane.
     pub fn update_clock_dial(&mut self, now_ms: f64) {

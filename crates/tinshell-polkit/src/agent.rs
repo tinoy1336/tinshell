@@ -188,7 +188,7 @@ pub struct PromptSession {
 /// Result of accepting a BeginAuthentication call.
 #[derive(Debug, Default)]
 pub struct BeginDecision {
-    /// Previously open cookie cancelled by this call.
+    /// Open cookie cancelled by this call.
     pub superseded_cookie: Option<String>,
     /// Prompt to open for the new cookie, absent when no unix-user identity
     /// answered the request.
@@ -214,9 +214,8 @@ struct ActiveAuth {
 }
 
 /// State machine for one in-flight authentication.
-///
-/// The BeginAuthentication reply stays held until the helper outcome arrives
-/// or the request is cancelled. Every path answers exactly once.
+/// The BeginAuthentication reply stays held until the helper outcome or cancel;
+/// every path answers exactly once.
 pub struct AuthEngine {
     shared: Arc<AgentShared>,
     current: Option<ActiveAuth>,
@@ -309,9 +308,8 @@ impl AuthEngine {
     }
 
     /// Finish authentication from the helper conversation result.
-    ///
-    /// Returns true when the result belonged to the active cookie and the
-    /// held reply was answered.
+    /// Returns true when the result belonged to the active cookie and the held
+    /// reply was answered.
     pub fn helper_finished(
         &mut self,
         cookie: &str,

@@ -121,10 +121,8 @@ pub fn exit_code_for_reply(reply: &Reply) -> i32 {
 }
 
 /// Validate a command namespace token.
-///
-/// Namespaces start with a lowercase letter and continue with lowercase
-/// letters, digits or hyphens. App names, `applets` and `lazy` follow this
-/// form; instance quit is `Call::Quit`, not a namespace.
+/// Namespaces start with a lowercase letter and continue with lowercase letters,
+/// digits or hyphens; instance quit is `Call::Quit`, not a namespace.
 pub fn validate_namespace(namespace: &str) -> bool {
     let mut chars = namespace.chars();
     let Some(first) = chars.next() else {

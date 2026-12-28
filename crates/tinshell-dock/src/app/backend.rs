@@ -48,6 +48,140 @@ impl DockApp {
             return;
         }
         let config = self.typed_config.clone();
+        if self.apply_wifi_update(update, &config, now_ms) {
+            return;
+        }
+        if self.apply_bluetooth_update(update, &config, now, now_ms) {
+            return;
+        }
+        if self.apply_system_update(update, &config, now, now_ms) {
+            return;
+        }
+        for applet in &mut self.mounted_applets {
+            applet.on_backend_update(update);
+        }
+    }
+    fn apply_wifi_update(
+        &mut self,
+        update: &BackendUpdate,
+        config: &DockConfig,
+        now_ms: u64,
+    ) -> bool {
+        match update.member.as_str() {
+            "subscribeWifiStatus" if update.domain == APPLET_WIFI => {
+                self.models.refresh_group(
+                    &mut self.backend,
+                    config,
+                    APPLET_WIFI,
+                    now_ms,
+                    None,
+                    None,
+                );
+                if self.menus.open == Some(MenuKind::Wifi) {
+                    self.models.refresh_wifi_menu(&mut self.backend);
+                }
+            }
+            "scanWifiNetworks" if update.domain == APPLET_WIFI => {
+                self.models.apply_wifi_networks(&update.value);
+            }
+            "savedSsidList" if update.domain == APPLET_WIFI => {
+                self.models.apply_wifi_saved(&update.value);
+            }
+            "wifiActionResult" if update.domain == APPLET_WIFI => {
+                self.models.apply_wifi_action_result(
+                    &update.value,
+                    &mut self.backend,
+                    config,
+                    now_ms,
+                );
+                if self.menus.open == Some(MenuKind::Wifi) {
+                    self.models.refresh_wifi_menu(&mut self.backend);
+                }
+            }
+            "wifiStatus" if update.domain == APPLET_WIFI => {
+                self.models.apply_wifi_status_update(
+                    &update.value,
+                    &mut self.backend,
+                    config,
+                    now_ms,
+                );
+                let _ = self.sync_model_visibility();
+            }
+            _ => return false,
+        }
+        self.refresh_live_samples();
+        true
+    }
+    fn apply_bluetooth_update(
+        &mut self,
+        update: &BackendUpdate,
+        config: &DockConfig,
+        now: f64,
+        now_ms: u64,
+    ) -> bool {
+        if update.domain != APPLET_BLUETOOTH {
+            return false;
+        }
+        match update.member.as_str() {
+            "subscribeBluetoothStatus" => {
+                self.models.refresh_group(
+                    &mut self.backend,
+                    config,
+                    APPLET_BLUETOOTH,
+                    now_ms,
+                    None,
+                    None,
+                );
+                if self.menus.open == Some(MenuKind::Bluetooth) {
+                    self.models.refresh_bluetooth_menu(&mut self.backend);
+                }
+            }
+            "bluetoothStatus" => {
+                self.models
+                    .apply_bluetooth_status_update(&update.value, config, now);
+                let _ = self.sync_model_visibility();
+            }
+            "adapterDiscovering" => {
+                if let Some(discovering) = update.value.as_bool() {
+                    self.models
+                        .apply_bluetooth_discovering(discovering, config, now);
+                    let _ = self.sync_model_visibility();
+                }
+            }
+            "adapterExists" => {
+                if let Some(exists) = update.value.as_bool() {
+                    self.models.apply_bluetooth_adapter_exists(
+                        exists,
+                        &mut self.backend,
+                        config,
+                        now,
+                    );
+                    let _ = self.sync_model_visibility();
+                }
+            }
+            "listBluetoothDevices" => {
+                self.models.apply_bluetooth_devices(&update.value);
+            }
+            "bluetoothActionResult" => {
+                self.models.apply_bluetooth_action_result(
+                    &update.value,
+                    &mut self.backend,
+                    config,
+                    now,
+                );
+            }
+            _ => return false,
+        }
+        self.refresh_live_samples();
+        true
+    }
+    fn apply_system_update(
+        &mut self,
+        update: &BackendUpdate,
+        config: &DockConfig,
+        now: f64,
+        now_ms: u64,
+    ) -> bool {
         match (update.domain.as_str(), update.member.as_str()) {
             (APPLET_WORKSPACES, "onWorkspaceEvents") => {
                 let id = update
@@ -62,128 +196,20 @@ impl DockApp {
                     self.models
                         .workspaces
                         .slider
-                        .apply(reading, now, &config, false, false);
+                        .apply(reading, now, config, false, false);
                 } else {
                     self.models.refresh_group(
                         &mut self.backend,
-                        &config,
+                        config,
                         APPLET_WORKSPACES,
                         now_ms,
                         None,
                         None,
                     );
                 }
-                self.refresh_live_samples();
-                return;
-            }
-            (APPLET_WIFI, "subscribeWifiStatus") => {
-                self.models.refresh_group(
-                    &mut self.backend,
-                    &config,
-                    APPLET_WIFI,
-                    now_ms,
-                    None,
-                    None,
-                );
-                if self.menus.open == Some(MenuKind::Wifi) {
-                    self.models.refresh_wifi_menu(&mut self.backend);
-                }
-                self.refresh_live_samples();
-                return;
-            }
-            (APPLET_WIFI, "scanWifiNetworks") => {
-                self.models.apply_wifi_networks(&update.value);
-                self.refresh_live_samples();
-                return;
-            }
-            (APPLET_WIFI, "savedSsidList") => {
-                self.models.apply_wifi_saved(&update.value);
-                self.refresh_live_samples();
-                return;
-            }
-            (APPLET_WIFI, "wifiActionResult") => {
-                self.models.apply_wifi_action_result(
-                    &update.value,
-                    &mut self.backend,
-                    &config,
-                    now_ms,
-                );
-                if self.menus.open == Some(MenuKind::Wifi) {
-                    self.models.refresh_wifi_menu(&mut self.backend);
-                }
-                self.refresh_live_samples();
-                return;
-            }
-            (APPLET_BLUETOOTH, "subscribeBluetoothStatus") => {
-                self.models.refresh_group(
-                    &mut self.backend,
-                    &config,
-                    APPLET_BLUETOOTH,
-                    now_ms,
-                    None,
-                    None,
-                );
-                if self.menus.open == Some(MenuKind::Bluetooth) {
-                    self.models.refresh_bluetooth_menu(&mut self.backend);
-                }
-                self.refresh_live_samples();
-                return;
-            }
-            (APPLET_BLUETOOTH, "bluetoothStatus") => {
-                self.models
-                    .apply_bluetooth_status_update(&update.value, &config, now);
-                let _ = self.sync_model_visibility();
-                self.refresh_live_samples();
-                return;
-            }
-            (APPLET_BLUETOOTH, "adapterDiscovering") => {
-                if let Some(discovering) = update.value.as_bool() {
-                    self.models
-                        .apply_bluetooth_discovering(discovering, &config, now);
-                    let _ = self.sync_model_visibility();
-                    self.refresh_live_samples();
-                }
-                return;
-            }
-            (APPLET_BLUETOOTH, "adapterExists") => {
-                if let Some(exists) = update.value.as_bool() {
-                    self.models.apply_bluetooth_adapter_exists(
-                        exists,
-                        &mut self.backend,
-                        &config,
-                        now,
-                    );
-                    let _ = self.sync_model_visibility();
-                    self.refresh_live_samples();
-                }
-                return;
-            }
-            (APPLET_BLUETOOTH, "listBluetoothDevices") => {
-                self.models.apply_bluetooth_devices(&update.value);
-                self.refresh_live_samples();
-                return;
-            }
-            (APPLET_BLUETOOTH, "bluetoothActionResult") => {
-                self.models.apply_bluetooth_action_result(
-                    &update.value,
-                    &mut self.backend,
-                    &config,
-                    now,
-                );
-                self.refresh_live_samples();
-                return;
             }
             ("power-profile", "onProfileChanged") => {
-                self.models.refresh_group(
-                    &mut self.backend,
-                    &config,
-                    APPLET_PERFORMANCE,
-                    now_ms,
-                    None,
-                    None,
-                );
-                self.refresh_live_samples();
-                return;
+                self.refresh_applet_group(APPLET_PERFORMANCE, config, now_ms, false)
             }
             ("tablet", "onTabletChange") => {
                 let tablet = update
@@ -192,75 +218,49 @@ impl DockApp {
                     .and_then(Value::as_array)
                     .and_then(|events| events.first())
                     .and_then(Value::as_bool);
-                if let Some(tablet) = tablet {
-                    self.models.tablet = tablet;
-                    self.models.tablet_seeded = true;
-                    self.models.keyboard.tablet_active = tablet;
-                    if tablet && self.models.keyboard.show_mode.is_empty() {
-                        self.models.keyboard.show_mode = "auto".to_string();
-                    }
-                    self.sync_model_visibility();
-                    self.refresh_live_samples();
+                let Some(tablet) = tablet else {
+                    return true;
+                };
+                self.models.tablet = tablet;
+                self.models.tablet_seeded = true;
+                self.models.keyboard.tablet_active = tablet;
+                if tablet && self.models.keyboard.show_mode.is_empty() {
+                    self.models.keyboard.show_mode = "auto".to_string();
                 }
-                return;
+                self.sync_model_visibility();
             }
             (APPLET_POWER, "isInhibitActive") => {
-                if let Some(active) = update.value.as_bool() {
-                    self.models.lock_session.apply_inhibit_status(active, true);
-                    let _ = self.sync_model_visibility();
-                    self.refresh_live_samples();
-                }
-                return;
+                let Some(active) = update.value.as_bool() else {
+                    return true;
+                };
+                self.models.lock_session.apply_inhibit_status(active, true);
+                let _ = self.sync_model_visibility();
             }
             ("notifications", "isDndEnabled") | ("notifications", "dndEnabled") => {
-                if let Some(enabled) = update.value.as_bool() {
-                    self.models.lock_session.apply_dnd_state(enabled);
-                    self.refresh_live_samples();
-                }
-                return;
+                let Some(enabled) = update.value.as_bool() else {
+                    return true;
+                };
+                self.models.lock_session.apply_dnd_state(enabled);
             }
             (APPLET_POWER, "powerActionResult") => {
-                if update.value.get("action").and_then(Value::as_str) == Some("inhibit") {
-                    let ok = update
-                        .value
-                        .get("ok")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let inhibit = update.value.get("inhibit").and_then(Value::as_bool);
-                    self.models.lock_session.resolve_inhibit_result(ok, inhibit);
-                    let _ = self.sync_model_visibility();
-                    self.refresh_live_samples();
+                if update.value.get("action").and_then(Value::as_str) != Some("inhibit") {
+                    return true;
                 }
-                return;
+                let ok = update
+                    .value
+                    .get("ok")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let inhibit = update.value.get("inhibit").and_then(Value::as_bool);
+                self.models.lock_session.resolve_inhibit_result(ok, inhibit);
+                let _ = self.sync_model_visibility();
             }
             ("mpris", "mprisState") => {
-                self.models.apply_media_update(&update.value, &config, now);
-                self.refresh_live_samples();
-                return;
-            }
-            (APPLET_WIFI, "wifiStatus") => {
-                self.models.apply_wifi_status_update(
-                    &update.value,
-                    &mut self.backend,
-                    &config,
-                    now_ms,
-                );
-                let _ = self.sync_model_visibility();
-                self.refresh_live_samples();
-                return;
+                self.models.apply_media_update(&update.value, config, now);
             }
             (APPLET_BATTERY, "chargeThresholdStore.changed")
             | (APPLET_BATTERY, "pluggedSinceStore.changed") => {
-                self.models.refresh_group(
-                    &mut self.backend,
-                    &config,
-                    APPLET_BATTERY,
-                    now_ms,
-                    self.live.panel.name.as_deref(),
-                    None,
-                );
-                self.refresh_live_samples();
-                return;
+                self.refresh_panel_applet_group(APPLET_BATTERY, config, now_ms);
             }
             (APPLET_SCREENGRAB, "recordingState") => {
                 let recording = update
@@ -268,55 +268,44 @@ impl DockApp {
                     .get("recording")
                     .and_then(Value::as_bool)
                     .or_else(|| update.value.as_bool());
-                if let Some(recording) = recording {
-                    self.models.apply_recording_state(recording, now);
-                    let _ = self.sync_model_visibility();
-                    self.refresh_live_samples();
-                }
-                return;
+                let Some(recording) = recording else {
+                    return true;
+                };
+                self.models.apply_recording_state(recording, now);
+                let _ = self.sync_model_visibility();
             }
             (APPLET_SCREENGRAB, "showDockState") => {
                 self.sync_capture_visibility(now);
-                self.refresh_live_samples();
-                return;
             }
             ("tlp", "tlpProfile") => {
-                self.models.refresh_group(
-                    &mut self.backend,
-                    &config,
-                    APPLET_PERFORMANCE,
-                    now_ms,
-                    self.live.panel.name.as_deref(),
-                    None,
-                );
-                self.models.refresh_group(
-                    &mut self.backend,
-                    &config,
-                    APPLET_BATTERY,
-                    now_ms,
-                    self.live.panel.name.as_deref(),
-                    None,
-                );
-                self.refresh_live_samples();
-                return;
+                self.refresh_panel_applet_group(APPLET_PERFORMANCE, config, now_ms);
+                self.refresh_panel_applet_group(APPLET_BATTERY, config, now_ms);
             }
             ("power-profile", "readProfile") => {
-                self.models.refresh_group(
-                    &mut self.backend,
-                    &config,
-                    APPLET_PERFORMANCE,
-                    now_ms,
-                    self.live.panel.name.as_deref(),
-                    None,
-                );
-                self.refresh_live_samples();
-                return;
+                self.refresh_panel_applet_group(APPLET_PERFORMANCE, config, now_ms);
             }
-            _ => {}
+            _ => return false,
         }
-        for applet in &mut self.mounted_applets {
-            applet.on_backend_update(update);
-        }
+        self.refresh_live_samples();
+        true
+    }
+    fn refresh_applet_group(
+        &mut self,
+        applet: &str,
+        config: &DockConfig,
+        now_ms: u64,
+        panel_scoped: bool,
+    ) {
+        let panel_name = if panel_scoped {
+            self.live.panel.name.as_deref()
+        } else {
+            None
+        };
+        self.models
+            .refresh_group(&mut self.backend, config, applet, now_ms, panel_name, None);
+    }
+    fn refresh_panel_applet_group(&mut self, applet: &str, config: &DockConfig, now_ms: u64) {
+        self.refresh_applet_group(applet, config, now_ms, true);
     }
     /// Apply a volume reading to the live volume applet state.
     pub fn apply_volume_state(&mut self, state: &VolumeState, now_ms: f64) {

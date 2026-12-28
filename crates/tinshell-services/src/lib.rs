@@ -1,13 +1,6 @@
 //! Service clients and protocol interfaces for tinshell v2.
-//!
-//! This crate owns the fixed external names for D-Bus services, the PAM
-//! authentication wrapper, the Hyprland command and event socket client, the
-//! systemd command builders, and the client traits apps use to call
-//! notifications, portal and polkit. Command routing lives in
-//! `tinshell-ipc` (`RouterIo`).
-//!
-//! Production names match the names other software already knows. Development
-//! names carry a tag and never match production names.
+//! Owns fixed D-Bus names, PAM, Hyprland, systemd command builders and the
+//! client traits for notifications, portal and polkit; routing lives in `tinshell-ipc`.
 
 pub mod auth;
 pub mod dbus;

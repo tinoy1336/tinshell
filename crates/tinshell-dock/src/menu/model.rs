@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::APPLET_KEYBOARD;
+use crate::config::{APPLET_KEYBOARD, IconsConfig, ScreengrabConfig};
 
 fn wifi_glyph(config: &DockConfig, signal: f64) -> String {
     let icons = &config.appearance.icons;
@@ -650,53 +650,77 @@ fn screengrab_quality_label(quality: &str) -> String {
     }
 }
 
+fn screengrab_on_off(value: bool) -> String {
+    if value { "On" } else { "Off" }.to_string()
+}
+
+fn screengrab_entry_row(
+    edit: Option<&MenuEdit>,
+    label: &str,
+    label_is_emoji: bool,
+    field: ScreengrabField,
+    value: String,
+    placeholder: &str,
+) -> (RowKind, Option<MenuAction>) {
+    let (value, focused, cursor, selection) = match edit.filter(|edit| edit.field == field) {
+        Some(edit) => (
+            edit.buffer.text().to_string(),
+            true,
+            Some(edit.buffer.cursor()),
+            edit.buffer.selection(),
+        ),
+        None => (value, false, None, None),
+    };
+    (
+        RowKind::Entry {
+            label: label.to_string(),
+            label_is_emoji,
+            value,
+            placeholder: Some(placeholder.to_string()),
+            hovered: false,
+            focused,
+            cursor,
+            selection,
+        },
+        Some(MenuAction::SgEdit { field }),
+    )
+}
+
 /// Build screengrab settings rows and bindings from live config.
 pub(crate) fn screengrab_settings_model(
     config: &DockConfig,
     hovered_row: Option<usize>,
     edit: Option<&MenuEdit>,
 ) -> MenuModel {
-    let icons = &config.appearance.icons;
-    let sg = &config.screengrab;
     let mut model = MenuModel {
         rows: Vec::new(),
         bindings: Vec::new(),
         spinner_angle: 0.0,
     };
-    let on_off = |value: bool| if value { "On" } else { "Off" }.to_string();
-    let entry_row = |label: &str,
-                     label_is_emoji: bool,
-                     field: ScreengrabField,
-                     value: String,
-                     placeholder: &str|
-     -> (RowKind, Option<MenuAction>) {
-        let (value, focused, cursor, selection) = match edit.filter(|edit| edit.field == field) {
-            Some(edit) => (
-                edit.buffer.text().to_string(),
-                true,
-                Some(edit.buffer.cursor()),
-                edit.buffer.selection(),
-            ),
-            None => (value, false, None, None),
-        };
-        (
-            RowKind::Entry {
-                label: label.to_string(),
-                label_is_emoji,
-                value,
-                placeholder: Some(placeholder.to_string()),
-                hovered: false,
-                focused,
-                cursor,
-                selection,
-            },
-            Some(MenuAction::SgEdit { field }),
-        )
-    };
-    push_screengrab_entry(
+    push_screengrab_storage_rows(
         &mut model,
         hovered_row,
-        &entry_row(
+        edit,
+        &config.appearance.icons,
+        &config.screengrab,
+    );
+    push_screengrab_video_rows(&mut model, hovered_row, edit, &config.screengrab);
+    push_screengrab_behavior_rows(&mut model, hovered_row, edit, &config.screengrab);
+    model
+}
+
+fn push_screengrab_storage_rows(
+    model: &mut MenuModel,
+    hovered_row: Option<usize>,
+    edit: Option<&MenuEdit>,
+    icons: &IconsConfig,
+    sg: &ScreengrabConfig,
+) {
+    push_screengrab_entry(
+        model,
+        hovered_row,
+        &screengrab_entry_row(
+            edit,
             &icons.screengrab_storage,
             true,
             ScreengrabField::Dir,
@@ -705,7 +729,7 @@ pub(crate) fn screengrab_settings_model(
         ),
     );
     push_screengrab_cycle(
-        &mut model,
+        model,
         hovered_row,
         "Still format",
         sg.format.to_uppercase(),
@@ -713,9 +737,10 @@ pub(crate) fn screengrab_settings_model(
     );
     if sg.format.eq_ignore_ascii_case("jpg") || sg.format.eq_ignore_ascii_case("jpeg") {
         push_screengrab_entry(
-            &mut model,
+            model,
             hovered_row,
-            &entry_row(
+            &screengrab_entry_row(
+                edit,
                 "JPEG quality",
                 false,
                 ScreengrabField::JpegQuality,
@@ -724,17 +749,26 @@ pub(crate) fn screengrab_settings_model(
             ),
         );
     }
+}
+
+fn push_screengrab_video_rows(
+    model: &mut MenuModel,
+    hovered_row: Option<usize>,
+    edit: Option<&MenuEdit>,
+    sg: &ScreengrabConfig,
+) {
     push_screengrab_cycle(
-        &mut model,
+        model,
         hovered_row,
         "Video codec",
         screengrab_codec_label(&sg.codec),
         "codec",
     );
     push_screengrab_entry(
-        &mut model,
+        model,
         hovered_row,
-        &entry_row(
+        &screengrab_entry_row(
+            edit,
             "Frame rate",
             false,
             ScreengrabField::FrameRate,
@@ -743,34 +777,43 @@ pub(crate) fn screengrab_settings_model(
         ),
     );
     push_screengrab_cycle(
-        &mut model,
+        model,
         hovered_row,
         "Video quality",
         screengrab_quality_label(&sg.video_quality),
         "videoQuality",
     );
     push_screengrab_toggle(
-        &mut model,
+        model,
         hovered_row,
         "Record audio",
-        on_off(sg.audio),
+        screengrab_on_off(sg.audio),
         "audio",
     );
     push_screengrab_toggle(
-        &mut model,
+        model,
         hovered_row,
         "Hardware encode (VAAPI)",
-        on_off(sg.hw_encode),
+        screengrab_on_off(sg.hw_encode),
         "hwEncode",
     );
     push_menu_info(
-        &mut model,
+        model,
         "H.264/VP9/AV1 encode on the AMD iGPU; CPU fallback if the device fails",
     );
+}
+
+fn push_screengrab_behavior_rows(
+    model: &mut MenuModel,
+    hovered_row: Option<usize>,
+    edit: Option<&MenuEdit>,
+    sg: &ScreengrabConfig,
+) {
     push_screengrab_entry(
-        &mut model,
+        model,
         hovered_row,
-        &entry_row(
+        &screengrab_entry_row(
+            edit,
             "Filename",
             false,
             ScreengrabField::NameTemplate,
@@ -778,35 +821,35 @@ pub(crate) fn screengrab_settings_model(
             "capture-%Y%m%d-%H%M%S",
         ),
     );
-    push_menu_info(&mut model, "Example: capture-20260101-120000.png");
+    push_menu_info(model, "Example: capture-20260101-120000.png");
     push_screengrab_toggle(
-        &mut model,
+        model,
         hovered_row,
         "Capture cursor (stills)",
-        on_off(sg.cursor),
+        screengrab_on_off(sg.cursor),
         "cursor",
     );
     push_menu_info(
-        &mut model,
+        model,
         "Cursor is stills-only — wf-recorder 0.6 has no cursor capture",
     );
     push_screengrab_toggle(
-        &mut model,
+        model,
         hovered_row,
         "Notify on capture",
-        on_off(sg.notify),
+        screengrab_on_off(sg.notify),
         "notify",
     );
     push_screengrab_toggle(
-        &mut model,
+        model,
         hovered_row,
         "Show dock",
-        on_off(sg.show_dock),
+        screengrab_on_off(sg.show_dock),
         "showDock",
     );
     let index = model.rows.len();
     push_menu_row(
-        &mut model,
+        model,
         row_menu(
             None,
             "Reset to defaults",
@@ -820,7 +863,6 @@ pub(crate) fn screengrab_settings_model(
         Some(MenuAction::SgReset),
         None,
     );
-    model
 }
 
 fn push_screengrab_entry(
