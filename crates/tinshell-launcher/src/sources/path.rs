@@ -230,4 +230,37 @@ mod tests {
         assert_eq!(parent_of("/a/b"), "/a");
         assert_eq!(basename("/a/b"), "b");
     }
+
+    #[test]
+    fn file_description_names_mimeapps_default_app() {
+        let root = std::env::temp_dir().join(format!(
+            "tinshell-launcher-path-default-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let apps = root.join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::write(
+            apps.join("chromium.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Chromium\nMimeType=text/html;\nExec=chromium %u\n",
+        )
+        .unwrap();
+        std::fs::write(
+            apps.join("firefox.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Firefox\nMimeType=text/html;\nExec=firefox %u\n",
+        )
+        .unwrap();
+        let mimeapps = root.join("mimeapps.list");
+        std::fs::write(
+            &mimeapps,
+            "[Default Applications]\ntext/html=firefox.desktop\n",
+        )
+        .unwrap();
+        let index = AppIndex::from_dir_with_mimeapps(&apps, &[mimeapps]);
+        assert_eq!(
+            description(&index, false, Some("text/html")),
+            "open with Firefox"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

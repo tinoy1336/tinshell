@@ -26,31 +26,116 @@ pub struct AppEntry {
     pub terminal: bool,
 }
 
-/// Indexed visible desktop entries.
+/// Indexed visible desktop entries and their configured default handlers.
 #[derive(Debug, Clone, Default)]
 pub struct AppIndex {
     pub entries: Vec<AppEntry>,
+    pub defaults: HashMap<String, Vec<String>>,
 }
 
 fn parse_bool(value: &str) -> bool {
     value.trim().eq_ignore_ascii_case("true")
 }
 
+fn data_dirs() -> Vec<PathBuf> {
+    match std::env::var("XDG_DATA_DIRS") {
+        Ok(extra) if !extra.is_empty() => extra
+            .split(':')
+            .filter(|part| !part.is_empty())
+            .map(PathBuf::from)
+            .collect(),
+        _ => vec![
+            PathBuf::from("/usr/local/share"),
+            PathBuf::from("/usr/share"),
+        ],
+    }
+}
+
+fn config_dirs() -> Vec<PathBuf> {
+    match std::env::var("XDG_CONFIG_DIRS") {
+        Ok(extra) if !extra.is_empty() => extra
+            .split(':')
+            .filter(|part| !part.is_empty())
+            .map(PathBuf::from)
+            .collect(),
+        _ => vec![PathBuf::from("/etc/xdg")],
+    }
+}
+
 fn desktop_dirs(paths: &tinshell_paths::Paths) -> Vec<PathBuf> {
     let mut dirs = vec![paths.data_home.join("applications")];
-    if let Ok(extra) = std::env::var("XDG_DATA_DIRS")
-        && !extra.is_empty()
-    {
-        for part in extra.split(':') {
-            if !part.is_empty() {
-                dirs.push(PathBuf::from(part).join("applications"));
-            }
-        }
-    } else {
-        dirs.push(PathBuf::from("/usr/local/share/applications"));
-        dirs.push(PathBuf::from("/usr/share/applications"));
+    for dir in data_dirs() {
+        dirs.push(dir.join("applications"));
     }
     dirs
+}
+
+fn mimeapps_names(desktops: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = desktops
+        .iter()
+        .map(|desktop| format!("{}-mimeapps.list", desktop.to_lowercase()))
+        .collect();
+    names.push("mimeapps.list".to_string());
+    names
+}
+
+fn mimeapps_paths(paths: &tinshell_paths::Paths, desktops: &[String]) -> Vec<PathBuf> {
+    let names = mimeapps_names(desktops);
+    let mut files = Vec::new();
+    for dir in std::iter::once(paths.config_home.clone()).chain(config_dirs()) {
+        for name in &names {
+            files.push(dir.join(name));
+        }
+    }
+    let applications = std::iter::once(paths.data_home.join("applications"))
+        .chain(data_dirs().into_iter().map(|dir| dir.join("applications")));
+    for dir in applications {
+        for name in &names {
+            files.push(dir.join(name));
+        }
+    }
+    files
+}
+
+fn parse_mimeapps_into(text: &str, defaults: &mut HashMap<String, Vec<String>>) {
+    let mut in_defaults = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_defaults = trimmed == "[Default Applications]";
+            continue;
+        }
+        if !in_defaults || trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((mime, handlers)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let mime = mime.trim();
+        if mime.is_empty() {
+            continue;
+        }
+        let candidates = defaults.entry(mime.to_string()).or_default();
+        for handler in handlers.split(';') {
+            let handler = handler.trim();
+            if !handler.is_empty() && !candidates.iter().any(|item| item == handler) {
+                candidates.push(handler.to_string());
+            }
+        }
+    }
+}
+
+fn load_default_handlers(
+    paths: &tinshell_paths::Paths,
+    desktops: &[String],
+) -> HashMap<String, Vec<String>> {
+    let mut defaults = HashMap::new();
+    for file in mimeapps_paths(paths, desktops) {
+        if let Ok(text) = fs::read_to_string(file) {
+            parse_mimeapps_into(&text, &mut defaults);
+        }
+    }
+    defaults
 }
 
 fn parse_desktop_values(text: &str) -> HashMap<String, String> {
@@ -176,11 +261,17 @@ impl AppIndex {
             .filter(|(_, id)| seen.insert(id.clone()))
             .filter_map(|(path, id)| parse_desktop_file(&path, &id, &desktops))
             .collect();
-        Self { entries }
+        let defaults = load_default_handlers(paths, &desktops);
+        Self { entries, defaults }
     }
 
     /// Index `.desktop` files under one directory, for isolated fixtures.
     pub fn from_dir(dir: &Path) -> Self {
+        Self::from_dir_with_mimeapps(dir, &[])
+    }
+
+    /// Index isolated desktop fixtures and explicit mimeapps files.
+    pub fn from_dir_with_mimeapps(dir: &Path, mimeapps: &[PathBuf]) -> Self {
         let desktops = vec!["Hyprland".to_string(), "GNOME".to_string()];
         let mut files = Vec::new();
         walk_desktop_dir(dir, "", &mut files);
@@ -188,7 +279,13 @@ impl AppIndex {
             .into_iter()
             .filter_map(|(path, id)| parse_desktop_file(&path, &id, &desktops))
             .collect();
-        Self { entries }
+        let mut defaults = HashMap::new();
+        for file in mimeapps {
+            if let Ok(text) = fs::read_to_string(file) {
+                parse_mimeapps_into(&text, &mut defaults);
+            }
+        }
+        Self { entries, defaults }
     }
 
     pub fn find(&self, desktop_id: &str) -> Option<&AppEntry> {
@@ -198,6 +295,13 @@ impl AppIndex {
     }
 
     pub fn handler_for_mime(&self, mime: &str) -> Option<&AppEntry> {
+        if let Some(candidates) = self.defaults.get(mime) {
+            for desktop_id in candidates {
+                if let Some(entry) = self.find(desktop_id) {
+                    return Some(entry);
+                }
+            }
+        }
         self.entries.iter().find(|entry| {
             entry
                 .mime_type
@@ -565,5 +669,114 @@ mod tests {
             "Text Editor"
         );
         let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    fn default_fixture() -> (PathBuf, PathBuf) {
+        let apps = fixture_dir();
+        fs::write(
+            apps.join("chromium.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Chromium\nGenericName=Web Browser\nIcon=chromium\nMimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;\nExec=chromium %u\n",
+        )
+        .unwrap();
+        fs::write(
+            apps.join("generic.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Generic Viewer\nExec=generic %f\n",
+        )
+        .unwrap();
+        let mimeapps = apps.parent().unwrap().join("mimeapps.list");
+        (apps, mimeapps)
+    }
+
+    #[test]
+    fn mimeapps_default_beats_mimetype_scan() {
+        let (apps, mimeapps) = default_fixture();
+        fs::write(
+            &mimeapps,
+            "[Added Associations]\ntext/html=chromium.desktop;firefox.desktop;\n\n[Default Applications]\ntext/html=firefox.desktop\nx-scheme-handler/https=firefox.desktop\n",
+        )
+        .unwrap();
+        let index = AppIndex::from_dir_with_mimeapps(&apps, std::slice::from_ref(&mimeapps));
+        assert_eq!(
+            index.handler_for_mime("text/html").unwrap().display,
+            "Firefox"
+        );
+        assert_eq!(
+            index.handler_for_scheme("https").unwrap().display,
+            "Firefox"
+        );
+
+        fs::write(
+            &mimeapps,
+            "[Default Applications]\ntext/html=chromium.desktop\n",
+        )
+        .unwrap();
+        let index = AppIndex::from_dir_with_mimeapps(&apps, &[mimeapps]);
+        assert_eq!(
+            index.handler_for_mime("text/html").unwrap().display,
+            "Chromium"
+        );
+        let _ = fs::remove_dir_all(apps.parent().unwrap());
+    }
+
+    #[test]
+    fn mimeapps_default_handles_generic_mime_type() {
+        let (apps, mimeapps) = default_fixture();
+        fs::write(
+            &mimeapps,
+            "[Default Applications]\napplication/octet-stream=generic.desktop\n",
+        )
+        .unwrap();
+        let index = AppIndex::from_dir_with_mimeapps(&apps, &[mimeapps]);
+        assert_eq!(
+            index
+                .handler_for_mime("application/octet-stream")
+                .unwrap()
+                .display,
+            "Generic Viewer"
+        );
+        let _ = fs::remove_dir_all(apps.parent().unwrap());
+    }
+
+    #[test]
+    fn missing_mimeapps_default_falls_back_to_mimetype_scan() {
+        let (apps, mimeapps) = default_fixture();
+        fs::write(
+            &mimeapps,
+            "[Default Applications]\ntext/plain=editor.desktop\n",
+        )
+        .unwrap();
+        let index = AppIndex::from_dir_with_mimeapps(&apps, std::slice::from_ref(&mimeapps));
+        assert_eq!(
+            index.handler_for_mime("text/html").unwrap().display,
+            "Chromium"
+        );
+        assert_eq!(
+            index.handler_for_mime("text/plain").unwrap().display,
+            "Text Editor"
+        );
+        assert!(index.handler_for_mime("image/unknown").is_none());
+
+        fs::write(
+            &mimeapps,
+            "[Default Applications]\ntext/html=missing.desktop;firefox.desktop\n",
+        )
+        .unwrap();
+        let index = AppIndex::from_dir_with_mimeapps(&apps, std::slice::from_ref(&mimeapps));
+        assert_eq!(
+            index.handler_for_mime("text/html").unwrap().display,
+            "Firefox"
+        );
+
+        fs::write(
+            &mimeapps,
+            "[Default Applications]\ntext/html=missing.desktop\n",
+        )
+        .unwrap();
+        let index = AppIndex::from_dir_with_mimeapps(&apps, &[mimeapps]);
+        assert_eq!(
+            index.handler_for_mime("text/html").unwrap().display,
+            "Chromium"
+        );
+        let _ = fs::remove_dir_all(apps.parent().unwrap());
     }
 }
