@@ -28,7 +28,9 @@ tinshell provides:
 - **portal**: `org.freedesktop.impl.portal.FileChooser` file chooser.
 - **notes**, **files**, **annotate** and **media**: card-window apps with
   session and placement restore.
-- **greeter**: greetd login screen and `ext-session-lock-v1` lock screen.
+- **greeter**: shared greetd login and `ext-session-lock-v1` lock screen
+  (per-user wallpaper keyed to the typed login user or lock owner, shared
+  text-input/caret rendering and auth outcome handling).
 
 The developer guide in `AGENTS.md` documents each crate, app command and
 behaviour contract.
@@ -72,8 +74,19 @@ that need external inputs; `scripts/check-boot-splash.sh --installed` also
 checks installed boot files.
 
 The CI workflow in `.github/workflows/ci.yml` runs formatting, clippy,
-workspace tests, shell script checks, script tests, Hyprland rule checks and
-the path check.
+workspace tests, coverage reporting, shell script checks, script tests,
+Hyprland rule checks and the path check.
+
+Coverage uses `cargo-llvm-cov` with the `llvm-tools-preview` component:
+
+```bash
+cargo llvm-cov --offline --workspace --lcov --output-path coverage/lcov.info
+cargo llvm-cov report --summary-only
+```
+
+The CI `coverage` job writes `coverage/lcov.info` and `coverage/summary.txt` as
+build artifacts and appends the summary to the workflow summary. Coverage needs
+no repository secret or external upload service.
 
 ## Install
 
@@ -102,7 +115,10 @@ The install steps are separate scripts:
   `--no-boot`, `--preflight`.
 - `scripts/install-greeter.sh` verifies the greeter binary and workspace stamp,
   then deploys `/etc/greetd/tinshell-greeter/config.json`, the greetd and
-  greeter templates and `/etc/pam.d/greetd`. Flags: `--dry-run`, `--force`,
+  greeter templates, the rendered lock launcher and `/etc/pam.d/greetd`. It
+  creates the greeter-owned `users` wallpaper directory on a live host; the
+  lock launcher checks deployed versus workspace build stamps and selects the
+  current binary. Flags: `--dry-run`, `--force`,
   `--no-build`, `--no-boot`, `--preflight`.
 - `scripts/switchover.sh plan|apply|rollback` snapshots installed files before
   applying the install and can restore them later. Backups live under
@@ -177,6 +193,32 @@ writing style for code and docs.
 
 Changes to crate sources need `scripts/build-all.sh` run before installing so
 the release stamp matches the tree.
+
+## Releases
+
+The workspace version is set in `[workspace.package] version` in `Cargo.toml`
+(currently `2.0.0`); crate manifests inherit it and `Cargo.lock` records the
+matching package versions. `CHANGELOG.md` holds the release notes.
+
+Releases are cut from tags named `v<version>` that match the workspace version.
+Pushing such a tag runs `.github/workflows/release.yml`, which verifies the tag,
+runs the formatting, clippy, workspace test, script, rule and portability
+checks, builds the release binaries with `scripts/build-all.sh`, verifies them
+with `scripts/check-builds.sh`, packages the eight CLI binaries with checksums
+and publishes a GitHub Release whose notes come from the matching `CHANGELOG.md`
+section.
+
+To prepare a release:
+
+1. Update `[workspace.package] version` in `Cargo.toml`, refresh `Cargo.lock`
+   with `cargo check --offline --workspace`, and add the matching entry to
+   `CHANGELOG.md`.
+2. Run the checks listed under Build and `bash scripts/build-all.sh`.
+3. Commit the version and changelog changes, tag that commit as `v<version>`,
+   and push the tag.
+
+Major and minor version bumps, tags and release publication need explicit
+approval. Pushing a tag is the only step that publishes a release.
 
 ## Licence
 

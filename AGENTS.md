@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 2831 tests across 61 suites.
+passes 2813 tests across 61 suites.
 
 Known gaps:
 
@@ -173,20 +173,20 @@ paths, names or machine state.
 | `tinshell-state` | Versioned per-app `state.json` store with key validators, dropping invalid values on load and rejecting invalid values on set. |
 | `tinshell-theme` | Token values and palette parsing: derives every colour and geometry token from the pinned palette document, checks carrier records and pin digests, and maps drift, pin mismatch and render failure to exit codes 1 and 2. |
 | `tinshell-draw` | Cairo and Pango primitives: rectangles, rounded rectangles, circles, arcs, linear gradients, opacity groups, frost fills, ring geometry, toy-text glyph centring and Pango layout metrics. |
-| `tinshell-window` | Production and development layer namespaces and app ids, layer-surface descriptors, anchors, keyboard modes, margins, input and blur regions, floating size rules, session-lock and input-panel descriptors. |
+| `tinshell-window` | Production and development layer namespaces and app ids, layer-surface descriptors, anchors, keyboard modes, margins, input and blur regions, floating size rules, session-lock and input-panel descriptors, and the shared `AxisSource` and `KeyModifiers` input value types. |
 | `tinshell-log` | Tagged log lines with stderr, append-only file and tee sinks, best-effort `log_to`, and debug switch parsing. |
 | `tinshell-ipc` | Length-prefixed JSON request and reply frames, versioned calls, structured error categories, exit-code rules, typed applets frames and envelopes, route map parsing and routing decisions. |
 | `tinshell-services` | External service names for production and development, notification, portal file-chooser and polkit client traits, the XDG portal FileChooser frontend session-bus client, PAM authentication through system libpam, greetd framing and client, the `Authenticator` interface, Hyprland command and event socket protocols, the shared media preview store and systemd user unit command builders. |
 | `tinshell-slice` | Dock pill with the clock applet, dock menu, floating card shell and header, deterministic Cairo/Pango PNG renders and an isolated Wayland host entry for development. |
-| `tinshell-app` | Shared app runtime: calloop event loop, timer scheduling, service event channel, command registry over the IPC protocol, shared `config get\|set\|reload\|all` handlers, IPC listener and request bridge, deployment identity and paths, Wayland layer-shell, XDG card and session-lock window hosting through `tinshell-window`, the `bridge` window attach and present API, and the lazy app lifecycle. |
-| `tinshell-ui` | Shared Cairo/Pango widget toolkit: logical geometry and row/column layout, hit regions, hover/focus/press/scroll/key input routing, text and icon drawing, buttons, rows, scrolling lists, menus, text input editing, popup placement, the card window framework and deterministic headless PNG rendering. |
+| `tinshell-app` | Shared app runtime: calloop event loop, timer scheduling, service event channel, command registry over the IPC protocol, shared `config get\|set\|reload\|all` handlers, IPC listener and request bridge, deployment identity and paths, Wayland layer-shell, XDG card and session-lock window hosting through `tinshell-window`, the `bridge` window attach and present API, the lazy app lifecycle, shared `mime` guessing with one Gio FFI helper, `localtime` TZif parsing with a file-stamp cache, and shared `md5` and `base64` helpers. |
+| `tinshell-ui` | Shared Cairo/Pango widget toolkit: logical geometry and row/column layout, hit regions, hover/focus/press/scroll/key input routing, text and icon drawing (including shared SVG theme lookup and rendering), bounded decoded-image surface cache, buttons, rows, scrolling lists, menus, text input editing, popup placement, the card window framework and deterministic headless PNG rendering. |
 | `tinshell-cli` | Binaries, host, mode, router, boot, rules, palette, emoji and greeter entry points. |
 | `tinshell-applets` | Applet contract, one module file per applet in `src/applets/`, one OS-domain file per domain in `src/domains/`, backend dispatch and applets socket frame handler. |
 | `tinshell-notes` | Open-root config, session state (`notes`, `closed`, `named`), per-note history, note windows, storage cap prune, restore and `notes` commands. |
 | `tinshell-files` | Closed-root config, hidden-filter state, browser windows, directory listing and sort, preview pane, mkdir, rename, trash, reveal and `files` commands. |
 | `tinshell-annotate` | Open-root config, colour history state, tool and stroke model, editor windows, export to suffixed PNG, clipboard copy and `annotate` commands. |
 | `tinshell-media` | Closed-root config, media-kind predicate, playbin3 transport, animated frame timing, zoom arithmetic, MPRIS identity, cascade titles, viewer windows and `media` commands. |
-| `tinshell-greeter` | Greeter config and dock config views, login, lock and preview modes, last-user state, greetd response handling, PAM failure wording, lock surface fallback, applet strip domains, logind power actions, deployment seed rule and boot splash config inputs. |
+| `tinshell-greeter` | Greeter config and dock config views, login, lock and preview modes, last-user state, greetd response handling, PAM failure wording, lock surface fallback, permission-scoped applet backend adapter over the shared dock engine, deployment seed rule and boot splash config inputs. |
 | `tinshell-dock` | Dock config, persisted `position` and `overflowMode` state, dock command routes, dock row and panel rendering, applet backend host and applets namespace registration. |
 | `tinshell-launcher` | Launcher config, emoji recents state, query source modules under `src/sources/`, command routes and insertion path. |
 | `tinshell-notifications` | Notification daemon, popups, centre, config, DND state, live stack and history, inhibitor set and command routes. |
@@ -203,6 +203,15 @@ paths, names or machine state.
 - `AppEnv::resolve` resolves `Paths` and an `AppIdentity` for production or
   development names. Development names derive from `TINSHELL_HOST_INSTANCE` or
   the app default and never collide with production names.
+- `tinshell_app::mime` owns `guess_mime` and the single `gio_content_type`
+  FFI helper used by Files and Portal. `tinshell_app::localtime` owns the
+  unified TZif parser and the file-stamp offset cache shared by Files, Notes,
+  Portal and the dock clock. `tinshell_app::md5::md5_hex` and
+  `tinshell_app::base64` (`encode`, `decode`, `decode_text`) back clipboard
+  hashes, launcher bangs, note/file prompt payloads and promptd/polkit tokens.
+- `tinshell_app::session` carries the shared `workspace_focus_dispatch`,
+  `HYPRCTL_TIMEOUT_MS` and `CLOSED_STACK_MAX` values used by Notes, Annotate
+  and Media.
 - `Runtime` wraps a calloop event loop. It delivers `RuntimeEvent::Timer`,
   `RuntimeEvent::Service`, `RuntimeEvent::Window` and `RuntimeEvent::Ipc`.
   `Runtime::attach_ipc` binds `Paths::instance_socket_path` and forwards each
@@ -345,7 +354,17 @@ paths, names or machine state.
 `crates/tinshell-ui` owns drawing and interaction primitives:
 
 - `UiStyle::from_theme` maps theme values to widget colours, radii and text
-  sizes. `geometry`, `layout::Column` and `layout::Row` place widgets in
+  sizes. `style::CardStyle::from_store` parses the shared card colours from an
+  app config store for Media and Annotate. `icon` exposes the shared SVG theme
+  lookup, prewarm and rendering helpers (`lookup_svg_icon`, `prewarm_svg_icons`,
+  `draw_svg_icon`, `draw_svg_bytes`) used by Launcher and Notifications, and
+  `image_cache::SurfaceCache` is the bounded LRU decoded-surface cache used by
+  Greeter lock wallpapers and Notifications bitmaps. `DOUBLE_CLICK_MS` and
+  `PRIMARY_POINTER_BUTTON` are the shared pointer timing constants.
+- Input conversions live with the target types: `From<tinshell_window::AxisSource>`
+  for `ScrollSource` and `From<tinshell_window::KeyModifiers>` for `Modifiers`.
+  `GlyphStyle` and `GlyphRun` drive `Canvas::draw_glyph`, `draw_glyph_boxed`,
+  `draw_digits` and `draw_layout_clipped`. `geometry`, `layout::Column` and `layout::Row` place widgets in
   logical pixels. `geometry::input_region` converts rectangles to `RectI`
   input regions, and `Size::content_extent` rounds a content layout `Size`
   into a whole logical-pixel `tinshell_window::ContentExtent`.
@@ -357,7 +376,11 @@ paths, names or machine state.
 - `text`, `icon`, `button`, `row`, `scroll`, `menu`, `text_input`, `text_buffer`
   and `popup` provide the shared widgets and placement arithmetic.
   `ScrollState` exposes offset clamping, visible row ranges and scrollbar thumb
-  geometry.
+  geometry. `tinshell_draw::TextStyle` carries a `ligatures` flag that defaults
+  off and inserts Pango `FontFeatures` `liga=0,clig=0,dlig=0`, so shared UI
+  text and editable fields never ligate; `TextStyle::without_ligatures` /
+  `input_text_style` keep fields off even for a prose style, and prose surfaces
+  such as the Notes editor body opt in with `TextStyle::with_ligatures`.
 - `tinshell_ui::scroll` owns the shared `FlickScroll` kinetic engine and
   `ScrollSource`; the host batches Wayland pointer axis frames into
   `PointerKind::ScrollAxis` for finger and continuous sources while wheel
@@ -597,6 +620,12 @@ Notable settings:
 - Notification popups default to 15 s for normal urgency and 8 s for low
   urgency; critical notifications stay until dismissed. The centre is 500 wide
   with content height between 220 and 600 following content.
+- Dock `appearance.ringColours.cpu` holds `low`, `mid` and `high` stops; the
+  CPU ring interpolates RGB and alpha continuously from `low` at 0% to `mid`
+  at `appearance.thresholds.cpuMid`, then to `high` at `cpuHigh`, holding
+  `high` above it. Invalid thresholds fall back to a two-stop `low` to `high`
+  gradient. `appearance.ringColours.ram` is a user-configurable `rgb`/`alpha`
+  colour (default green `[0.35, 0.85, 0.35]`, alpha 1).
 - Greeter live config is `/etc/greetd/tinshell-greeter/config.json`, seeded
   from defaults on first deploy and preserved when present. The dock mirror is
   `/etc/greetd/tinshell-greeter/dock/config.json`.
@@ -694,8 +723,14 @@ User data:
 - `/etc/greetd/tinshell-greeter/last-user`: last submitted username, one line
   with trailing newline, owned by the greeter user;
   `TINSHELL_GREETER_STATE_FILE` overrides the path for tests.
-- `/etc/greetd/tinshell-greeter/wallpaper.png`: greeter compositor wallpaper
-  read by `greeter.lua`.
+- `/etc/greetd/tinshell-greeter/wallpaper.png`: machine fallback wallpapers
+  read by `greeter.lua` and used by preview fixtures. Per-user wallpapers live
+  at `/etc/greetd/tinshell-greeter/users/<username>.png` with a sibling
+  `<username>.json` carrying `{"fit":"crop|fit|stretch|no"}`; the directory
+  is `2775` with group `tinshell-greeter`, and both the greeter and session
+  users are in that group. `wallpapers apply`, `next`, `set` and `fit` publish
+  the session user's copy atomically, `unset` removes it, and `apply-greeter`
+  prefers the user copy before falling back to `wallpaper.png`.
 - `/etc/greetd/config.toml`, `/etc/greetd/greeter.lua` and
   `/etc/pam.d/greetd` are always replaced from templates with the superseded
   md5 reported.
@@ -806,8 +841,14 @@ Service names:
   `/run/polkit/agent-helper.socket`.
 - Media: `org.mpris.MediaPlayer2.player` in the media transport.
 - Applets socket: `/run/tinshell/applets.sock`, group `tinshell-greeter`, mode
-  0660, directory mode 2750; group peers read allowed domains, `fs` user files
-  and stores are denied, mutators are owner-only except brightness write.
+  0660, directory mode 2750; `AppletsServer` accepts requests on a background
+  thread and the dock poll hook serves them on the owning backend thread.
+  Group peers read allowed domains, `fs` user files and stores are denied,
+  mutators are owner-only except brightness write. The greeter reaches session
+  domains through `RemoteDomain`, so lock/preview share the user owner path
+  while login reads MPRIS but gets owner-only action denials that surface as
+  strip errors. Regression test:
+  `tinshell-dock/src/applet_engine.rs::dock_mount_serves_the_session_applets_socket`.
 
 Systemd units and installed files:
 
@@ -939,13 +980,16 @@ Install, deploy and switchover rules:
 - `install-greeter.sh` verifies the compiled greeter binary and workspace stamp
   before touching `/etc/greetd`, and exits 3 when they do not match. It seeds
   `tinshell-greeter/config.json`, mirrors the live dock config, replaces
-  `config.toml`, `greeter.lua`, `greeter-handoff.sh`, `tinshell-lock.sh` and
-  `/etc/pam.d/greetd`. `/etc/pam.d/greetd` keeps its stack including
+  `config.toml`, `greeter.lua`, `greeter-handoff.sh`, the rendered
+  `tinshell-lock.sh` and `/etc/pam.d/greetd`. On a live host it also creates
+  `/etc/greetd/tinshell-greeter/users` with mode `2775` and group
+  `tinshell-greeter`. `/etc/pam.d/greetd` keeps its stack including
   `pam_gnome_keyring`. `--preflight` runs the same checks and exits before any
   write; `--dry-run` reports missing prerequisites without writing.
 - `install-root.sh` preflights before any root write: the greeter binary and
   workspace stamp must match (exit 3) and `/etc/pam.d/astal-auth` must exist
-  (exit 1); boot splash prerequisites are checked when boot is enabled.
+  (exit 1); boot splash prerequisites are checked when boot is enabled. It
+  adds both `greeter` and the session user to the `tinshell-greeter` group.
   `--dry-run` reports a missing prerequisite and exits 0 without writing.
 - `setup.sh` runs package checks, `scripts/build-all.sh`, `install-user.sh`,
   `loginctl enable-linger`, `sudo env TINSHELL_SESSION_USER=...
@@ -1390,7 +1434,9 @@ Notes, files, annotate and media:
   inline code (`` ` ``), strikethrough (`~~`), links `[text](uri)`, headings
   `#`..`######`, unordered/ordered lists with hanging indent and drawn
   bullet/number markers, blockquotes, fenced code blocks and checkboxes
-  `- [ ]` / `- [x]` render styled. Exact-line image blocks stay separate and
+  `- [ ]` / `- [x]` render styled. The editor body opts into OpenType
+  ligatures through `TextStyle::with_ligatures` while shared UI text and input
+  fields keep them off. Exact-line image blocks stay separate and
   image parsing is suppressed inside fenced code. Backslash escapes and code
   spans suppress inner parsing; escaped sequences reveal their raw backslash
   and escaped char when the caret or selection is inside or adjacent while
@@ -1596,7 +1642,10 @@ Notes, files, annotate and media:
 - Shared media preview state syncs across processes and windows through the
   store watcher: external file writes update open Files, Media and Portal
   windows, and divider drags in one window update sibling windows.
-- Media: `open` loads exactly the named file; `ring` is the only folder ring;
+- Media: the GStreamer backend initializes once and disables the NVIDIA
+  decoder factories through runtime registry feature ranks, so decode stays
+  off the dGPU without mutating the process environment. `open` loads exactly
+  the named file; `ring` is the only folder ring;
   refused targets build no window and add no queue entry. Window titles stay
   `media` or `media-N` matching the cascade rule; natural artwork size does not
   resize the window. A blank media window (`empty`) and a loaded viewer render
@@ -1769,68 +1818,95 @@ Greeter:
 - Login runs in its own compositor on VT 1 as the greeter user. `start_session`
   provides `XDG_SESSION_TYPE` and `XDG_CURRENT_DESKTOP`. Refused credentials,
   expired password, locked account, stack failure, session start failure and
-  caps lock map to their documented messages; retry is a new submit. The lock
-  screen authenticates through system libpam against the unchanged
-  `/etc/pam.d/greetd` stack. The lock surface maps through
-  `ext-session-lock-v1` per output at that output's scale after `ack_configure`,
-  with independent card state; hotplug adds and removes cards. Preview mode is a
-  development mode accepting `1`, `login` and `lock`; there is no greetd, PAM
-  or session lock in preview.
-- Volume and power-supply events bind locally in the greeter strip. Volume
-  reports no sink before login; session domains read the applets socket; logind
-  power actions call directly. The strip unwraps MPRIS event envelopes, hides
-  the media cell when no player is present, extrapolates progress while
-  playing, eases values and cell fades, and requests volume only on a five
-  second safety poll. Greeter clock ticks align to wall time and recover from
-  wall jumps. Deploy seeds an absent greeter config and preserves an existing
-  file unless forced. The lock wallpaper is decoded once per source identity
-  (path, length, modification time) into a bounded per-thread surface cache of
-  4 entries or 64 MiB and reused across lock frames and outputs.
-- The greeter applet strip routes hover and pointer or touch presses to the
-  visible discs and open panel stadiums with the shared dock capture geometry.
-  Hover, press or click opens one panel at a time; dragging or clicking the
-  volume, brightness and battery sliders and the performance, media and power
-  step panels commits through the greeter local domains, the session applets
-  socket and direct logind calls for power actions. Panel cells paint through
-  the shared dock renderer using each cell's `panel_open` and `growth` fields.
+  caps lock map to their documented messages; retry is a new submit. Every
+  greetd submit that does not start a session sends `CancelSession` before
+  clearing busy, because greetd 0.10.3 keeps its single configuring slot after
+  an auth error; no automatic retry runs (faillock remains the system policy).
+  Login and lock share `LoginCardState`, layout, render, input and `AuthOutcome`:
+  login uses the greetd transport adapter, lock uses `PamAuthenticator::lock()`
+  on `astal-auth` with `AccountCheck::Skip` (`pam_authenticate` only). One
+  `cards` map stores the login card and per-output lock cards; the lock surface
+  maps through `ext-session-lock-v1` per output at that output's scale after
+  `ack_configure`, with independent card state; hotplug adds and removes cards.
+  Preview mode is a development mode accepting `1`, `login` and `lock`; there
+  is no greetd, PAM or session lock in preview.
+- The greeter strip mounts the shared dock applet engine
+  (`tinshell_dock::applet_engine::AppletEngine`): `DockRow` strip layout,
+  `LiveState`/`LiveModels`, shared samples, panel animation, pointer drags,
+  step actions and the `DockScene` painter. `tinshell-greeter/src/strip.rs`
+  supplies only the permission/session adapter: `greeter_backend` registers
+  battery, scoped brightness (`ScopedBrightnessDomain` reporting logind
+  write refusals), cpu, system, power-profile, tlp, power-supply-events,
+  `ScopedVolumeDomain` (sink allowed for lock/preview, no sink before login),
+  `ScopedFsDomain` (system reads and cap writes, owner user files denied),
+  `PowerDomain` with `LogindPowerProvider` reporting logind action refusals,
+  and `RemoteDomain` proxies for `mpris`/`media-window` over the session
+  applets socket. Applets are the mounted greeter subset (`battery`,
+  `performance`, `media`, `volume`, `brightness`, `power`) ordered by the
+  greeter config `dock.applets` default, and the strip always sits bottom-centre
+  with dock config appearance/layout and the greeter bottom margin. Volume
+  follows media; battery, performance and brightness stay parked until a real
+  sample exists; media and volume stay parked while no player or socket
+  reading exists; power is always visible. The login layer carries the strip's
+  pill-shaped blur region. Greeter clock ticks align to wall time and recover
+  from wall jumps. Deploy seeds an absent greeter config and preserves an
+  existing file unless forced. The lock wallpaper is decoded once per source
+  identity (path, length, modification time) into a bounded per-thread surface
+  cache of 4 entries or 64 MiB and reused across login and lock frames and
+  outputs. Both screens paint the same full-screen wallpaper background and
+  glass fallback; login resolves the username currently typed in the box
+  (falling back to last/default user) and lock resolves the process owner.
+  Lock start queries awww, publishes the displayed image into the owner's
+  user keyed path when permissions allow, and falls back to the existing user
+  copy, then `wallpaper.png`, then solid glass. `greeter.lua` keeps painting the
+  machine fallback at boot and preview fixtures keep using `wallpaper.png`.
+- Login and lock fields paint through `tinshell_ui::draw_text_input` with a
+  shared `TextCaretPulse` that re-arms on key, focus and pointer edits and feeds
+  the greeter poll deadline; the card has no custom text/caret layout code.
+  Pointer press/motion/release selects by dragging, host key repeat drives
+  hold-to-delete and arrow movement, and field styles disable OpenType
+  ligatures through the shared font-feature policy.
+- `scripts/greeter/templates/tinshell-greeter-lock.sh` embeds the checkout
+  root at install time. It prefers `TINSHELL_GREETER_BIN`, then a
+  `TINSHELL_HOME` release binary, then the workspace binary when the deployed
+  `/etc/greetd/tinshell-greeter.sh.stamp.json` differs from the workspace build
+  stamp; a stale deploy with no workspace binary refuses with exit 127.
+  `install-greeter.sh` deploys the lock script rendered, creates the `users`
+  wallpaper directory on a live host and install-root adds the session user to
+  `tinshell-greeter` alongside the greeter user.
+- The greeter applet strip routes hover and pointer or touch presses through
+  the shared engine's dock capture geometry, hover enter delay, leave grace,
+  panel animation, step snapping, live commit throttling and release settle.
   Opening grows linearly over `timing.pillAnim`, closing eases in with the
   dock's cubic curve, and a reopened panel resumes from its current growth; a
-  switch retires the old panel through the same close timeline. Growth drives
-  live ring fill, curved option-glyph reveal and applet-glyph crossfade, step
-  releases snap over `timing.stepSnap`, and the strip advertises its next frame
-  deadline so the greeter loop repaints while animating and goes idle when
-  settled. Battery threshold and system uptime are polled locally so the
-  battery and power panels show real values. The strip battery slider reads the
-  charge threshold over 0-100 in 5-point steps with default 100, not the pack
-  percentage. Battery threshold polling reads the live sysfs charge threshold
-  first, then the charge-cap store, and marks the slider cap verified only
-  after a successful read; the default 100 stays unverified with no cap band,
-  and external threshold changes glide on the strip like the dock. Power action
-  options hold the open panel slot only while open; closing the panel returns
-  the disc to its resting slot instead of latching the last action. Closed
-  power cells render uptime text through the shared
-  `StepIcon::Power` step sample (shutdown glyph when uptime is unreadable)
-  instead of the logout fallback glyph. Preview login and lock fixtures pin
-  deterministic uptime `1h` and show the uptime power cell. Regression tests:
-  `tinshell-greeter/src/strip_tests.rs::strip_panel_open_grows_linearly_and_closes_with_cubic_ease_in`,
-  `tinshell-greeter/src/strip_tests.rs::strip_panel_reopen_from_mid_close_finishes_remaining_open_duration`,
-  `tinshell-greeter/src/strip_tests.rs::strip_panel_switch_animates_old_close_and_new_open_together`,
-  `tinshell-greeter/src/strip_tests.rs::strip_panel_growth_drives_continuous_ring_and_step_option_samples`,
-  `tinshell-greeter/src/strip_tests.rs::strip_pointer_opens_power_and_brightness_panels_and_returns_actions`,
-  `tinshell-greeter/src/strip_tests.rs::battery_panel_readout_tracks_threshold_not_battery_capacity`,
-  `tinshell-greeter/src/strip_tests.rs::closed_power_cell_renders_uptime_step_instead_of_logout_fallback`,
-  `tinshell-greeter/src/app_tests.rs::strip_pointer_open_schedules_strip_frame_deadlines_and_settles`
+  switch retires the old panel through the same close timeline. Battery
+  threshold uses the shared store-authoritative model and sysfs heal; power
+  action options return the disc to its resting slot after the action; action
+  refusals (volume/brightness writes, profile/power actions) surface in
+  `stripError` and roll back optimistic continuous state. The strip advertises
+  its next frame or poll deadline so the greeter loop repaints while animating
+  and goes idle when settled. Regression tests:
+  `tinshell-greeter/src/strip_tests.rs::strip_visibility_gates_samples_and_follows_media_with_power_kept`,
+  `tinshell-greeter/src/strip_tests.rs::strip_panel_animates_and_pointer_opens_brightness_drag`,
+  `tinshell-greeter/src/strip_tests.rs::brightness_error_rolls_back_instead_of_lying`,
+  `tinshell-greeter/src/strip_tests.rs::power_action_error_is_reported`,
+  `tinshell-greeter/src/strip_tests.rs::scoped_brightness_reports_writer_results`,
+  `tinshell-greeter/src/strip_tests.rs::step_action_result_surfaces_power_and_profile_refusals`,
+  `tinshell-greeter/src/app_tests.rs::strip_pointer_open_animates_panel_and_leave_grace_closes_it`,
+  `tinshell-greeter/src/app_tests.rs::window_pointer_events_drive_strip_panels_and_keep_card_clicks`,
+  `tinshell-greeter/src/render_tests.rs::greeter_strip_uses_the_shared_dock_scene_painter`
   and
-  `tinshell-greeter/src/app_tests.rs::window_pointer_events_drive_strip_panels_and_keep_card_clicks`.
-  Additional strip regressions cover battery threshold gliding and unverified
-  defaults, and live sysfs threshold reads over stale store values.
+  `tinshell-greeter/src/render_tests.rs::shared_engine_exposes_dock_parity_samples_for_greeter_applets`.
+  Additional regressions cover the mounted subset filter, login backend
+  permission denials, battery store/sysfs fallback and config reload layout.
 - Login success kills the greeter compositor tree in order so the last frame
   stays until the session paints.
 
 Dock and applets:
 
 - Dock: one layer window per monitor with band height equal to
-  `layout.pillHeight`, applet row, backdrop pill, input region, panel overlays,
+  `layout.pillHeight`, applet row, backdrop pill, per-pill layer blur region,
+  input region, panel overlays,
   placement edges and margins, move mode, touch and tablet handling. Finger tap
   opens a panel with touch origin; hover enter waits 60 ms and a press cancels
   it; a touch sample never updates cursor position; an emulated leave is
@@ -2147,6 +2223,8 @@ cargo fmt --all -- --check
 cargo clippy --offline --all-targets -- -D warnings
 cargo check --offline --workspace --all-targets
 cargo test --offline --workspace --no-fail-fast
+cargo llvm-cov --offline --workspace --lcov --output-path coverage/lcov.info
+cargo llvm-cov report --summary-only
 bash scripts/check-scripts.sh
 bash scripts/tests/run.sh
 python3 scripts/check-paths.py
@@ -2175,6 +2253,14 @@ user's cargo config as `user-cargo-config.toml` when present.
 target/release or target/debug; it exits 2 when no binary exists.
 `scripts/check-hypr-rules.sh` renders the fragments to a target directory and
 fails on duplicate keys or stale fragments.
+
+The CI `coverage` job installs `cargo-llvm-cov` and writes `coverage/lcov.info`
+and `coverage/summary.txt` artifacts without repository secrets. The eight
+`tinshell-cli` binaries set `test = false`, so cargo skips their unit targets;
+the integration suite builds and runs them and their sources stay in the lcov
+report. `.github/workflows/release.yml` runs on matching `v*` tags, repeats the
+checks and release build, packages the release binaries with checksums and
+creates the GitHub Release from `CHANGELOG.md`.
 
 ## Writing style
 
