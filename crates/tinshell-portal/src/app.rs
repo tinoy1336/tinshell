@@ -1312,20 +1312,42 @@ mod tests {
                 .iter()
                 .any(|entry| entry.name == "alpha.txt")
         }));
-        bridge
-            .handle_event(
-                &mut presenter,
-                &mut app,
-                &touch_event(id, TouchPhase::Down, x, y),
-            )
-            .unwrap();
-        bridge
-            .handle_event(
-                &mut presenter,
-                &mut app,
-                &touch_event(id, TouchPhase::Up, x, y),
-            )
-            .unwrap();
+        // Clear the row tap after the rendered hover frame so the double-tap
+        // pair below runs on its own clock interval.
+        let header = {
+            let window = app.backend.window(&handle).unwrap();
+            ChooserLayout::compute(window).columns.size_header
+        };
+        for phase in [TouchPhase::Down, TouchPhase::Up] {
+            bridge
+                .handle_event(
+                    &mut presenter,
+                    &mut app,
+                    &touch_event(
+                        id,
+                        phase,
+                        header.x + header.width / 2.0,
+                        header.y + header.height / 2.0,
+                    ),
+                )
+                .unwrap();
+        }
+        for _ in 0..2 {
+            bridge
+                .handle_event(
+                    &mut presenter,
+                    &mut app,
+                    &touch_event(id, TouchPhase::Down, x, y),
+                )
+                .unwrap();
+            bridge
+                .handle_event(
+                    &mut presenter,
+                    &mut app,
+                    &touch_event(id, TouchPhase::Up, x, y),
+                )
+                .unwrap();
+        }
         let replies = app.backend.take_replies();
         assert_eq!(replies.len(), 1);
         assert_eq!(replies[0].code, 0);
