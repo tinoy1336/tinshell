@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 2827 tests across 61 suites.
+passes 2831 tests across 61 suites.
 
 Known gaps:
 
@@ -91,7 +91,7 @@ Known gaps:
   host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM file
   supplied for the root install check.
 - Release artifacts and their source stamp are current over 654 source files
-  (`02f57c7cb0a7e11ba39c271a4d56d084904cd1b6ca94db8c824eb69358fe8bd4`);
+  (`fb0857dd35c9fae80babf86bee7ea58cd2f35b9612730f12b8ffb37673af6bf1`);
   `scripts/check-builds.sh` exits 0 and `scripts/build-all.sh` must run after
   any crate source change. `scripts/check-palette.sh` exits 0 with carriers
   current at revision 2575377.
