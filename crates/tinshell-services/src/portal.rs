@@ -351,10 +351,14 @@ fn wait_reply(
     serial: u32,
     timeout: Duration,
     cancel: &AtomicBool,
+    cancel_close_path: Option<&str>,
 ) -> Result<Message, FileChooserError> {
     let deadline = Instant::now() + timeout;
     loop {
         if cancel.load(Ordering::Relaxed) {
+            if let Some(path) = cancel_close_path {
+                send_request_close(bus, path);
+            }
             return Err(FileChooserError::Cancelled);
         }
         if Instant::now() >= deadline {
@@ -400,7 +404,7 @@ fn call(
     .map_err(|error| FileChooserError::Failed(error.to_string()))?;
     bus.write_message(&message)
         .map_err(|error| FileChooserError::Failed(error.to_string()))?;
-    wait_reply(bus, serial, CALL_TIMEOUT, cancel)
+    wait_reply(bus, serial, CALL_TIMEOUT, cancel, None)
 }
 
 fn add_match(
@@ -500,14 +504,20 @@ impl PortalFileChooser {
         bus.set_read_timeout(READ_SLICE);
         let predicted = request_path(bus.unique_name(), handle_token);
         add_match(&mut bus, &predicted, cancel)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(FileChooserError::Cancelled);
+        }
         let serial = bus.allocate_serial();
         let message = build(serial).map_err(|error| FileChooserError::Failed(error.to_string()))?;
         bus.write_message(&message)
             .map_err(|error| FileChooserError::Failed(error.to_string()))?;
-        let reply = wait_reply(&mut bus, serial, CALL_TIMEOUT, cancel)?;
+        let reply = wait_reply(&mut bus, serial, CALL_TIMEOUT, cancel, Some(&predicted))?;
         let handle = extract_handle(&reply).unwrap_or_default();
         let path = if !handle.is_empty() && handle != predicted {
-            add_match(&mut bus, &handle, cancel)?;
+            if let Err(error) = add_match(&mut bus, &handle, cancel) {
+                send_request_close(&mut bus, &handle);
+                return Err(error);
+            }
             handle
         } else {
             predicted

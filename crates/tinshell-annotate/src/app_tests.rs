@@ -3201,8 +3201,7 @@ fn start_fake_portal_expect_close(
     closed: std::sync::mpsc::Sender<String>,
 ) -> std::sync::mpsc::Receiver<()> {
     use tinshell_services::dbus::{
-        DbusValue, HEADER_DESTINATION, HEADER_MEMBER, HEADER_PATH, HEADER_SENDER, Message,
-        SessionBus, TYPE_METHOD_CALL,
+        DbusValue, HEADER_MEMBER, HEADER_PATH, HEADER_SENDER, SessionBus, TYPE_METHOD_CALL,
     };
     let (ready, ready_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -3257,16 +3256,8 @@ fn start_fake_portal_expect_close(
                     .unwrap_or_default(),
                 _ => String::new(),
             };
+            // Leave the OpenFile reply pending so cancel lands inside wait_reply.
             let request = tinshell_services::portal::request_path(&sender, &token);
-            let reply = Message::method_return(
-                bus.allocate_serial(),
-                message.serial,
-                "o",
-                &[DbusValue::ObjectPath(request.clone())],
-            )
-            .unwrap()
-            .set_header(HEADER_DESTINATION, DbusValue::String(sender));
-            bus.write_message(&reply).unwrap();
             let _ = opened.send(request);
         }
     });
