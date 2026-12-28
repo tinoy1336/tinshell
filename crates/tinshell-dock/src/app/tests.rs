@@ -39,7 +39,7 @@ fn test_env(name: &str) -> AppEnv {
 }
 
 fn app(name: &str) -> DockApp {
-    let mut app = DockApp::mount(test_env(name), &[]).unwrap();
+    let mut app = DockApp::mount_with_backend(test_env(name), &[], Backend::empty()).unwrap();
     install_fake(&mut app);
     app
 }

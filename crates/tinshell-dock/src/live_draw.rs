@@ -1233,6 +1233,9 @@ mod tests {
             let icon = crate::live::StepIcon::Performance {
                 cpu: 0.0,
                 ram: 0.0,
+                gpu_usage: None,
+                vram_usage: None,
+                gpu_spinner: None,
                 temp: Some(45.0),
                 gpu_colour: "none".to_string(),
             };
@@ -1745,14 +1748,60 @@ mod tests {
         temp: Option<f64>,
         config: &DockConfig,
     ) -> Vec<u8> {
+        render_performance_step_with_gpu(cpu, ram, None, None, temp, config)
+    }
+
+    fn render_performance_step_with_gpu(
+        cpu: f64,
+        ram: f64,
+        gpu_usage: Option<f64>,
+        vram_usage: Option<f64>,
+        temp: Option<f64>,
+        config: &DockConfig,
+    ) -> Vec<u8> {
+        render_performance_spinner_step(cpu, ram, gpu_usage, vram_usage, None, temp, config)
+    }
+
+    fn render_performance_spinner_step(
+        cpu: f64,
+        ram: f64,
+        gpu_usage: Option<f64>,
+        vram_usage: Option<f64>,
+        gpu_spinner: Option<tinshell_applets::ring_spinner::ChaseSpinnerFrame>,
+        temp: Option<f64>,
+        config: &DockConfig,
+    ) -> Vec<u8> {
         render_step_icon_bytes(
             config,
             "performance",
             &crate::live::StepIcon::Performance {
                 cpu,
                 ram,
+                gpu_usage,
+                vram_usage,
+                gpu_spinner,
                 temp,
                 gpu_colour: "none".to_string(),
+            },
+        )
+    }
+
+    fn render_performance_temp_with_colour(
+        gpu_colour: &str,
+        temp: Option<f64>,
+        config: &DockConfig,
+    ) -> Vec<u8> {
+        render_step_icon_bytes(
+            config,
+            "performance",
+            &crate::live::StepIcon::Performance {
+                cpu: 0.0,
+                ram: 0.0,
+                gpu_usage: None,
+                vram_usage: None,
+                gpu_spinner: None,
+                temp,
+                gpu_colour: gpu_colour.to_string(),
             },
         )
     }
@@ -1763,10 +1812,14 @@ mod tests {
         let ring_pixels = |bytes: &[u8]| {
             bytes
                 .chunks_exact(4)
-                .filter(|pixel| {
+                .enumerate()
+                .filter(|(index, pixel)| {
+                    let x = (*index % 34) as f64 + 0.5;
+                    let y = (*index / 34) as f64 + 0.5;
+                    let distance = ((x - 17.0).powi(2) + (y - 17.0).powi(2)).sqrt();
                     let high = pixel[0].max(pixel[1]).max(pixel[2]);
                     let low = pixel[0].min(pixel[1]).min(pixel[2]);
-                    pixel[3] > 0 && high - low > 20
+                    (14.0..=17.0).contains(&distance) && pixel[3] > 0 && high - low > 20
                 })
                 .count()
         };
@@ -1790,6 +1843,339 @@ mod tests {
             "temperature readout follows temperature"
         );
         assert_eq!(ring_pixels(&warmer), high_pixels);
+    }
+
+    #[test]
+    fn performance_inner_layer_draws_gpu_and_vram_rings_and_omits_absent_values() {
+        let config = DockConfig::default();
+        let inner_ring_pixels = |bytes: &[u8]| {
+            bytes
+                .chunks_exact(4)
+                .enumerate()
+                .filter(|(index, pixel)| {
+                    let x = (*index % 34) as f64 + 0.5;
+                    let y = (*index / 34) as f64 + 0.5;
+                    let distance = ((x - 17.0).powi(2) + (y - 17.0).powi(2)).sqrt();
+                    let high = pixel[0].max(pixel[1]).max(pixel[2]);
+                    let low = pixel[0].min(pixel[1]).min(pixel[2]);
+                    (12.0..=14.5).contains(&distance) && pixel[3] > 20 && high - low > 25
+                })
+                .count()
+        };
+        let deep_inner_ring_pixels = |bytes: &[u8]| {
+            bytes
+                .chunks_exact(4)
+                .enumerate()
+                .filter(|(index, pixel)| {
+                    let x = (*index % 34) as f64 + 0.5;
+                    let y = (*index / 34) as f64 + 0.5;
+                    let distance = ((x - 17.0).powi(2) + (y - 17.0).powi(2)).sqrt();
+                    let high = pixel[0].max(pixel[1]).max(pixel[2]);
+                    let low = pixel[0].min(pixel[1]).min(pixel[2]);
+                    (12.1..=12.5).contains(&distance) && pixel[3] > 20 && high - low > 25
+                })
+                .count()
+        };
+        let absent = render_performance_step_with_gpu(0.0, 0.0, None, None, Some(41.0), &config);
+        assert_eq!(inner_ring_pixels(&absent), 0);
+        let zero =
+            render_performance_step_with_gpu(0.0, 0.0, Some(0.0), Some(0.0), Some(41.0), &config);
+        assert_eq!(absent, zero, "zero inner values paint no rings");
+        let gpu = render_performance_step_with_gpu(0.0, 0.0, Some(60.0), None, Some(41.0), &config);
+        let vram =
+            render_performance_step_with_gpu(0.0, 0.0, None, Some(60.0), Some(41.0), &config);
+        let both =
+            render_performance_step_with_gpu(0.0, 0.0, Some(60.0), Some(40.0), Some(41.0), &config);
+        assert!(inner_ring_pixels(&gpu) > 10, "dGPU inner ring missing");
+        assert!(inner_ring_pixels(&vram) > 10, "VRAM inner ring missing");
+        assert!(inner_ring_pixels(&both) > 10, "both inner rings missing");
+        assert!(
+            deep_inner_ring_pixels(&gpu) > 10,
+            "inner ring must match outer thickness and reach its inner edge"
+        );
+        assert!(
+            deep_inner_ring_pixels(&vram) > 10,
+            "VRAM ring must match outer thickness and reach its inner edge"
+        );
+        assert_ne!(gpu, vram, "GPU and VRAM rings use distinct colours");
+        assert_ne!(both, gpu);
+        assert_ne!(both, vram);
+
+        let custom = DockConfig::from_value(&serde_json::json!({
+            "appearance": {"ringColours": {
+                "gpu": {"rgb": [1.0, 0.0, 0.0], "alpha": 1.0},
+                "vram": {"rgb": [0.0, 0.0, 1.0], "alpha": 1.0}
+            }}
+        }));
+        let red_gpu =
+            render_performance_step_with_gpu(0.0, 0.0, Some(60.0), None, Some(41.0), &custom);
+        let blue_vram =
+            render_performance_step_with_gpu(0.0, 0.0, None, Some(60.0), Some(41.0), &custom);
+        assert_ne!(red_gpu, gpu, "gpu ring colour follows config");
+        assert_ne!(blue_vram, vram, "vram ring colour follows config");
+    }
+
+    #[test]
+    fn performance_outer_rings_stay_at_the_outer_radius() {
+        let config = DockConfig::default();
+        let frame =
+            render_performance_step_with_gpu(80.0, 40.0, Some(50.0), None, Some(41.0), &config);
+        let mut outer = 0usize;
+        let mut inner = 0usize;
+        for (index, pixel) in frame.chunks_exact(4).enumerate() {
+            let x = (index % 34) as f64 + 0.5;
+            let y = (index / 34) as f64 + 0.5;
+            let distance = ((x - 17.0).powi(2) + (y - 17.0).powi(2)).sqrt();
+            let high = pixel[0].max(pixel[1]).max(pixel[2]);
+            let low = pixel[0].min(pixel[1]).min(pixel[2]);
+            if pixel[3] > 20 && high - low > 25 {
+                if (14.5..=17.0).contains(&distance) {
+                    outer += 1;
+                } else if (12.0..=14.5).contains(&distance) {
+                    inner += 1;
+                }
+            }
+        }
+        assert!(outer > 40, "outer CPU/RAM rings missing: {outer}px");
+        assert!(inner > 10, "inner GPU ring missing: {inner}px");
+    }
+
+    #[test]
+    fn performance_spinner_ring_replaces_inner_usage_rings_in_inner_slot() {
+        use tinshell_applets::ring_spinner::{CHASE_BASE_ANGLE, ChasePhase, ChaseSpinnerFrame};
+        let config = DockConfig::default();
+        let inner_pixels = |bytes: &[u8]| {
+            bytes
+                .chunks_exact(4)
+                .enumerate()
+                .filter(|(index, pixel)| {
+                    let x = (*index % 34) as f64 + 0.5;
+                    let y = (*index / 34) as f64 + 0.5;
+                    let distance = ((x - 17.0).powi(2) + (y - 17.0).powi(2)).sqrt();
+                    let high = pixel[0].max(pixel[1]).max(pixel[2]);
+                    let low = pixel[0].min(pixel[1]).min(pixel[2]);
+                    (12.0..=14.5).contains(&distance) && pixel[3] > 20 && high - low > 25
+                })
+                .count()
+        };
+        let filling = ChaseSpinnerFrame {
+            value: 50.0,
+            base_angle: CHASE_BASE_ANGLE,
+            phase: ChasePhase::Filling,
+        };
+        let with_usage = render_performance_spinner_step(
+            0.0,
+            0.0,
+            Some(60.0),
+            Some(50.0),
+            Some(filling),
+            Some(41.0),
+            &config,
+        );
+        let spinner_only = render_performance_spinner_step(
+            0.0,
+            0.0,
+            None,
+            None,
+            Some(filling),
+            Some(41.0),
+            &config,
+        );
+        assert_eq!(
+            with_usage, spinner_only,
+            "spinner frame replaces the inner dGPU/VRAM usage rings"
+        );
+        let absent = render_performance_step_with_gpu(0.0, 0.0, None, None, Some(41.0), &config);
+        assert_ne!(with_usage, absent);
+        assert_eq!(inner_pixels(&absent), 0);
+        assert!(inner_pixels(&with_usage) > 10);
+
+        let emptying_rotated = ChaseSpinnerFrame {
+            value: 50.0,
+            base_angle: CHASE_BASE_ANGLE + std::f64::consts::PI,
+            phase: ChasePhase::Emptying,
+        };
+        let rotated = render_performance_spinner_step(
+            0.0,
+            0.0,
+            None,
+            None,
+            Some(emptying_rotated),
+            Some(41.0),
+            &config,
+        );
+        assert_ne!(rotated, spinner_only, "base angle rotation moves the arc");
+        assert!(inner_pixels(&rotated) > 10);
+    }
+
+    #[test]
+    fn performance_temperature_text_stays_neutral_for_every_gpu_colour() {
+        let config = DockConfig::default();
+        let chromatic_pixels = |bytes: &[u8]| {
+            bytes
+                .chunks_exact(4)
+                .filter(|pixel| {
+                    let high = pixel[0].max(pixel[1]).max(pixel[2]);
+                    let low = pixel[0].min(pixel[1]).min(pixel[2]);
+                    pixel[3] > 0 && high - low > 20
+                })
+                .count()
+        };
+        let neutral = render_performance_temp_with_colour("none", Some(41.0), &config);
+        assert_eq!(
+            chromatic_pixels(&neutral),
+            0,
+            "neutral temperature number and degree paint no chromatic tint"
+        );
+        for state in ["red", "yellow", "green", "none"] {
+            let frame = render_performance_temp_with_colour(state, Some(41.0), &config);
+            assert_eq!(
+                frame, neutral,
+                "gpu colour {state} must not tint temperature text"
+            );
+        }
+        let tinted = DockConfig::from_value(&serde_json::json!({
+            "appearance": {"performanceTempColours": {
+                "red": {"rgb": [1.0, 0.0, 0.0], "alpha": 1.0},
+                "yellow": {"rgb": [1.0, 0.0, 0.0], "alpha": 1.0},
+                "green": {"rgb": [1.0, 0.0, 0.0], "alpha": 1.0}
+            }}
+        }));
+        assert_eq!(
+            render_performance_temp_with_colour("yellow", Some(41.0), &tinted),
+            neutral,
+            "temperature text ignores performanceTempColours overrides"
+        );
+    }
+
+    #[test]
+    fn performance_temperature_text_gradient_paints_number_and_degree() {
+        let config = DockConfig::default();
+        let split_x = |num: &str| -> usize {
+            let (_surface, cr) = Canvas::new_surface(34, 34).unwrap();
+            cr.select_font_face(&config.fonts.family, FontSlant::Normal, FontWeight::Normal);
+            cr.set_font_size(config.fonts.label_size);
+            let ext = cr.text_extents(num).unwrap();
+            let num_x = 17.0 - ext.width() / 2.0 - ext.x_bearing() - 1.0;
+            (num_x + ext.width()).floor().clamp(0.0, 33.0) as usize
+        };
+        let count = |frame: &[u8], x0: usize, x1: usize, pred: &dyn Fn(&[u8]) -> bool| {
+            let mut total = 0usize;
+            for y in 0..34 {
+                for x in x0..x1 {
+                    let i = (y * 34 + x) * 4;
+                    if frame[i + 3] > 30 && pred(&frame[i..i + 4]) {
+                        total += 1;
+                    }
+                }
+            }
+            total
+        };
+        let chromatic = |p: &[u8]| -> bool {
+            let high = p[0].max(p[1]).max(p[2]);
+            let low = p[0].min(p[1]).min(p[2]);
+            u16::from(high) - u16::from(low) > 15
+        };
+        let gold = |p: &[u8]| -> bool {
+            let (b, g, r) = (u16::from(p[0]), u16::from(p[1]), u16::from(p[2]));
+            r > g + 15 && g > b + 30
+        };
+        let orange = |p: &[u8]| -> bool {
+            let (b, g, r) = (u16::from(p[0]), u16::from(p[1]), u16::from(p[2]));
+            r > g + 25 && g > b + 25
+        };
+        let red = |p: &[u8]| -> bool {
+            let (b, g, r) = (u16::from(p[0]), u16::from(p[1]), u16::from(p[2]));
+            r > g + 40 && g.abs_diff(b) < 25
+        };
+        let assert_both = |temp: f64, pred: &dyn Fn(&[u8]) -> bool| {
+            let frame = render_performance_temp_with_colour("none", Some(temp), &config);
+            let split = split_x(&format!("{}", temp.round()));
+            assert!(
+                count(&frame, 0, split, pred) > 0,
+                "temperature number missing gradient colour at {temp}"
+            );
+            assert!(
+                count(&frame, split, 34, pred) > 0,
+                "temperature degree missing gradient colour at {temp}"
+            );
+        };
+
+        for temp in [45.0, 0.0] {
+            let frame = render_performance_temp_with_colour("none", Some(temp), &config);
+            assert_eq!(count(&frame, 0, 34, &chromatic), 0);
+        }
+        let unavailable = render_performance_temp_with_colour("none", None, &config);
+        assert_eq!(count(&unavailable, 0, 34, &chromatic), 0);
+
+        assert_both(60.0, &gold);
+        assert_both(75.0, &orange);
+        assert_both(88.0, &red);
+    }
+
+    #[test]
+    fn performance_spinner_ring_uses_configured_yellow() {
+        use tinshell_applets::ring_spinner::{CHASE_BASE_ANGLE, ChasePhase, ChaseSpinnerFrame};
+        let frame = ChaseSpinnerFrame {
+            value: 50.0,
+            base_angle: CHASE_BASE_ANGLE,
+            phase: ChasePhase::Filling,
+        };
+        let inner_pixels_where = |bytes: &[u8], test: &dyn Fn(&[u8]) -> bool| {
+            bytes
+                .chunks_exact(4)
+                .enumerate()
+                .filter(|(index, pixel)| {
+                    let x = (*index % 34) as f64 + 0.5;
+                    let y = (*index / 34) as f64 + 0.5;
+                    let distance = ((x - 17.0).powi(2) + (y - 17.0).powi(2)).sqrt();
+                    (12.0..=14.5).contains(&distance) && pixel[3] > 20 && test(pixel)
+                })
+                .count()
+        };
+        let yellow_dominant = |pixel: &[u8]| {
+            let blue = u16::from(pixel[0]);
+            let green = u16::from(pixel[1]);
+            let red = u16::from(pixel[2]);
+            red > blue + 40 && green > blue + 30
+        };
+        let red_dominant = |pixel: &[u8]| {
+            let blue = u16::from(pixel[0]);
+            let green = u16::from(pixel[1]);
+            let red = u16::from(pixel[2]);
+            red > blue + 40 && red > green + 40
+        };
+        let config = DockConfig::default();
+        let default_spinner =
+            render_performance_spinner_step(0.0, 0.0, None, None, Some(frame), Some(41.0), &config);
+        assert!(
+            inner_pixels_where(&default_spinner, &yellow_dominant) > 10,
+            "spinner ring must use the configured yellow"
+        );
+        let red_yellow = DockConfig::from_value(&serde_json::json!({
+            "appearance": {"performanceTempColours": {"yellow": {
+                "rgb": [1.0, 0.1, 0.1],
+                "alpha": 1.0
+            }}}
+        }));
+        let custom_spinner = render_performance_spinner_step(
+            0.0,
+            0.0,
+            None,
+            None,
+            Some(frame),
+            Some(41.0),
+            &red_yellow,
+        );
+        assert!(
+            inner_pixels_where(&custom_spinner, &red_dominant) > 10,
+            "spinner ring must follow the configured performanceTempColours yellow"
+        );
+        assert_eq!(
+            inner_pixels_where(&custom_spinner, &yellow_dominant),
+            0,
+            "overridden yellow must replace the default spinner colour"
+        );
     }
 
     fn count_bluetooth_pixels(

@@ -46,9 +46,22 @@ pub fn draw_step_icon(canvas: &Canvas, config: &DockConfig, spec: &StepIconSpec<
         crate::live::StepIcon::Performance {
             cpu,
             ram,
+            gpu_usage,
+            vram_usage,
+            gpu_spinner,
             temp,
-            gpu_colour,
-        } => draw_performance_icon(&p, cpu, ram, temp, gpu_colour),
+            gpu_colour: _,
+        } => draw_performance_icon(
+            &p,
+            &PerformanceIconSpec {
+                cpu,
+                ram,
+                gpu_usage,
+                vram_usage,
+                gpu_spinner,
+                temp,
+            },
+        ),
         crate::live::StepIcon::Media {
             progress,
             player,
@@ -113,13 +126,24 @@ struct StepIconPaint<'a, 'c> {
     gf: f64,
 }
 
-fn draw_performance_icon(
-    p: &StepIconPaint,
-    cpu: &f64,
-    ram: &f64,
-    temp: &Option<f64>,
-    gpu_colour: &str,
-) {
+struct PerformanceIconSpec<'a> {
+    cpu: &'a f64,
+    ram: &'a f64,
+    gpu_usage: &'a Option<f64>,
+    vram_usage: &'a Option<f64>,
+    gpu_spinner: &'a Option<tinshell_applets::ring_spinner::ChaseSpinnerFrame>,
+    temp: &'a Option<f64>,
+}
+
+fn draw_performance_icon(p: &StepIconPaint, spec: &PerformanceIconSpec<'_>) {
+    let &PerformanceIconSpec {
+        cpu,
+        ram,
+        gpu_usage,
+        vram_usage,
+        gpu_spinner,
+        temp,
+    } = spec;
     let &StepIconPaint {
         canvas,
         config,
@@ -132,32 +156,64 @@ fn draw_performance_icon(
         ..
     } = p;
     if rf > 0.001 {
+        let centre = Point::new(cx, cy);
+        let base_angle = -std::f64::consts::FRAC_PI_2;
         let cpu_colour = config.cpu_ring_colour(*cpu);
         let ram_colour = config.appearance.ring_colours.ram;
-        let rings = [
-            OverlapRing {
-                value: *cpu,
-                colour: paint_of(cpu_colour),
-                radius_offset: 0.0,
-                thickness: None,
-            },
-            OverlapRing {
-                value: *ram,
-                colour: paint_of(ram_colour),
-                radius_offset: 0.0,
-                thickness: None,
-            },
-        ];
-        canvas.draw_overlap_rings(
-            Point::new(cx, cy),
-            radius,
-            thickness,
-            &rings,
-            rf,
-            -std::f64::consts::FRAC_PI_2,
-        );
+        let cpu = OverlapRing {
+            value: *cpu,
+            colour: paint_of(cpu_colour),
+            radius_offset: 0.0,
+            thickness: None,
+        };
+        let ram = OverlapRing {
+            value: *ram,
+            colour: paint_of(ram_colour),
+            radius_offset: 0.0,
+            thickness: None,
+        };
+        let outer =
+            tinshell_applets::applets::performance::performance_outer_layer(thickness, cpu, ram);
+        canvas.draw_ring_layers(centre, radius, thickness, &[outer], rf, base_angle);
+        if let Some(frame) = gpu_spinner {
+            let yellow = config
+                .appearance
+                .performance_temp_colours
+                .get("yellow")
+                .copied()
+                .map(paint_of)
+                .unwrap_or(Paint::new(0.9, 0.85, 0.2, 0.9));
+            let inner = tinshell_applets::applets::performance::performance_spinner_layer(
+                thickness, *frame, yellow,
+            );
+            canvas.draw_ring_layers(centre, radius, thickness, &[inner], rf, frame.base_angle);
+        } else {
+            let mut inner = Vec::new();
+            if let Some(value) = gpu_usage {
+                inner.push(OverlapRing {
+                    value: *value,
+                    colour: paint_of(config.appearance.ring_colours.gpu),
+                    radius_offset: 0.0,
+                    thickness: None,
+                });
+            }
+            if let Some(value) = vram_usage {
+                inner.push(OverlapRing {
+                    value: *value,
+                    colour: paint_of(config.appearance.ring_colours.vram),
+                    radius_offset: 0.0,
+                    thickness: None,
+                });
+            }
+            if !inner.is_empty() {
+                let layer = tinshell_applets::applets::performance::performance_inner_layer(
+                    thickness, inner,
+                );
+                canvas.draw_ring_layers(centre, radius, thickness, &[layer], rf, base_angle);
+            }
+        }
     }
-    draw_performance_temp(canvas, config, *temp, gpu_colour, cx, cy, gf);
+    draw_performance_temp(canvas, config, *temp, cx, cy, gf);
 }
 
 fn draw_media_icon(p: &StepIconPaint, progress: &f64, player: &str, playing: &bool) {
@@ -519,7 +575,6 @@ fn draw_performance_temp(
     canvas: &Canvas,
     config: &DockConfig,
     temp: Option<f64>,
-    gpu_colour: &str,
     cx: f64,
     cy: f64,
     alpha: f64,
@@ -529,13 +584,7 @@ fn draw_performance_temp(
     }
     let cr = canvas.context();
     let sh = config.appearance.text_shadow;
-    let colour = config
-        .appearance
-        .performance_temp_colours
-        .get(gpu_colour)
-        .copied()
-        .map(paint_of)
-        .unwrap_or(Paint::new(0.95, 0.95, 0.95, 0.9));
+    let colour = tinshell_applets::applets::performance::temperature_text_colour(temp);
     let a = colour.a * alpha;
     let num = match temp {
         Some(value) => format!("{}", value.round()),

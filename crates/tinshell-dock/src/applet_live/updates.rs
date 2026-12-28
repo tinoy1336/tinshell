@@ -31,9 +31,13 @@ impl LiveModels {
                 self.workspaces.slider.target
             )),
             APPLET_PERFORMANCE => Some(format!(
-                "performance cpu={:.1} ram={:.1} temp={:?} gpu={} profile={} auto={} step={:.1} spin={:?}",
+                "performance cpu={:.1} ram={:.1} gpu={:?} vram={:?} gpuStatus={:?} gpuSpinner={} temp={:?} gpuState={} profile={} auto={} step={:.1} spin={:?}",
                 self.performance.cpu,
                 self.performance.ram,
+                self.performance.gpu_usage,
+                self.performance.vram_usage,
+                self.performance.gpu_status,
+                self.performance.gpu_spinner.is_active(),
                 self.performance.temp,
                 self.performance.gpu_colour,
                 self.performance.profile,

@@ -6,6 +6,7 @@ pub mod backend;
 pub mod commands;
 pub mod domains;
 pub mod remote;
+pub mod ring_spinner;
 pub mod socket;
 
 #[cfg(test)]

@@ -282,15 +282,33 @@ impl LiveModels {
     }
     pub(super) fn step_icon(&self, key: &str, _config: &DockConfig, now_ms: f64) -> StepIcon {
         match key {
-            APPLET_PERFORMANCE => StepIcon::Performance {
-                cpu: self.performance.cpu_smoother.value(),
-                ram: self.performance.ram_smoother.value(),
-                temp: self
-                    .performance
-                    .temp
-                    .map(|_| self.performance.temp_tick.value()),
-                gpu_colour: self.performance.gpu_colour.clone(),
-            },
+            APPLET_PERFORMANCE => {
+                let spinner_active = self.performance.gpu_spinner.is_active();
+                StepIcon::Performance {
+                    cpu: self.performance.cpu_smoother.value(),
+                    ram: self.performance.ram_smoother.value(),
+                    gpu_usage: (!spinner_active)
+                        .then(|| {
+                            self.performance
+                                .gpu_usage
+                                .map(|_| self.performance.gpu_smoother.value())
+                        })
+                        .flatten(),
+                    vram_usage: (!spinner_active)
+                        .then(|| {
+                            self.performance
+                                .vram_usage
+                                .map(|_| self.performance.vram_smoother.value())
+                        })
+                        .flatten(),
+                    gpu_spinner: self.performance.gpu_spinner.sample(now_ms),
+                    temp: self
+                        .performance
+                        .temp
+                        .map(|_| self.performance.temp_tick.value()),
+                    gpu_colour: self.performance.gpu_colour.clone(),
+                }
+            }
             APPLET_MEDIA => StepIcon::Media {
                 progress: self.media.progress(now_ms),
                 player: self.media.player.clone(),
@@ -439,14 +457,31 @@ impl LiveModels {
         vis: &TickVisibility,
     ) -> Vec<StepAction> {
         let mut actions = Vec::new();
+        if vis.performance {
+            self.finish_gpu_spinner(config, now, vis.performance);
+        }
         let cpu_duration = config.timing.poll.get("cpu").copied().unwrap_or(3000.0);
         let ram_duration = config.timing.poll.get("ram").copied().unwrap_or(5000.0);
+        let gpu_duration = config.timing.poll.get("gpu").copied().unwrap_or(3000.0);
+        let vram_duration = config.timing.poll.get("vram").copied().unwrap_or(3000.0);
         self.performance
             .cpu_smoother
             .tick(now, config, cpu_duration, vis.performance);
         self.performance
             .ram_smoother
             .tick(now, config, ram_duration, vis.performance);
+        if self.performance.gpu_usage.is_some() {
+            self.performance
+                .gpu_smoother
+                .tick(now, config, gpu_duration, vis.performance);
+        }
+        if self.performance.vram_usage.is_some() {
+            self.performance
+                .vram_smoother
+                .tick(now, config, vram_duration, vis.performance);
+        }
+        self.settle_gpu_ring_fades(config, now, vis.performance);
+        self.maybe_start_deferred_gpu_spinner(config, now);
         self.wifi
             .down_smoother
             .tick(now, config, WIFI_RING_SMOOTH_MS, vis.wifi);
@@ -616,6 +651,19 @@ impl LiveModels {
         if self.applet_visible(APPLET_PERFORMANCE) {
             consider(self.performance.cpu_smoother.next_deadline_ms());
             consider(self.performance.ram_smoother.next_deadline_ms());
+            if self.performance.gpu_spinner.is_active() {
+                consider(
+                    self.performance
+                        .gpu_spinner
+                        .next_deadline_ms(now, framerate),
+                );
+            }
+            if self.performance.gpu_usage.is_some() {
+                consider(self.performance.gpu_smoother.next_deadline_ms());
+            }
+            if self.performance.vram_usage.is_some() {
+                consider(self.performance.vram_smoother.next_deadline_ms());
+            }
             consider(self.performance.temp_tick.next_deadline_ms());
         }
         if self.applet_visible(APPLET_WIFI) {

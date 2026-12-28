@@ -816,7 +816,7 @@ impl tinshell_applets::domains::Domain for GateSystem {
         "system"
     }
     fn members(&self) -> &'static [&'static str] {
-        &["systemTick", "systemUptime", "gpuColour"]
+        &["systemTick", "systemUptime", "gpuColour", "gpuTelemetry"]
     }
     fn call(
         &mut self,
@@ -826,6 +826,7 @@ impl tinshell_applets::domains::Domain for GateSystem {
         Ok(match member {
             "systemTick" => json!({"gpuStatus": null}),
             "systemUptime" => json!(3600),
+            "gpuTelemetry" => json!({"status": null, "usagePct": null, "vramPct": null}),
             "gpuColour" => json!("none"),
             _ => Value::Null,
         })

@@ -197,6 +197,15 @@ pub struct RingGroup {
     pub segments: Vec<RingSpec>,
 }
 
+/// One concentric layer of overlapping rings sharing a radius offset and
+/// default thickness.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RingLayer {
+    pub rings: Vec<OverlapRing>,
+    pub radius_offset: f64,
+    pub thickness: Option<f64>,
+}
+
 /// Compositor blur request painted under a translucent glass fill.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Frost {
@@ -483,6 +492,26 @@ pub fn overlap_ring_groups(
         }
     }
     result
+}
+
+/// Resolve concentric ring layers into per-radius groups. Layer offsets and
+/// thickness apply to every ring in the layer; a ring's own values take
+/// precedence for thickness.
+pub fn ring_layer_groups(
+    layers: &[RingLayer],
+    radius: f64,
+    default_thickness: f64,
+) -> Vec<RingGroup> {
+    let mut rings = Vec::new();
+    for layer in layers {
+        for ring in &layer.rings {
+            let mut resolved = *ring;
+            resolved.radius_offset += layer.radius_offset;
+            resolved.thickness = ring.thickness.or(layer.thickness);
+            rings.push(resolved);
+        }
+    }
+    overlap_ring_groups(&rings, radius, default_thickness)
 }
 
 /// Drawing context wrapper around one Cairo context.
@@ -792,7 +821,43 @@ impl<'a> Canvas<'a> {
         if clamp01(ring_fill) < 0.001 {
             return;
         }
-        for group in overlap_ring_groups(rings, radius, thickness) {
+        self.draw_ring_groups(
+            centre,
+            &overlap_ring_groups(rings, radius, thickness),
+            ring_fill,
+            base_angle,
+        );
+    }
+
+    /// Draw concentric layers of overlapping rings sharing a start angle.
+    pub fn draw_ring_layers(
+        &self,
+        centre: Point,
+        radius: f64,
+        thickness: f64,
+        layers: &[RingLayer],
+        ring_fill: f64,
+        base_angle: f64,
+    ) {
+        if clamp01(ring_fill) < 0.001 {
+            return;
+        }
+        self.draw_ring_groups(
+            centre,
+            &ring_layer_groups(layers, radius, thickness),
+            ring_fill,
+            base_angle,
+        );
+    }
+
+    fn draw_ring_groups(
+        &self,
+        centre: Point,
+        groups: &[RingGroup],
+        ring_fill: f64,
+        base_angle: f64,
+    ) {
+        for group in groups {
             self.cr.set_line_width(group.thickness);
             self.cr.set_line_cap(LineCap::Butt);
             for segment in &group.segments {
@@ -1173,6 +1238,112 @@ mod tests {
         assert_eq!(group.segments[1].start, 25.0);
         assert_eq!(group.segments[1].end, 75.0);
         assert_eq!(group.segments[1].colour, red);
+    }
+
+    #[test]
+    fn ring_layers_resolve_offsets_thicknesses_and_inactive_rings() {
+        let red = Paint::new(1.0, 0.0, 0.0, 1.0);
+        let blue = Paint::new(0.0, 0.0, 1.0, 1.0);
+        let green = Paint::new(0.0, 1.0, 0.0, 1.0);
+        let layers = [
+            RingLayer {
+                rings: vec![
+                    OverlapRing {
+                        value: 75.0,
+                        colour: red,
+                        radius_offset: 0.0,
+                        thickness: Some(3.0),
+                    },
+                    OverlapRing {
+                        value: 25.0,
+                        colour: blue,
+                        radius_offset: 0.0,
+                        thickness: None,
+                    },
+                ],
+                radius_offset: 0.0,
+                thickness: Some(2.5),
+            },
+            RingLayer {
+                rings: vec![
+                    OverlapRing {
+                        value: 0.0,
+                        colour: blue,
+                        radius_offset: 0.0,
+                        thickness: None,
+                    },
+                    OverlapRing {
+                        value: 50.0,
+                        colour: green,
+                        radius_offset: 0.0,
+                        thickness: None,
+                    },
+                ],
+                radius_offset: -6.0,
+                thickness: Some(1.5),
+            },
+        ];
+        let groups = ring_layer_groups(&layers, 16.0, 2.0);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].radius, 16.0);
+        assert_eq!(groups[0].thickness, 3.0);
+        assert_eq!(groups[0].segments.len(), 2);
+        assert_eq!(groups[1].radius, 10.0);
+        assert_eq!(groups[1].thickness, 1.5);
+        assert_eq!(groups[1].segments.len(), 1);
+        assert_eq!(groups[1].segments[0].colour, green);
+    }
+
+    #[test]
+    fn canvas_draws_outer_and_inner_ring_layers_at_their_radii() {
+        let (surface, cr) = Canvas::new_surface(40, 40).unwrap();
+        let canvas = Canvas::new(&cr);
+        canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+        let layers = [
+            RingLayer {
+                rings: vec![OverlapRing {
+                    value: 100.0,
+                    colour: Paint::new(1.0, 0.0, 0.0, 1.0),
+                    radius_offset: 0.0,
+                    thickness: None,
+                }],
+                radius_offset: 0.0,
+                thickness: Some(2.0),
+            },
+            RingLayer {
+                rings: vec![OverlapRing {
+                    value: 100.0,
+                    colour: Paint::new(0.0, 0.0, 1.0, 1.0),
+                    radius_offset: 0.0,
+                    thickness: None,
+                }],
+                radius_offset: -6.0,
+                thickness: Some(2.0),
+            },
+        ];
+        canvas.draw_ring_layers(Point::new(20.0, 20.0), 15.0, 2.0, &layers, 1.0, -PI / 2.0);
+        surface.flush();
+        let mut outer = 0usize;
+        let mut inner = 0usize;
+        for y in 0..40 {
+            for x in 0..40 {
+                let pixel = surface_pixel(&surface, x, y);
+                if pixel.3 == 0 {
+                    continue;
+                }
+                let dx = x as f64 + 0.5 - 20.0;
+                let dy = y as f64 + 0.5 - 20.0;
+                let distance = (dx * dx + dy * dy).sqrt();
+                if pixel.0 > pixel.2 && (14.0..=16.0).contains(&distance) {
+                    outer += 1;
+                }
+                if pixel.2 > pixel.0 && (8.0..=10.0).contains(&distance) {
+                    inner += 1;
+                }
+            }
+        }
+        assert!(outer > 20, "outer ring missing: {outer}px");
+        assert!(inner > 20, "inner ring missing: {inner}px");
     }
 
     #[test]

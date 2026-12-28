@@ -185,6 +185,13 @@
         "ringThickness": {
           "type": "number"
         },
+        "gpuUsageAggregation": {
+          "type": "string",
+          "enum": [
+            "probability",
+            "busiest"
+          ]
+        },
         "backdrop": {
           "type": "object",
           "properties": {
@@ -639,6 +646,40 @@
               "type": "object"
             },
             "ram": {
+              "type": "object",
+              "properties": {
+                "rgb": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 3,
+                  "maxItems": 3
+                },
+                "alpha": {
+                  "type": "number"
+                }
+              },
+              "additionalProperties": false
+            },
+            "gpu": {
+              "type": "object",
+              "properties": {
+                "rgb": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 3,
+                  "maxItems": 3
+                },
+                "alpha": {
+                  "type": "number"
+                }
+              },
+              "additionalProperties": false
+            },
+            "vram": {
               "type": "object",
               "properties": {
                 "rgb": {

@@ -102,7 +102,11 @@ pub fn poll_interval_ms(config: &DockConfig, key: &str) -> f64 {
 pub fn poll_job_interval_ms(config: &DockConfig, key: &str) -> f64 {
     let poll = |name: &str| poll_interval_ms(config, name);
     match key {
-        APPLET_PERFORMANCE => poll("cpu").min(poll("ram")).min(poll("temp")),
+        APPLET_PERFORMANCE => poll("cpu")
+            .min(poll("ram"))
+            .min(poll("gpu"))
+            .min(poll("vram"))
+            .min(poll("temp")),
         "performance.profile" => poll("tlp").min(poll("autoProfile")),
         APPLET_BATTERY => poll("batteryPower"),
         "battery.cap" => poll("chargeThreshold"),

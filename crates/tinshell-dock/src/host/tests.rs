@@ -12,7 +12,7 @@ use tinshell_window::{SurfaceDimension, WindowKind};
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
-fn app(name: &str) -> DockApp {
+fn test_env(name: &str) -> AppEnv {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!(
         "tinshell-dock-host-{}-{name}-{n}",
@@ -40,14 +40,19 @@ fn app(name: &str) -> DockApp {
             dir.join("crash.log").to_string_lossy(),
         );
     let paths = Paths::resolve(&env).unwrap();
-    let mut app = DockApp::mount(
-        AppEnv {
-            identity: AppIdentity::development("dock", "dock"),
-            paths,
-        },
-        &[],
-    )
-    .unwrap();
+    AppEnv {
+        identity: AppIdentity::development("dock", "dock"),
+        paths,
+    }
+}
+
+fn app(name: &str) -> DockApp {
+    let env = test_env(name);
+    let mut backend = tinshell_applets::Backend::empty();
+    backend.register_domain(Box::new(
+        tinshell_applets::domains::notifications::NotificationsDomain::for_paths(&env.paths),
+    ));
+    let mut app = DockApp::mount_with_backend(env, &[], backend).unwrap();
     let fake = std::sync::Arc::new(crate::runner::tests::FakeRunner::new());
     app.external = fake.clone();
     app.models.external = Some(fake);
@@ -2763,9 +2768,59 @@ fn touch_press_opens_volume_and_ignores_pointer_leave() {
     assert_eq!(app.panel_hub.current(), Some("volume"));
 }
 
+struct MountVolumeDomain;
+
+impl tinshell_applets::domains::Domain for MountVolumeDomain {
+    fn name(&self) -> &'static str {
+        "volume"
+    }
+    fn members(&self) -> &'static [&'static str] {
+        &["volumeState", "setVolume", "setMuted"]
+    }
+    fn call(
+        &mut self,
+        member: &str,
+        _args: &[serde_json::Value],
+    ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+        match member {
+            "volumeState" => Ok(serde_json::json!({
+                "available": true,
+                "volume": 42,
+                "muted": false,
+                "kind": "speaker"
+            })),
+            _ => Ok(serde_json::Value::Null),
+        }
+    }
+}
+
+struct MountBrightnessDomain;
+
+impl tinshell_applets::domains::Domain for MountBrightnessDomain {
+    fn name(&self) -> &'static str {
+        "brightness"
+    }
+    fn members(&self) -> &'static [&'static str] {
+        &["brightnessState", "setScreenBrightness"]
+    }
+    fn call(
+        &mut self,
+        member: &str,
+        _args: &[serde_json::Value],
+    ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+        match member {
+            "brightnessState" => Ok(serde_json::json!({"screen": 55.0})),
+            _ => Ok(serde_json::Value::Null),
+        }
+    }
+}
+
 #[test]
 fn mount_populates_live_volume_and_brightness_samples() {
-    let app = volume_app("live-samples");
+    let mut backend = tinshell_applets::Backend::empty();
+    backend.register_domain(Box::new(MountVolumeDomain));
+    backend.register_domain(Box::new(MountBrightnessDomain));
+    let app = DockApp::mount_with_backend(test_env("live-samples"), &[], backend).unwrap();
     assert!(app.live.applet("volume").is_some());
     assert!(app.live.applet("brightness").is_some());
     for key in ["volume", "brightness"] {
@@ -2891,7 +2946,7 @@ impl tinshell_applets::domains::Domain for LiveFakeDomain {
                 "profileStore.set",
                 "writeProfile",
             ],
-            "system" => &["systemTick", "gpuColour", "systemUptime"],
+            "system" => &["systemTick", "gpuColour", "systemUptime", "gpuTelemetry"],
             "cpu" => &["cpuUtilization", "ramUtilization", "cpuTemperature"],
             "tablet" => &["tabletInfo"],
             "power" => &["isInhibitActive"],
@@ -2960,6 +3015,9 @@ impl tinshell_applets::domains::Domain for LiveFakeDomain {
             ("system", "systemTick") => Ok(json!({"gpuStatus": "unknown"})),
             ("system", "gpuColour") => Ok(json!("none")),
             ("system", "systemUptime") => Ok(json!(3600)),
+            ("system", "gpuTelemetry") => {
+                Ok(json!({"status": null, "usagePct": null, "vramPct": null}))
+            }
             ("cpu", "cpuUtilization") => Ok(json!(35.0)),
             ("cpu", "ramUtilization") => Ok(json!(60.0)),
             ("cpu", "cpuTemperature") => Ok(json!(52.0)),
@@ -4210,6 +4268,741 @@ fn performance_drift_restore_reapplies_stored_profile_once() {
     assert_eq!(writes.lock().unwrap().as_slice(), ["balanced"]);
     models.refresh_group(&mut backend, &config, "performance", 2_000, None, None);
     assert_eq!(writes.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn performance_gpu_telemetry_passes_configured_aggregation_mode() {
+    struct ModeFake {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    }
+    impl tinshell_applets::domains::Domain for ModeFake {
+        fn name(&self) -> &'static str {
+            "system"
+        }
+        fn members(&self) -> &'static [&'static str] {
+            &["systemTick", "gpuColour", "gpuTelemetry"]
+        }
+        fn call(
+            &mut self,
+            member: &str,
+            args: &[serde_json::Value],
+        ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+            Ok(match member {
+                "systemTick" => serde_json::json!({"gpuStatus": "active"}),
+                "gpuColour" => serde_json::json!("red"),
+                "gpuTelemetry" => {
+                    self.calls
+                        .lock()
+                        .unwrap()
+                        .push(args.first().cloned().unwrap_or(serde_json::Value::Null));
+                    serde_json::json!({
+                        "status": "active",
+                        "client": true,
+                        "usagePct": 50.0,
+                        "vramPct": 10.0
+                    })
+                }
+                _ => serde_json::Value::Null,
+            })
+        }
+    }
+    for (override_mode, expected) in [
+        (Some("busiest"), "busiest"),
+        (Some("probability"), "probability"),
+        (Some("unknown"), "probability"),
+        (None, "probability"),
+    ] {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut backend = tinshell_applets::Backend::empty();
+        backend.register_domain(Box::new(ModeFake {
+            calls: calls.clone(),
+        }));
+        let config = match override_mode {
+            Some(mode) => crate::config::DockConfig::from_value(&serde_json::json!({
+                "appearance": {"gpuUsageAggregation": mode}
+            })),
+            None => crate::config::DockConfig::default(),
+        };
+        let mut models = crate::applet_live::LiveModels::new();
+        models.refresh_group(&mut backend, &config, "performance", 1_000, None, None);
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [serde_json::json!(expected)]
+        );
+    }
+}
+
+#[test]
+fn performance_gpu_telemetry_probes_only_when_active_and_cools_down_when_idle() {
+    struct GpuFake {
+        state: std::sync::Arc<std::sync::Mutex<(String, f64, f64)>>,
+        telemetry_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl tinshell_applets::domains::Domain for GpuFake {
+        fn name(&self) -> &'static str {
+            "system"
+        }
+        fn members(&self) -> &'static [&'static str] {
+            &["systemTick", "gpuColour", "gpuTelemetry"]
+        }
+        fn call(
+            &mut self,
+            member: &str,
+            _args: &[serde_json::Value],
+        ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+            let (status, usage, vram) = self.state.lock().unwrap().clone();
+            Ok(match member {
+                "systemTick" => serde_json::json!({"gpuStatus": status}),
+                "gpuColour" => serde_json::json!("red"),
+                "gpuTelemetry" => {
+                    self.telemetry_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    serde_json::json!({
+                        "status": status,
+                        "usagePct": usage,
+                        "vramPct": vram
+                    })
+                }
+                _ => serde_json::Value::Null,
+            })
+        }
+    }
+    let state = std::sync::Arc::new(std::sync::Mutex::new(("suspended".to_string(), 0.0, 0.0)));
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut backend = tinshell_applets::Backend::empty();
+    backend.register_domain(Box::new(GpuFake {
+        state: state.clone(),
+        telemetry_calls: calls.clone(),
+    }));
+    let mut models = crate::applet_live::LiveModels::new();
+    let config = crate::config::DockConfig::default();
+    let refresh = |models: &mut crate::applet_live::LiveModels,
+                   backend: &mut tinshell_applets::Backend,
+                   now: u64| {
+        models.refresh_group(backend, &config, "performance", now, None, None);
+    };
+
+    refresh(&mut models, &mut backend, 1_000);
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "suspended dGPU must not be queried"
+    );
+    assert_eq!(models.performance.gpu_usage, None);
+    assert_eq!(models.performance.vram_usage, None);
+    assert!(!models.performance.gpu_spinner.is_active());
+
+    *state.lock().unwrap() = ("active".to_string(), 42.0, 21.0);
+    refresh(&mut models, &mut backend, 2_000);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(models.performance.gpu_spinner.is_active());
+    assert!(models.performance.gpu_spinner.is_stopping());
+    assert_eq!(models.performance.gpu_usage, None);
+    assert_eq!(models.performance.vram_usage, None);
+    models.tick(&mut backend, &config, 2_000);
+    let spinner_sample = models.step_sample("performance", &config, 2_000.0, 0.0, None);
+    match spinner_sample.icon {
+        crate::live::StepIcon::Performance {
+            gpu_usage,
+            vram_usage,
+            gpu_spinner,
+            ..
+        } => {
+            assert_eq!(gpu_usage, None);
+            assert_eq!(vram_usage, None);
+            assert!(gpu_spinner.is_some(), "spinner occupies the inner slot");
+        }
+        _ => panic!("expected performance icon"),
+    }
+
+    refresh(&mut models, &mut backend, 2_500);
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "spinner finishing cycle does not probe again"
+    );
+    models.tick(&mut backend, &config, 2_600);
+    assert!(!models.performance.gpu_spinner.is_active());
+    assert_eq!(models.performance.gpu_usage, Some(42.0));
+    assert_eq!(models.performance.vram_usage, Some(21.0));
+    assert_eq!(
+        models.performance.gpu_smoother.value(),
+        0.0,
+        "live rings grow from zero after the spinner finishes"
+    );
+    assert_eq!(models.performance.vram_smoother.value(), 0.0);
+
+    refresh(&mut models, &mut backend, 3_000);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    refresh(&mut models, &mut backend, 5_600);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    *state.lock().unwrap() = ("active".to_string(), 0.0, 0.0);
+    refresh(&mut models, &mut backend, 8_600);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(models.performance.gpu_usage, Some(0.0));
+    assert_eq!(models.performance.vram_usage, Some(0.0));
+    refresh(&mut models, &mut backend, 9_000);
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "idle active GPU backs off so it can runtime-suspend"
+    );
+    refresh(&mut models, &mut backend, 38_600);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+
+    *state.lock().unwrap() = ("suspended".to_string(), 0.0, 0.0);
+    refresh(&mut models, &mut backend, 45_000);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    assert_eq!(models.performance.gpu_usage, None);
+    assert_eq!(models.performance.vram_usage, None);
+    assert!(!models.performance.gpu_spinner.is_active());
+}
+
+#[test]
+fn performance_gpu_spinner_starts_while_resuming_without_probing() {
+    struct ResumingFake {
+        status: std::sync::Arc<std::sync::Mutex<String>>,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl tinshell_applets::domains::Domain for ResumingFake {
+        fn name(&self) -> &'static str {
+            "system"
+        }
+        fn members(&self) -> &'static [&'static str] {
+            &["systemTick", "gpuColour", "gpuTelemetry"]
+        }
+        fn call(
+            &mut self,
+            member: &str,
+            _args: &[serde_json::Value],
+        ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+            let status = self.status.lock().unwrap().clone();
+            Ok(match member {
+                "systemTick" => serde_json::json!({"gpuStatus": status}),
+                "gpuColour" => serde_json::json!("yellow"),
+                "gpuTelemetry" => {
+                    self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    serde_json::json!({
+                        "status": status,
+                        "client": true,
+                        "usagePct": 30.0,
+                        "vramPct": 40.0
+                    })
+                }
+                _ => serde_json::Value::Null,
+            })
+        }
+    }
+    let status = std::sync::Arc::new(std::sync::Mutex::new("resuming".to_string()));
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut backend = tinshell_applets::Backend::empty();
+    backend.register_domain(Box::new(ResumingFake {
+        status: status.clone(),
+        calls: calls.clone(),
+    }));
+    let mut models = crate::applet_live::LiveModels::new();
+    let config = crate::config::DockConfig::default();
+    models.refresh_group(&mut backend, &config, "performance", 1_000, None, None);
+    assert!(models.performance.gpu_spinner.is_active());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let frame = models.performance.gpu_spinner.sample(1_000.0).unwrap();
+    assert_eq!(
+        frame.phase,
+        tinshell_applets::ring_spinner::ChasePhase::Filling
+    );
+    assert_eq!(models.performance.gpu_usage, None);
+
+    *status.lock().unwrap() = "active".to_string();
+    models.refresh_group(&mut backend, &config, "performance", 1_200, None, None);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(models.performance.gpu_spinner.is_stopping());
+    models.refresh_group(&mut backend, &config, "performance", 1_400, None, None);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    models.tick(&mut backend, &config, 1_800);
+    assert!(!models.performance.gpu_spinner.is_active());
+    assert_eq!(models.performance.gpu_usage, Some(30.0));
+    assert_eq!(models.performance.vram_usage, Some(40.0));
+}
+
+#[test]
+fn performance_gpu_telemetry_without_external_client_clears_rings_and_backs_off() {
+    struct NoClientFake {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl tinshell_applets::domains::Domain for NoClientFake {
+        fn name(&self) -> &'static str {
+            "system"
+        }
+        fn members(&self) -> &'static [&'static str] {
+            &["systemTick", "gpuColour", "gpuTelemetry"]
+        }
+        fn call(
+            &mut self,
+            member: &str,
+            _args: &[serde_json::Value],
+        ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+            Ok(match member {
+                "systemTick" => serde_json::json!({"gpuStatus": "active"}),
+                "gpuColour" => serde_json::json!("red"),
+                "gpuTelemetry" => {
+                    self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    serde_json::json!({
+                        "status": "active",
+                        "client": false,
+                        "usagePct": null,
+                        "vramPct": null
+                    })
+                }
+                _ => serde_json::Value::Null,
+            })
+        }
+    }
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut backend = tinshell_applets::Backend::empty();
+    backend.register_domain(Box::new(NoClientFake {
+        calls: calls.clone(),
+    }));
+    let mut models = crate::applet_live::LiveModels::new();
+    let config = crate::config::DockConfig::default();
+    models.refresh_group(&mut backend, &config, "performance", 1_000, None, None);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(models.performance.gpu_spinner.is_stopping());
+    models.tick(&mut backend, &config, 1_600);
+    assert!(!models.performance.gpu_spinner.is_active());
+    assert_eq!(models.performance.gpu_usage, None);
+    models.refresh_group(&mut backend, &config, "performance", 10_000, None, None);
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "clientless active tail backs off without further probes"
+    );
+}
+
+#[test]
+fn performance_gpu_telemetry_unavailable_clears_rings_without_hiding_applet() {
+    struct NoTelemetry;
+    impl tinshell_applets::domains::Domain for NoTelemetry {
+        fn name(&self) -> &'static str {
+            "system"
+        }
+        fn members(&self) -> &'static [&'static str] {
+            &["systemTick", "gpuColour", "gpuTelemetry"]
+        }
+        fn call(
+            &mut self,
+            member: &str,
+            _args: &[serde_json::Value],
+        ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+            Ok(match member {
+                "systemTick" => serde_json::json!({"gpuStatus": "active"}),
+                "gpuColour" => serde_json::json!("red"),
+                "gpuTelemetry" => serde_json::json!({
+                    "status": "active",
+                    "usagePct": null,
+                    "vramPct": null
+                }),
+                _ => serde_json::Value::Null,
+            })
+        }
+    }
+    let mut backend = tinshell_applets::Backend::empty();
+    backend.register_domain(Box::new(NoTelemetry));
+    let mut models = crate::applet_live::LiveModels::new();
+    let config = crate::config::DockConfig::default();
+    models.refresh_group(&mut backend, &config, "performance", 1_000, None, None);
+    assert_eq!(models.performance.gpu_usage, None);
+    assert_eq!(models.performance.vram_usage, None);
+    assert_eq!(models.performance.gpu_colour, "red");
+    let sample = models.step_sample("performance", &config, 1_000.0, 0.0, None);
+    match sample.icon {
+        crate::live::StepIcon::Performance {
+            gpu_usage,
+            vram_usage,
+            ..
+        } => {
+            assert_eq!(gpu_usage, None);
+            assert_eq!(vram_usage, None);
+        }
+        _ => panic!("expected performance icon"),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PerformanceGpuState {
+    status: String,
+    client: bool,
+    usage: Option<f64>,
+    vram: Option<f64>,
+    fail: bool,
+}
+
+impl PerformanceGpuState {
+    fn active(usage: f64, vram: f64) -> Self {
+        Self {
+            status: "active".to_string(),
+            client: true,
+            usage: Some(usage),
+            vram: Some(vram),
+            fail: false,
+        }
+    }
+
+    fn with_status(status: &str) -> Self {
+        Self {
+            status: status.to_string(),
+            client: false,
+            usage: None,
+            vram: None,
+            fail: false,
+        }
+    }
+}
+
+struct PerformanceGpuFake {
+    state: std::sync::Arc<std::sync::Mutex<PerformanceGpuState>>,
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl tinshell_applets::domains::Domain for PerformanceGpuFake {
+    fn name(&self) -> &'static str {
+        "system"
+    }
+    fn members(&self) -> &'static [&'static str] {
+        &["systemTick", "gpuColour", "gpuTelemetry"]
+    }
+    fn call(
+        &mut self,
+        member: &str,
+        _args: &[serde_json::Value],
+    ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+        let state = self.state.lock().unwrap().clone();
+        Ok(match member {
+            "systemTick" => serde_json::json!({"gpuStatus": state.status}),
+            "gpuColour" => serde_json::json!("red"),
+            "gpuTelemetry" => {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if state.fail {
+                    return Err(tinshell_ipc::applets::AppletError {
+                        kind: tinshell_ipc::applets::AppletErrorKind::CallFailed,
+                        message: "gpu query failed".to_string(),
+                    });
+                }
+                serde_json::json!({
+                    "status": state.status,
+                    "client": state.client,
+                    "usagePct": state.usage,
+                    "vramPct": state.vram
+                })
+            }
+            _ => serde_json::Value::Null,
+        })
+    }
+}
+
+fn performance_gpu_setup(
+    state: PerformanceGpuState,
+) -> (
+    crate::applet_live::LiveModels,
+    tinshell_applets::Backend,
+    std::sync::Arc<std::sync::Mutex<PerformanceGpuState>>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let state = std::sync::Arc::new(std::sync::Mutex::new(state));
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut backend = tinshell_applets::Backend::empty();
+    backend.register_domain(Box::new(PerformanceGpuFake {
+        state: state.clone(),
+        calls: calls.clone(),
+    }));
+    (crate::applet_live::LiveModels::new(), backend, state, calls)
+}
+
+fn resolve_live_performance_rings(
+    models: &mut crate::applet_live::LiveModels,
+    backend: &mut tinshell_applets::Backend,
+    config: &crate::config::DockConfig,
+    start_ms: u64,
+) -> u64 {
+    models.refresh_group(backend, config, "performance", start_ms, None, None);
+    models.tick(backend, config, start_ms + 600);
+    assert!(!models.performance.gpu_spinner.is_active());
+    let mut now = start_ms + 600;
+    let end = now + 1_000;
+    while now < end
+        && (models.performance.gpu_smoother.value() <= 10.0
+            || models.performance.vram_smoother.value() <= 1.0)
+    {
+        now += 17;
+        models.tick(backend, config, now);
+    }
+    assert!(models.performance.gpu_smoother.value() > 10.0);
+    assert!(models.performance.vram_smoother.value() > 1.0);
+    now
+}
+
+#[test]
+fn performance_gpu_rings_ease_to_zero_before_hiding_on_suspend_and_resume() {
+    let (mut models, mut backend, state, calls) =
+        performance_gpu_setup(PerformanceGpuState::with_status("suspended"));
+    let config = crate::config::DockConfig::default();
+    models.refresh_group(&mut backend, &config, "performance", 500, None, None);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(models.performance.gpu_usage, None);
+    assert_eq!(models.performance.vram_usage, None);
+
+    *state.lock().unwrap() = PerformanceGpuState::active(60.0, 40.0);
+    let now = resolve_live_performance_rings(&mut models, &mut backend, &config, 1_000);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(models.performance.gpu_usage, Some(60.0));
+    assert_eq!(models.performance.vram_usage, Some(40.0));
+    let gpu_before = models.performance.gpu_smoother.value();
+    let vram_before = models.performance.vram_smoother.value();
+
+    *state.lock().unwrap() = PerformanceGpuState::with_status("suspended");
+    let suspend_now = now + 20;
+    models.refresh_group(
+        &mut backend,
+        &config,
+        "performance",
+        suspend_now,
+        None,
+        None,
+    );
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "suspended dGPU keeps the no-query guard"
+    );
+    assert_eq!(models.performance.gpu_usage, Some(60.0));
+    assert_eq!(models.performance.vram_usage, Some(40.0));
+    assert!(models.performance.gpu_fading);
+    assert!(models.performance.vram_fading);
+    assert!(models.performance.gpu_smoother.next_deadline_ms().is_some());
+    assert!(
+        models
+            .performance
+            .vram_smoother
+            .next_deadline_ms()
+            .is_some()
+    );
+    let fading_sample = models.step_sample("performance", &config, suspend_now as f64, 0.0, None);
+    match fading_sample.icon {
+        crate::live::StepIcon::Performance {
+            gpu_usage,
+            vram_usage,
+            gpu_spinner,
+            ..
+        } => {
+            assert_eq!(gpu_usage, Some(gpu_before));
+            assert_eq!(vram_usage, Some(vram_before));
+            assert!(gpu_spinner.is_none());
+        }
+        _ => panic!("expected performance icon"),
+    }
+
+    let mut t = suspend_now + 17;
+    models.tick(&mut backend, &config, t);
+    let gpu_mid = models.performance.gpu_smoother.value();
+    let vram_mid = models.performance.vram_smoother.value();
+    assert!(gpu_mid > 0.0 && gpu_mid < gpu_before);
+    assert!(vram_mid > 0.0 && vram_mid < vram_before);
+    assert_eq!(models.performance.gpu_usage, Some(60.0));
+    assert_eq!(models.performance.vram_usage, Some(40.0));
+    assert!(models.performance.gpu_fading);
+    assert!(models.performance.gpu_smoother.next_deadline_ms().is_some());
+    assert!(models.next_deadline_ms(t as f64, &config).is_some());
+
+    for _ in 0..500 {
+        if models.performance.gpu_usage.is_none() && models.performance.vram_usage.is_none() {
+            break;
+        }
+        t += 17;
+        models.tick(&mut backend, &config, t);
+    }
+    assert_eq!(models.performance.gpu_usage, None);
+    assert_eq!(models.performance.vram_usage, None);
+    assert!(!models.performance.gpu_fading);
+    assert!(!models.performance.vram_fading);
+    assert!(models.performance.gpu_smoother.next_deadline_ms().is_none());
+    assert!(
+        models
+            .performance
+            .vram_smoother
+            .next_deadline_ms()
+            .is_none()
+    );
+    let hidden_sample = models.step_sample("performance", &config, t as f64, 0.0, None);
+    match hidden_sample.icon {
+        crate::live::StepIcon::Performance {
+            gpu_usage,
+            vram_usage,
+            gpu_spinner,
+            ..
+        } => {
+            assert_eq!(gpu_usage, None);
+            assert_eq!(vram_usage, None);
+            assert!(gpu_spinner.is_none());
+        }
+        _ => panic!("expected performance icon"),
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    *state.lock().unwrap() = PerformanceGpuState::with_status("resuming");
+    let resuming_now = t + 50;
+    models.refresh_group(
+        &mut backend,
+        &config,
+        "performance",
+        resuming_now,
+        None,
+        None,
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(models.performance.gpu_spinner.is_active());
+    assert_eq!(models.performance.gpu_usage, None);
+
+    *state.lock().unwrap() = PerformanceGpuState::active(35.0, 15.0);
+    let active_now = resuming_now + 50;
+    models.refresh_group(&mut backend, &config, "performance", active_now, None, None);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(models.performance.gpu_spinner.is_stopping());
+    models.tick(&mut backend, &config, active_now + 600);
+    assert!(!models.performance.gpu_spinner.is_active());
+    assert_eq!(models.performance.gpu_usage, Some(35.0));
+    assert_eq!(models.performance.vram_usage, Some(15.0));
+    assert_eq!(models.performance.gpu_smoother.value(), 0.0);
+    let mut resume_t = active_now + 600;
+    for _ in 0..100 {
+        resume_t += 17;
+        models.tick(&mut backend, &config, resume_t);
+        if models.performance.gpu_smoother.value() > 0.0 {
+            break;
+        }
+    }
+    assert!(models.performance.gpu_smoother.value() > 0.0);
+    assert!(models.performance.vram_smoother.value() > 0.0);
+}
+
+#[test]
+fn performance_gpu_resuming_fades_visible_rings_before_spinner_starts() {
+    let (mut models, mut backend, state, calls) =
+        performance_gpu_setup(PerformanceGpuState::active(60.0, 40.0));
+    let config = crate::config::DockConfig::default();
+    let now = resolve_live_performance_rings(&mut models, &mut backend, &config, 1_000);
+    let gpu_before = models.performance.gpu_smoother.value();
+
+    *state.lock().unwrap() = PerformanceGpuState::with_status("resuming");
+    let resuming_now = now + 20;
+    models.refresh_group(
+        &mut backend,
+        &config,
+        "performance",
+        resuming_now,
+        None,
+        None,
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(models.performance.gpu_usage, Some(60.0));
+    assert!(models.performance.gpu_fading);
+    assert!(models.performance.vram_fading);
+    assert!(models.performance.gpu_spinner_deferred);
+    assert!(!models.performance.gpu_spinner.is_active());
+    let sample = models.step_sample("performance", &config, resuming_now as f64, 0.0, None);
+    match sample.icon {
+        crate::live::StepIcon::Performance {
+            gpu_usage,
+            vram_usage,
+            gpu_spinner,
+            ..
+        } => {
+            assert_eq!(gpu_usage, Some(gpu_before));
+            assert!(vram_usage.is_some_and(|value| value > 0.0));
+            assert!(gpu_spinner.is_none(), "spinner waits for fading rings");
+        }
+        _ => panic!("expected performance icon"),
+    }
+
+    let mut t = resuming_now;
+    models.tick(&mut backend, &config, t + 17);
+    t += 17;
+    let mid = models.performance.gpu_smoother.value();
+    assert!(mid > 0.0 && mid < gpu_before);
+    assert!(models.performance.gpu_usage.is_some());
+    assert!(!models.performance.gpu_spinner.is_active());
+    for _ in 0..500 {
+        if models.performance.gpu_usage.is_none() && models.performance.vram_usage.is_none() {
+            break;
+        }
+        t += 17;
+        models.tick(&mut backend, &config, t);
+    }
+    assert_eq!(models.performance.gpu_usage, None);
+    assert_eq!(models.performance.vram_usage, None);
+    assert!(!models.performance.gpu_spinner_deferred);
+    assert!(models.performance.gpu_spinner.is_active());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let spinner_sample = models.step_sample("performance", &config, t as f64, 0.0, None);
+    match spinner_sample.icon {
+        crate::live::StepIcon::Performance { gpu_spinner, .. } => {
+            assert!(gpu_spinner.is_some(), "spinner starts after rings settle");
+        }
+        _ => panic!("expected performance icon"),
+    }
+
+    *state.lock().unwrap() = PerformanceGpuState::active(50.0, 20.0);
+    let active_now = t + 50;
+    models.refresh_group(&mut backend, &config, "performance", active_now, None, None);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(models.performance.gpu_spinner.is_stopping());
+    models.tick(&mut backend, &config, active_now + 600);
+    assert!(!models.performance.gpu_spinner.is_active());
+    assert_eq!(models.performance.gpu_usage, Some(50.0));
+    assert_eq!(models.performance.vram_usage, Some(20.0));
+}
+
+#[test]
+fn performance_gpu_telemetry_null_or_failed_eases_rings_before_hiding() {
+    for fail in [false, true] {
+        let (mut models, mut backend, state, calls) =
+            performance_gpu_setup(PerformanceGpuState::active(60.0, 40.0));
+        let config = crate::config::DockConfig::default();
+        let now = resolve_live_performance_rings(&mut models, &mut backend, &config, 1_000);
+        let gpu_before = models.performance.gpu_smoother.value();
+        let vram_before = models.performance.vram_smoother.value();
+        *state.lock().unwrap() = PerformanceGpuState {
+            status: "active".to_string(),
+            client: true,
+            usage: None,
+            vram: None,
+            fail,
+        };
+        let probe_now = (now + 5_000).max(4_000);
+        models.refresh_group(&mut backend, &config, "performance", probe_now, None, None);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(models.performance.gpu_usage, Some(60.0));
+        assert_eq!(models.performance.vram_usage, Some(40.0));
+        assert!(models.performance.gpu_fading);
+        assert!(models.performance.vram_fading);
+        let mut t = probe_now + 17;
+        models.tick(&mut backend, &config, t);
+        let gpu_mid = models.performance.gpu_smoother.value();
+        let vram_mid = models.performance.vram_smoother.value();
+        assert!(gpu_mid > 0.0 && gpu_mid < gpu_before);
+        assert!(vram_mid > 0.0 && vram_mid < vram_before);
+        assert!(models.performance.gpu_usage.is_some());
+        assert!(models.performance.vram_usage.is_some());
+        for _ in 0..500 {
+            if models.performance.gpu_usage.is_none() && models.performance.vram_usage.is_none() {
+                break;
+            }
+            t += 17;
+            models.tick(&mut backend, &config, t);
+        }
+        assert_eq!(models.performance.gpu_usage, None);
+        assert_eq!(models.performance.vram_usage, None);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
 }
 
 #[test]

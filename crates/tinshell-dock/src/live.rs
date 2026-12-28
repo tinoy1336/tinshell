@@ -54,6 +54,9 @@ pub enum StepIcon {
     Performance {
         cpu: f64,
         ram: f64,
+        gpu_usage: Option<f64>,
+        vram_usage: Option<f64>,
+        gpu_spinner: Option<tinshell_applets::ring_spinner::ChaseSpinnerFrame>,
         temp: Option<f64>,
         gpu_colour: String,
     },
@@ -1424,6 +1427,43 @@ mod tests {
             );
             assert!(ring_fill_for(&config, &geometry, pill, 100.0) < 0.001);
         }
+    }
+
+    #[test]
+    fn ring_smoother_kick_from_grows_from_zero_to_target() {
+        let config = DockConfig::default();
+        let mut smoother = RingSmoother::new();
+        smoother.kick_from(0.0, 60.0, 0.0, &config, 3000.0, true);
+        assert_eq!(smoother.value(), 0.0);
+        assert!(smoother.is_running());
+        let mut now;
+        let mut frames = 0usize;
+        let mut saw_intermediate = false;
+        while let Some(next) = smoother.next_deadline_ms() {
+            now = next;
+            smoother.tick(next, &config, 3000.0, true);
+            let value = smoother.value();
+            assert!((0.0..=60.0).contains(&value));
+            if value > 0.0 && value < 60.0 {
+                saw_intermediate = true;
+            }
+            frames += 1;
+            assert!(frames < 1000);
+            let _ = now;
+        }
+        assert!(saw_intermediate);
+        assert_eq!(smoother.value(), 60.0);
+        assert!(!smoother.is_running());
+
+        let mut hidden = RingSmoother::new();
+        hidden.kick_from(0.0, 60.0, 0.0, &config, 3000.0, false);
+        assert_eq!(hidden.value(), 0.0);
+        assert!(!hidden.is_running());
+
+        let mut zero_target = RingSmoother::new();
+        zero_target.kick_from(0.0, 0.0, 0.0, &config, 3000.0, true);
+        assert_eq!(zero_target.value(), 0.0);
+        assert!(!zero_target.is_running());
     }
 
     #[test]

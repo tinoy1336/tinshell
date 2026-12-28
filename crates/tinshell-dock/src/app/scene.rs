@@ -759,12 +759,26 @@ pub(super) fn hash_step_icon<H: Hasher>(hasher: &mut H, icon: &crate::live::Step
         StepIcon::Performance {
             cpu,
             ram,
+            gpu_usage,
+            vram_usage,
+            gpu_spinner,
             temp,
             gpu_colour,
         } => {
             0u8.hash(hasher);
             hash_f64(hasher, *cpu);
             hash_f64(hasher, *ram);
+            hash_option_f64(hasher, *gpu_usage);
+            hash_option_f64(hasher, *vram_usage);
+            match gpu_spinner {
+                Some(frame) => {
+                    1u8.hash(hasher);
+                    hash_f64(hasher, frame.value);
+                    hash_f64(hasher, frame.base_angle);
+                    frame.phase.tag().hash(hasher);
+                }
+                None => 0u8.hash(hasher),
+            }
             hash_option_f64(hasher, *temp);
             gpu_colour.hash(hasher);
         }

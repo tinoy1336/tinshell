@@ -50,6 +50,8 @@
       "batteryPower": 2000,
       "cpu": 3000,
       "ram": 5000,
+      "gpu": 3000,
+      "vram": 3000,
       "temp": 3000,
       "brightness": 30000,
       "volume": 30000,
@@ -85,6 +87,7 @@
       "alpha": 0.25
     },
     "ringThickness": 2.5,
+    "gpuUsageAggregation": "probability",
     "backdrop": {
       "rgb": [
         0.04,
@@ -394,6 +397,22 @@
           0.35,
           0.85,
           0.35
+        ],
+        "alpha": 1
+      },
+      "gpu": {
+        "rgb": [
+          0.70,
+          0.45,
+          0.95
+        ],
+        "alpha": 1
+      },
+      "vram": {
+        "rgb": [
+          0.42,
+          0.56,
+          0.75
         ],
         "alpha": 1
       },

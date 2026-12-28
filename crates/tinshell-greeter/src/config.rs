@@ -256,6 +256,26 @@ mod tests {
         assert_eq!(live.path(), paths.config_file("dock"));
         let config = tinshell_dock::DockConfig::from_store(&live);
         assert_eq!(config.layout.icon_size, 20.0);
+        assert_eq!(
+            config.appearance.gpu_usage_aggregation.as_str(),
+            "probability"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dock_config_view_reads_gpu_usage_aggregation_mode() {
+        let dir = scratch("dock-view-gpu-aggregation");
+        let paths = paths_at(&dir);
+        std::fs::create_dir_all(paths.config_dir.clone()).unwrap();
+        std::fs::write(
+            paths.config_file("dock"),
+            r#"{"appearance":{"gpuUsageAggregation":"busiest"}}"#,
+        )
+        .unwrap();
+        let live = dock_config_view(&paths).unwrap();
+        let config = tinshell_dock::DockConfig::from_store(&live);
+        assert_eq!(config.appearance.gpu_usage_aggregation.as_str(), "busiest");
         let _ = std::fs::remove_dir_all(dir);
     }
 

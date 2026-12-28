@@ -491,6 +491,45 @@ impl RingSmoother {
         self.next_ms = None;
     }
 
+    /// Start a visible glide from `start` toward `target`. Used when a ring
+    /// appears after a spinner resolves and must grow from zero.
+    pub fn kick_from(
+        &mut self,
+        start: f64,
+        target: f64,
+        now_ms: f64,
+        config: &DockConfig,
+        _duration_ms: f64,
+        visible: bool,
+    ) {
+        let start = if start.is_finite() {
+            start.max(0.0)
+        } else {
+            0.0
+        };
+        self.seeded = true;
+        self.current = start;
+        self.target = if target.is_finite() {
+            target.max(0.0)
+        } else {
+            start
+        };
+        self.running = false;
+        self.next_ms = None;
+        if !visible {
+            return;
+        }
+        if (self.target - self.current).abs() > f64::EPSILON {
+            self.running = true;
+            self.next_ms =
+                frame_interval_ms(config.timing.framerate).map(|interval| now_ms + interval);
+            if self.next_ms.is_none() {
+                self.current = self.target;
+                self.running = false;
+            }
+        }
+    }
+
     pub fn kick(
         &mut self,
         target: f64,

@@ -165,13 +165,16 @@ impl Domain for FakeSystem {
         "system"
     }
     fn members(&self) -> &'static [&'static str] {
-        &["systemTick", "systemUptime", "gpuColour"]
+        &["systemTick", "systemUptime", "gpuColour", "gpuTelemetry"]
     }
     fn call(&mut self, member: &str, _args: &[Value]) -> Result<Value, AppletError> {
         Ok(match member {
             "systemTick" => json!({"gpuStatus": null}),
             "systemUptime" => json!(3600),
             "gpuColour" => json!("none"),
+            "gpuTelemetry" => {
+                json!({"status": null, "usagePct": null, "vramPct": null})
+            }
             _ => Value::Null,
         })
     }

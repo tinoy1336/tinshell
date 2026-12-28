@@ -253,11 +253,14 @@ fn strip_host() -> (crate::strip::StripHost, crate::test_support::ShortTempDir) 
     )));
     backend.register_domain(Box::new(Fixed(
         "system",
-        &["systemTick", "systemUptime", "gpuColour"],
+        &["systemTick", "systemUptime", "gpuColour", "gpuTelemetry"],
         |member, _| match member {
-            "systemTick" => json!({"gpuStatus": null}),
+            "systemTick" => json!({"gpuStatus": "active"}),
             "systemUptime" => json!(7200),
-            _ => json!("none"),
+            "gpuTelemetry" => {
+                json!({"status": "active", "usagePct": 35.0, "vramPct": 25.0})
+            }
+            _ => json!("red"),
         },
     )));
     backend.register_domain(Box::new(Fixed(
@@ -500,7 +503,8 @@ fn strip_renders_deterministic_cells_and_values_change_pixels() {
 
 #[test]
 fn greeter_strip_uses_the_shared_dock_scene_painter() {
-    let (strip, _dir) = strip_host();
+    let (mut strip, _dir) = strip_host();
+    strip.tick(1_150);
     let clock = ClockState::resting(DialTime::fixed(0, 0, 0));
     let scene = strip.engine.dock_scene(&clock);
     let direct = HeadlessSurface::render_png(
@@ -513,9 +517,63 @@ fn greeter_strip_uses_the_shared_dock_scene_painter() {
 }
 
 #[test]
+fn greeter_strip_performance_inner_rings_match_outer_thickness() {
+    let (mut strip, _dir) = strip_host();
+    strip.tick(1_150);
+    strip.tick(1_600);
+    for step in 1..=180u64 {
+        strip.tick(1_600 + step * 16);
+    }
+    let png = render_strip_png(&strip.engine, 2.0).unwrap();
+    let image = tinshell_ui::image::decode_still(&png).unwrap();
+    let clock = ClockState::resting(DialTime::fixed(0, 0, 0));
+    let scene = strip.engine.dock_scene(&clock);
+    let config = scene.config;
+    let size = config.layout.icon_size;
+    let thickness = config.appearance.ring_thickness;
+    let radius = (size - thickness) / 2.0;
+    let entry = scene
+        .entries
+        .iter()
+        .find(|entry| entry.name == "performance" && !entry.hidden)
+        .expect("performance entry");
+    let centre_x = entry.slot.round() + size / 2.0;
+    let centre_y = (config.layout.pill_height - size).round() + size / 2.0;
+    let inner_inner_edge = radius - 1.5 * thickness;
+    let inner_band = (inner_inner_edge + 0.05)..=(inner_inner_edge + 0.5);
+    let outer_band = (radius - thickness / 2.0)..=(radius + thickness / 2.0);
+    let mut inner = 0usize;
+    let mut outer = 0usize;
+    for y in 0..image.height() {
+        for x in 0..image.width() {
+            let lx = (x as f64 + 0.5) / 2.0;
+            let ly = (y as f64 + 0.5) / 2.0;
+            let distance = ((lx - centre_x).powi(2) + (ly - centre_y).powi(2)).sqrt();
+            let pixel = raw_pixel(&image, x, y);
+            let high = pixel[0].max(pixel[1]).max(pixel[2]);
+            let low = pixel[0].min(pixel[1]).min(pixel[2]);
+            if pixel[3] > 20 && high - low > 25 {
+                if inner_band.contains(&distance) {
+                    inner += 1;
+                }
+                if outer_band.contains(&distance) {
+                    outer += 1;
+                }
+            }
+        }
+    }
+    assert!(outer > 40, "outer CPU/RAM rings missing: {outer}px");
+    assert!(
+        inner > 10,
+        "inner ring must match outer thickness and reach its inner edge: {inner}px"
+    );
+}
+
+#[test]
 fn shared_engine_exposes_dock_parity_samples_for_greeter_applets() {
     use tinshell_dock::render::LiveVisual;
-    let (strip, _dir) = strip_host();
+    let (mut strip, _dir) = strip_host();
+    strip.tick(1_150);
     let battery = strip
         .engine
         .samples
@@ -543,8 +601,15 @@ fn shared_engine_exposes_dock_parity_samples_for_greeter_applets() {
                 tinshell_dock::live::StepIcon::Performance {
                     cpu: 28.0,
                     ram: 41.0,
+                    gpu_usage: None,
+                    vram_usage: None,
+                    gpu_spinner: Some(tinshell_applets::ring_spinner::ChaseSpinnerFrame {
+                        value: 50.0,
+                        base_angle: tinshell_applets::ring_spinner::CHASE_BASE_ANGLE,
+                        phase: tinshell_applets::ring_spinner::ChasePhase::Filling,
+                    }),
                     temp: Some(58.0),
-                    gpu_colour: "none".to_string(),
+                    gpu_colour: "red".to_string(),
                 }
             );
             assert_eq!(
@@ -552,6 +617,50 @@ fn shared_engine_exposes_dock_parity_samples_for_greeter_applets() {
                 tinshell_dock::render::StepGlyphReveal::Curved
             );
         }
+        _ => panic!("expected performance step visual"),
+    }
+    strip.tick(1_600);
+    let resolved = strip
+        .engine
+        .samples
+        .get("performance")
+        .and_then(|sample| sample.visual.as_ref())
+        .expect("resolved performance sample");
+    match resolved {
+        LiveVisual::Step(sample) => match &sample.icon {
+            tinshell_dock::live::StepIcon::Performance {
+                gpu_usage,
+                vram_usage,
+                gpu_spinner,
+                ..
+            } => {
+                assert!(gpu_spinner.is_none(), "spinner hides once the cycle ends");
+                assert_eq!(*gpu_usage, Some(0.0), "dGPU ring grows from zero");
+                assert_eq!(*vram_usage, Some(0.0), "VRAM ring grows from zero");
+            }
+            _ => panic!("expected performance step visual"),
+        },
+        _ => panic!("expected performance step visual"),
+    }
+    strip.tick(1_800);
+    match strip
+        .engine
+        .samples
+        .get("performance")
+        .and_then(|sample| sample.visual.as_ref())
+        .expect("growing performance sample")
+    {
+        LiveVisual::Step(sample) => match &sample.icon {
+            tinshell_dock::live::StepIcon::Performance {
+                gpu_usage,
+                vram_usage,
+                ..
+            } => {
+                assert!(gpu_usage.is_some_and(|value| value > 0.0));
+                assert!(vram_usage.is_some_and(|value| value > 0.0));
+            }
+            _ => panic!("expected performance step visual"),
+        },
         _ => panic!("expected performance step visual"),
     }
     let media = strip

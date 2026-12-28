@@ -803,8 +803,12 @@ impl AppletEngine {
         self.models.media.visible = media_visible;
         self.models.media.panel_open = self.live.panel_open(APPLET_MEDIA);
         self.models.open_panel = self.live.active_panel_name();
+        let animation_due = self
+            .models
+            .next_deadline_ms(now, &self.config)
+            .is_some_and(|deadline| deadline <= now + 1e-6);
         let actions = self.models.tick(&mut self.backend, &self.config, now_ms);
-        if !actions.is_empty() {
+        if !actions.is_empty() || animation_due {
             changed = true;
         }
         for action in actions {

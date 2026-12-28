@@ -7,6 +7,7 @@ use serde_json::Value;
 use tinshell_applets::applets::performance::{
     CpuRingStops, CpuThresholds, cpu_ring_colour_with_stops,
 };
+use tinshell_applets::domains::system::GpuUsageAggregation;
 use tinshell_config::ConfigStore;
 use tinshell_draw::Paint;
 
@@ -293,6 +294,8 @@ pub struct RingColours {
     pub battery: BTreeMap<String, ConfigColour>,
     pub cpu: BTreeMap<String, ConfigColour>,
     pub ram: ConfigColour,
+    pub gpu: ConfigColour,
+    pub vram: ConfigColour,
     pub wifi_rate: BTreeMap<String, ConfigColour>,
     pub bluetooth_rate: BTreeMap<String, ConfigColour>,
     pub media: ConfigColour,
@@ -391,6 +394,7 @@ pub struct AppearanceConfig {
     pub disc: ConfigColour,
     pub unfilled: ConfigColour,
     pub ring_thickness: f64,
+    pub gpu_usage_aggregation: GpuUsageAggregation,
     pub backdrop: ConfigColour,
     pub debug_fill: bool,
     pub text_shadow: TextShadow,
@@ -556,6 +560,10 @@ mod tests {
         assert_eq!(config.fonts.family, "JetBrainsMono Nerd Font");
         assert_eq!(config.appearance.backdrop.alpha, 0.35);
         assert_eq!(config.appearance.ring_thickness, 2.5);
+        assert_eq!(
+            config.appearance.gpu_usage_aggregation,
+            GpuUsageAggregation::Probability
+        );
         assert_eq!(config.appearance.clock.mode, ClockMode::Digital);
         assert_eq!(config.appearance.clock.digital_layout, ClockLayout::Stacked);
         assert_eq!(config.appearance.clock.minor_ticks_per_gap, 3);
@@ -614,6 +622,20 @@ mod tests {
                 alpha: 1.0,
             }
         );
+        assert_eq!(
+            config.appearance.ring_colours.gpu,
+            ConfigColour {
+                rgb: [0.70, 0.45, 0.95],
+                alpha: 1.0,
+            }
+        );
+        assert_eq!(
+            config.appearance.ring_colours.vram,
+            ConfigColour {
+                rgb: [0.42, 0.56, 0.75],
+                alpha: 1.0,
+            }
+        );
         assert_eq!(config.timing.pill_anim, 300.0);
         assert_eq!(config.timing.fade_anim, 180.0);
         assert_eq!(config.timing.fade_easing, FadeEasing::EaseOut);
@@ -634,6 +656,80 @@ mod tests {
         assert_eq!(config.appearance.clock.mode, ClockMode::Analogue);
         assert_eq!(config.appearance.clock.digital_layout, ClockLayout::OneLine);
         assert_eq!(config.appearance.clock.minor_ticks_per_gap, 3);
+    }
+
+    #[test]
+    fn gpu_usage_aggregation_accepts_modes_and_falls_back_to_probability() {
+        let busiest = DockConfig::from_value(&serde_json::json!({
+            "appearance": {"gpuUsageAggregation": "busiest"}
+        }));
+        assert_eq!(
+            busiest.appearance.gpu_usage_aggregation,
+            GpuUsageAggregation::Busiest
+        );
+        let probability = DockConfig::from_value(&serde_json::json!({
+            "appearance": {"gpuUsageAggregation": "probability"}
+        }));
+        assert_eq!(
+            probability.appearance.gpu_usage_aggregation,
+            GpuUsageAggregation::Probability
+        );
+        for invalid in [
+            serde_json::json!("unknown"),
+            serde_json::json!(""),
+            serde_json::json!(7),
+            serde_json::Value::Null,
+        ] {
+            let config = DockConfig::from_value(&serde_json::json!({
+                "appearance": {"gpuUsageAggregation": invalid}
+            }));
+            assert_eq!(
+                config.appearance.gpu_usage_aggregation,
+                GpuUsageAggregation::Probability
+            );
+        }
+        let schema: serde_json::Value = serde_json::from_str(SCHEMA_JSON).unwrap();
+        let aggregation = &schema["properties"]["appearance"]["properties"]["gpuUsageAggregation"];
+        assert_eq!(aggregation["type"], "string");
+        assert_eq!(
+            aggregation["enum"],
+            serde_json::json!(["probability", "busiest"])
+        );
+        assert_eq!(
+            defaults()["appearance"]["gpuUsageAggregation"],
+            "probability"
+        );
+    }
+
+    #[test]
+    fn gpu_and_vram_ring_colours_override_and_schema_accept_the_blocks() {
+        let config = DockConfig::from_value(&serde_json::json!({
+            "appearance": {
+                "ringColours": {
+                    "gpu": {"rgb": [0.1, 0.2, 0.3], "alpha": 0.8},
+                    "vram": {"rgb": [0.4, 0.5, 0.6], "alpha": 0.9}
+                }
+            }
+        }));
+        assert_eq!(
+            config.appearance.ring_colours.gpu,
+            ConfigColour {
+                rgb: [0.1, 0.2, 0.3],
+                alpha: 0.8,
+            }
+        );
+        assert_eq!(
+            config.appearance.ring_colours.vram,
+            ConfigColour {
+                rgb: [0.4, 0.5, 0.6],
+                alpha: 0.9,
+            }
+        );
+        let schema: serde_json::Value = serde_json::from_str(SCHEMA_JSON).unwrap();
+        let properties =
+            &schema["properties"]["appearance"]["properties"]["ringColours"]["properties"];
+        assert!(properties["gpu"].is_object());
+        assert!(properties["vram"].is_object());
     }
 
     #[test]

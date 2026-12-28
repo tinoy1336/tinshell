@@ -68,11 +68,28 @@ impl Default for WorkspacesLive {
     }
 }
 
+/// One parsed GPU telemetry response.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct GpuReading {
+    pub client: bool,
+    pub usage: Option<f64>,
+    pub vram: Option<f64>,
+}
+
 /// Performance applet live state.
 #[derive(Debug, Clone)]
 pub struct PerformanceLive {
     pub cpu: f64,
     pub ram: f64,
+    pub gpu_status: Option<String>,
+    pub gpu_usage: Option<f64>,
+    pub vram_usage: Option<f64>,
+    pub gpu_next_probe_ms: Option<f64>,
+    pub gpu_spinner: tinshell_applets::ring_spinner::ChaseSpinner,
+    pub gpu_spinner_deferred: bool,
+    pub gpu_pending: Option<GpuReading>,
+    pub gpu_fading: bool,
+    pub vram_fading: bool,
     pub temp: Option<f64>,
     pub temp_tick: ValueTick,
     pub gpu_colour: String,
@@ -80,6 +97,8 @@ pub struct PerformanceLive {
     pub auto_mode: bool,
     pub cpu_smoother: RingSmoother,
     pub ram_smoother: RingSmoother,
+    pub gpu_smoother: RingSmoother,
+    pub vram_smoother: RingSmoother,
     pub step: StepLive,
     pub tlp_colour: String,
     pub profile_restored: bool,
@@ -94,6 +113,15 @@ impl Default for PerformanceLive {
         Self {
             cpu: 0.0,
             ram: 0.0,
+            gpu_status: None,
+            gpu_usage: None,
+            vram_usage: None,
+            gpu_next_probe_ms: None,
+            gpu_spinner: tinshell_applets::ring_spinner::ChaseSpinner::default(),
+            gpu_spinner_deferred: false,
+            gpu_pending: None,
+            gpu_fading: false,
+            vram_fading: false,
             temp: None,
             temp_tick: ValueTick::new(1.0),
             gpu_colour: "none".to_string(),
@@ -101,6 +129,8 @@ impl Default for PerformanceLive {
             auto_mode: false,
             cpu_smoother: RingSmoother::new(),
             ram_smoother: RingSmoother::new(),
+            gpu_smoother: RingSmoother::new(),
+            vram_smoother: RingSmoother::new(),
             step: StepLive::new(2),
             tlp_colour: "none".to_string(),
             profile_restored: false,
