@@ -948,6 +948,7 @@ pub fn live_debug_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tinshell_draw::RingSmoother;
 
     #[test]
     fn easings_match_shipped_curves() {
@@ -1075,13 +1076,14 @@ mod tests {
         assert!((tick.next_deadline_ms().unwrap() - (100.0 + 1000.0 / 60.0)).abs() < 1e-6);
         assert!(!tick.advance(110.0, &config));
 
+        let framerate = config.timing.framerate;
         let mut ring = RingSmoother::new();
-        ring.kick(10.0, 0.0, &config, 3000.0, 2.0, true);
-        ring.kick(20.0, 0.0, &config, 3000.0, 2.0, true);
-        assert!(ring.tick(100.0, &config, 3000.0, true));
+        ring.kick(Some(10.0), 0.0, framerate, 2.0, true);
+        ring.kick(Some(20.0), 0.0, framerate, 2.0, true);
+        assert!(ring.tick(100.0, framerate, 3000.0, true));
         assert!((ring.value() - (10.0 + 10.0 * factor)).abs() < 1e-9);
         assert!((ring.next_deadline_ms().unwrap() - (100.0 + 1000.0 / 60.0)).abs() < 1e-6);
-        assert!(!ring.tick(110.0, &config, 3000.0, true));
+        assert!(!ring.tick(110.0, framerate, 3000.0, true));
     }
 
     #[test]
@@ -1246,19 +1248,20 @@ mod tests {
     fn ring_smoother_glides_over_poll_duration_with_deadband() {
         let mut config = DockConfig::default();
         config.timing.poll.insert("cpu".to_string(), 3000.0);
+        let framerate = config.timing.framerate;
         let mut smoother = RingSmoother::new();
-        smoother.kick(40.0, 0.0, &config, 3000.0, 2.0, true);
+        smoother.kick(Some(40.0), 0.0, framerate, 2.0, true);
         assert_eq!(smoother.value(), 40.0);
         assert!(!smoother.is_running());
-        smoother.kick(41.5, 0.0, &config, 3000.0, 2.0, true);
+        smoother.kick(Some(41.5), 0.0, framerate, 2.0, true);
         assert!(!smoother.is_running(), "inside the 2.0 deadband");
-        smoother.kick(60.0, 100.0, &config, 3000.0, 2.0, true);
+        smoother.kick(Some(60.0), 100.0, framerate, 2.0, true);
         assert!(smoother.is_running());
         let mut frames = 0usize;
         let mut previous = smoother.value();
         let mut intermediate = 0usize;
         while let Some(next) = smoother.next_deadline_ms() {
-            smoother.tick(next, &config, 3000.0, true);
+            smoother.tick(next, framerate, 3000.0, true);
             if smoother.value() < 60.0 && smoother.value() > previous {
                 intermediate += 1;
             }
@@ -1274,18 +1277,19 @@ mod tests {
     #[test]
     fn ring_smoother_decays_to_zero_and_restarts_over_frames() {
         let config = DockConfig::default();
+        let framerate = config.timing.framerate;
         let mut smoother = RingSmoother::new();
-        smoother.kick(10.0, 0.0, &config, 3000.0, 2.0, true);
+        smoother.kick(Some(10.0), 0.0, framerate, 2.0, true);
         assert_eq!(smoother.value(), 10.0);
         assert!(!smoother.is_running());
-        smoother.kick(0.0, 1500.0, &config, 3000.0, 2.0, true);
+        smoother.kick(Some(0.0), 1500.0, framerate, 2.0, true);
         assert_eq!(smoother.value(), 10.0, "zero target must not snap on kick");
         assert!(smoother.is_running());
         assert!(smoother.next_deadline_ms().is_some());
         let mut frames = 0usize;
         let mut intermediate = 0usize;
         while let Some(next) = smoother.next_deadline_ms() {
-            smoother.tick(next, &config, 3000.0, true);
+            smoother.tick(next, framerate, 3000.0, true);
             let value = smoother.value();
             assert!((0.0..=10.0).contains(&value));
             if value > 0.0 && value < 10.0 {
@@ -1296,10 +1300,11 @@ mod tests {
         }
         assert!(intermediate >= 3, "decay only had {intermediate} frames");
         assert_eq!(smoother.value(), 0.0);
+        assert_eq!(smoother.display_value(), Some(0.0));
         assert!(!smoother.is_running());
         assert!(smoother.next_deadline_ms().is_none());
 
-        smoother.kick(40.0, 3000.0, &config, 3000.0, 2.0, true);
+        smoother.kick(Some(40.0), 3000.0, framerate, 2.0, true);
         assert_eq!(
             smoother.value(),
             0.0,
@@ -1307,12 +1312,12 @@ mod tests {
         );
         assert!(smoother.is_running());
         let first = smoother.next_deadline_ms().unwrap();
-        smoother.tick(first, &config, 3000.0, true);
+        smoother.tick(first, framerate, 3000.0, true);
         let first_value = smoother.value();
         assert!(first_value > 0.0 && first_value < 40.0);
         let mut rise_frames = 0usize;
         while let Some(next) = smoother.next_deadline_ms() {
-            smoother.tick(next, &config, 3000.0, true);
+            smoother.tick(next, framerate, 3000.0, true);
             rise_frames += 1;
             assert!(rise_frames < 1000);
         }
@@ -1323,39 +1328,40 @@ mod tests {
     #[test]
     fn ring_smoother_decays_small_zero_and_handles_rapid_target_changes() {
         let config = DockConfig::default();
+        let framerate = config.timing.framerate;
         let mut smoother = RingSmoother::new();
-        smoother.kick(2.0, 0.0, &config, 3000.0, 2.0, true);
-        smoother.kick(0.0, 1500.0, &config, 3000.0, 2.0, true);
+        smoother.kick(Some(2.0), 0.0, framerate, 2.0, true);
+        smoother.kick(Some(0.0), 1500.0, framerate, 2.0, true);
         assert!(smoother.is_running());
         assert_eq!(smoother.value(), 2.0);
         let first = smoother.next_deadline_ms().unwrap();
-        smoother.tick(first, &config, 3000.0, true);
+        smoother.tick(first, framerate, 3000.0, true);
         assert!(smoother.value() > 0.0 && smoother.value() < 2.0);
         while let Some(next) = smoother.next_deadline_ms() {
-            smoother.tick(next, &config, 3000.0, true);
+            smoother.tick(next, framerate, 3000.0, true);
         }
         assert_eq!(smoother.value(), 0.0);
 
-        smoother.kick(80.0, 4000.0, &config, 3000.0, 2.0, true);
+        smoother.kick(Some(80.0), 4000.0, framerate, 2.0, true);
         let mid_deadline = smoother.next_deadline_ms().unwrap();
-        smoother.tick(mid_deadline, &config, 3000.0, true);
+        smoother.tick(mid_deadline, framerate, 3000.0, true);
         let mid = smoother.value();
         assert!(mid > 0.0 && mid < 80.0);
-        smoother.kick(20.0, mid_deadline + 1.0, &config, 3000.0, 2.0, true);
+        smoother.kick(Some(20.0), mid_deadline + 1.0, framerate, 2.0, true);
         assert_eq!(smoother.value(), mid, "rapid retarget keeps current frame");
         assert!(smoother.is_running());
         let next = smoother.next_deadline_ms().unwrap();
-        smoother.tick(next, &config, 3000.0, true);
+        smoother.tick(next, framerate, 3000.0, true);
         let toward = smoother.value();
         assert!(toward > mid && toward < 20.0, "retarget glides toward 20");
-        smoother.kick(0.0, next + 1.0, &config, 3000.0, 2.0, true);
+        smoother.kick(Some(0.0), next + 1.0, framerate, 2.0, true);
         assert_eq!(smoother.value(), toward, "reversing to zero does not snap");
         let reverse = smoother.next_deadline_ms().unwrap();
-        smoother.tick(reverse, &config, 3000.0, true);
+        smoother.tick(reverse, framerate, 3000.0, true);
         let after = smoother.value();
         assert!(after > 0.0 && after < toward, "reversal glides down");
         while let Some(deadline) = smoother.next_deadline_ms() {
-            smoother.tick(deadline, &config, 3000.0, true);
+            smoother.tick(deadline, framerate, 3000.0, true);
         }
         assert_eq!(smoother.value(), 0.0);
         assert!(!smoother.is_running());
@@ -1430,18 +1436,19 @@ mod tests {
     }
 
     #[test]
-    fn ring_smoother_kick_from_grows_from_zero_to_target() {
+    fn ring_smoother_reappears_from_zero_after_unavailable_value() {
         let config = DockConfig::default();
+        let framerate = config.timing.framerate;
         let mut smoother = RingSmoother::new();
-        smoother.kick_from(0.0, 60.0, 0.0, &config, 3000.0, true);
-        assert_eq!(smoother.value(), 0.0);
+        smoother.kick(None, 0.0, framerate, 2.0, true);
+        assert_eq!(smoother.display_value(), None);
+        smoother.kick(Some(60.0), 0.0, framerate, 2.0, true);
+        assert_eq!(smoother.display_value(), Some(0.0));
         assert!(smoother.is_running());
-        let mut now;
         let mut frames = 0usize;
         let mut saw_intermediate = false;
         while let Some(next) = smoother.next_deadline_ms() {
-            now = next;
-            smoother.tick(next, &config, 3000.0, true);
+            smoother.tick(next, framerate, 3000.0, true);
             let value = smoother.value();
             assert!((0.0..=60.0).contains(&value));
             if value > 0.0 && value < 60.0 {
@@ -1449,20 +1456,22 @@ mod tests {
             }
             frames += 1;
             assert!(frames < 1000);
-            let _ = now;
         }
         assert!(saw_intermediate);
         assert_eq!(smoother.value(), 60.0);
         assert!(!smoother.is_running());
 
         let mut hidden = RingSmoother::new();
-        hidden.kick_from(0.0, 60.0, 0.0, &config, 3000.0, false);
-        assert_eq!(hidden.value(), 0.0);
+        hidden.kick(None, 0.0, framerate, 2.0, false);
+        hidden.kick(Some(60.0), 0.0, framerate, 2.0, false);
+        assert_eq!(hidden.display_value(), Some(0.0));
         assert!(!hidden.is_running());
 
         let mut zero_target = RingSmoother::new();
-        zero_target.kick_from(0.0, 0.0, 0.0, &config, 3000.0, true);
+        zero_target.kick(None, 0.0, framerate, 2.0, true);
+        zero_target.kick(Some(0.0), 0.0, framerate, 2.0, true);
         assert_eq!(zero_target.value(), 0.0);
+        assert_eq!(zero_target.display_value(), Some(0.0));
         assert!(!zero_target.is_running());
     }
 

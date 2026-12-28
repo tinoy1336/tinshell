@@ -20,11 +20,12 @@ use crate::config::{
 use crate::input::PanelOrigin;
 use crate::layout::{Axis, DockGeometry};
 use crate::live::{
-    EasedValue, ElementFade, ReleaseSettle, RingSmoother, SPIN_EASE_BACK_MS, SPIN_TURN_MS,
-    StepIcon, ValueTick, ease_out_cubic, ease_quad_in_out, frame_deadline_ms, frame_interval_ms,
+    EasedValue, ElementFade, ReleaseSettle, SPIN_EASE_BACK_MS, SPIN_TURN_MS, StepIcon, ValueTick,
+    ease_out_cubic, ease_quad_in_out, frame_deadline_ms, frame_interval_ms,
 };
 use crate::panels::{icon_centre_y_to_value, value_to_icon_centre_y};
 use crate::runner::ExternalRunner;
+use tinshell_draw::RingSmoother;
 
 fn value_of<F>(envelope: AppletEnvelope, read: F) -> Option<Value>
 where

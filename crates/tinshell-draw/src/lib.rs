@@ -1,6 +1,7 @@
 //! Cairo and Pango drawing primitives.
 //! Rings sweep clockwise from the top and overlapping rings split into
-//! screen-blended bands; frost blur is compositor side.
+//! screen-blended bands; ring readings ease through optional values and retract
+//! to zero before hiding. Frost blur is compositor side.
 
 use std::f64::consts::{PI, TAU};
 
@@ -512,6 +513,252 @@ pub fn ring_layer_groups(
         }
     }
     overlap_ring_groups(&rings, radius, default_thickness)
+}
+
+/// Poll-duration ring value smoother. Optional readings default to
+/// ease-to-zero on value loss: an unavailable reading keeps the current angle,
+/// eases to zero on frame deadlines, then hides the ring until a reading
+/// returns from zero.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RingSmoother {
+    target: f64,
+    current: f64,
+    seeded: bool,
+    running: bool,
+    next_ms: Option<f64>,
+    available: bool,
+    shown: bool,
+}
+
+impl RingSmoother {
+    pub fn new() -> Self {
+        Self {
+            target: 0.0,
+            current: 0.0,
+            seeded: false,
+            running: false,
+            next_ms: None,
+            available: false,
+            shown: false,
+        }
+    }
+
+    pub fn value(&self) -> f64 {
+        if self.seeded {
+            self.current
+        } else {
+            self.target
+        }
+    }
+
+    /// Drawn ring value, or None while no ring should be painted.
+    pub fn display_value(&self) -> Option<f64> {
+        self.shown.then(|| self.value())
+    }
+
+    /// Last available reading, or None while unavailable.
+    pub fn reading(&self) -> Option<f64> {
+        self.available.then_some(self.target)
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    pub fn next_deadline_ms(&self) -> Option<f64> {
+        if self.running { self.next_ms } else { None }
+    }
+
+    /// Stop easing until a later visible change starts it again.
+    pub fn stop(&mut self) {
+        self.running = false;
+        self.next_ms = None;
+    }
+
+    fn hide_lost(&mut self) {
+        self.target = 0.0;
+        self.current = 0.0;
+        self.seeded = true;
+        self.available = false;
+        self.shown = false;
+        self.running = false;
+        self.next_ms = None;
+    }
+
+    fn mark_unavailable(&mut self, now_ms: f64, framerate: f64, visible: bool) {
+        self.available = false;
+        if !self.shown || !self.seeded {
+            self.hide_lost();
+            return;
+        }
+        if self.current <= f64::EPSILON {
+            self.hide_lost();
+            return;
+        }
+        self.target = 0.0;
+        if !visible {
+            self.running = false;
+            self.next_ms = None;
+            return;
+        }
+        if !self.running {
+            self.running = true;
+            self.next_ms = ring_frame_interval_ms(framerate).map(|interval| now_ms + interval);
+            if self.next_ms.is_none() {
+                self.hide_lost();
+            }
+        }
+    }
+
+    /// Feed one optional ring reading. `None` fades the ring to zero before
+    /// hiding it; a returning reading grows back from zero.
+    pub fn kick(
+        &mut self,
+        reading: Option<f64>,
+        now_ms: f64,
+        framerate: f64,
+        deadband: f64,
+        visible: bool,
+    ) {
+        let Some(target) = reading
+            .filter(|value| value.is_finite())
+            .map(|value| value.max(0.0))
+        else {
+            self.mark_unavailable(now_ms, framerate, visible);
+            return;
+        };
+        self.available = true;
+        if !self.shown {
+            self.shown = true;
+            self.target = target;
+            self.running = false;
+            self.next_ms = None;
+            if !self.seeded {
+                self.current = target;
+                if visible {
+                    self.seeded = true;
+                }
+                return;
+            }
+            self.current = 0.0;
+            if !visible {
+                return;
+            }
+            if target > 0.0 {
+                self.running = true;
+                self.next_ms = ring_frame_interval_ms(framerate).map(|interval| now_ms + interval);
+                if self.next_ms.is_none() {
+                    self.current = target;
+                    self.running = false;
+                }
+            }
+            return;
+        }
+        self.target = target;
+        if !visible {
+            self.running = false;
+            self.next_ms = None;
+            return;
+        }
+        if !self.seeded {
+            self.seeded = true;
+            self.current = target;
+            self.running = false;
+            self.next_ms = None;
+            return;
+        }
+        let crossing_zero =
+            (self.current <= 0.0 && target > 0.0) || (self.current > 0.0 && target <= 0.0);
+        if (crossing_zero || (target - self.current).abs() > deadband) && !self.running {
+            self.running = true;
+            self.next_ms = ring_frame_interval_ms(framerate).map(|interval| now_ms + interval);
+            if self.next_ms.is_none() {
+                self.current = target;
+                self.running = false;
+            }
+        }
+    }
+
+    pub fn tick(&mut self, now_ms: f64, framerate: f64, duration_ms: f64, visible: bool) -> bool {
+        if !self.running {
+            if visible && self.shown && !self.available && self.current > f64::EPSILON {
+                if let Some(interval) = ring_frame_interval_ms(framerate) {
+                    self.running = true;
+                    self.next_ms = Some(now_ms + interval);
+                } else {
+                    self.hide_lost();
+                    return true;
+                }
+            } else {
+                self.next_ms = None;
+            }
+            return false;
+        }
+        if !visible {
+            self.running = false;
+            self.next_ms = None;
+            return false;
+        }
+        let Some(interval) = ring_frame_interval_ms(framerate) else {
+            self.current = self.target;
+            self.running = false;
+            self.next_ms = None;
+            if !self.available && self.current <= f64::EPSILON {
+                self.hide_lost();
+            }
+            return true;
+        };
+        let factor = ring_smoother_factor(duration_ms, framerate).clamp(0.0, 1.0);
+        let due = self.next_ms.unwrap_or(now_ms + interval);
+        if now_ms + 1e-6 < due {
+            return false;
+        }
+        let diff = self.target - self.current;
+        if diff.abs() < 0.8 {
+            self.current = self.target;
+            self.running = false;
+            self.next_ms = None;
+            if !self.available && self.current <= f64::EPSILON {
+                self.hide_lost();
+            }
+            return true;
+        }
+        self.current += diff * factor;
+        let next = due + interval;
+        self.next_ms = Some(if now_ms + 1e-6 >= next {
+            now_ms + interval
+        } else {
+            next
+        });
+        true
+    }
+}
+
+impl Default for RingSmoother {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn ring_frame_interval_ms(framerate: f64) -> Option<f64> {
+    if framerate.is_finite() && framerate > 0.0 {
+        Some(1000.0 / framerate)
+    } else {
+        None
+    }
+}
+
+fn ring_smoother_factor(duration_ms: f64, framerate: f64) -> f64 {
+    if !duration_ms.is_finite() || duration_ms <= 0.0 {
+        return 0.3;
+    }
+    if duration_ms > 1.0 {
+        if !framerate.is_finite() || framerate <= 0.0 {
+            return 0.3;
+        }
+        return 1.0 - 0.01_f64.powf(1.0 / ((duration_ms * framerate) / 1000.0));
+    }
+    duration_ms
 }
 
 /// Drawing context wrapper around one Cairo context.
@@ -1292,6 +1539,115 @@ mod tests {
         assert_eq!(groups[1].thickness, 1.5);
         assert_eq!(groups[1].segments.len(), 1);
         assert_eq!(groups[1].segments[0].colour, green);
+    }
+
+    #[test]
+    fn ring_smoother_eases_to_zero_and_hides_on_unavailable_reading() {
+        let mut smoother = RingSmoother::new();
+        smoother.kick(Some(60.0), 0.0, 60.0, 2.0, true);
+        assert_eq!(smoother.reading(), Some(60.0));
+        assert_eq!(smoother.display_value(), Some(60.0));
+        assert!(!smoother.is_running());
+        smoother.kick(None, 100.0, 60.0, 2.0, true);
+        assert_eq!(smoother.reading(), None);
+        assert_eq!(smoother.display_value(), Some(60.0));
+        assert!(smoother.is_running());
+        let factor = 1.0 - 0.01_f64.powf(1.0 / ((3000.0 * 60.0) / 1000.0));
+        let first = smoother.next_deadline_ms().unwrap();
+        assert!((first - (100.0 + 1000.0 / 60.0)).abs() < 1e-6);
+        assert!(smoother.tick(first, 60.0, 3000.0, true));
+        assert!((smoother.value() - 60.0 * (1.0 - factor)).abs() < 1e-9);
+        let mut frames = 0usize;
+        let mut intermediate = 0usize;
+        while let Some(next) = smoother.next_deadline_ms() {
+            smoother.tick(next, 60.0, 3000.0, true);
+            let value = smoother.value();
+            assert!((0.0..=60.0).contains(&value));
+            if value > 0.0 && value < 60.0 {
+                intermediate += 1;
+            }
+            frames += 1;
+            assert!(frames < 1000);
+        }
+        assert!(intermediate >= 3, "fade had only {intermediate} frames");
+        assert_eq!(smoother.value(), 0.0);
+        assert_eq!(smoother.display_value(), None);
+        assert_eq!(smoother.reading(), None);
+        assert!(!smoother.is_running());
+        assert!(smoother.next_deadline_ms().is_none());
+    }
+
+    #[test]
+    fn ring_smoother_available_zero_stays_visible_after_retraction() {
+        let mut smoother = RingSmoother::new();
+        smoother.kick(Some(0.0), 0.0, 60.0, 2.0, true);
+        assert_eq!(smoother.display_value(), Some(0.0));
+        assert!(!smoother.is_running());
+        smoother.kick(Some(60.0), 100.0, 60.0, 2.0, true);
+        assert!(smoother.tick(200.0, 60.0, 3000.0, true));
+        smoother.kick(Some(0.0), 200.0, 60.0, 2.0, true);
+        while let Some(next) = smoother.next_deadline_ms() {
+            smoother.tick(next, 60.0, 3000.0, true);
+        }
+        assert_eq!(smoother.value(), 0.0);
+        assert_eq!(smoother.reading(), Some(0.0));
+        assert_eq!(smoother.display_value(), Some(0.0));
+        assert!(!smoother.is_running());
+    }
+
+    #[test]
+    fn ring_smoother_grows_back_from_zero_when_reading_returns() {
+        let mut smoother = RingSmoother::new();
+        smoother.kick(Some(60.0), 0.0, 60.0, 2.0, true);
+        smoother.kick(None, 100.0, 60.0, 2.0, true);
+        while let Some(next) = smoother.next_deadline_ms() {
+            smoother.tick(next, 60.0, 3000.0, true);
+        }
+        assert_eq!(smoother.display_value(), None);
+        smoother.kick(Some(40.0), 2000.0, 60.0, 2.0, true);
+        assert_eq!(smoother.display_value(), Some(0.0));
+        assert_eq!(smoother.reading(), Some(40.0));
+        assert!(smoother.is_running());
+        let first = smoother.next_deadline_ms().unwrap();
+        smoother.tick(first, 60.0, 3000.0, true);
+        assert!(smoother.value() > 0.0 && smoother.value() < 40.0);
+        let mut frames = 0usize;
+        while let Some(next) = smoother.next_deadline_ms() {
+            smoother.tick(next, 60.0, 3000.0, true);
+            frames += 1;
+            assert!(frames < 1000);
+        }
+        assert_eq!(smoother.value(), 40.0);
+        assert_eq!(smoother.display_value(), Some(40.0));
+        assert!(!smoother.is_running());
+    }
+
+    #[test]
+    fn ring_smoother_pauses_fade_while_hidden_and_resumes_when_visible() {
+        let mut smoother = RingSmoother::new();
+        smoother.kick(Some(80.0), 0.0, 60.0, 2.0, true);
+        smoother.kick(None, 100.0, 60.0, 2.0, true);
+        let first = smoother.next_deadline_ms().unwrap();
+        smoother.tick(first, 60.0, 3000.0, true);
+        let held = smoother.value();
+        assert!(held > 0.0 && held < 80.0);
+        let hidden_tick = first + 1000.0 / 60.0;
+        smoother.tick(hidden_tick, 60.0, 3000.0, false);
+        assert!(!smoother.is_running());
+        assert_eq!(smoother.display_value(), Some(held));
+        assert_eq!(smoother.value(), held);
+        assert!(!smoother.tick(hidden_tick + 1000.0, 60.0, 3000.0, false));
+        assert_eq!(smoother.value(), held);
+        assert!(!smoother.tick(hidden_tick + 1016.0, 60.0, 3000.0, true));
+        assert!(smoother.is_running());
+        for _ in 0..500 {
+            let Some(next) = smoother.next_deadline_ms() else {
+                break;
+            };
+            smoother.tick(next, 60.0, 3000.0, true);
+        }
+        assert_eq!(smoother.display_value(), None);
+        assert_eq!(smoother.value(), 0.0);
     }
 
     #[test]

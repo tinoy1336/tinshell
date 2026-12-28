@@ -172,7 +172,7 @@ paths, names or machine state.
 | `tinshell-config` | Schema-driven config store: draft-07 subset, closed and open roots, tier lookup, lenient initial load, atomic reload validation, save reconciliation against the file on disk, dotted paths and CLI coercion. |
 | `tinshell-state` | Versioned per-app `state.json` store with key validators, dropping invalid values on load and rejecting invalid values on set. |
 | `tinshell-theme` | Token values and palette parsing: derives every colour and geometry token from the pinned palette document, checks carrier records and pin digests, and maps drift, pin mismatch and render failure to exit codes 1 and 2. |
-| `tinshell-draw` | Cairo and Pango primitives: rectangles, rounded rectangles, circles, arcs, linear gradients, opacity groups, frost fills, ring geometry, toy-text glyph centring and Pango layout metrics. |
+| `tinshell-draw` | Cairo and Pango primitives: rectangles, rounded rectangles, circles, arcs, linear gradients, opacity groups, frost fills, ring geometry and optional-value ring smoothing, toy-text glyph centring and Pango layout metrics. |
 | `tinshell-window` | Production and development layer namespaces and app ids, layer-surface descriptors, anchors, keyboard modes, margins, input and blur regions, floating size rules, session-lock and input-panel descriptors, and the shared `AxisSource` and `KeyModifiers` input value types. |
 | `tinshell-log` | Tagged log lines with stderr, append-only file and tee sinks, best-effort `log_to`, and debug switch parsing. |
 | `tinshell-ipc` | Length-prefixed JSON request and reply frames, versioned calls, structured error categories, exit-code rules, typed applets frames and envelopes, route map parsing and routing decisions. |
@@ -2106,11 +2106,21 @@ Dock and applets:
   the default glyph ink. Connected, idle and disabled states paint no throughput
   rings when throughput is zero, and idle or disabled states never paint them;
   connected rings draw blue download and violet upload overlap rings from
-  `appearance.ringColours.bluetoothRate`. Wi-Fi and Bluetooth rate rings ease
-  down to zero on frame deadlines when throughput returns to zero, retracting
-  over multiple frames instead of clearing on the sample frame; settled zero
-  paints nothing and arms no deadline, and zero-to-nonzero ramps start on the
-  next frame.
+  `appearance.ringColours.bluetoothRate`. Wi-Fi and Bluetooth rate rings use
+  the shared ring smoother with zero readings so they ease down to zero on
+  frame deadlines when throughput returns to zero, retracting over multiple
+  frames instead of clearing on the sample frame; settled zero paints nothing
+  and arms no deadline, and zero-to-nonzero ramps start on the next frame.
+- Ring values use the shared `tinshell_draw::RingSmoother` optional reading
+  default. A `None` reading keeps the ring angle visible and eases it to zero
+  on frame deadlines, then hides it; a returning reading grows back from zero.
+  Performance CPU, RAM, dGPU usage and VRAM rings pass each reading through it,
+  so telemetry loss from suspend, resuming, clientless probes, null fields or
+  failed probes fades the dGPU/VRAM rings before the chase spinner starts
+  without probing during the fade, and CPU/RAM rings retract and return the
+  same way. The greeter shared engine paints the same models and ring layers;
+  media progress rings and clock notch layers keep their direct and cross-fade
+  drawing where values stay present.
 - Overflow mode changes end an active reveal session. Fan-out entries fade out
   in place and queue their appear at the new layout slot after staying entries
   and the overflow icon glide, so mode switches never cross painted applets or

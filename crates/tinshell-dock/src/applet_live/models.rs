@@ -287,20 +287,16 @@ impl LiveModels {
                 StepIcon::Performance {
                     cpu: self.performance.cpu_smoother.value(),
                     ram: self.performance.ram_smoother.value(),
-                    gpu_usage: (!spinner_active)
-                        .then(|| {
-                            self.performance
-                                .gpu_usage
-                                .map(|_| self.performance.gpu_smoother.value())
-                        })
-                        .flatten(),
-                    vram_usage: (!spinner_active)
-                        .then(|| {
-                            self.performance
-                                .vram_usage
-                                .map(|_| self.performance.vram_smoother.value())
-                        })
-                        .flatten(),
+                    gpu_usage: if spinner_active {
+                        None
+                    } else {
+                        self.performance.gpu_smoother.display_value()
+                    },
+                    vram_usage: if spinner_active {
+                        None
+                    } else {
+                        self.performance.vram_smoother.display_value()
+                    },
                     gpu_spinner: self.performance.gpu_spinner.sample(now_ms),
                     temp: self
                         .performance
@@ -464,38 +460,51 @@ impl LiveModels {
         let ram_duration = config.timing.poll.get("ram").copied().unwrap_or(5000.0);
         let gpu_duration = config.timing.poll.get("gpu").copied().unwrap_or(3000.0);
         let vram_duration = config.timing.poll.get("vram").copied().unwrap_or(3000.0);
-        self.performance
-            .cpu_smoother
-            .tick(now, config, cpu_duration, vis.performance);
-        self.performance
-            .ram_smoother
-            .tick(now, config, ram_duration, vis.performance);
-        if self.performance.gpu_usage.is_some() {
-            self.performance
-                .gpu_smoother
-                .tick(now, config, gpu_duration, vis.performance);
-        }
-        if self.performance.vram_usage.is_some() {
-            self.performance
-                .vram_smoother
-                .tick(now, config, vram_duration, vis.performance);
-        }
-        self.settle_gpu_ring_fades(config, now, vis.performance);
+        self.performance.cpu_smoother.tick(
+            now,
+            config.timing.framerate,
+            cpu_duration,
+            vis.performance,
+        );
+        self.performance.ram_smoother.tick(
+            now,
+            config.timing.framerate,
+            ram_duration,
+            vis.performance,
+        );
+        self.performance.gpu_smoother.tick(
+            now,
+            config.timing.framerate,
+            gpu_duration,
+            vis.performance,
+        );
+        self.performance.vram_smoother.tick(
+            now,
+            config.timing.framerate,
+            vram_duration,
+            vis.performance,
+        );
         self.maybe_start_deferred_gpu_spinner(config, now);
         self.wifi
             .down_smoother
-            .tick(now, config, WIFI_RING_SMOOTH_MS, vis.wifi);
+            .tick(now, config.timing.framerate, WIFI_RING_SMOOTH_MS, vis.wifi);
         self.wifi
             .up_smoother
-            .tick(now, config, WIFI_RING_SMOOTH_MS, vis.wifi);
+            .tick(now, config.timing.framerate, WIFI_RING_SMOOTH_MS, vis.wifi);
         self.wifi.down_ring = self.wifi.down_smoother.value();
         self.wifi.up_ring = self.wifi.up_smoother.value();
-        self.bluetooth
-            .down_smoother
-            .tick(now, config, BLUETOOTH_RING_SMOOTH_MS, vis.bluetooth);
-        self.bluetooth
-            .up_smoother
-            .tick(now, config, BLUETOOTH_RING_SMOOTH_MS, vis.bluetooth);
+        self.bluetooth.down_smoother.tick(
+            now,
+            config.timing.framerate,
+            BLUETOOTH_RING_SMOOTH_MS,
+            vis.bluetooth,
+        );
+        self.bluetooth.up_smoother.tick(
+            now,
+            config.timing.framerate,
+            BLUETOOTH_RING_SMOOTH_MS,
+            vis.bluetooth,
+        );
         self.bluetooth.down_ring = self.bluetooth.down_smoother.value();
         self.bluetooth.up_ring = self.bluetooth.up_smoother.value();
         self.performance.temp_tick.set_visible(vis.performance);
@@ -658,12 +667,8 @@ impl LiveModels {
                         .next_deadline_ms(now, framerate),
                 );
             }
-            if self.performance.gpu_usage.is_some() {
-                consider(self.performance.gpu_smoother.next_deadline_ms());
-            }
-            if self.performance.vram_usage.is_some() {
-                consider(self.performance.vram_smoother.next_deadline_ms());
-            }
+            consider(self.performance.gpu_smoother.next_deadline_ms());
+            consider(self.performance.vram_smoother.next_deadline_ms());
             consider(self.performance.temp_tick.next_deadline_ms());
         }
         if self.applet_visible(APPLET_WIFI) {
@@ -736,10 +741,9 @@ impl LiveModels {
                 self.bluetooth.last_net_down = Some(down);
                 if changed || visibility_changed {
                     self.bluetooth.down_smoother.kick(
-                        down,
+                        Some(down),
                         now,
-                        config,
-                        BLUETOOTH_RING_SMOOTH_MS,
+                        config.timing.framerate,
                         RING_DEADBAND,
                         true,
                     );
@@ -750,10 +754,9 @@ impl LiveModels {
                 self.bluetooth.last_net_up = Some(up);
                 if changed || visibility_changed {
                     self.bluetooth.up_smoother.kick(
-                        up,
+                        Some(up),
                         now,
-                        config,
-                        BLUETOOTH_RING_SMOOTH_MS,
+                        config.timing.framerate,
                         RING_DEADBAND,
                         true,
                     );

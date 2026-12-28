@@ -20,46 +20,36 @@ impl LiveModels {
         let visible = self.applet_visible(APPLET_PERFORMANCE);
         let visibility_changed = self.performance.poll_visible != visible;
         self.performance.poll_visible = visible;
-        let cpu_ok = if let AppletEnvelope::Ok(value) = backend.call("cpu", "cpuUtilization", &[])
-            && let Some(cpu) = value.as_f64()
-        {
-            let changed = (cpu - self.performance.cpu).abs() > f64::EPSILON;
+        let cpu_reading = match backend.call("cpu", "cpuUtilization", &[]) {
+            AppletEnvelope::Ok(value) => value.as_f64(),
+            AppletEnvelope::Error(_) => None,
+        };
+        let cpu_ok = cpu_reading.is_some();
+        if let Some(cpu) = cpu_reading {
             self.performance.cpu = cpu;
-            if changed || visibility_changed {
-                let duration = config.timing.poll.get("cpu").copied().unwrap_or(3000.0);
-                self.performance.cpu_smoother.kick(
-                    cpu,
-                    now,
-                    config,
-                    duration,
-                    RING_DEADBAND,
-                    visible,
-                );
-            }
-            true
-        } else {
-            false
+        }
+        self.performance.cpu_smoother.kick(
+            cpu_reading,
+            now,
+            config.timing.framerate,
+            RING_DEADBAND,
+            visible,
+        );
+        let ram_reading = match backend.call("cpu", "ramUtilization", &[]) {
+            AppletEnvelope::Ok(value) => value.as_f64(),
+            AppletEnvelope::Error(_) => None,
         };
-        let ram_ok = if let AppletEnvelope::Ok(value) = backend.call("cpu", "ramUtilization", &[])
-            && let Some(ram) = value.as_f64()
-        {
-            let changed = (ram - self.performance.ram).abs() > f64::EPSILON;
+        let ram_ok = ram_reading.is_some();
+        if let Some(ram) = ram_reading {
             self.performance.ram = ram;
-            if changed || visibility_changed {
-                let duration = config.timing.poll.get("ram").copied().unwrap_or(5000.0);
-                self.performance.ram_smoother.kick(
-                    ram,
-                    now,
-                    config,
-                    duration,
-                    RING_DEADBAND,
-                    visible,
-                );
-            }
-            true
-        } else {
-            false
-        };
+        }
+        self.performance.ram_smoother.kick(
+            ram_reading,
+            now,
+            config.timing.framerate,
+            RING_DEADBAND,
+            visible,
+        );
         self.performance.readable = cpu_ok && ram_ok;
         let new_temp = match backend.call("cpu", "cpuTemperature", &[]) {
             AppletEnvelope::Ok(Value::Number(number)) => number.as_f64(),
@@ -97,87 +87,32 @@ impl LiveModels {
         }
     }
     fn gpu_rings_present(&self) -> bool {
-        self.performance.gpu_usage.is_some() || self.performance.vram_usage.is_some()
+        self.performance.gpu_smoother.display_value().is_some()
+            || self.performance.vram_smoother.display_value().is_some()
     }
 
-    fn fade_gpu_usage(&mut self, config: &DockConfig, now: f64, visible: bool) {
-        if self.performance.gpu_usage.is_none() {
-            self.performance.gpu_fading = false;
-            return;
-        }
-        if self.performance.gpu_smoother.value() <= f64::EPSILON {
-            self.performance.gpu_usage = None;
-            self.performance.gpu_smoother = RingSmoother::new();
-            self.performance.gpu_fading = false;
-            return;
-        }
-        let duration = config.timing.poll.get("gpu").copied().unwrap_or(3000.0);
-        self.performance.gpu_fading = true;
-        self.performance
-            .gpu_smoother
-            .kick(0.0, now, config, duration, RING_DEADBAND, visible);
-    }
-
-    fn fade_vram_usage(&mut self, config: &DockConfig, now: f64, visible: bool) {
-        if self.performance.vram_usage.is_none() {
-            self.performance.vram_fading = false;
-            return;
-        }
-        if self.performance.vram_smoother.value() <= f64::EPSILON {
-            self.performance.vram_usage = None;
-            self.performance.vram_smoother = RingSmoother::new();
-            self.performance.vram_fading = false;
-            return;
-        }
-        let duration = config.timing.poll.get("vram").copied().unwrap_or(3000.0);
-        self.performance.vram_fading = true;
-        self.performance
-            .vram_smoother
-            .kick(0.0, now, config, duration, RING_DEADBAND, visible);
-    }
-
-    fn fade_gpu_visible(&mut self, config: &DockConfig, now: f64, visible: bool) {
-        self.fade_gpu_usage(config, now, visible);
-        self.fade_vram_usage(config, now, visible);
-    }
-
-    pub(super) fn settle_gpu_ring_fades(&mut self, config: &DockConfig, now: f64, visible: bool) {
-        if self.performance.gpu_fading && self.performance.gpu_usage.is_some() {
-            let value = self.performance.gpu_smoother.value();
-            if value <= f64::EPSILON {
-                self.performance.gpu_usage = None;
-                self.performance.gpu_smoother = RingSmoother::new();
-                self.performance.gpu_fading = false;
-            } else if visible && !self.performance.gpu_smoother.is_running() {
-                let duration = config.timing.poll.get("gpu").copied().unwrap_or(3000.0);
-                self.performance.gpu_smoother.kick(
-                    0.0,
-                    now,
-                    config,
-                    duration,
-                    RING_DEADBAND,
-                    visible,
-                );
-            }
-        }
-        if self.performance.vram_fading && self.performance.vram_usage.is_some() {
-            let value = self.performance.vram_smoother.value();
-            if value <= f64::EPSILON {
-                self.performance.vram_usage = None;
-                self.performance.vram_smoother = RingSmoother::new();
-                self.performance.vram_fading = false;
-            } else if visible && !self.performance.vram_smoother.is_running() {
-                let duration = config.timing.poll.get("vram").copied().unwrap_or(3000.0);
-                self.performance.vram_smoother.kick(
-                    0.0,
-                    now,
-                    config,
-                    duration,
-                    RING_DEADBAND,
-                    visible,
-                );
-            }
-        }
+    fn update_gpu_rings(
+        &mut self,
+        usage: Option<f64>,
+        vram: Option<f64>,
+        config: &DockConfig,
+        now: f64,
+        visible: bool,
+    ) {
+        self.performance.gpu_smoother.kick(
+            usage,
+            now,
+            config.timing.framerate,
+            RING_DEADBAND,
+            visible,
+        );
+        self.performance.vram_smoother.kick(
+            vram,
+            now,
+            config.timing.framerate,
+            RING_DEADBAND,
+            visible,
+        );
     }
 
     fn request_gpu_spinner(&mut self, config: &DockConfig, now: f64) {
@@ -210,59 +145,8 @@ impl LiveModels {
         config: &DockConfig,
         now: f64,
         visible: bool,
-        from_zero: bool,
     ) {
-        let old_gpu = self.performance.gpu_usage;
-        let old_vram = self.performance.vram_usage;
-        let gpu_changed = option_f64_changed(old_gpu, reading.usage) || self.performance.gpu_fading;
-        let vram_changed =
-            option_f64_changed(old_vram, reading.vram) || self.performance.vram_fading;
-        if from_zero {
-            self.performance.gpu_smoother = RingSmoother::new();
-            self.performance.vram_smoother = RingSmoother::new();
-        }
-        if let Some(usage) = reading.usage {
-            self.performance.gpu_usage = Some(usage);
-            self.performance.gpu_fading = false;
-            let duration = config.timing.poll.get("gpu").copied().unwrap_or(3000.0);
-            if from_zero || old_gpu.is_none() {
-                self.performance
-                    .gpu_smoother
-                    .kick_from(0.0, usage, now, config, duration, visible);
-            } else if gpu_changed {
-                self.performance.gpu_smoother.kick(
-                    usage,
-                    now,
-                    config,
-                    duration,
-                    RING_DEADBAND,
-                    visible,
-                );
-            }
-        } else {
-            self.fade_gpu_usage(config, now, visible);
-        }
-        if let Some(vram) = reading.vram {
-            self.performance.vram_usage = Some(vram);
-            self.performance.vram_fading = false;
-            let duration = config.timing.poll.get("vram").copied().unwrap_or(3000.0);
-            if from_zero || old_vram.is_none() {
-                self.performance
-                    .vram_smoother
-                    .kick_from(0.0, vram, now, config, duration, visible);
-            } else if vram_changed {
-                self.performance.vram_smoother.kick(
-                    vram,
-                    now,
-                    config,
-                    duration,
-                    RING_DEADBAND,
-                    visible,
-                );
-            }
-        } else {
-            self.fade_vram_usage(config, now, visible);
-        }
+        self.update_gpu_rings(reading.usage, reading.vram, config, now, visible);
         let loaded = reading.usage.unwrap_or(0.0) > 0.0 || reading.vram.unwrap_or(0.0) > 0.0;
         let interval = if loaded {
             config.timing.poll.get("gpu").copied().unwrap_or(3000.0)
@@ -304,7 +188,7 @@ impl LiveModels {
         let previous_status =
             std::mem::replace(&mut self.performance.gpu_status, status.map(str::to_string));
         if status == Some("resuming") {
-            self.fade_gpu_visible(config, now, visible);
+            self.update_gpu_rings(None, None, config, now, visible);
             self.performance.gpu_pending = None;
             self.performance.gpu_next_probe_ms = None;
             self.request_gpu_spinner(config, now);
@@ -315,11 +199,11 @@ impl LiveModels {
             self.performance.gpu_spinner_deferred = false;
             self.performance.gpu_pending = None;
             self.performance.gpu_next_probe_ms = None;
-            self.fade_gpu_visible(config, now, visible);
+            self.update_gpu_rings(None, None, config, now, visible);
             return;
         }
         if previous_status.as_deref() != Some("active") {
-            self.fade_gpu_visible(config, now, visible);
+            self.update_gpu_rings(None, None, config, now, visible);
             self.performance.gpu_pending = None;
             self.request_gpu_spinner(config, now);
             self.performance.gpu_next_probe_ms = if self.performance.gpu_spinner_deferred {
@@ -391,19 +275,19 @@ impl LiveModels {
             AppletEnvelope::Ok(value) => {
                 let reading = Self::parse_gpu_reading(&value);
                 if !reading.client {
-                    self.fade_gpu_visible(config, now, visible);
+                    self.update_gpu_rings(None, None, config, now, visible);
                     self.performance.gpu_next_probe_ms = Some(now + GPU_IDLE_PROBE_COOLDOWN_MS);
                     return;
                 }
                 if reading.usage.is_none() && reading.vram.is_none() {
-                    self.fade_gpu_visible(config, now, visible);
+                    self.update_gpu_rings(None, None, config, now, visible);
                     self.performance.gpu_next_probe_ms = Some(now + GPU_PROBE_ERROR_RETRY_MS);
                     return;
                 }
-                self.apply_gpu_reading(reading, config, now, visible, false);
+                self.apply_gpu_reading(reading, config, now, visible);
             }
             _ => {
-                self.fade_gpu_visible(config, now, visible);
+                self.update_gpu_rings(None, None, config, now, visible);
                 self.performance.gpu_next_probe_ms = Some(now + GPU_PROBE_ERROR_RETRY_MS);
             }
         }
@@ -413,11 +297,9 @@ impl LiveModels {
             return;
         }
         if let Some(reading) = self.performance.gpu_pending.take() {
-            self.performance.gpu_smoother = RingSmoother::new();
-            self.performance.vram_smoother = RingSmoother::new();
-            self.apply_gpu_reading(reading, config, now, visible, true);
+            self.apply_gpu_reading(reading, config, now, visible);
         } else {
-            self.fade_gpu_visible(config, now, visible);
+            self.update_gpu_rings(None, None, config, now, visible);
         }
     }
     pub(super) fn refresh_profile_fields(
@@ -751,10 +633,9 @@ impl LiveModels {
                 self.wifi.last_net_down = Some(down);
                 if changed || visibility_changed {
                     self.wifi.down_smoother.kick(
-                        down,
+                        Some(down),
                         now,
-                        config,
-                        WIFI_RING_SMOOTH_MS,
+                        config.timing.framerate,
                         RING_DEADBAND,
                         true,
                     );
@@ -765,10 +646,9 @@ impl LiveModels {
                 self.wifi.last_net_up = Some(up);
                 if changed || visibility_changed {
                     self.wifi.up_smoother.kick(
-                        up,
+                        Some(up),
                         now,
-                        config,
-                        WIFI_RING_SMOOTH_MS,
+                        config.timing.framerate,
                         RING_DEADBAND,
                         true,
                     );

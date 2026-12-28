@@ -1207,11 +1207,11 @@ fn hidden_applets_arm_no_easing_deadlines() {
     models
         .performance
         .cpu_smoother
-        .kick(40.0, 0.0, &config, 3000.0, 2.0, true);
+        .kick(Some(40.0), 0.0, config.timing.framerate, 2.0, true);
     models
         .performance
         .cpu_smoother
-        .kick(60.0, 0.0, &config, 3000.0, 2.0, true);
+        .kick(Some(60.0), 0.0, config.timing.framerate, 2.0, true);
     assert!(models.performance.cpu_smoother.is_running());
     models.performance.visible = false;
     assert!(models.next_deadline_ms(0.0, &config).is_none());
@@ -1287,8 +1287,8 @@ fn wifi_net_arm_uses_configured_scale_and_glides_rings() {
         calls: calls.clone(),
     }));
     app.backend = backend;
-    app.models.wifi.down_smoother = crate::live::RingSmoother::new();
-    app.models.wifi.up_smoother = crate::live::RingSmoother::new();
+    app.models.wifi.down_smoother = tinshell_draw::RingSmoother::new();
+    app.models.wifi.up_smoother = tinshell_draw::RingSmoother::new();
     app.typed_config.appearance.wifi.floor = 1234.0;
     app.typed_config.appearance.wifi.window = 12.0;
     let config = app.typed_config.clone();
@@ -1313,7 +1313,7 @@ fn wifi_net_arm_uses_configured_scale_and_glides_rings() {
         app.models
             .wifi
             .down_smoother
-            .tick(next, &config, 500.0, true);
+            .tick(next, config.timing.framerate, 500.0, true);
         if app.models.wifi.down_smoother.value() > 10.0
             && app.models.wifi.down_smoother.value() < 80.0
         {
@@ -1419,7 +1419,7 @@ fn bluetooth_net_arm_uses_default_scale_and_glides_rings() {
         app.models
             .bluetooth
             .down_smoother
-            .tick(next, &config, 500.0, true);
+            .tick(next, config.timing.framerate, 500.0, true);
         if app.models.bluetooth.down_smoother.value() > 10.0
             && app.models.bluetooth.down_smoother.value() < 80.0
         {
@@ -1735,8 +1735,8 @@ fn performance_rings_glide_with_deadband_and_profile_arm_switches() {
     backend.register_domain(Box::new(FsDomain));
     app.backend = backend;
     app.models.performance.visible = true;
-    app.models.performance.cpu_smoother = crate::live::RingSmoother::new();
-    app.models.performance.ram_smoother = crate::live::RingSmoother::new();
+    app.models.performance.cpu_smoother = tinshell_draw::RingSmoother::new();
+    app.models.performance.ram_smoother = tinshell_draw::RingSmoother::new();
     let config = app.typed_config.clone();
     app.models
         .refresh_group(&mut app.backend, &config, "performance", 0, None, None);
@@ -1752,10 +1752,12 @@ fn performance_rings_glide_with_deadband_and_profile_arm_switches() {
     );
     let mut intermediate = 0usize;
     while let Some(next) = app.models.performance.cpu_smoother.next_deadline_ms() {
-        app.models
-            .performance
-            .cpu_smoother
-            .tick(next, &config, config.timing.poll["cpu"], true);
+        app.models.performance.cpu_smoother.tick(
+            next,
+            config.timing.framerate,
+            config.timing.poll["cpu"],
+            true,
+        );
         let value = app.models.performance.cpu_smoother.value();
         if value > 20.0 && value < 60.0 {
             intermediate += 1;

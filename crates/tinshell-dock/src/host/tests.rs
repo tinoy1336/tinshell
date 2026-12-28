@@ -4388,8 +4388,8 @@ fn performance_gpu_telemetry_probes_only_when_active_and_cools_down_when_idle() 
         0,
         "suspended dGPU must not be queried"
     );
-    assert_eq!(models.performance.gpu_usage, None);
-    assert_eq!(models.performance.vram_usage, None);
+    assert_eq!(models.performance.gpu_smoother.display_value(), None);
+    assert_eq!(models.performance.vram_smoother.display_value(), None);
     assert!(!models.performance.gpu_spinner.is_active());
 
     *state.lock().unwrap() = ("active".to_string(), 42.0, 21.0);
@@ -4397,8 +4397,8 @@ fn performance_gpu_telemetry_probes_only_when_active_and_cools_down_when_idle() 
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(models.performance.gpu_spinner.is_active());
     assert!(models.performance.gpu_spinner.is_stopping());
-    assert_eq!(models.performance.gpu_usage, None);
-    assert_eq!(models.performance.vram_usage, None);
+    assert_eq!(models.performance.gpu_smoother.display_value(), None);
+    assert_eq!(models.performance.vram_smoother.display_value(), None);
     models.tick(&mut backend, &config, 2_000);
     let spinner_sample = models.step_sample("performance", &config, 2_000.0, 0.0, None);
     match spinner_sample.icon {
@@ -4423,8 +4423,10 @@ fn performance_gpu_telemetry_probes_only_when_active_and_cools_down_when_idle() 
     );
     models.tick(&mut backend, &config, 2_600);
     assert!(!models.performance.gpu_spinner.is_active());
-    assert_eq!(models.performance.gpu_usage, Some(42.0));
-    assert_eq!(models.performance.vram_usage, Some(21.0));
+    assert_eq!(models.performance.gpu_smoother.reading(), Some(42.0));
+    assert_eq!(models.performance.vram_smoother.reading(), Some(21.0));
+    assert_eq!(models.performance.gpu_smoother.display_value(), Some(0.0));
+    assert_eq!(models.performance.vram_smoother.display_value(), Some(0.0));
     assert_eq!(
         models.performance.gpu_smoother.value(),
         0.0,
@@ -4440,8 +4442,8 @@ fn performance_gpu_telemetry_probes_only_when_active_and_cools_down_when_idle() 
     *state.lock().unwrap() = ("active".to_string(), 0.0, 0.0);
     refresh(&mut models, &mut backend, 8_600);
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
-    assert_eq!(models.performance.gpu_usage, Some(0.0));
-    assert_eq!(models.performance.vram_usage, Some(0.0));
+    assert_eq!(models.performance.gpu_smoother.display_value(), Some(0.0));
+    assert_eq!(models.performance.vram_smoother.display_value(), Some(0.0));
     refresh(&mut models, &mut backend, 9_000);
     assert_eq!(
         calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -4454,8 +4456,8 @@ fn performance_gpu_telemetry_probes_only_when_active_and_cools_down_when_idle() 
     *state.lock().unwrap() = ("suspended".to_string(), 0.0, 0.0);
     refresh(&mut models, &mut backend, 45_000);
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
-    assert_eq!(models.performance.gpu_usage, None);
-    assert_eq!(models.performance.vram_usage, None);
+    assert_eq!(models.performance.gpu_smoother.display_value(), None);
+    assert_eq!(models.performance.vram_smoother.display_value(), None);
     assert!(!models.performance.gpu_spinner.is_active());
 }
 
@@ -4511,7 +4513,7 @@ fn performance_gpu_spinner_starts_while_resuming_without_probing() {
         frame.phase,
         tinshell_applets::ring_spinner::ChasePhase::Filling
     );
-    assert_eq!(models.performance.gpu_usage, None);
+    assert_eq!(models.performance.gpu_smoother.display_value(), None);
 
     *status.lock().unwrap() = "active".to_string();
     models.refresh_group(&mut backend, &config, "performance", 1_200, None, None);
@@ -4521,8 +4523,10 @@ fn performance_gpu_spinner_starts_while_resuming_without_probing() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     models.tick(&mut backend, &config, 1_800);
     assert!(!models.performance.gpu_spinner.is_active());
-    assert_eq!(models.performance.gpu_usage, Some(30.0));
-    assert_eq!(models.performance.vram_usage, Some(40.0));
+    assert_eq!(models.performance.gpu_smoother.reading(), Some(30.0));
+    assert_eq!(models.performance.vram_smoother.reading(), Some(40.0));
+    assert_eq!(models.performance.gpu_smoother.display_value(), Some(0.0));
+    assert_eq!(models.performance.vram_smoother.display_value(), Some(0.0));
 }
 
 #[test]
@@ -4570,7 +4574,7 @@ fn performance_gpu_telemetry_without_external_client_clears_rings_and_backs_off(
     assert!(models.performance.gpu_spinner.is_stopping());
     models.tick(&mut backend, &config, 1_600);
     assert!(!models.performance.gpu_spinner.is_active());
-    assert_eq!(models.performance.gpu_usage, None);
+    assert_eq!(models.performance.gpu_smoother.display_value(), None);
     models.refresh_group(&mut backend, &config, "performance", 10_000, None, None);
     assert_eq!(
         calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -4611,8 +4615,8 @@ fn performance_gpu_telemetry_unavailable_clears_rings_without_hiding_applet() {
     let mut models = crate::applet_live::LiveModels::new();
     let config = crate::config::DockConfig::default();
     models.refresh_group(&mut backend, &config, "performance", 1_000, None, None);
-    assert_eq!(models.performance.gpu_usage, None);
-    assert_eq!(models.performance.vram_usage, None);
+    assert_eq!(models.performance.gpu_smoother.display_value(), None);
+    assert_eq!(models.performance.vram_smoother.display_value(), None);
     assert_eq!(models.performance.gpu_colour, "red");
     let sample = models.step_sample("performance", &config, 1_000.0, 0.0, None);
     match sample.icon {
@@ -4748,16 +4752,24 @@ fn performance_gpu_rings_ease_to_zero_before_hiding_on_suspend_and_resume() {
     let config = crate::config::DockConfig::default();
     models.refresh_group(&mut backend, &config, "performance", 500, None, None);
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert_eq!(models.performance.gpu_usage, None);
-    assert_eq!(models.performance.vram_usage, None);
+    assert_eq!(models.performance.gpu_smoother.display_value(), None);
+    assert_eq!(models.performance.vram_smoother.display_value(), None);
 
     *state.lock().unwrap() = PerformanceGpuState::active(60.0, 40.0);
     let now = resolve_live_performance_rings(&mut models, &mut backend, &config, 1_000);
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert_eq!(models.performance.gpu_usage, Some(60.0));
-    assert_eq!(models.performance.vram_usage, Some(40.0));
+    assert_eq!(models.performance.gpu_smoother.reading(), Some(60.0));
+    assert_eq!(models.performance.vram_smoother.reading(), Some(40.0));
     let gpu_before = models.performance.gpu_smoother.value();
     let vram_before = models.performance.vram_smoother.value();
+    assert_eq!(
+        models.performance.gpu_smoother.display_value(),
+        Some(gpu_before)
+    );
+    assert_eq!(
+        models.performance.vram_smoother.display_value(),
+        Some(vram_before)
+    );
 
     *state.lock().unwrap() = PerformanceGpuState::with_status("suspended");
     let suspend_now = now + 20;
@@ -4774,10 +4786,16 @@ fn performance_gpu_rings_ease_to_zero_before_hiding_on_suspend_and_resume() {
         1,
         "suspended dGPU keeps the no-query guard"
     );
-    assert_eq!(models.performance.gpu_usage, Some(60.0));
-    assert_eq!(models.performance.vram_usage, Some(40.0));
-    assert!(models.performance.gpu_fading);
-    assert!(models.performance.vram_fading);
+    assert_eq!(
+        models.performance.gpu_smoother.display_value(),
+        Some(gpu_before)
+    );
+    assert_eq!(
+        models.performance.vram_smoother.display_value(),
+        Some(vram_before)
+    );
+    assert_eq!(models.performance.gpu_smoother.reading(), None);
+    assert_eq!(models.performance.vram_smoother.reading(), None);
     assert!(models.performance.gpu_smoother.next_deadline_ms().is_some());
     assert!(
         models
@@ -4807,23 +4825,28 @@ fn performance_gpu_rings_ease_to_zero_before_hiding_on_suspend_and_resume() {
     let vram_mid = models.performance.vram_smoother.value();
     assert!(gpu_mid > 0.0 && gpu_mid < gpu_before);
     assert!(vram_mid > 0.0 && vram_mid < vram_before);
-    assert_eq!(models.performance.gpu_usage, Some(60.0));
-    assert_eq!(models.performance.vram_usage, Some(40.0));
-    assert!(models.performance.gpu_fading);
+    assert_eq!(
+        models.performance.gpu_smoother.display_value(),
+        Some(gpu_mid)
+    );
+    assert_eq!(
+        models.performance.vram_smoother.display_value(),
+        Some(vram_mid)
+    );
     assert!(models.performance.gpu_smoother.next_deadline_ms().is_some());
     assert!(models.next_deadline_ms(t as f64, &config).is_some());
 
     for _ in 0..500 {
-        if models.performance.gpu_usage.is_none() && models.performance.vram_usage.is_none() {
+        if models.performance.gpu_smoother.display_value().is_none()
+            && models.performance.vram_smoother.display_value().is_none()
+        {
             break;
         }
         t += 17;
         models.tick(&mut backend, &config, t);
     }
-    assert_eq!(models.performance.gpu_usage, None);
-    assert_eq!(models.performance.vram_usage, None);
-    assert!(!models.performance.gpu_fading);
-    assert!(!models.performance.vram_fading);
+    assert_eq!(models.performance.gpu_smoother.display_value(), None);
+    assert_eq!(models.performance.vram_smoother.display_value(), None);
     assert!(models.performance.gpu_smoother.next_deadline_ms().is_none());
     assert!(
         models
@@ -4860,7 +4883,7 @@ fn performance_gpu_rings_ease_to_zero_before_hiding_on_suspend_and_resume() {
     );
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(models.performance.gpu_spinner.is_active());
-    assert_eq!(models.performance.gpu_usage, None);
+    assert_eq!(models.performance.gpu_smoother.display_value(), None);
 
     *state.lock().unwrap() = PerformanceGpuState::active(35.0, 15.0);
     let active_now = resuming_now + 50;
@@ -4869,8 +4892,10 @@ fn performance_gpu_rings_ease_to_zero_before_hiding_on_suspend_and_resume() {
     assert!(models.performance.gpu_spinner.is_stopping());
     models.tick(&mut backend, &config, active_now + 600);
     assert!(!models.performance.gpu_spinner.is_active());
-    assert_eq!(models.performance.gpu_usage, Some(35.0));
-    assert_eq!(models.performance.vram_usage, Some(15.0));
+    assert_eq!(models.performance.gpu_smoother.reading(), Some(35.0));
+    assert_eq!(models.performance.vram_smoother.reading(), Some(15.0));
+    assert_eq!(models.performance.gpu_smoother.display_value(), Some(0.0));
+    assert_eq!(models.performance.vram_smoother.display_value(), Some(0.0));
     assert_eq!(models.performance.gpu_smoother.value(), 0.0);
     let mut resume_t = active_now + 600;
     for _ in 0..100 {
@@ -4891,6 +4916,12 @@ fn performance_gpu_resuming_fades_visible_rings_before_spinner_starts() {
     let config = crate::config::DockConfig::default();
     let now = resolve_live_performance_rings(&mut models, &mut backend, &config, 1_000);
     let gpu_before = models.performance.gpu_smoother.value();
+    assert_eq!(models.performance.gpu_smoother.reading(), Some(60.0));
+    assert_eq!(models.performance.vram_smoother.reading(), Some(40.0));
+    assert_eq!(
+        models.performance.gpu_smoother.display_value(),
+        Some(gpu_before)
+    );
 
     *state.lock().unwrap() = PerformanceGpuState::with_status("resuming");
     let resuming_now = now + 20;
@@ -4903,9 +4934,11 @@ fn performance_gpu_resuming_fades_visible_rings_before_spinner_starts() {
         None,
     );
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert_eq!(models.performance.gpu_usage, Some(60.0));
-    assert!(models.performance.gpu_fading);
-    assert!(models.performance.vram_fading);
+    assert_eq!(
+        models.performance.gpu_smoother.display_value(),
+        Some(gpu_before)
+    );
+    assert_eq!(models.performance.gpu_smoother.reading(), None);
     assert!(models.performance.gpu_spinner_deferred);
     assert!(!models.performance.gpu_spinner.is_active());
     let sample = models.step_sample("performance", &config, resuming_now as f64, 0.0, None);
@@ -4928,17 +4961,19 @@ fn performance_gpu_resuming_fades_visible_rings_before_spinner_starts() {
     t += 17;
     let mid = models.performance.gpu_smoother.value();
     assert!(mid > 0.0 && mid < gpu_before);
-    assert!(models.performance.gpu_usage.is_some());
+    assert!(models.performance.gpu_smoother.display_value().is_some());
     assert!(!models.performance.gpu_spinner.is_active());
     for _ in 0..500 {
-        if models.performance.gpu_usage.is_none() && models.performance.vram_usage.is_none() {
+        if models.performance.gpu_smoother.display_value().is_none()
+            && models.performance.vram_smoother.display_value().is_none()
+        {
             break;
         }
         t += 17;
         models.tick(&mut backend, &config, t);
     }
-    assert_eq!(models.performance.gpu_usage, None);
-    assert_eq!(models.performance.vram_usage, None);
+    assert_eq!(models.performance.gpu_smoother.display_value(), None);
+    assert_eq!(models.performance.vram_smoother.display_value(), None);
     assert!(!models.performance.gpu_spinner_deferred);
     assert!(models.performance.gpu_spinner.is_active());
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -4957,8 +4992,10 @@ fn performance_gpu_resuming_fades_visible_rings_before_spinner_starts() {
     assert!(models.performance.gpu_spinner.is_stopping());
     models.tick(&mut backend, &config, active_now + 600);
     assert!(!models.performance.gpu_spinner.is_active());
-    assert_eq!(models.performance.gpu_usage, Some(50.0));
-    assert_eq!(models.performance.vram_usage, Some(20.0));
+    assert_eq!(models.performance.gpu_smoother.reading(), Some(50.0));
+    assert_eq!(models.performance.vram_smoother.reading(), Some(20.0));
+    assert_eq!(models.performance.gpu_smoother.display_value(), Some(0.0));
+    assert_eq!(models.performance.vram_smoother.display_value(), Some(0.0));
 }
 
 #[test]
@@ -4970,6 +5007,8 @@ fn performance_gpu_telemetry_null_or_failed_eases_rings_before_hiding() {
         let now = resolve_live_performance_rings(&mut models, &mut backend, &config, 1_000);
         let gpu_before = models.performance.gpu_smoother.value();
         let vram_before = models.performance.vram_smoother.value();
+        assert_eq!(models.performance.gpu_smoother.reading(), Some(60.0));
+        assert_eq!(models.performance.vram_smoother.reading(), Some(40.0));
         *state.lock().unwrap() = PerformanceGpuState {
             status: "active".to_string(),
             client: true,
@@ -4980,29 +5019,166 @@ fn performance_gpu_telemetry_null_or_failed_eases_rings_before_hiding() {
         let probe_now = (now + 5_000).max(4_000);
         models.refresh_group(&mut backend, &config, "performance", probe_now, None, None);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
-        assert_eq!(models.performance.gpu_usage, Some(60.0));
-        assert_eq!(models.performance.vram_usage, Some(40.0));
-        assert!(models.performance.gpu_fading);
-        assert!(models.performance.vram_fading);
+        assert_eq!(
+            models.performance.gpu_smoother.display_value(),
+            Some(gpu_before)
+        );
+        assert_eq!(
+            models.performance.vram_smoother.display_value(),
+            Some(vram_before)
+        );
+        assert_eq!(models.performance.gpu_smoother.reading(), None);
+        assert_eq!(models.performance.vram_smoother.reading(), None);
         let mut t = probe_now + 17;
         models.tick(&mut backend, &config, t);
         let gpu_mid = models.performance.gpu_smoother.value();
         let vram_mid = models.performance.vram_smoother.value();
         assert!(gpu_mid > 0.0 && gpu_mid < gpu_before);
         assert!(vram_mid > 0.0 && vram_mid < vram_before);
-        assert!(models.performance.gpu_usage.is_some());
-        assert!(models.performance.vram_usage.is_some());
+        assert!(models.performance.gpu_smoother.display_value().is_some());
+        assert!(models.performance.vram_smoother.display_value().is_some());
         for _ in 0..500 {
-            if models.performance.gpu_usage.is_none() && models.performance.vram_usage.is_none() {
+            if models.performance.gpu_smoother.display_value().is_none()
+                && models.performance.vram_smoother.display_value().is_none()
+            {
                 break;
             }
             t += 17;
             models.tick(&mut backend, &config, t);
         }
-        assert_eq!(models.performance.gpu_usage, None);
-        assert_eq!(models.performance.vram_usage, None);
+        assert_eq!(models.performance.gpu_smoother.display_value(), None);
+        assert_eq!(models.performance.vram_smoother.display_value(), None);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
+}
+
+#[test]
+fn performance_cpu_and_ram_rings_ease_to_zero_and_return_on_telemetry_loss() {
+    use std::sync::{Arc, Mutex};
+    struct CpuLossFake {
+        cpu: Arc<Mutex<Option<f64>>>,
+        ram: Arc<Mutex<Option<f64>>>,
+    }
+    impl tinshell_applets::domains::Domain for CpuLossFake {
+        fn name(&self) -> &'static str {
+            "cpu"
+        }
+        fn members(&self) -> &'static [&'static str] {
+            &["cpuUtilization", "ramUtilization", "cpuTemperature"]
+        }
+        fn call(
+            &mut self,
+            member: &str,
+            _args: &[serde_json::Value],
+        ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+            let value = match member {
+                "cpuUtilization" => *self.cpu.lock().unwrap(),
+                "ramUtilization" => *self.ram.lock().unwrap(),
+                "cpuTemperature" => Some(50.0),
+                _ => None,
+            };
+            if member == "cpuUtilization" || member == "ramUtilization" {
+                return value.map(serde_json::Value::from).ok_or_else(|| {
+                    tinshell_ipc::applets::AppletError {
+                        kind: tinshell_ipc::applets::AppletErrorKind::CallFailed,
+                        message: "reading unavailable".to_string(),
+                    }
+                });
+            }
+            Ok(match value {
+                Some(value) => serde_json::json!(value),
+                None => serde_json::Value::Null,
+            })
+        }
+    }
+    let cpu = Arc::new(Mutex::new(Some(35.0)));
+    let ram = Arc::new(Mutex::new(Some(60.0)));
+    let mut backend = tinshell_applets::Backend::empty();
+    backend.register_domain(Box::new(CpuLossFake {
+        cpu: cpu.clone(),
+        ram: ram.clone(),
+    }));
+    let mut models = crate::applet_live::LiveModels::new();
+    let config = crate::config::DockConfig::default();
+    models.performance.visible = true;
+    models.refresh_group(&mut backend, &config, "performance", 0, None, None);
+    assert_eq!(models.performance.cpu_smoother.reading(), Some(35.0));
+    assert_eq!(models.performance.cpu_smoother.display_value(), Some(35.0));
+    assert_eq!(models.performance.ram_smoother.reading(), Some(60.0));
+    assert_eq!(models.performance.ram_smoother.display_value(), Some(60.0));
+    assert!(!models.performance.cpu_smoother.is_running());
+    assert!(!models.performance.ram_smoother.is_running());
+
+    *cpu.lock().unwrap() = None;
+    *ram.lock().unwrap() = None;
+    models.refresh_group(&mut backend, &config, "performance", 100, None, None);
+    assert_eq!(models.performance.cpu_smoother.reading(), None);
+    assert_eq!(models.performance.ram_smoother.reading(), None);
+    assert_eq!(models.performance.cpu_smoother.display_value(), Some(35.0));
+    assert_eq!(models.performance.ram_smoother.display_value(), Some(60.0));
+    assert!(models.performance.cpu_smoother.is_running());
+    assert!(models.performance.ram_smoother.is_running());
+    models.tick(&mut backend, &config, 117);
+    let cpu_mid = models.performance.cpu_smoother.value();
+    let ram_mid = models.performance.ram_smoother.value();
+    assert!(cpu_mid > 0.0 && cpu_mid < 35.0);
+    assert!(ram_mid > 0.0 && ram_mid < 60.0);
+    assert_eq!(
+        models.performance.cpu_smoother.display_value(),
+        Some(cpu_mid)
+    );
+    assert_eq!(
+        models.performance.ram_smoother.display_value(),
+        Some(ram_mid)
+    );
+    let mut now = 117;
+    for _ in 0..500 {
+        if models.performance.cpu_smoother.display_value().is_none()
+            && models.performance.ram_smoother.display_value().is_none()
+        {
+            break;
+        }
+        now += 17;
+        models.tick(&mut backend, &config, now);
+    }
+    assert_eq!(models.performance.cpu_smoother.display_value(), None);
+    assert_eq!(models.performance.ram_smoother.display_value(), None);
+    assert_eq!(models.performance.cpu_smoother.value(), 0.0);
+    assert_eq!(models.performance.ram_smoother.value(), 0.0);
+    assert!(models.performance.cpu_smoother.next_deadline_ms().is_none());
+    assert!(models.performance.ram_smoother.next_deadline_ms().is_none());
+    let sample = models.step_sample("performance", &config, now as f64, 0.0, None);
+    match sample.icon {
+        crate::live::StepIcon::Performance { cpu, ram, .. } => {
+            assert_eq!(cpu, 0.0);
+            assert_eq!(ram, 0.0);
+        }
+        _ => panic!("expected performance icon"),
+    }
+
+    *cpu.lock().unwrap() = Some(20.0);
+    *ram.lock().unwrap() = Some(30.0);
+    models.refresh_group(&mut backend, &config, "performance", now + 50, None, None);
+    assert_eq!(models.performance.cpu_smoother.reading(), Some(20.0));
+    assert_eq!(models.performance.ram_smoother.reading(), Some(30.0));
+    assert_eq!(models.performance.cpu_smoother.display_value(), Some(0.0));
+    assert_eq!(models.performance.ram_smoother.display_value(), Some(0.0));
+    assert!(models.performance.cpu_smoother.is_running());
+    assert!(models.performance.ram_smoother.is_running());
+    now += 50;
+    for _ in 0..500 {
+        if !models.performance.cpu_smoother.is_running()
+            && !models.performance.ram_smoother.is_running()
+        {
+            break;
+        }
+        now += 17;
+        models.tick(&mut backend, &config, now);
+    }
+    assert_eq!(models.performance.cpu_smoother.value(), 20.0);
+    assert_eq!(models.performance.ram_smoother.value(), 30.0);
+    assert_eq!(models.performance.cpu_smoother.display_value(), Some(20.0));
+    assert_eq!(models.performance.ram_smoother.display_value(), Some(30.0));
 }
 
 #[test]
