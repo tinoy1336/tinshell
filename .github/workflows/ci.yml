@@ -154,3 +154,122 @@ jobs:
 
       - name: Check portability
         run: python3 scripts/check-paths.py
+
+  coverage:
+    name: rust coverage
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            adwaita-icon-theme \
+            ca-certificates \
+            cairo \
+            curl \
+            cantarell-fonts \
+            dbus \
+            fontconfig \
+            gdk-pixbuf2 \
+            git \
+            glib2 \
+            gst-plugins-base \
+            gst-plugins-base-libs \
+            gst-plugins-good \
+            gstreamer \
+            gtk4 \
+            librsvg \
+            libxkbcommon \
+            noto-fonts-emoji \
+            pam \
+            pango \
+            pkgconf \
+            python \
+            ttf-dejavu \
+            ttf-jetbrains-mono-nerd \
+            zstd
+
+      - name: Install notification GSettings schema
+        run: |
+          cat > /usr/share/glib-2.0/schemas/io.astal.notifd.gschema.xml <<'SCHEMA'
+          <?xml version="1.0"?>
+          <schemalist>
+            <schema id="io.astal.notifd" path="/io/astal/notifd/">
+              <key name="ignore-timeout" type="b">
+                <default>false</default>
+              </key>
+              <key name="dont-disturb" type="b">
+                <default>false</default>
+              </key>
+              <key name="notifications" type="av">
+                <default>[]</default>
+              </key>
+              <key name="default-timeout" type="i">
+                <default>-1</default>
+              </key>
+              <key name="server-capabilites" type="as">
+                <default>[
+                  'action-icons',
+                  'actions',
+                  'body',
+                  'body-hyperlinks',
+                  'body-images',
+                  'body-markup',
+                  'icon-static',
+                  'persistence',
+                  'sound'
+                ]</default>
+              </key>
+            </schema>
+          </schemalist>
+          SCHEMA
+          glib-compile-schemas /usr/share/glib-2.0/schemas
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          toolchain: 1.95.0
+          components: llvm-tools-preview
+
+      - name: Cache cargo registry and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            target/llvm-cov-target
+          key: ${{ runner.os }}-cargo-coverage-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-coverage-
+            ${{ runner.os }}-cargo-
+
+      - name: Install cargo-llvm-cov
+        run: cargo install cargo-llvm-cov --version 0.9.2 --locked
+
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+
+      - name: Measure workspace coverage
+        # The eight tinshell-cli binaries set test=false, so cargo runs no
+        # per-bin unit targets; cli_integration builds and executes them and
+        # their sources still appear in the lcov report.
+        run: |
+          mkdir -p coverage
+          cargo llvm-cov --offline --workspace --lcov --output-path coverage/lcov.info
+          cargo llvm-cov report --summary-only | tee coverage/summary.txt
+          cat coverage/summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: |
+            coverage/lcov.info
+            coverage/summary.txt
+          if-no-files-found: error

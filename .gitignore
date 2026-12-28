@@ -13,3 +13,4 @@
 .cache/
 tmp/
 *.log
+/coverage/

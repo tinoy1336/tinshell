@@ -1,0 +1,222 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: build and publish release
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install system dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            adwaita-icon-theme \
+            ca-certificates \
+            cairo \
+            curl \
+            cantarell-fonts \
+            dbus \
+            fontconfig \
+            gdk-pixbuf2 \
+            git \
+            github-cli \
+            glib2 \
+            gst-plugins-base \
+            gst-plugins-base-libs \
+            gst-plugins-good \
+            gstreamer \
+            gtk4 \
+            librsvg \
+            libxkbcommon \
+            noto-fonts-emoji \
+            pam \
+            pango \
+            pkgconf \
+            python \
+            shellcheck \
+            ttf-dejavu \
+            ttf-jetbrains-mono-nerd \
+            zstd
+
+      - name: Install notification GSettings schema
+        run: |
+          cat > /usr/share/glib-2.0/schemas/io.astal.notifd.gschema.xml <<'SCHEMA'
+          <?xml version="1.0"?>
+          <schemalist>
+            <schema id="io.astal.notifd" path="/io/astal/notifd/">
+              <key name="ignore-timeout" type="b">
+                <default>false</default>
+              </key>
+              <key name="dont-disturb" type="b">
+                <default>false</default>
+              </key>
+              <key name="notifications" type="av">
+                <default>[]</default>
+              </key>
+              <key name="default-timeout" type="i">
+                <default>-1</default>
+              </key>
+              <key name="server-capabilites" type="as">
+                <default>[
+                  'action-icons',
+                  'actions',
+                  'body',
+                  'body-hyperlinks',
+                  'body-images',
+                  'body-markup',
+                  'icon-static',
+                  'persistence',
+                  'sound'
+                ]</default>
+              </key>
+            </schema>
+          </schemalist>
+          SCHEMA
+          glib-compile-schemas /usr/share/glib-2.0/schemas
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-release-
+            ${{ runner.os }}-cargo-
+
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+
+      - name: Verify tag matches workspace version
+        run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          workspace_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          if [ "$tag_version" != "$workspace_version" ]; then
+            printf 'release: tag %s does not match workspace version %s\n' "$GITHUB_REF_NAME" "$workspace_version" >&2
+            exit 1
+          fi
+          printf 'VERSION=%s\n' "$workspace_version" >> "$GITHUB_ENV"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --offline --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --offline --workspace --no-fail-fast
+
+      - name: Check shell scripts
+        run: bash scripts/check-scripts.sh
+
+      - name: Run script tests
+        run: bash scripts/tests/run.sh
+
+      - name: Check Hyprland rules
+        run: bash scripts/check-hypr-rules.sh --target "$RUNNER_TEMP/tinshell-rules-check"
+
+      - name: Check portability
+        run: python3 scripts/check-paths.py
+
+      - name: Build release binaries
+        run: bash scripts/build-all.sh
+
+      - name: Verify release binaries and source stamp
+        run: bash scripts/check-builds.sh
+
+      - name: Package release artifacts
+        run: |
+          mkdir -p dist
+          binaries=(
+            tinshell-host
+            tinshell-mode
+            tinshell-route
+            tinshell-boot
+            tinshell-greeter
+            tinshell-rules
+            tinshell-palette
+            tinshell-emoji
+          )
+          tar -C target/release -czf "dist/tinshell-${VERSION}-x86_64-linux.tar.gz" "${binaries[@]}"
+          cp LICENSE README.md CHANGELOG.md dist/
+          (
+            cd dist
+            sha256sum \
+              "tinshell-${VERSION}-x86_64-linux.tar.gz" \
+              LICENSE \
+              README.md \
+              CHANGELOG.md > SHA256SUMS
+          )
+
+      - name: Write release notes
+        run: |
+          python3 - "$VERSION" > "$RUNNER_TEMP/release-notes.md" <<'PY'
+          import pathlib
+          import sys
+
+          version = sys.argv[1]
+          marker = f"## [{version}]"
+          lines = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8").splitlines()
+          notes = []
+          found = False
+          for line in lines:
+              if line.startswith("## ["):
+                  if found:
+                      break
+                  if line.startswith(marker):
+                      found = True
+              if found:
+                  notes.append(line)
+          if not notes:
+              notes = [f"tinshell {version}", "", "See CHANGELOG.md for details."]
+          print("\n".join(notes).rstrip())
+          PY
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ github.ref_name }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          prerelease=()
+          if [[ "$VERSION" == *-* ]]; then
+            prerelease+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "tinshell $VERSION" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            --verify-tag \
+            "${prerelease[@]}" \
+            dist/*
