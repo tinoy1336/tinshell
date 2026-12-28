@@ -712,7 +712,6 @@ pub(super) fn draw_row(
     clip_runs: bool,
     spinner_angle: f64,
 ) {
-    let menu = &config.appearance.menu;
     match &row.kind {
         RowKind::Menu {
             emoji,
@@ -722,64 +721,27 @@ pub(super) fn draw_row(
             active,
             action,
             status_role,
-        } => {
-            draw_menu_row_fill(canvas, config, row_rect, *active, row.hovered);
-            draw_menu_row(
-                canvas,
-                config,
-                row_rect,
-                &MenuRowSpec {
-                    emoji,
-                    text,
-                    status,
-                    muted: *muted,
-                    action,
-                    status_role: *status_role,
-                    row_hovered: row.hovered,
-                    row_active: *active,
-                    clip_runs,
-                    spinner_angle,
-                },
-            );
-        }
+        } => draw_menu_kind_row(
+            canvas,
+            config,
+            row_rect,
+            &MenuRowSpec {
+                emoji,
+                text,
+                status,
+                muted: *muted,
+                action,
+                status_role: *status_role,
+                row_hovered: row.hovered,
+                row_active: *active,
+                clip_runs,
+                spinner_angle,
+            },
+        ),
         RowKind::Info { text, role } => {
-            let col = colour(config, *role);
-            draw_label_centered(
-                canvas,
-                config,
-                &CenteredLabel {
-                    x: row_rect.x + ROW_L,
-                    row: row_rect,
-                    text,
-                    size: menu.font_size,
-                    colour: paint(col, col.alpha.min(1.0)),
-                    max_width: Some((row_rect.width - ROW_L).max(0.0)),
-                    clip_runs,
-                },
-            );
+            draw_info_row(canvas, config, row_rect, text, *role, clip_runs)
         }
-        RowKind::Spinner => {
-            let glyph_size = 20.0;
-            let box_rect = Rect::new(
-                row_rect.x + ROW_L,
-                row_rect.y + (row_rect.height - glyph_size) / 2.0,
-                glyph_size,
-                glyph_size,
-            );
-            let accent = colour(config, Role::Accent);
-            draw_glyph_box_rotated(
-                canvas,
-                config,
-                &GlyphBox {
-                    rect: box_rect,
-                    text: &config.appearance.icons.menu_spinner,
-                    size: glyph_size,
-                    colour: accent,
-                    alpha: accent.alpha.min(1.0),
-                    angle: spinner_angle,
-                },
-            );
-        }
+        RowKind::Spinner => draw_spinner_row(canvas, config, row_rect, spinner_angle),
         RowKind::Entry {
             label,
             label_is_emoji,
@@ -790,23 +752,21 @@ pub(super) fn draw_row(
             cursor,
             selection,
             ..
-        } => {
-            draw_inline_entry_row(
-                canvas,
-                config,
-                row_rect,
-                &InlineEntrySpec {
-                    label,
-                    _label_is_emoji: *label_is_emoji,
-                    value,
-                    placeholder: placeholder.as_deref(),
-                    hovered: row.hovered || *hovered,
-                    focused: *focused,
-                    cursor: *cursor,
-                    selection: *selection,
-                },
-            );
-        }
+        } => draw_inline_entry_row(
+            canvas,
+            config,
+            row_rect,
+            &InlineEntrySpec {
+                label,
+                _label_is_emoji: *label_is_emoji,
+                value,
+                placeholder: placeholder.as_deref(),
+                hovered: row.hovered || *hovered,
+                focused: *focused,
+                cursor: *cursor,
+                selection: *selection,
+            },
+        ),
         RowKind::PasswordEntry {
             placeholder,
             eye,
@@ -815,21 +775,77 @@ pub(super) fn draw_row(
             visible,
             cursor,
             eye_hovered,
-        } => {
-            draw_password_entry_row(
-                canvas,
-                config,
-                row_rect,
-                &PasswordEntrySpec {
-                    placeholder,
-                    eye,
-                    value,
-                    focused: *focused,
-                    visible: *visible,
-                    cursor: *cursor,
-                    eye_hovered: *eye_hovered,
-                },
-            );
-        }
+        } => draw_password_entry_row(
+            canvas,
+            config,
+            row_rect,
+            &PasswordEntrySpec {
+                placeholder,
+                eye,
+                value,
+                focused: *focused,
+                visible: *visible,
+                cursor: *cursor,
+                eye_hovered: *eye_hovered,
+            },
+        ),
     }
+}
+
+fn draw_menu_kind_row(
+    canvas: &Canvas,
+    config: &DockConfig,
+    row_rect: Rect,
+    spec: &MenuRowSpec<'_>,
+) {
+    draw_menu_row_fill(canvas, config, row_rect, spec.row_active, spec.row_hovered);
+    draw_menu_row(canvas, config, row_rect, spec);
+}
+
+fn draw_info_row(
+    canvas: &Canvas,
+    config: &DockConfig,
+    row_rect: Rect,
+    text: &str,
+    role: Role,
+    clip_runs: bool,
+) {
+    let menu = &config.appearance.menu;
+    let col = colour(config, role);
+    draw_label_centered(
+        canvas,
+        config,
+        &CenteredLabel {
+            x: row_rect.x + ROW_L,
+            row: row_rect,
+            text,
+            size: menu.font_size,
+            colour: paint(col, col.alpha.min(1.0)),
+            max_width: Some((row_rect.width - ROW_L).max(0.0)),
+            clip_runs,
+        },
+    );
+}
+
+fn draw_spinner_row(canvas: &Canvas, config: &DockConfig, row_rect: Rect, spinner_angle: f64) {
+    let glyph_size = 20.0;
+    let box_rect = Rect::new(
+        row_rect.x + ROW_L,
+        row_rect.y + (row_rect.height - glyph_size) / 2.0,
+        glyph_size,
+        glyph_size,
+    );
+    let accent = colour(config, Role::Accent);
+    draw_glyph_box_rotated(
+        canvas,
+        config,
+        &GlyphBox {
+            rect: box_rect,
+            text: &config.appearance.icons.menu_spinner,
+            size: glyph_size,
+            colour: accent,
+            alpha: accent.alpha.min(1.0),
+            angle: spinner_angle,
+        },
+    );
 }

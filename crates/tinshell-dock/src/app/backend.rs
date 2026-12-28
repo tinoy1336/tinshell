@@ -181,111 +181,144 @@ impl DockApp {
         now: f64,
         now_ms: u64,
     ) -> bool {
-        match (update.domain.as_str(), update.member.as_str()) {
+        let refresh = match (update.domain.as_str(), update.member.as_str()) {
             (APPLET_WORKSPACES, "onWorkspaceEvents") => {
-                let id = update
-                    .value
-                    .get("event")
-                    .and_then(Value::as_array)
-                    .and_then(|events| events.first())
-                    .and_then(Value::as_i64);
-                if let Some(id) = id {
-                    self.models.workspaces.active = id;
-                    let reading = ((id.max(1) - 1) * 10).min(100) as f64;
-                    self.models
-                        .workspaces
-                        .slider
-                        .apply(reading, now, config, false, false);
-                } else {
-                    self.models.refresh_group(
-                        &mut self.backend,
-                        config,
-                        APPLET_WORKSPACES,
-                        now_ms,
-                        None,
-                        None,
-                    );
-                }
+                Some(self.apply_workspace_events(update, config, now, now_ms))
             }
             ("power-profile", "onProfileChanged") => {
-                self.refresh_applet_group(APPLET_PERFORMANCE, config, now_ms, false)
+                self.refresh_applet_group(APPLET_PERFORMANCE, config, now_ms, false);
+                Some(true)
             }
-            ("tablet", "onTabletChange") => {
-                let tablet = update
-                    .value
-                    .get("event")
-                    .and_then(Value::as_array)
-                    .and_then(|events| events.first())
-                    .and_then(Value::as_bool);
-                let Some(tablet) = tablet else {
-                    return true;
-                };
-                self.models.tablet = tablet;
-                self.models.tablet_seeded = true;
-                self.models.keyboard.tablet_active = tablet;
-                if tablet && self.models.keyboard.show_mode.is_empty() {
-                    self.models.keyboard.show_mode = "auto".to_string();
-                }
-                self.sync_model_visibility();
-            }
-            (APPLET_POWER, "isInhibitActive") => {
-                let Some(active) = update.value.as_bool() else {
-                    return true;
-                };
-                self.models.lock_session.apply_inhibit_status(active, true);
-                let _ = self.sync_model_visibility();
-            }
+            ("tablet", "onTabletChange") => Some(self.apply_tablet_change(update)),
+            (APPLET_POWER, "isInhibitActive") => Some(self.apply_inhibit_status(update)),
             ("notifications", "isDndEnabled") | ("notifications", "dndEnabled") => {
-                let Some(enabled) = update.value.as_bool() else {
-                    return true;
-                };
-                self.models.lock_session.apply_dnd_state(enabled);
+                Some(self.apply_dnd_update(update))
             }
-            (APPLET_POWER, "powerActionResult") => {
-                if update.value.get("action").and_then(Value::as_str) != Some("inhibit") {
-                    return true;
-                }
-                let ok = update
-                    .value
-                    .get("ok")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let inhibit = update.value.get("inhibit").and_then(Value::as_bool);
-                self.models.lock_session.resolve_inhibit_result(ok, inhibit);
-                let _ = self.sync_model_visibility();
-            }
+            (APPLET_POWER, "powerActionResult") => Some(self.apply_power_action_result(update)),
             ("mpris", "mprisState") => {
                 self.models.apply_media_update(&update.value, config, now);
+                Some(true)
             }
             (APPLET_BATTERY, "chargeThresholdStore.changed")
             | (APPLET_BATTERY, "pluggedSinceStore.changed") => {
                 self.refresh_panel_applet_group(APPLET_BATTERY, config, now_ms);
+                Some(true)
             }
-            (APPLET_SCREENGRAB, "recordingState") => {
-                let recording = update
-                    .value
-                    .get("recording")
-                    .and_then(Value::as_bool)
-                    .or_else(|| update.value.as_bool());
-                let Some(recording) = recording else {
-                    return true;
-                };
-                self.models.apply_recording_state(recording, now);
-                let _ = self.sync_model_visibility();
-            }
+            (APPLET_SCREENGRAB, "recordingState") => Some(self.apply_recording_update(update, now)),
             (APPLET_SCREENGRAB, "showDockState") => {
                 self.sync_capture_visibility(now);
+                Some(true)
             }
             ("tlp", "tlpProfile") => {
                 self.refresh_panel_applet_group(APPLET_PERFORMANCE, config, now_ms);
                 self.refresh_panel_applet_group(APPLET_BATTERY, config, now_ms);
+                Some(true)
             }
             ("power-profile", "readProfile") => {
                 self.refresh_panel_applet_group(APPLET_PERFORMANCE, config, now_ms);
+                Some(true)
             }
-            _ => return false,
+            _ => None,
+        };
+        let Some(refresh) = refresh else {
+            return false;
+        };
+        if refresh {
+            self.refresh_live_samples();
         }
-        self.refresh_live_samples();
+        true
+    }
+    fn apply_workspace_events(
+        &mut self,
+        update: &BackendUpdate,
+        config: &DockConfig,
+        now: f64,
+        now_ms: u64,
+    ) -> bool {
+        let id = update
+            .value
+            .get("event")
+            .and_then(Value::as_array)
+            .and_then(|events| events.first())
+            .and_then(Value::as_i64);
+        if let Some(id) = id {
+            self.models.workspaces.active = id;
+            let reading = ((id.max(1) - 1) * 10).min(100) as f64;
+            self.models
+                .workspaces
+                .slider
+                .apply(reading, now, config, false, false);
+        } else {
+            self.models.refresh_group(
+                &mut self.backend,
+                config,
+                APPLET_WORKSPACES,
+                now_ms,
+                None,
+                None,
+            );
+        }
+        true
+    }
+    fn apply_tablet_change(&mut self, update: &BackendUpdate) -> bool {
+        let tablet = update
+            .value
+            .get("event")
+            .and_then(Value::as_array)
+            .and_then(|events| events.first())
+            .and_then(Value::as_bool);
+        let Some(tablet) = tablet else {
+            return false;
+        };
+        self.models.tablet = tablet;
+        self.models.tablet_seeded = true;
+        self.models.keyboard.tablet_active = tablet;
+        if tablet && self.models.keyboard.show_mode.is_empty() {
+            self.models.keyboard.show_mode = "auto".to_string();
+        }
+        self.sync_model_visibility();
+        true
+    }
+    fn apply_inhibit_status(&mut self, update: &BackendUpdate) -> bool {
+        let Some(active) = update.value.as_bool() else {
+            return false;
+        };
+        self.models.lock_session.apply_inhibit_status(active, true);
+        let _ = self.sync_model_visibility();
+        true
+    }
+    fn apply_dnd_update(&mut self, update: &BackendUpdate) -> bool {
+        let Some(enabled) = update.value.as_bool() else {
+            return false;
+        };
+        self.models.lock_session.apply_dnd_state(enabled);
+        true
+    }
+    fn apply_power_action_result(&mut self, update: &BackendUpdate) -> bool {
+        if update.value.get("action").and_then(Value::as_str) != Some("inhibit") {
+            return false;
+        }
+        let ok = update
+            .value
+            .get("ok")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let inhibit = update.value.get("inhibit").and_then(Value::as_bool);
+        self.models.lock_session.resolve_inhibit_result(ok, inhibit);
+        let _ = self.sync_model_visibility();
+        true
+    }
+    fn apply_recording_update(&mut self, update: &BackendUpdate, now: f64) -> bool {
+        let recording = update
+            .value
+            .get("recording")
+            .and_then(Value::as_bool)
+            .or_else(|| update.value.as_bool());
+        let Some(recording) = recording else {
+            return false;
+        };
+        self.models.apply_recording_state(recording, now);
+        let _ = self.sync_model_visibility();
         true
     }
     fn refresh_applet_group(

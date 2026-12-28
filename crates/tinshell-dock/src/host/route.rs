@@ -156,61 +156,7 @@ impl DockApp {
             return;
         }
         if name == APPLET_OVERFLOW {
-            if self.row.is_overflow_panel_open() {
-                if toggle {
-                    self.close_overflow_panel(now_ms);
-                } else if self.live.is_closing(APPLET_OVERFLOW) {
-                    let config = self.typed_config.clone();
-                    let outcome = self
-                        .live
-                        .open_panel(APPLET_OVERFLOW, origin, now_ms, &config);
-                    self.row.set_overflow_panel_open(true, now_ms);
-                    self.row.set_panel_open(APPLET_OVERFLOW, true);
-                    self.clock.panel_toggled = true;
-                    self.panel_hub.set_origin(origin);
-                    self.panel_auto_close.set_panel_state(true, origin, now_ms);
-                    if outcome == PanelOpenOutcome::Reopened {
-                        self.apply_panel_growth(APPLET_OVERFLOW);
-                    }
-                    self.router
-                        .recompute_band(&self.row, &self.typed_config, now_ms);
-                    self.refresh_live_samples();
-                    return;
-                } else {
-                    self.live.cancel_leave(APPLET_OVERFLOW);
-                }
-                return;
-            }
-            let config = self.typed_config.clone();
-            if self.panel_hub.is_open() {
-                self.panel_hub.close_open_panel();
-                self.panel_auto_close
-                    .set_panel_state(false, PanelOrigin::Pointer, now_ms);
-                self.models.pointer_drag = None;
-            }
-            let mode_step = match self.row.mode() {
-                crate::state::OverflowMode::Hide => 0,
-                crate::state::OverflowMode::Show => 1,
-                crate::state::OverflowMode::Auto => 2,
-            };
-            self.models.overflow.set_direct(mode_step);
-            self.row.set_overflow_panel_open(true, now_ms);
-            self.row.set_panel_open(APPLET_OVERFLOW, true);
-            self.clock.panel_toggled = true;
-            self.panel_hub.set_origin(origin);
-            self.panel_auto_close.set_panel_state(true, origin, now_ms);
-            self.live
-                .open_panel(APPLET_OVERFLOW, origin, now_ms, &config);
-            self.apply_panel_growth(APPLET_OVERFLOW);
-            if self.row.begin_reveal(now_ms)
-                && let Some((start, end)) =
-                    self.row.revealed_band(self.typed_config.layout.icon_size)
-            {
-                self.router.provision_band(start, end, now_ms);
-            }
-            self.router
-                .recompute_band(&self.row, &self.typed_config, now_ms);
-            self.refresh_live_samples();
+            self.open_overflow_from_route(origin, now_ms, toggle);
             return;
         }
         if self.panel_hub.current() == Some(name) {
@@ -235,6 +181,67 @@ impl DockApp {
         self.begin_model_panel(name);
         self.sync_panel_growths();
         self.panel_auto_close.set_panel_state(true, origin, now_ms);
+        self.router
+            .recompute_band(&self.row, &self.typed_config, now_ms);
+        self.refresh_live_samples();
+    }
+    fn open_overflow_from_route(&mut self, origin: PanelOrigin, now_ms: f64, toggle: bool) {
+        if self.row.is_overflow_panel_open() {
+            if toggle {
+                self.close_overflow_panel(now_ms);
+            } else if self.live.is_closing(APPLET_OVERFLOW) {
+                self.reopen_overflow_panel(origin, now_ms);
+            } else {
+                self.live.cancel_leave(APPLET_OVERFLOW);
+            }
+            return;
+        }
+        self.begin_overflow_panel_open(origin, now_ms);
+    }
+    fn reopen_overflow_panel(&mut self, origin: PanelOrigin, now_ms: f64) {
+        let config = self.typed_config.clone();
+        let outcome = self
+            .live
+            .open_panel(APPLET_OVERFLOW, origin, now_ms, &config);
+        self.row.set_overflow_panel_open(true, now_ms);
+        self.row.set_panel_open(APPLET_OVERFLOW, true);
+        self.clock.panel_toggled = true;
+        self.panel_hub.set_origin(origin);
+        self.panel_auto_close.set_panel_state(true, origin, now_ms);
+        if outcome == PanelOpenOutcome::Reopened {
+            self.apply_panel_growth(APPLET_OVERFLOW);
+        }
+        self.router
+            .recompute_band(&self.row, &self.typed_config, now_ms);
+        self.refresh_live_samples();
+    }
+    fn begin_overflow_panel_open(&mut self, origin: PanelOrigin, now_ms: f64) {
+        let config = self.typed_config.clone();
+        if self.panel_hub.is_open() {
+            self.panel_hub.close_open_panel();
+            self.panel_auto_close
+                .set_panel_state(false, PanelOrigin::Pointer, now_ms);
+            self.models.pointer_drag = None;
+        }
+        let mode_step = match self.row.mode() {
+            crate::state::OverflowMode::Hide => 0,
+            crate::state::OverflowMode::Show => 1,
+            crate::state::OverflowMode::Auto => 2,
+        };
+        self.models.overflow.set_direct(mode_step);
+        self.row.set_overflow_panel_open(true, now_ms);
+        self.row.set_panel_open(APPLET_OVERFLOW, true);
+        self.clock.panel_toggled = true;
+        self.panel_hub.set_origin(origin);
+        self.panel_auto_close.set_panel_state(true, origin, now_ms);
+        self.live
+            .open_panel(APPLET_OVERFLOW, origin, now_ms, &config);
+        self.apply_panel_growth(APPLET_OVERFLOW);
+        if self.row.begin_reveal(now_ms)
+            && let Some((start, end)) = self.row.revealed_band(self.typed_config.layout.icon_size)
+        {
+            self.router.provision_band(start, end, now_ms);
+        }
         self.router
             .recompute_band(&self.row, &self.typed_config, now_ms);
         self.refresh_live_samples();

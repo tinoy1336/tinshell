@@ -84,6 +84,13 @@ struct CaretAnim {
     reverse: bool,
 }
 
+struct HiddenPlacement {
+    start: f64,
+    step: f64,
+    park: f64,
+    ignore_deactivated: bool,
+}
+
 /// Per-monitor dock row state.
 pub struct DockRow {
     config: DockConfig,
@@ -523,49 +530,16 @@ impl DockRow {
         ignore_deactivated: bool,
     ) -> BTreeMap<String, f64> {
         let mut offsets = BTreeMap::new();
-        let size = self.config.layout.icon_size;
-        let spacing = self.config.layout.spacing;
         let hidden = self.hidden_names_for(mode, ignore_deactivated);
         let visible = self.visible_names_for(mode, ignore_deactivated);
         if !self.include_overflow {
-            let vis_offs = row_offsets(
+            self.place_offsets_without_overflow(
+                &mut offsets,
                 geometry,
-                visible.len(),
-                self.screen_w,
-                self.screen_h,
-                &self.config.layout,
+                revealed,
+                &visible,
+                &hidden,
             );
-            for (index, name) in visible.iter().enumerate() {
-                offsets.insert(name.clone(), vis_offs[index]);
-            }
-            let hidden_slot = vis_offs
-                .last()
-                .copied()
-                .or_else(|| {
-                    row_offsets(
-                        geometry,
-                        1,
-                        self.screen_w,
-                        self.screen_h,
-                        &self.config.layout,
-                    )
-                    .first()
-                    .copied()
-                })
-                .unwrap_or(0.0);
-            for name in &hidden {
-                offsets.insert(name.clone(), hidden_slot);
-            }
-            if revealed {
-                let mut next = vis_offs
-                    .last()
-                    .map(|slot| slot + size + spacing)
-                    .unwrap_or(hidden_slot);
-                for name in &hidden {
-                    offsets.insert(name.clone(), next);
-                    next += size + spacing;
-                }
-            }
             return offsets;
         }
         // Show mode has no hidden fan, so the overflow clock stays after the
@@ -573,75 +547,161 @@ impl DockRow {
         // overflow slot so revealed entries fan away from the dock edge.
         let overflow_first = geometry.row_align == RowAlign::End && mode != OverflowMode::Show;
         if overflow_first {
-            let total = visible.len() + 1;
-            let offs = row_offsets(
+            self.place_offsets_overflow_first(
+                &mut offsets,
                 geometry,
-                total,
-                self.screen_w,
-                self.screen_h,
-                &self.config.layout,
+                revealed,
+                ignore_deactivated,
+                &visible,
+                &hidden,
             );
-            let overflow = offs.first().copied().unwrap_or(0.0);
-            offsets.insert(APPLET_OVERFLOW.to_string(), overflow);
-            for (index, name) in visible.iter().enumerate() {
-                offsets.insert(name.clone(), offs[1 + index]);
-            }
-            if revealed {
-                let mut next = overflow - (size + spacing);
-                for name in hidden
-                    .iter()
-                    .filter(|name| ignore_deactivated || !self.deactivated.contains(*name))
-                {
-                    offsets.insert(name.clone(), next);
-                    next -= size + spacing;
-                }
-                for name in hidden
-                    .iter()
-                    .filter(|name| !ignore_deactivated && self.deactivated.contains(*name))
-                {
-                    offsets.insert(name.clone(), overflow);
-                }
-            } else {
-                for name in &hidden {
-                    offsets.insert(name.clone(), overflow);
-                }
-            }
             return offsets;
         }
-        let vis_count = visible.len() + 1;
-        let vis_offs = row_offsets(
+        self.place_offsets_overflow_last(
+            &mut offsets,
             geometry,
-            vis_count,
+            revealed,
+            ignore_deactivated,
+            &visible,
+            &hidden,
+        );
+        offsets
+    }
+    fn layout_slots(&self, geometry: &DockGeometry, count: usize) -> Vec<f64> {
+        row_offsets(
+            geometry,
+            count,
             self.screen_w,
             self.screen_h,
             &self.config.layout,
-        );
+        )
+    }
+    fn place_visible_offsets(
+        &self,
+        offsets: &mut BTreeMap<String, f64>,
+        visible: &[String],
+        slots: &[f64],
+    ) {
         for (index, name) in visible.iter().enumerate() {
-            offsets.insert(name.clone(), vis_offs[index]);
+            offsets.insert(name.clone(), slots[index]);
         }
-        let overflow = vis_offs[vis_count - 1];
+    }
+    fn place_hidden_offsets(
+        &self,
+        offsets: &mut BTreeMap<String, f64>,
+        hidden: &[String],
+        revealed: bool,
+        placement: HiddenPlacement,
+    ) {
+        if !revealed {
+            for name in hidden {
+                offsets.insert(name.clone(), placement.park);
+            }
+            return;
+        }
+        let mut next = placement.start;
+        for name in hidden
+            .iter()
+            .filter(|name| placement.ignore_deactivated || !self.deactivated.contains(*name))
+        {
+            offsets.insert(name.clone(), next);
+            next += placement.step;
+        }
+        if !placement.ignore_deactivated {
+            for name in hidden
+                .iter()
+                .filter(|name| self.deactivated.contains(*name))
+            {
+                offsets.insert(name.clone(), placement.park);
+            }
+        }
+    }
+    fn place_offsets_without_overflow(
+        &self,
+        offsets: &mut BTreeMap<String, f64>,
+        geometry: &DockGeometry,
+        revealed: bool,
+        visible: &[String],
+        hidden: &[String],
+    ) {
+        let size = self.config.layout.icon_size;
+        let spacing = self.config.layout.spacing;
+        let slots = self.layout_slots(geometry, visible.len());
+        self.place_visible_offsets(offsets, visible, &slots);
+        let hidden_slot = slots
+            .last()
+            .copied()
+            .or_else(|| self.layout_slots(geometry, 1).first().copied())
+            .unwrap_or(0.0);
+        let start = slots
+            .last()
+            .map(|slot| slot + size + spacing)
+            .unwrap_or(hidden_slot);
+        self.place_hidden_offsets(
+            offsets,
+            hidden,
+            revealed,
+            HiddenPlacement {
+                start,
+                step: size + spacing,
+                park: hidden_slot,
+                ignore_deactivated: true,
+            },
+        );
+    }
+    fn place_offsets_overflow_first(
+        &self,
+        offsets: &mut BTreeMap<String, f64>,
+        geometry: &DockGeometry,
+        revealed: bool,
+        ignore_deactivated: bool,
+        visible: &[String],
+        hidden: &[String],
+    ) {
+        let size = self.config.layout.icon_size;
+        let spacing = self.config.layout.spacing;
+        let slots = self.layout_slots(geometry, visible.len() + 1);
+        let overflow = slots.first().copied().unwrap_or(0.0);
         offsets.insert(APPLET_OVERFLOW.to_string(), overflow);
-        if revealed {
-            let mut next = overflow + (size + spacing);
-            for name in hidden
-                .iter()
-                .filter(|name| ignore_deactivated || !self.deactivated.contains(*name))
-            {
-                offsets.insert(name.clone(), next);
-                next += size + spacing;
-            }
-            for name in hidden
-                .iter()
-                .filter(|name| !ignore_deactivated && self.deactivated.contains(*name))
-            {
-                offsets.insert(name.clone(), overflow);
-            }
-        } else {
-            for name in &hidden {
-                offsets.insert(name.clone(), overflow);
-            }
-        }
-        offsets
+        self.place_visible_offsets(offsets, visible, &slots[1..]);
+        self.place_hidden_offsets(
+            offsets,
+            hidden,
+            revealed,
+            HiddenPlacement {
+                start: overflow - (size + spacing),
+                step: -(size + spacing),
+                park: overflow,
+                ignore_deactivated,
+            },
+        );
+    }
+    fn place_offsets_overflow_last(
+        &self,
+        offsets: &mut BTreeMap<String, f64>,
+        geometry: &DockGeometry,
+        revealed: bool,
+        ignore_deactivated: bool,
+        visible: &[String],
+        hidden: &[String],
+    ) {
+        let size = self.config.layout.icon_size;
+        let spacing = self.config.layout.spacing;
+        let slots = self.layout_slots(geometry, visible.len() + 1);
+        self.place_visible_offsets(offsets, visible, &slots);
+        let overflow = slots[visible.len()];
+        offsets.insert(APPLET_OVERFLOW.to_string(), overflow);
+        self.place_hidden_offsets(
+            offsets,
+            hidden,
+            revealed,
+            HiddenPlacement {
+                start: overflow + (size + spacing),
+                step: size + spacing,
+                park: overflow,
+                ignore_deactivated,
+            },
+        );
     }
     pub fn compute_offsets(&self) -> BTreeMap<String, f64> {
         self.compute_offsets_for(&self.geometry, self.revealed)

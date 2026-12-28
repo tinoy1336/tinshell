@@ -17,8 +17,8 @@ use tinshell_applets::{Backend, BackendUpdate};
 use tinshell_ipc::applets::AppletEnvelope;
 
 use crate::applet_live::{
-    LiveCommitQueue, LiveModels, PanelPointer, StepAction, apply_media_update_value,
-    execute_step_action_result, poll_job_interval_ms,
+    LiveCommitQueue, LiveModels, StepAction, apply_media_update_value, execute_step_action_result,
+    poll_job_interval_ms,
 };
 use crate::clock::ClockState;
 use crate::config::{
@@ -705,22 +705,7 @@ impl AppletEngine {
     }
 
     fn apply_live_commit_state(&mut self, key: &str, value: f64) {
-        match key {
-            APPLET_VOLUME => {
-                if let Some(applet) = self.live.applet_mut(APPLET_VOLUME) {
-                    applet.reading = value;
-                    if value > 0.0 {
-                        applet.muted = false;
-                    }
-                }
-            }
-            APPLET_BRIGHTNESS => {
-                if let Some(applet) = self.live.applet_mut(APPLET_BRIGHTNESS) {
-                    applet.reading = value;
-                }
-            }
-            _ => {}
-        }
+        crate::applet_live::apply_live_commit_state(&mut self.live, key, value);
     }
 
     pub fn commit_continuous_value(&mut self, key: &str, value: f64, now_ms: f64) {
@@ -1191,68 +1176,14 @@ impl AppletEngine {
         let (lx, ly) = self.local_point(x, y);
         let coord = crate::applet_live::panel_value_coord(&geometry, lx, ly);
         let origin = self.panel_hub.origin().unwrap_or(PanelOrigin::Pointer);
-        let start_muted = if name == APPLET_VOLUME {
-            self.live
-                .applet(APPLET_VOLUME)
-                .is_some_and(|applet| applet.muted)
-        } else {
-            false
+        let mut state = crate::applet_live::DragState {
+            live: &mut self.live,
+            models: &mut self.models,
+            live_commits: &mut self.live_commits,
         };
-        let (anchor_value, anchor_centre, start_display) = match name {
-            APPLET_VOLUME | APPLET_BRIGHTNESS => {
-                let applet = self.live.applet(name);
-                let target = applet.map(|applet| applet.target).unwrap_or(0.0);
-                let display = applet.map(|applet| applet.display).unwrap_or(0.0);
-                (
-                    target,
-                    crate::panels::value_to_icon_centre_y(&config, &geometry, target, 0.0, 100.0),
-                    display,
-                )
-            }
-            APPLET_BATTERY => {
-                let slider = &self.models.battery.slider;
-                (
-                    slider.target,
-                    crate::panels::value_to_icon_centre_y(
-                        &config,
-                        &geometry,
-                        slider.target,
-                        0.0,
-                        100.0,
-                    ),
-                    slider.display,
-                )
-            }
-            other => {
-                let count = self.models.step_emojis(other, &config).len().max(2);
-                let display = self
-                    .models
-                    .step_live(other)
-                    .map(|step| step.display)
-                    .unwrap_or(0.0);
-                (
-                    display,
-                    crate::applet_live::step_coord_for_value(&config, &geometry, display, count),
-                    display,
-                )
-            }
-        };
-        if matches!(name, APPLET_VOLUME | APPLET_BRIGHTNESS)
-            && let Some(applet) = self.live.applet_mut(name)
-        {
-            applet.begin_drag();
-        }
-        self.models.pointer_drag = Some(PanelPointer {
-            name: name.to_string(),
-            press_coord: coord,
-            anchor_value,
-            anchor_centre,
-            start_display,
-            start_muted,
-            dragging: false,
-            from_touch,
-            origin,
-        });
+        crate::applet_live::begin_panel_drag_state(
+            name, coord, &geometry, &config, origin, from_touch, &mut state,
+        );
         let _ = now;
     }
 
@@ -1261,49 +1192,23 @@ impl AppletEngine {
         let config = self.config.clone();
         let (lx, ly) = self.local_point(x, y);
         let coord = crate::applet_live::panel_value_coord(&geometry, lx, ly);
-        let Some(drag) = self.models.pointer_drag.clone() else {
-            return;
+        let updated = {
+            let mut state = crate::applet_live::DragState {
+                live: &mut self.live,
+                models: &mut self.models,
+                live_commits: &mut self.live_commits,
+            };
+            crate::applet_live::update_panel_drag_state(
+                coord,
+                &geometry,
+                &config,
+                &mut state,
+                now.max(0.0) as u64,
+            )
         };
-        let off = coord - drag.press_coord;
-        if !drag.dragging && off.abs() <= config.appearance.thresholds.drag_dead_zone.max(0.0) {
-            return;
+        if updated {
+            self.refresh_live_samples(now.max(0.0) as u64);
         }
-        if let Some(pointer) = self.models.pointer_drag.as_mut() {
-            pointer.dragging = true;
-        }
-        match drag.name.as_str() {
-            APPLET_VOLUME | APPLET_BRIGHTNESS => {
-                let range = (config.layout.pill_height - config.layout.icon_size).max(1.0) / 100.0;
-                let raw =
-                    (drag.anchor_value + geometry.grow_dir as f64 * off / range).clamp(0.0, 100.0);
-                let target = raw.round().clamp(0.0, 100.0);
-                if let Some(applet) = self.live.applet_mut(&drag.name) {
-                    applet.display = raw;
-                    applet.target = target;
-                }
-                self.apply_live_commit_state(&drag.name, target);
-                self.live_commits
-                    .schedule(&drag.name, target, now.max(0.0) as u64);
-            }
-            APPLET_BATTERY => {
-                let range = (config.layout.pill_height - config.layout.icon_size).max(1.0) / 100.0;
-                let raw = drag.anchor_value + geometry.grow_dir as f64 * off / range;
-                self.models.battery.slider.drag_to(raw);
-            }
-            other => {
-                let count = self.models.step_emojis(other, &config).len().max(2);
-                let display = crate::applet_live::step_value_from_coord(
-                    &config,
-                    &geometry,
-                    drag.anchor_centre + off,
-                    count,
-                );
-                if let Some(step) = self.models.step_live_mut(other) {
-                    step.drag_to(display.clamp(0.0, (count - 1) as f64));
-                }
-            }
-        }
-        self.refresh_live_samples(now.max(0.0) as u64);
     }
 
     fn finish_panel_drag(&mut self, x: f64, y: f64, now: f64) {
@@ -1314,65 +1219,23 @@ impl AppletEngine {
         let Some(drag) = self.models.pointer_drag.take() else {
             return;
         };
-        match drag.name.as_str() {
-            APPLET_VOLUME | APPLET_BRIGHTNESS => {
-                let value = if drag.dragging {
-                    self.live
-                        .applet(&drag.name)
-                        .map(|applet| applet.target)
-                        .unwrap_or(drag.start_display)
-                } else {
-                    crate::panels::icon_centre_y_to_value(&config, &geometry, coord, 0.0, 100.0)
-                        .round()
-                        .clamp(0.0, 100.0)
-                };
-                let opening = self.live.panel_opening(&drag.name);
-                if let Some(applet) = self.live.applet_mut(&drag.name) {
-                    applet.end_drag();
-                    if drag.dragging {
-                        applet.target = value;
-                        applet.start_settle(now, &config, opening);
-                    } else {
-                        applet.display = value;
-                        applet.target = value;
-                        applet.start_settle(now, &config, false);
-                    }
+        let finish = {
+            let mut state = crate::applet_live::DragState {
+                live: &mut self.live,
+                models: &mut self.models,
+                live_commits: &mut self.live_commits,
+            };
+            crate::applet_live::finish_panel_drag_state(
+                &drag, coord, &geometry, &config, now, &mut state,
+            )
+        };
+        for commit in finish.commits {
+            match commit {
+                crate::applet_live::DragCommit::Live { key, value } => {
+                    self.commit_live_continuous(&key, value, now.max(0.0) as u64)
                 }
-                if let Some(commit_value) =
-                    self.live_commits
-                        .take_final(&drag.name, value, now.max(0.0) as u64)
-                {
-                    self.commit_live_continuous(&drag.name, commit_value, now.max(0.0) as u64);
-                }
-            }
-            APPLET_BATTERY => {
-                let opening = self.live.panel_opening(APPLET_BATTERY);
-                let slider = &mut self.models.battery.slider;
-                if drag.dragging {
-                    slider.start_settle(now, &config, opening);
-                } else {
-                    let value = crate::panels::icon_centre_y_to_value(
-                        &config, &geometry, coord, 0.0, 100.0,
-                    );
-                    slider.click_value(value);
-                }
-                let value = slider.target;
-                self.commit_continuous_value(APPLET_BATTERY, value, now);
-            }
-            other => {
-                let count = self.models.step_emojis(other, &config).len().max(2);
-                let target = if drag.dragging {
-                    self.models
-                        .step_live(other)
-                        .map(|step| step.display)
-                        .unwrap_or(0.0)
-                } else {
-                    crate::applet_live::step_value_from_coord(&config, &geometry, coord, count)
-                }
-                .round()
-                .clamp(0.0, (count - 1) as f64) as usize;
-                if let Some(step) = self.models.step_live_mut(other) {
-                    step.start_snap(target, now, config.timing.step_snap.max(0.0));
+                crate::applet_live::DragCommit::Value { key, value } => {
+                    self.commit_continuous_value(&key, value, now)
                 }
             }
         }
@@ -1386,30 +1249,12 @@ impl AppletEngine {
         let Some(drag) = self.models.pointer_drag.take() else {
             return;
         };
-        match drag.name.as_str() {
-            APPLET_VOLUME | APPLET_BRIGHTNESS => {
-                self.live_commits.cancel(&drag.name);
-                if let Some(applet) = self.live.applet_mut(&drag.name) {
-                    applet.end_drag();
-                    applet.display = drag.start_display;
-                    applet.target = drag.anchor_value;
-                    applet.reading = drag.anchor_value;
-                    if drag.name == APPLET_VOLUME {
-                        applet.muted = drag.start_muted;
-                    }
-                }
-            }
-            APPLET_BATTERY => {
-                let slider = &mut self.models.battery.slider;
-                slider.display = drag.start_display;
-                slider.target = (drag.start_display / slider.step).round() * slider.step;
-            }
-            other => {
-                if let Some(step) = self.models.step_live_mut(other) {
-                    step.drag_to(drag.start_display);
-                }
-            }
-        }
+        let mut state = crate::applet_live::DragState {
+            live: &mut self.live,
+            models: &mut self.models,
+            live_commits: &mut self.live_commits,
+        };
+        crate::applet_live::cancel_panel_drag_state(&drag, &mut state);
     }
 
     fn run_step_action(&mut self, key: &str, step: usize, now_ms: u64) {

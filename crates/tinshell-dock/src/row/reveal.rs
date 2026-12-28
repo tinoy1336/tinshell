@@ -30,6 +30,46 @@ struct ModeSwitchPlan {
     snapshot: Vec<(String, f64, f64, bool)>,
 }
 
+fn mode_out_fade_ms(
+    snapshot: &[(String, f64, f64, bool)],
+    hide_targets: &BTreeSet<String>,
+    out_dur: f64,
+) -> f64 {
+    let fading = snapshot.iter().any(|(name, _, appear, hidden)| {
+        !*hidden && hide_targets.contains(name) && *appear > 0.001
+    });
+    if out_dur > 0.0 && fading {
+        out_dur
+    } else {
+        0.0
+    }
+}
+
+fn mode_switch_stay_glides(
+    snapshot: &[(String, f64, f64, bool)],
+    offsets: &BTreeMap<String, f64>,
+    hide_targets: &BTreeSet<String>,
+    to_unhide_set: &BTreeSet<String>,
+    already_hidden: &BTreeSet<String>,
+) -> bool {
+    snapshot.iter().any(|(name, slot, _, hidden)| {
+        if *hidden {
+            return false;
+        }
+        let target = offsets.get(name).copied().unwrap_or(*slot);
+        if name == APPLET_OVERFLOW {
+            return (target - *slot).abs() >= 0.5;
+        }
+        if hide_targets.contains(name)
+            || to_unhide_set.contains(name)
+            || already_hidden.contains(name)
+        {
+            return false;
+        }
+        (target - *slot).abs() >= 0.5
+    })
+}
+
 impl DockRow {
     /// Stage status-driven visibility changes: fade departing applets in place,
     /// glide staying entries, then fade added entries in at their final slots.
@@ -153,78 +193,13 @@ impl DockRow {
         let (name, slot, appear, hidden, suppressed) = item;
         let target = plan.offsets.get(&name).copied().unwrap_or(slot);
         if plan.hide_targets.contains(&name) {
-            if appear <= 0.001 || plan.out_dur <= 0.0 {
-                if let Some(entry) = self.entry_mut(&name) {
-                    entry.hidden = true;
-                    entry.suppressed = false;
-                    entry.appear = 0.0;
-                    entry.slot = target;
-                }
-                return false;
-            }
-            if let Some(entry) = self.entry_mut(&name) {
-                entry.hidden = false;
-                entry.suppressed = true;
-                entry.slot = slot;
-                entry.appear = appear;
-            }
-            self.entry_anims.insert(
-                name,
-                EntryAnim {
-                    from_slot: slot,
-                    to_slot: slot,
-                    from_appear: appear,
-                    to_appear: 0.0,
-                    start_ms: plan.now_ms,
-                    slot_dur_ms: 0.0,
-                    appear_dur_ms: plan.out_dur,
-                    slot_ease: 0,
-                    appear_ease: EASE_CUBIC_IN,
-                    unhide_at_start: false,
-                },
-            );
-            return true;
+            return self.apply_reconcile_hide(&name, slot, appear, plan);
         }
         if plan.unhide_targets.contains(&name) {
-            if plan.appear_dur <= 0.0 {
-                if let Some(entry) = self.entry_mut(&name) {
-                    entry.hidden = false;
-                    entry.suppressed = false;
-                    entry.appear = 1.0;
-                    entry.slot = target;
-                }
-                return false;
-            }
-            if let Some(entry) = self.entry_mut(&name) {
-                entry.hidden = false;
-                entry.suppressed = true;
-                entry.appear = 0.0;
-                entry.slot = target;
-            }
-            self.entry_anims.insert(
-                name,
-                EntryAnim {
-                    from_slot: target,
-                    to_slot: target,
-                    from_appear: 0.0,
-                    to_appear: 1.0,
-                    start_ms: plan.appear_start,
-                    slot_dur_ms: 0.0,
-                    appear_dur_ms: plan.appear_dur,
-                    slot_ease: 0,
-                    appear_ease: EASE_OUT_CUBIC,
-                    unhide_at_start: true,
-                },
-            );
-            return true;
+            return self.apply_reconcile_unhide(&name, target, plan);
         }
         if name != APPLET_OVERFLOW && self.effective_hidden(&name) {
-            if let Some(entry) = self.entry_mut(&name) {
-                entry.hidden = true;
-                entry.suppressed = false;
-                entry.appear = 0.0;
-                entry.slot = target;
-            }
+            self.set_entry_state(&name, true, false, 0.0, target);
             return false;
         }
         if hidden && let Some(entry) = self.entry_mut(&name) {
@@ -259,6 +234,74 @@ impl DockRow {
             }
             false
         }
+    }
+    fn set_entry_state(
+        &mut self,
+        name: &str,
+        hidden: bool,
+        suppressed: bool,
+        appear: f64,
+        slot: f64,
+    ) {
+        if let Some(entry) = self.entry_mut(name) {
+            entry.hidden = hidden;
+            entry.suppressed = suppressed;
+            entry.appear = appear;
+            entry.slot = slot;
+        }
+    }
+    fn apply_reconcile_hide(
+        &mut self,
+        name: &str,
+        slot: f64,
+        appear: f64,
+        plan: &ReconcilePlan,
+    ) -> bool {
+        let target = plan.offsets.get(name).copied().unwrap_or(slot);
+        if appear <= 0.001 || plan.out_dur <= 0.0 {
+            self.set_entry_state(name, true, false, 0.0, target);
+            return false;
+        }
+        self.set_entry_state(name, false, true, appear, slot);
+        self.entry_anims.insert(
+            name.to_string(),
+            EntryAnim {
+                from_slot: slot,
+                to_slot: slot,
+                from_appear: appear,
+                to_appear: 0.0,
+                start_ms: plan.now_ms,
+                slot_dur_ms: 0.0,
+                appear_dur_ms: plan.out_dur,
+                slot_ease: 0,
+                appear_ease: EASE_CUBIC_IN,
+                unhide_at_start: false,
+            },
+        );
+        true
+    }
+    fn apply_reconcile_unhide(&mut self, name: &str, target: f64, plan: &ReconcilePlan) -> bool {
+        if plan.appear_dur <= 0.0 {
+            self.set_entry_state(name, false, false, 1.0, target);
+            return false;
+        }
+        self.set_entry_state(name, false, true, 0.0, target);
+        self.entry_anims.insert(
+            name.to_string(),
+            EntryAnim {
+                from_slot: target,
+                to_slot: target,
+                from_appear: 0.0,
+                to_appear: 1.0,
+                start_ms: plan.appear_start,
+                slot_dur_ms: 0.0,
+                appear_dur_ms: plan.appear_dur,
+                slot_ease: 0,
+                appear_ease: EASE_OUT_CUBIC,
+                unhide_at_start: true,
+            },
+        );
+        true
     }
     pub(super) fn apply_visibility_change(&mut self, name: &str, now_hidden: bool) {
         if self.move_mode {
@@ -814,12 +857,7 @@ impl DockRow {
         let (hide_now, to_unhide_set, already_hidden) = self.mode_visibility_changes(previous);
         let was_revealed = self.revealed;
         if was_revealed {
-            self.revealed = false;
-            self.revealing = false;
-            self.collapse_deadline_ms = None;
-            self.pending_visible.clear();
-            self.overflow_rot = self.caret_angles.0;
-            self.caret_anim = None;
+            self.end_reveal_for_mode_switch();
         }
         let fanned: BTreeSet<String> = if was_revealed {
             std::mem::take(&mut self.revealed_entries)
@@ -843,55 +881,31 @@ impl DockRow {
         // A mode switch ends any reveal session: fan-out entries fade out at
         // slots that belong to other applets in the new layout, the row glides,
         // then they fade back in at their new slots so painted boxes stay disjoint.
-        let hide_targets: BTreeSet<String> = snapshot
-            .iter()
-            .filter(|(name, _, _, hidden)| {
-                !*hidden
-                    && (hide_now.contains(name)
-                        || (self.deactivated.contains(name) && self.effective_hidden(name))
-                        || (was_revealed
-                            && (fanned.contains(name)
-                                || previous.get(name).copied().unwrap_or(false)))
-                        || (show_crosses && name != APPLET_OVERFLOW))
-            })
-            .map(|(name, _, _, _)| name.clone())
-            .collect();
-        let hide_fade_any = out_dur > 0.0
-            && snapshot.iter().any(|(name, _, appear, hidden)| {
-                !*hidden && hide_targets.contains(name) && *appear > 0.001
-            });
-        let fade_ms = if hide_fade_any { out_dur } else { 0.0 };
-        let stay_glides = snapshot.iter().any(|(name, slot, _, hidden)| {
-            if *hidden {
-                return false;
-            }
-            let target = offsets.get(name).copied().unwrap_or(*slot);
-            if name == APPLET_OVERFLOW {
-                return (target - *slot).abs() >= 0.5;
-            }
-            if hide_targets.contains(name)
-                || to_unhide_set.contains(name)
-                || already_hidden.contains(name)
-            {
-                return false;
-            }
-            (target - *slot).abs() >= 0.5
-        });
+        let hide_targets = self.mode_switch_hide_targets(
+            &snapshot,
+            &hide_now,
+            was_revealed,
+            &fanned,
+            previous,
+            show_crosses,
+        );
+        let fade_ms = mode_out_fade_ms(&snapshot, &hide_targets, out_dur);
+        let stay_glides = mode_switch_stay_glides(
+            &snapshot,
+            &offsets,
+            &hide_targets,
+            &to_unhide_set,
+            &already_hidden,
+        );
         let glide_ms = if stay_glides { slot_dur } else { 0.0 };
         let glide_start = now_ms + fade_ms;
-        let reappear_targets: BTreeSet<String> = snapshot
-            .iter()
-            .map(|(name, _, _, _)| name)
-            .filter(|name| {
-                self.dock_visible
-                    && !self.effective_hidden(name)
-                    && (show_crosses
-                        || (was_revealed
-                            && (fanned.contains(*name)
-                                || previous.get(*name).copied().unwrap_or(false))))
-            })
-            .cloned()
-            .collect();
+        let reappear_targets = self.mode_switch_reappear_targets(
+            &snapshot,
+            show_crosses,
+            was_revealed,
+            &fanned,
+            previous,
+        );
         ModeSwitchPlan {
             offsets,
             slot_dur,
@@ -907,6 +921,59 @@ impl DockRow {
             appear_start: glide_start + glide_ms,
             snapshot,
         }
+    }
+    fn end_reveal_for_mode_switch(&mut self) {
+        self.revealed = false;
+        self.revealing = false;
+        self.collapse_deadline_ms = None;
+        self.pending_visible.clear();
+        self.overflow_rot = self.caret_angles.0;
+        self.caret_anim = None;
+    }
+    fn mode_switch_hide_targets(
+        &self,
+        snapshot: &[(String, f64, f64, bool)],
+        hide_now: &[String],
+        was_revealed: bool,
+        fanned: &BTreeSet<String>,
+        previous: &BTreeMap<String, bool>,
+        show_crosses: bool,
+    ) -> BTreeSet<String> {
+        snapshot
+            .iter()
+            .filter(|(name, _, _, hidden)| {
+                !*hidden
+                    && (hide_now.contains(name)
+                        || (self.deactivated.contains(name) && self.effective_hidden(name))
+                        || (was_revealed
+                            && (fanned.contains(name)
+                                || previous.get(name).copied().unwrap_or(false)))
+                        || (show_crosses && name != APPLET_OVERFLOW))
+            })
+            .map(|(name, _, _, _)| name.clone())
+            .collect()
+    }
+    fn mode_switch_reappear_targets(
+        &self,
+        snapshot: &[(String, f64, f64, bool)],
+        show_crosses: bool,
+        was_revealed: bool,
+        fanned: &BTreeSet<String>,
+        previous: &BTreeMap<String, bool>,
+    ) -> BTreeSet<String> {
+        snapshot
+            .iter()
+            .map(|(name, _, _, _)| name)
+            .filter(|name| {
+                self.dock_visible
+                    && !self.effective_hidden(name)
+                    && (show_crosses
+                        || (was_revealed
+                            && (fanned.contains(*name)
+                                || previous.get(*name).copied().unwrap_or(false))))
+            })
+            .cloned()
+            .collect()
     }
     fn mode_visibility_changes(
         &mut self,

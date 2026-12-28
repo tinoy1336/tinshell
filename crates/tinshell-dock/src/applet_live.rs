@@ -75,6 +75,7 @@ fn call_bool(backend: &mut Backend, domain: &str, member: &str, args: &[Value]) 
 mod applets;
 mod continuous;
 mod models;
+mod panel_drag;
 mod refresh;
 mod step;
 mod updates;
@@ -84,6 +85,7 @@ use applets::RING_DEADBAND;
 pub use applets::*;
 pub use continuous::*;
 pub use models::*;
+pub(crate) use panel_drag::*;
 pub use step::*;
 
 pub fn poll_interval_ms(config: &DockConfig, key: &str) -> f64 {

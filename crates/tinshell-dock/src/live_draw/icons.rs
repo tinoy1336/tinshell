@@ -209,14 +209,52 @@ fn draw_media_icon(p: &StepIconPaint, progress: &f64, player: &str, playing: &bo
     );
 }
 
+fn draw_rate_rings(
+    p: &StepIconPaint,
+    down_ring: f64,
+    up_ring: f64,
+    down: ConfigColour,
+    up: ConfigColour,
+) {
+    let &StepIconPaint {
+        canvas,
+        cx,
+        cy,
+        radius,
+        thickness,
+        rf,
+        ..
+    } = p;
+    let rings = [
+        OverlapRing {
+            value: down_ring,
+            colour: paint_of(down),
+            radius_offset: 0.0,
+            thickness: None,
+        },
+        OverlapRing {
+            value: up_ring,
+            colour: paint_of(up),
+            radius_offset: 0.0,
+            thickness: None,
+        },
+    ];
+    canvas.draw_overlap_rings(
+        Point::new(cx, cy),
+        radius,
+        thickness,
+        &rings,
+        rf,
+        -std::f64::consts::FRAC_PI_2,
+    );
+}
+
 fn draw_wifi_icon(p: &StepIconPaint, glyph: &str, down_ring: &f64, up_ring: &f64) {
     let &StepIconPaint {
         canvas,
         config,
         cx,
         cy,
-        radius,
-        thickness,
         rf,
         gf,
         ..
@@ -242,28 +280,7 @@ fn draw_wifi_icon(p: &StepIconPaint, glyph: &str, down_ring: &f64, up_ring: &f64
                 rgb: [0.98, 0.67, 0.35],
                 alpha: 1.0,
             });
-        let rings = [
-            OverlapRing {
-                value: *down_ring,
-                colour: paint_of(down),
-                radius_offset: 0.0,
-                thickness: None,
-            },
-            OverlapRing {
-                value: *up_ring,
-                colour: paint_of(up),
-                radius_offset: 0.0,
-                thickness: None,
-            },
-        ];
-        canvas.draw_overlap_rings(
-            Point::new(cx, cy),
-            radius,
-            thickness,
-            &rings,
-            rf,
-            -std::f64::consts::FRAC_PI_2,
-        );
+        draw_rate_rings(p, *down_ring, *up_ring, down, up);
     }
     let gc = config.appearance.glyph_colour;
     draw_glyph_centered(
@@ -286,8 +303,6 @@ fn draw_bluetooth_icon(p: &StepIconPaint, glyph: &str, down_ring: &f64, up_ring:
         config,
         cx,
         cy,
-        radius,
-        thickness,
         rf,
         gf,
         ..
@@ -314,28 +329,7 @@ fn draw_bluetooth_icon(p: &StepIconPaint, glyph: &str, down_ring: &f64, up_ring:
                 rgb: [0.72, 0.55, 0.95],
                 alpha: 1.0,
             });
-        let rings = [
-            OverlapRing {
-                value: *down_ring,
-                colour: paint_of(down),
-                radius_offset: 0.0,
-                thickness: None,
-            },
-            OverlapRing {
-                value: *up_ring,
-                colour: paint_of(up),
-                radius_offset: 0.0,
-                thickness: None,
-            },
-        ];
-        canvas.draw_overlap_rings(
-            Point::new(cx, cy),
-            radius,
-            thickness,
-            &rings,
-            rf,
-            -std::f64::consts::FRAC_PI_2,
-        );
+        draw_rate_rings(p, *down_ring, *up_ring, down, up);
     }
     let gc = if connected {
         config

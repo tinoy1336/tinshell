@@ -279,6 +279,50 @@ fn paint_continuous_pill_local(canvas: &Canvas, config: &DockConfig, oh: f64, ic
     let _ = cr.restore();
 }
 
+/// Paint the grown continuous pill cap at a row slot.
+pub(crate) fn paint_pill_grown(
+    canvas: &Canvas,
+    config: &DockConfig,
+    geometry: &DockGeometry,
+    slot: f64,
+    top: f64,
+    oh: f64,
+    centre_local: f64,
+) {
+    let icon_size = config.layout.icon_size;
+    let recording = cairo::RecordingSurface::create(
+        cairo::Content::ColorAlpha,
+        Some(cairo::Rectangle::new(0.0, 0.0, icon_size, oh)),
+    )
+    .unwrap();
+    {
+        let cr = cairo::Context::new(&recording).unwrap();
+        let local = Canvas::new(&cr);
+        paint_continuous_pill_local(&local, config, oh, centre_local);
+    }
+    let cr = canvas.context();
+    let _ = cr.save();
+    match geometry.grow_axis {
+        Axis::Y => {
+            cr.translate(slot, top);
+            if geometry.grow_dir > 0 {
+                cr.translate(0.0, oh);
+                cr.scale(1.0, -1.0);
+            }
+        }
+        Axis::X => {
+            if geometry.grow_dir < 0 {
+                cr.transform(cairo::Matrix::new(0.0, 1.0, 1.0, 0.0, top, slot));
+            } else {
+                cr.transform(cairo::Matrix::new(0.0, 1.0, -1.0, 0.0, top + oh, slot));
+            }
+        }
+    }
+    let _ = cr.set_source_surface(&recording, 0.0, 0.0);
+    let _ = cr.paint();
+    let _ = cr.restore();
+}
+
 fn draw_continuous_pill(
     canvas: &Canvas,
     config: &DockConfig,
@@ -312,37 +356,7 @@ fn draw_continuous_pill(
     } else {
         oh - icon_in_pill
     };
-    let recording = cairo::RecordingSurface::create(
-        cairo::Content::ColorAlpha,
-        Some(cairo::Rectangle::new(0.0, 0.0, icon_size, oh)),
-    )
-    .unwrap();
-    {
-        let cr = cairo::Context::new(&recording).unwrap();
-        let local = Canvas::new(&cr);
-        paint_continuous_pill_local(&local, config, oh, centre_local);
-    }
-    let cr = canvas.context();
-    let _ = cr.save();
-    match geometry.grow_axis {
-        Axis::Y => {
-            cr.translate(slot, top);
-            if geometry.grow_dir > 0 {
-                cr.translate(0.0, oh);
-                cr.scale(1.0, -1.0);
-            }
-        }
-        Axis::X => {
-            if geometry.grow_dir < 0 {
-                cr.transform(cairo::Matrix::new(0.0, 1.0, 1.0, 0.0, top, slot));
-            } else {
-                cr.transform(cairo::Matrix::new(0.0, 1.0, -1.0, 0.0, top + oh, slot));
-            }
-        }
-    }
-    let _ = cr.set_source_surface(&recording, 0.0, 0.0);
-    let _ = cr.paint();
-    let _ = cr.restore();
+    paint_pill_grown(canvas, config, geometry, slot, top, oh, centre_local);
 }
 
 fn draw_live_entry_local(
@@ -632,119 +646,151 @@ fn draw_visual_entry(
     entry: &SceneEntry,
     visual: &LiveVisual,
 ) {
+    match visual {
+        LiveVisual::Battery(sample) => draw_battery_visual(canvas, scene, entry, sample),
+        LiveVisual::Workspaces(sample) => draw_workspaces_visual(canvas, scene, entry, sample),
+        LiveVisual::Step(sample) => draw_step_visual(canvas, scene, entry, sample),
+    }
+}
+
+fn draw_battery_visual(
+    canvas: &Canvas,
+    scene: &DockScene<'_>,
+    entry: &SceneEntry,
+    sample: &BatterySample,
+) {
     let config = scene.config;
     let size = config.layout.icon_size;
-    match visual {
-        LiveVisual::Battery(sample) => {
-            if entry.panel_open {
-                crate::live_draw::draw_continuous_panel(
-                    canvas,
-                    config,
-                    scene.geometry,
-                    entry.slot,
-                    sample.value,
-                    sample.growth,
-                    |local, cx, cy, sz, rf, skip| {
-                        draw_battery_icon(local, config, sample, Point::new(cx, cy), sz, rf, skip)
-                    },
-                );
-            } else {
-                let (x, y) = icon_xy(scene, entry.slot);
-                draw_battery_icon(
-                    canvas,
-                    config,
-                    sample,
-                    Point::new(x + size / 2.0, y + size / 2.0),
-                    size,
-                    sample.ring_fill,
-                    false,
-                );
-            }
-        }
-        LiveVisual::Workspaces(sample) => {
-            if entry.panel_open {
-                crate::live_draw::draw_continuous_panel(
-                    canvas,
-                    config,
-                    scene.geometry,
-                    entry.slot,
-                    sample.value,
-                    sample.growth,
-                    |local, cx, cy, sz, _rf, skip| {
-                        draw_workspaces_icon(local, config, sample.workspace, cx, cy, sz, skip)
-                    },
-                );
-            } else {
-                let (x, y) = icon_xy(scene, entry.slot);
-                draw_workspaces_icon(
-                    canvas,
-                    config,
-                    sample.workspace,
-                    x + size / 2.0,
-                    y + size / 2.0,
-                    size,
-                    false,
-                );
-            }
-        }
-        LiveVisual::Step(sample) => {
-            let colours = step_colour_list(config, &sample.key);
-            let (lock_inhibit, lock_dnd) = match sample.icon {
-                crate::live::StepIcon::LockSession {
-                    inhibit,
-                    dnd_enabled,
-                } => (inhibit, dnd_enabled),
-                _ => (false, false),
-            };
-            let options: Vec<(String, crate::config::ConfigColour)> = sample
-                .steps
-                .iter()
-                .enumerate()
-                .map(|(index, emoji)| {
-                    let colour = if sample.key == APPLET_LOCK_SESSION {
-                        config.lock_session_step_colour(index, lock_inhibit, lock_dnd)
-                    } else {
-                        colours
-                            .get(index)
-                            .copied()
-                            .unwrap_or(config.appearance.glyph_colour)
-                    };
-                    (emoji.clone(), colour)
-                })
-                .collect();
-            if entry.panel_open {
-                crate::live_draw::draw_step_panel(
-                    canvas,
-                    config,
-                    scene.geometry,
-                    &crate::live_draw::StepPanelSpec {
-                        slot: entry.slot,
-                        display: sample.display,
-                        count: sample.steps.len(),
-                        growth: sample.growth,
-                        options: &options,
-                        skip_step0: sample.skip_step0,
-                        icon: &sample.icon,
-                        key: &sample.key,
-                        spin_index: sample.spin_index,
-                        spin_angle: sample.spin_angle,
-                        glyph_reveal: sample.glyph_reveal,
-                    },
-                );
-            } else {
-                let (x, y) = icon_xy(scene, entry.slot);
-                crate::live_draw::draw_closed_step_icon(
-                    canvas,
-                    config,
-                    &sample.key,
-                    &sample.icon,
-                    Point::new(x + size / 2.0, y + size / 2.0),
-                    size,
-                    sample.ring_fill,
-                );
-            }
-        }
+    if entry.panel_open {
+        crate::live_draw::draw_continuous_panel(
+            canvas,
+            config,
+            scene.geometry,
+            entry.slot,
+            sample.value,
+            sample.growth,
+            |local, cx, cy, sz, rf, skip| {
+                draw_battery_icon(local, config, sample, Point::new(cx, cy), sz, rf, skip)
+            },
+        );
+        return;
     }
+    let (x, y) = icon_xy(scene, entry.slot);
+    draw_battery_icon(
+        canvas,
+        config,
+        sample,
+        Point::new(x + size / 2.0, y + size / 2.0),
+        size,
+        sample.ring_fill,
+        false,
+    );
+}
+
+fn draw_workspaces_visual(
+    canvas: &Canvas,
+    scene: &DockScene<'_>,
+    entry: &SceneEntry,
+    sample: &WorkspacesSample,
+) {
+    let config = scene.config;
+    let size = config.layout.icon_size;
+    if entry.panel_open {
+        crate::live_draw::draw_continuous_panel(
+            canvas,
+            config,
+            scene.geometry,
+            entry.slot,
+            sample.value,
+            sample.growth,
+            |local, cx, cy, sz, _rf, skip| {
+                draw_workspaces_icon(local, config, sample.workspace, cx, cy, sz, skip)
+            },
+        );
+        return;
+    }
+    let (x, y) = icon_xy(scene, entry.slot);
+    draw_workspaces_icon(
+        canvas,
+        config,
+        sample.workspace,
+        x + size / 2.0,
+        y + size / 2.0,
+        size,
+        false,
+    );
+}
+
+fn step_sample_options(
+    config: &DockConfig,
+    sample: &StepSample,
+) -> Vec<(String, crate::config::ConfigColour)> {
+    let colours = step_colour_list(config, &sample.key);
+    let (lock_inhibit, lock_dnd) = match sample.icon {
+        crate::live::StepIcon::LockSession {
+            inhibit,
+            dnd_enabled,
+        } => (inhibit, dnd_enabled),
+        _ => (false, false),
+    };
+    sample
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(index, emoji)| {
+            let colour = if sample.key == APPLET_LOCK_SESSION {
+                config.lock_session_step_colour(index, lock_inhibit, lock_dnd)
+            } else {
+                colours
+                    .get(index)
+                    .copied()
+                    .unwrap_or(config.appearance.glyph_colour)
+            };
+            (emoji.clone(), colour)
+        })
+        .collect()
+}
+
+fn draw_step_visual(
+    canvas: &Canvas,
+    scene: &DockScene<'_>,
+    entry: &SceneEntry,
+    sample: &StepSample,
+) {
+    let config = scene.config;
+    let size = config.layout.icon_size;
+    if entry.panel_open {
+        let options = step_sample_options(config, sample);
+        crate::live_draw::draw_step_panel(
+            canvas,
+            config,
+            scene.geometry,
+            &crate::live_draw::StepPanelSpec {
+                slot: entry.slot,
+                display: sample.display,
+                count: sample.steps.len(),
+                growth: sample.growth,
+                options: &options,
+                skip_step0: sample.skip_step0,
+                icon: &sample.icon,
+                key: &sample.key,
+                spin_index: sample.spin_index,
+                spin_angle: sample.spin_angle,
+                glyph_reveal: sample.glyph_reveal,
+            },
+        );
+        return;
+    }
+    let (x, y) = icon_xy(scene, entry.slot);
+    crate::live_draw::draw_closed_step_icon(
+        canvas,
+        config,
+        &sample.key,
+        &sample.icon,
+        Point::new(x + size / 2.0, y + size / 2.0),
+        size,
+        sample.ring_fill,
+    );
 }
 
 fn icon_xy_for(scene: &DockScene<'_>, entry: &SceneEntry) -> (f64, f64) {
@@ -1103,33 +1149,9 @@ mod tests {
             config,
             geometry,
             vec![
-                SceneEntry {
-                    name: "volume".into(),
-                    slot: 0.0,
-                    hidden: false,
-                    suppressed: false,
-                    appear: 1.0,
-                    panel_open: false,
-                    panel_oh: icon_size,
-                },
-                SceneEntry {
-                    name: "brightness".into(),
-                    slot: icon_size + spacing,
-                    hidden: false,
-                    suppressed: false,
-                    appear: 1.0,
-                    panel_open: false,
-                    panel_oh: icon_size,
-                },
-                SceneEntry {
-                    name: "workspaces".into(),
-                    slot: 2.0 * (icon_size + spacing),
-                    hidden: false,
-                    suppressed: false,
-                    appear: 1.0,
-                    panel_open: false,
-                    panel_oh: icon_size,
-                },
+                static_scene_entry("volume", 0.0, false, icon_size),
+                static_scene_entry("brightness", icon_size + spacing, false, icon_size),
+                static_scene_entry("workspaces", 2.0 * (icon_size + spacing), false, icon_size),
             ],
             clock,
             samples,
@@ -1138,6 +1160,103 @@ mod tests {
 
     fn render_scene(scene: &DockScene<'_>) -> Vec<u8> {
         render_scene_png(scene, 2.0).unwrap()
+    }
+
+    struct BandScene<'a> {
+        config: &'a DockConfig,
+        row: &'a DockRow,
+        clock: &'a ClockState,
+        samples: &'a BTreeMap<String, AppletSample>,
+    }
+
+    fn static_scene_entry(name: &str, slot: f64, panel_open: bool, panel_oh: f64) -> SceneEntry {
+        SceneEntry {
+            name: name.into(),
+            slot,
+            hidden: false,
+            suppressed: false,
+            appear: 1.0,
+            panel_open,
+            panel_oh,
+        }
+    }
+
+    fn painted_entries(row: &DockRow) -> Vec<&crate::row::RowEntry> {
+        let mut painted: Vec<&crate::row::RowEntry> = row
+            .entries()
+            .iter()
+            .filter(|entry| !entry.hidden && entry.appear > 0.001)
+            .collect();
+        painted.sort_by(|a, b| a.slot.total_cmp(&b.slot));
+        painted
+    }
+
+    fn assert_disjoint_boxes(painted: &[&crate::row::RowEntry], icon: f64, label: &str) {
+        for pair in painted.windows(2) {
+            assert!(
+                pair[1].slot >= pair[0].slot + icon - 0.5,
+                "{label}: {} overlaps {}",
+                pair[0].name,
+                pair[1].name
+            );
+        }
+    }
+
+    fn band_bounds(painted: &[&crate::row::RowEntry], icon: f64) -> (f64, f64) {
+        let min = painted
+            .iter()
+            .map(|entry| entry.slot)
+            .fold(f64::INFINITY, f64::min);
+        let max = painted
+            .iter()
+            .map(|entry| entry.slot + icon)
+            .fold(f64::NEG_INFINITY, f64::max);
+        (min, (max - min).max(icon).round())
+    }
+
+    fn assert_band_paint(
+        scene_input: &BandScene<'_>,
+        painted: &[&crate::row::RowEntry],
+        min: f64,
+        band_len: f64,
+        pill_height: u32,
+        label: &str,
+    ) {
+        let config = scene_input.config;
+        let icon = config.layout.icon_size;
+        let scene = DockScene::from_row_in_band(
+            scene_input.config,
+            scene_input.row,
+            scene_input.clock,
+            scene_input.samples,
+            min,
+            band_len,
+        );
+        let mut surface = render_scene_surface(&scene, 1.0).unwrap();
+        assert_eq!(surface.height() as u32, pill_height);
+        let stride = surface.stride() as usize;
+        let width = surface.width() as usize;
+        let data = surface.data().unwrap();
+        let y0 = if config.layout.pill_height > icon {
+            (pill_height as f64 - icon).round() as usize
+        } else {
+            0
+        };
+        for entry in painted {
+            let x0 = (entry.slot - min).round() as i64;
+            assert!(
+                x0 >= 0 && x0 + icon as i64 <= width as i64,
+                "{label}: {} clips outside band",
+                entry.name
+            );
+            let mut alpha = 0u8;
+            for y in y0..(y0 + icon as usize).min(pill_height as usize) {
+                for x in (x0 as usize)..(x0 as usize + icon as usize).min(width) {
+                    alpha = alpha.max(data[y * stride + x * 4 + 3]);
+                }
+            }
+            assert!(alpha > 0, "{label}: {} has no painted pixels", entry.name);
+        }
     }
 
     fn decode(bytes: &[u8]) -> (i32, i32, Vec<u8>) {
@@ -1278,24 +1397,8 @@ mod tests {
                 config,
                 geometry,
                 vec![
-                    SceneEntry {
-                        name: "overflow".into(),
-                        slot: icon_size + spacing,
-                        hidden: false,
-                        suppressed: false,
-                        appear: 1.0,
-                        panel_open: false,
-                        panel_oh: icon_size,
-                    },
-                    SceneEntry {
-                        name: "workspaces".into(),
-                        slot: 2.0 * (icon_size + spacing),
-                        hidden: false,
-                        suppressed: false,
-                        appear: 1.0,
-                        panel_open: false,
-                        panel_oh: icon_size,
-                    },
+                    static_scene_entry("overflow", icon_size + spacing, false, icon_size),
+                    static_scene_entry("workspaces", 2.0 * (icon_size + spacing), false, icon_size),
                 ],
                 clock,
                 samples,
@@ -1388,15 +1491,7 @@ mod tests {
             let scene = DockScene::manual(
                 &config,
                 &geometry,
-                vec![SceneEntry {
-                    name: "volume".into(),
-                    slot: 0.0,
-                    hidden: false,
-                    suppressed: false,
-                    appear: 1.0,
-                    panel_open,
-                    panel_oh: oh,
-                }],
+                vec![static_scene_entry("volume", 0.0, panel_open, oh)],
                 &clock,
                 &samples,
             );
@@ -1466,56 +1561,17 @@ mod tests {
                 let mut t = 100.0_f64;
                 loop {
                     row.tick(t);
-                    let mut painted: Vec<&crate::row::RowEntry> = row
-                        .entries()
-                        .iter()
-                        .filter(|entry| !entry.hidden && entry.appear > 0.001)
-                        .collect();
-                    painted.sort_by(|a, b| a.slot.total_cmp(&b.slot));
-                    for pair in painted.windows(2) {
-                        assert!(
-                            pair[1].slot >= pair[0].slot + icon - 0.5,
-                            "{from:?}->{to:?} reveal={revealed} t={t}: {} overlaps {}",
-                            pair[0].name,
-                            pair[1].name
-                        );
-                    }
-                    let min = painted
-                        .iter()
-                        .map(|entry| entry.slot)
-                        .fold(f64::INFINITY, f64::min);
-                    let max = painted
-                        .iter()
-                        .map(|entry| entry.slot + icon)
-                        .fold(f64::NEG_INFINITY, f64::max);
-                    let band_len = (max - min).max(icon).round();
-                    let scene =
-                        DockScene::from_row_in_band(&config, &row, &clock, &samples, min, band_len);
-                    let mut surface = render_scene_surface(&scene, 1.0).unwrap();
-                    assert_eq!(surface.height() as u32, pill_height);
-                    let stride = surface.stride() as usize;
-                    let width = surface.width() as usize;
-                    let data = surface.data().unwrap();
-                    for entry in &painted {
-                        let x0 = (entry.slot - min).round() as i64;
-                        assert!(x0 >= 0 && x0 + icon as i64 <= width as i64);
-                        let y0 = if config.layout.pill_height > icon {
-                            (pill_height as f64 - icon).round() as usize
-                        } else {
-                            0
-                        };
-                        let mut alpha = 0u8;
-                        for y in y0..(y0 + icon as usize).min(pill_height as usize) {
-                            for x in x0 as usize..(x0 as usize + icon as usize).min(width) {
-                                alpha = alpha.max(data[y * stride + x * 4 + 3]);
-                            }
-                        }
-                        assert!(
-                            alpha > 0,
-                            "{from:?}->{to:?} reveal={revealed} t={t}: {} blank",
-                            entry.name
-                        );
-                    }
+                    let painted = painted_entries(&row);
+                    let label = format!("{from:?}->{to:?} reveal={revealed} t={t}");
+                    assert_disjoint_boxes(&painted, icon, &label);
+                    let (min, band_len) = band_bounds(&painted, icon);
+                    let scene_input = BandScene {
+                        config: &config,
+                        row: &row,
+                        clock: &clock,
+                        samples: &samples,
+                    };
+                    assert_band_paint(&scene_input, &painted, min, band_len, pill_height, &label);
                     if !row.is_animating() && !row.is_revealing() && !row.has_collapse_deadline() {
                         break;
                     }
@@ -1551,20 +1607,8 @@ mod tests {
         label: &str,
     ) {
         let icon = config.layout.icon_size;
-        let mut painted: Vec<&crate::row::RowEntry> = row
-            .entries()
-            .iter()
-            .filter(|entry| !entry.hidden && entry.appear > 0.001)
-            .collect();
-        painted.sort_by(|a, b| a.slot.total_cmp(&b.slot));
-        for pair in painted.windows(2) {
-            assert!(
-                pair[1].slot >= pair[0].slot + icon - 0.5,
-                "{label}: {} overlaps {}",
-                pair[0].name,
-                pair[1].name
-            );
-        }
+        let painted = painted_entries(row);
+        assert_disjoint_boxes(&painted, icon, label);
         let scene = DockScene::from_row(config, row, clock, samples);
         let mut surface = render_scene_surface(&scene, 1.0).unwrap();
         let stride = surface.stride() as usize;
@@ -1728,61 +1772,17 @@ mod tests {
             let mut t = 0.0_f64;
             loop {
                 row.tick(t);
-                let mut painted: Vec<&crate::row::RowEntry> = row
-                    .entries()
-                    .iter()
-                    .filter(|entry| !entry.hidden && entry.appear > 0.001)
-                    .collect();
-                painted.sort_by(|a, b| a.slot.total_cmp(&b.slot));
-                for pair in painted.windows(2) {
-                    assert!(
-                        pair[1].slot >= pair[0].slot + icon - 0.5,
-                        "{from:?}->{to:?} t={t}: {} overlaps {}",
-                        pair[0].name,
-                        pair[1].name
-                    );
-                }
-                let min = painted
-                    .iter()
-                    .map(|entry| entry.slot)
-                    .fold(f64::INFINITY, f64::min);
-                let max = painted
-                    .iter()
-                    .map(|entry| entry.slot + icon)
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let band_len = (max - min).max(icon).round();
-                let scene =
-                    DockScene::from_row_in_band(&config, &row, &clock, &samples, min, band_len);
-                let mut surface = render_scene_surface(&scene, 1.0).unwrap();
-                assert_eq!(surface.height() as u32, pill_height);
-                let stride = surface.stride() as usize;
-                let width = surface.width() as usize;
-                let data = surface.data().unwrap();
-                for entry in &painted {
-                    let x0 = (entry.slot - min).round() as i64;
-                    assert!(x0 >= 0, "{from:?}->{to:?} t={t}: {} clips left", entry.name);
-                    assert!(
-                        x0 + icon as i64 <= width as i64,
-                        "{from:?}->{to:?} t={t}: {} clips right at {x0} of {width}",
-                        entry.name
-                    );
-                    let y0 = if config.layout.pill_height > icon {
-                        (pill_height as f64 - icon).round() as usize
-                    } else {
-                        0
-                    };
-                    let mut alpha = 0u8;
-                    for y in y0..(y0 + icon as usize).min(pill_height as usize) {
-                        for x in x0 as usize..(x0 as usize + icon as usize).min(width) {
-                            alpha = alpha.max(data[y * stride + x * 4 + 3]);
-                        }
-                    }
-                    assert!(
-                        alpha > 0,
-                        "{from:?}->{to:?} t={t}: {} has no painted pixels",
-                        entry.name
-                    );
-                }
+                let painted = painted_entries(&row);
+                let label = format!("{from:?}->{to:?} t={t}");
+                assert_disjoint_boxes(&painted, icon, &label);
+                let (min, band_len) = band_bounds(&painted, icon);
+                let scene_input = BandScene {
+                    config: &config,
+                    row: &row,
+                    clock: &clock,
+                    samples: &samples,
+                };
+                assert_band_paint(&scene_input, &painted, min, band_len, pill_height, &label);
                 if !row.is_animating() {
                     break;
                 }
@@ -1841,22 +1841,9 @@ mod tests {
             let mut saw_glide = false;
             for frame in 0..200 {
                 row.tick(t);
-                let mut painted: Vec<&crate::row::RowEntry> = row
-                    .entries()
-                    .iter()
-                    .filter(|entry| !entry.hidden && entry.appear > 0.001)
-                    .collect();
-                painted.sort_by(|a, b| a.slot.total_cmp(&b.slot));
-                for pair in painted.windows(2) {
-                    assert!(
-                        pair[1].slot >= pair[0].slot + icon - 0.5,
-                        "{position} frame {frame} t={t}: {} at {} overlaps {} at {}",
-                        pair[0].name,
-                        pair[0].slot,
-                        pair[1].name,
-                        pair[1].slot
-                    );
-                }
+                let painted = painted_entries(&row);
+                let label = format!("{position} frame {frame} t={t}");
+                assert_disjoint_boxes(&painted, icon, &label);
                 let workspaces_appear = row.entry("workspaces").unwrap().appear;
                 if workspaces_appear > 0.001 && workspaces_appear < 0.999 {
                     mid_appear += 1;

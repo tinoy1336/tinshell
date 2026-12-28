@@ -309,6 +309,25 @@ pub struct PendingEnterOpen {
     pub deadline_ms: f64,
 }
 
+struct MotionGuard {
+    x: f64,
+    y: f64,
+    now_ms: f64,
+    from_touch: bool,
+    same_point: bool,
+    touch_blocked: bool,
+    suppressed: bool,
+}
+
+impl MotionGuard {
+    fn allowed(&self) -> bool {
+        !self.from_touch && !self.touch_blocked && !self.same_point && !self.suppressed
+    }
+    fn cursor_can_open(&self) -> bool {
+        self.same_point && !self.touch_blocked && !self.suppressed
+    }
+}
+
 /// Router state for the dock's shared row surface.
 #[derive(Debug, Clone)]
 pub struct SurfaceRouter {
@@ -760,6 +779,30 @@ impl SurfaceRouter {
         events
     }
 
+    fn begin_hover_route(
+        &mut self,
+        row: &DockRow,
+        config: &DockConfig,
+        x: f64,
+        y: f64,
+        source: InputSource,
+        now_ms: f64,
+    ) -> Result<bool, Vec<RouteEvent>> {
+        self.now_ms = now_ms;
+        let from_touch = source == InputSource::Touch;
+        if !self.in_bounds(row, config, x, y) {
+            return Err(if from_touch {
+                Vec::new()
+            } else {
+                self.force_leave()
+            });
+        }
+        if from_touch {
+            return Err(Vec::new());
+        }
+        Ok(from_touch)
+    }
+
     pub fn route_enter(
         &mut self,
         row: &DockRow,
@@ -769,18 +812,10 @@ impl SurfaceRouter {
         source: InputSource,
         now_ms: f64,
     ) -> Vec<RouteEvent> {
-        self.now_ms = now_ms;
-        let from_touch = source == InputSource::Touch;
-        if !self.in_bounds(row, config, x, y) {
-            return if from_touch {
-                Vec::new()
-            } else {
-                self.force_leave()
-            };
-        }
-        if from_touch {
-            return Vec::new();
-        }
+        let from_touch = match self.begin_hover_route(row, config, x, y, source, now_ms) {
+            Ok(from_touch) => from_touch,
+            Err(events) => return events,
+        };
         let leave = self.last_leave.take().filter(|(_, _, at)| {
             !from_touch && now_ms - *at >= 0.0 && now_ms - *at <= SWEEP_GAP_MS
         });
@@ -835,72 +870,90 @@ impl SurfaceRouter {
         source: InputSource,
         now_ms: f64,
     ) -> Vec<RouteEvent> {
-        self.now_ms = now_ms;
-        let from_touch = source == InputSource::Touch;
-        if !self.in_bounds(row, config, x, y) {
-            return if from_touch {
-                Vec::new()
-            } else {
-                self.force_leave()
-            };
-        }
-        if from_touch {
-            return Vec::new();
-        }
+        let from_touch = match self.begin_hover_route(row, config, x, y, source, now_ms) {
+            Ok(from_touch) => from_touch,
+            Err(events) => return events,
+        };
         let prev = self.last_pointer;
         self.last_pointer = Some((x, y));
         self.last_in_bounds_motion_ms = now_ms;
         let target = self.hit(row, config, x, y);
         self.last_leave = None;
-        let mut events = Vec::new();
-        let same_point = prev.is_some_and(|(px, py)| (x - px).abs() < 0.5 && (y - py).abs() < 0.5);
-        let touch_blocked = self.touch_hover_blocked(now_ms);
-        let suppressed = self.open_suppressed(now_ms, config);
-        let allowed = !from_touch && !touch_blocked && !same_point && !suppressed;
+        let guard = MotionGuard {
+            x,
+            y,
+            now_ms,
+            from_touch,
+            same_point: prev.is_some_and(|(px, py)| (x - px).abs() < 0.5 && (y - py).abs() < 0.5),
+            touch_blocked: self.touch_hover_blocked(now_ms),
+            suppressed: self.open_suppressed(now_ms, config),
+        };
         if target != self.hover_target {
-            if let Some(old) = self.hover_target.take() {
-                events.push(RouteEvent::Leave(old.clone()));
-                events.push(RouteEvent::HoverLeave(old));
-            }
-            self.hover_target = target.clone();
-            self.pending_open = None;
-            self.cancel_enter_open();
-            if let Some(name) = target {
-                events.push(RouteEvent::HoverEnter(name.clone()));
-                if allowed {
-                    events.push(RouteEvent::Enter(name));
-                } else {
-                    let panel_open = row.entry(&name).is_some_and(|entry| entry.panel_open);
-                    if !from_touch && !panel_open {
-                        if same_point && !touch_blocked && !suppressed {
-                            self.schedule_enter_open(&name, x, y, now_ms);
-                        } else {
-                            self.pending_open = Some(name.clone());
-                        }
-                    }
-                    events.push(RouteEvent::Motion(name));
-                }
-            }
+            self.motion_change_target(row, target, &guard)
         } else if let Some(name) = target {
-            if self.pending_open.as_deref() == Some(name.as_str()) && allowed {
-                self.pending_open = None;
-                events.push(RouteEvent::HoverEnter(name.clone()));
-                events.push(RouteEvent::Enter(name));
+            self.motion_same_target(row, &name, &guard)
+        } else {
+            Vec::new()
+        }
+    }
+    fn motion_change_target(
+        &mut self,
+        row: &DockRow,
+        target: Option<String>,
+        guard: &MotionGuard,
+    ) -> Vec<RouteEvent> {
+        let mut events = Vec::new();
+        if let Some(old) = self.hover_target.take() {
+            events.push(RouteEvent::Leave(old.clone()));
+            events.push(RouteEvent::HoverLeave(old));
+        }
+        self.hover_target = target.clone();
+        self.pending_open = None;
+        self.cancel_enter_open();
+        let Some(name) = target else {
+            return events;
+        };
+        events.push(RouteEvent::HoverEnter(name.clone()));
+        if guard.allowed() {
+            events.push(RouteEvent::Enter(name));
+            return events;
+        }
+        let panel_open = row.entry(&name).is_some_and(|entry| entry.panel_open);
+        if !guard.from_touch && !panel_open {
+            if guard.cursor_can_open() {
+                self.schedule_enter_open(&name, guard.x, guard.y, guard.now_ms);
             } else {
-                let panel_open = row.entry(&name).is_some_and(|entry| entry.panel_open);
-                if !from_touch && !panel_open {
-                    if allowed || (same_point && !touch_blocked && !suppressed) {
-                        self.pending_open = None;
-                        if self.enter_open.is_none() {
-                            self.schedule_enter_open(&name, x, y, now_ms);
-                        }
-                    } else {
-                        self.pending_open = Some(name.clone());
-                    }
-                }
-                events.push(RouteEvent::Motion(name));
+                self.pending_open = Some(name.clone());
             }
         }
+        events.push(RouteEvent::Motion(name));
+        events
+    }
+    fn motion_same_target(
+        &mut self,
+        row: &DockRow,
+        name: &str,
+        guard: &MotionGuard,
+    ) -> Vec<RouteEvent> {
+        let mut events = Vec::new();
+        if self.pending_open.as_deref() == Some(name) && guard.allowed() {
+            self.pending_open = None;
+            events.push(RouteEvent::HoverEnter(name.to_string()));
+            events.push(RouteEvent::Enter(name.to_string()));
+            return events;
+        }
+        let panel_open = row.entry(name).is_some_and(|entry| entry.panel_open);
+        if !guard.from_touch && !panel_open {
+            if guard.allowed() || guard.cursor_can_open() {
+                self.pending_open = None;
+                if self.enter_open.is_none() {
+                    self.schedule_enter_open(name, guard.x, guard.y, guard.now_ms);
+                }
+            } else {
+                self.pending_open = Some(name.to_string());
+            }
+        }
+        events.push(RouteEvent::Motion(name.to_string()));
         events
     }
 

@@ -3,6 +3,14 @@ use crate::config::{
     APPLET_BATTERY, APPLET_MEDIA, APPLET_OVERFLOW, APPLET_PERFORMANCE, APPLET_WORKSPACES,
 };
 
+fn push_deadline(earliest: &mut Option<u64>, deadline: u64) {
+    *earliest = Some(earliest.map_or(deadline, |current| current.min(deadline)));
+}
+
+fn push_frame_deadline(earliest: &mut Option<u64>, deadline: f64) {
+    push_deadline(earliest, deadline.ceil().max(0.0) as u64);
+}
+
 impl DockApp {
     /// Earliest timer deadline cached at the end of the last tick.
     pub fn cached_deadline_ms(&self) -> Option<u64> {
@@ -15,51 +23,51 @@ impl DockApp {
     pub(super) fn compute_deadline_ms(&self) -> Option<u64> {
         let now = self.host_now_ms as f64;
         let mut earliest: Option<u64> = None;
-        let mut push = |deadline: u64| {
-            earliest = Some(earliest.map_or(deadline, |current| current.min(deadline)));
-        };
         if let Some(deadline) = self.clock_deadline_ms {
-            push(deadline);
+            push_deadline(&mut earliest, deadline);
         }
-        if self.typed_config.appearance.clock.enabled {
-            if let Some(deadline) = self.clock_timeline.next_deadline_ms() {
-                push(deadline);
-            }
-            if let Some(deadline) = self
-                .clock_timeline
-                .next_frame_ms(now, self.typed_config.timing.framerate)
-            {
-                push(deadline.ceil().max(0.0) as u64);
-            }
-            for deadline in [
-                self.clock_notch_fade
-                    .next_frame_ms(now, self.typed_config.timing.framerate),
-                self.clock_text_fade
-                    .next_frame_ms(now, self.typed_config.timing.framerate),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                push(deadline.ceil().max(0.0) as u64);
-            }
+        self.push_clock_deadlines(now, &mut earliest);
+        self.push_panel_fade_deadlines(now, &mut earliest);
+        self.push_state_deadlines(now, &mut earliest);
+        self.push_menu_deadlines(now, &mut earliest);
+        earliest
+    }
+    fn push_clock_deadlines(&self, now: f64, earliest: &mut Option<u64>) {
+        if !self.typed_config.appearance.clock.enabled {
+            return;
         }
+        if let Some(deadline) = self.clock_timeline.next_deadline_ms() {
+            push_deadline(earliest, deadline);
+        }
+        let framerate = self.typed_config.timing.framerate;
+        if let Some(deadline) = self.clock_timeline.next_frame_ms(now, framerate) {
+            push_frame_deadline(earliest, deadline);
+        }
+        for deadline in [
+            self.clock_notch_fade.next_frame_ms(now, framerate),
+            self.clock_text_fade.next_frame_ms(now, framerate),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            push_frame_deadline(earliest, deadline);
+        }
+    }
+    fn push_panel_fade_deadlines(&self, now: f64, earliest: &mut Option<u64>) {
         if !self.touch_hold_active()
             && let Some(deadline) = self.panel_auto_close.deadline_ms()
         {
-            push(deadline.ceil().max(0.0) as u64);
+            push_frame_deadline(earliest, deadline);
         }
-        if let Some(deadline) = self
-            .fade
-            .next_frame_ms(now, self.typed_config.timing.framerate)
-        {
-            push(deadline.ceil().max(0.0) as u64);
+        let framerate = self.typed_config.timing.framerate;
+        if let Some(deadline) = self.fade.next_frame_ms(now, framerate) {
+            push_frame_deadline(earliest, deadline);
         }
-        if let Some(deadline) = self
-            .menus
-            .next_frame_ms(now, self.typed_config.timing.framerate)
-        {
-            push(deadline.ceil().max(0.0) as u64);
+        if let Some(deadline) = self.menus.next_frame_ms(now, framerate) {
+            push_frame_deadline(earliest, deadline);
         }
+    }
+    fn push_state_deadlines(&self, now: f64, earliest: &mut Option<u64>) {
         for deadline in [
             self.router.next_deadline_ms(),
             self.row.next_deadline_ms(now),
@@ -71,52 +79,45 @@ impl DockApp {
         .flatten()
         {
             if deadline.is_finite() {
-                push(deadline.ceil().max(0.0) as u64);
+                push_frame_deadline(earliest, deadline);
             }
         }
         if let Some(transient) = &self.clock_lanes.transient {
-            push(transient.until_ms.ceil().max(0.0) as u64);
+            push_frame_deadline(earliest, transient.until_ms);
         }
         if self.clock_smooth_active(self.host_now_ms) {
             let interval = crate::live::frame_interval_ms(self.typed_config.timing.framerate)
                 .unwrap_or(1_000.0);
-            push(
+            push_deadline(
+                earliest,
                 self.host_now_ms
                     .saturating_add(interval.ceil().max(1.0) as u64),
             );
         }
         if let Some(deadline) = self.backend_poll_deadlines.values().copied().min() {
-            push(deadline);
+            push_deadline(earliest, deadline);
         }
         if let Some(deadline) = self.live_commits.next_deadline_ms() {
-            push(deadline);
+            push_deadline(earliest, deadline);
         }
         if let Some(pending) = &self.pending_capture {
-            push(pending.due_ms);
+            push_deadline(earliest, pending.due_ms);
         }
-        if let Some(deadline) = self
-            .menu_spinner
-            .next_deadline_ms(now, self.typed_config.timing.framerate)
-        {
-            push(deadline.ceil().max(0.0) as u64);
+    }
+    fn push_menu_deadlines(&self, now: f64, earliest: &mut Option<u64>) {
+        let framerate = self.typed_config.timing.framerate;
+        if let Some(deadline) = self.menu_spinner.next_deadline_ms(now, framerate) {
+            push_frame_deadline(earliest, deadline);
         }
-        if self.menu_scrollbar_enabled()
-            && let Some(deadline) = self
-                .menus
-                .scrollbar
-                .next_deadline_ms(now, self.typed_config.timing.framerate)
-        {
-            push(deadline.ceil().max(0.0) as u64);
+        if !self.menu_scrollbar_enabled() {
+            return;
         }
-        if self.menu_scrollbar_enabled()
-            && let Some(deadline) = self
-                .menus
-                .flick
-                .next_deadline_ms(now, self.typed_config.timing.framerate)
-        {
-            push(deadline.ceil().max(0.0) as u64);
+        if let Some(deadline) = self.menus.scrollbar.next_deadline_ms(now, framerate) {
+            push_frame_deadline(earliest, deadline);
         }
-        earliest
+        if let Some(deadline) = self.menus.flick.next_deadline_ms(now, framerate) {
+            push_frame_deadline(earliest, deadline);
+        }
     }
     pub(super) fn clock_is_active(&self) -> bool {
         self.row.is_move_mode()

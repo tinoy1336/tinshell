@@ -242,86 +242,13 @@ pub fn draw_continuous_panel(
     } else {
         0.0
     };
-    let radius = icon_size / 2.0;
-    let cx = icon_size / 2.0;
     let icon_in_pill = pill.icon_centre_y - top;
     let centre_local = if geometry.grow_dir < 0 {
         icon_in_pill
     } else {
         oh - icon_in_pill
     };
-    let recording = cairo::RecordingSurface::create(
-        cairo::Content::ColorAlpha,
-        Some(cairo::Rectangle::new(0.0, 0.0, icon_size, oh)),
-    )
-    .unwrap();
-    {
-        let cr = cairo::Context::new(&recording).unwrap();
-        let local = Canvas::new(&cr);
-        let cr = local.context();
-        let semi = radius;
-        let cap_bottom = oh - semi;
-        let disc_top = centre_local - semi;
-        let _ = cr.save();
-        if oh < pill_height {
-            cr.rectangle(0.0, 0.0, icon_size, oh);
-            cr.clip();
-        }
-        if disc_top > 0.5 {
-            cr.new_path();
-            cr.move_to(cx - semi, semi);
-            cr.arc(
-                cx,
-                semi,
-                semi,
-                std::f64::consts::PI,
-                2.0 * std::f64::consts::PI,
-            );
-            cr.line_to(cx + semi, centre_local);
-            cr.arc_negative(cx, centre_local, semi, 0.0, std::f64::consts::PI);
-            cr.close_path();
-            let track = config.backdrop_lift();
-            cr.set_source_rgba(track.r, track.g, track.b, track.a);
-            let _ = cr.fill();
-        }
-        cr.new_path();
-        cr.move_to(cx - semi, centre_local);
-        cr.arc(
-            cx,
-            centre_local,
-            semi,
-            std::f64::consts::PI,
-            2.0 * std::f64::consts::PI,
-        );
-        cr.line_to(cx + semi, cap_bottom);
-        cr.arc(cx, cap_bottom, semi, 0.0, std::f64::consts::PI);
-        cr.close_path();
-        let disc_paint = config.disc_paint();
-        cr.set_source_rgba(disc_paint.r, disc_paint.g, disc_paint.b, disc_paint.a);
-        let _ = cr.fill();
-        let _ = cr.restore();
-    }
-    let cr = canvas.context();
-    let _ = cr.save();
-    match geometry.grow_axis {
-        Axis::Y => {
-            cr.translate(slot, top);
-            if geometry.grow_dir > 0 {
-                cr.translate(0.0, oh);
-                cr.scale(1.0, -1.0);
-            }
-        }
-        Axis::X => {
-            if geometry.grow_dir < 0 {
-                cr.transform(cairo::Matrix::new(0.0, 1.0, 1.0, 0.0, top, slot));
-            } else {
-                cr.transform(cairo::Matrix::new(0.0, 1.0, -1.0, 0.0, top + oh, slot));
-            }
-        }
-    }
-    let _ = cr.set_source_surface(&recording, 0.0, 0.0);
-    let _ = cr.paint();
-    let _ = cr.restore();
+    crate::render::paint_pill_grown(canvas, config, geometry, slot, top, oh, centre_local);
     let (ix, iy) = match geometry.grow_axis {
         Axis::Y => (slot, pill.icon_top_y),
         Axis::X => (pill.icon_top_y, slot),
@@ -935,6 +862,67 @@ mod tests {
         max
     }
 
+    fn render_step_panel_bytes(
+        config: &DockConfig,
+        geometry: &DockGeometry,
+        spec: &StepPanelSpec<'_>,
+    ) -> Vec<u8> {
+        let (w, h) = match geometry.grow_axis {
+            Axis::Y => (34i32, 140i32),
+            Axis::X => (140i32, 34i32),
+        };
+        let (surface, cr) = Canvas::new_surface(w, h).unwrap();
+        let canvas = Canvas::new(&cr);
+        canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+        draw_step_panel(&canvas, config, geometry, spec);
+        surface.flush();
+        let mut bytes = Vec::new();
+        surface
+            .with_data(|data| bytes.extend_from_slice(data))
+            .unwrap();
+        bytes
+    }
+
+    fn render_step_icon_bytes(
+        config: &DockConfig,
+        key: &str,
+        icon: &crate::live::StepIcon,
+    ) -> Vec<u8> {
+        let (surface, cr) = Canvas::new_surface(34, 34).unwrap();
+        let canvas = Canvas::new(&cr);
+        canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+        draw_step_icon(
+            &canvas,
+            config,
+            &StepIconSpec {
+                key,
+                icon,
+                centre: Point::new(17.0, 17.0),
+                size: 34.0,
+                ring_fill: 1.0,
+                glyph_fill: 1.0,
+                skip_disc: false,
+            },
+        );
+        surface.flush();
+        let mut bytes = Vec::new();
+        surface
+            .with_data(|data| bytes.extend_from_slice(data))
+            .unwrap();
+        bytes
+    }
+
+    fn count_red(bytes: &[u8], min_alpha: u8) -> usize {
+        bytes
+            .chunks_exact(4)
+            .filter(|pixel| {
+                pixel[3] > min_alpha
+                    && u16::from(pixel[2]) > u16::from(pixel[1]) + 30
+                    && u16::from(pixel[2]) > u16::from(pixel[0]) + 30
+            })
+            .count()
+    }
+
     fn render_step_options(reveal: StepGlyphReveal, growth: f64, label: &str) -> Vec<u8> {
         let config = DockConfig::default();
         let geometry = dock_geometry("bottom-middle", &config.layout);
@@ -945,11 +933,7 @@ mod tests {
                 alpha: 1.0,
             },
         )];
-        let (surface, cr) = Canvas::new_surface(34, 140).unwrap();
-        let canvas = Canvas::new(&cr);
-        canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
-        draw_step_panel(
-            &canvas,
+        render_step_panel_bytes(
             &config,
             &geometry,
             &StepPanelSpec {
@@ -965,13 +949,7 @@ mod tests {
                 spin_angle: 0.0,
                 glyph_reveal: reveal,
             },
-        );
-        surface.flush();
-        let mut bytes = Vec::new();
-        surface
-            .with_data(|data| bytes.extend_from_slice(data))
-            .unwrap();
-        bytes
+        )
     }
 
     fn count_step_pixels(
@@ -1396,10 +1374,6 @@ mod tests {
         let config = DockConfig::default();
         let render = |position: &str, option_glyph: &str, locked: bool| -> Vec<u8> {
             let geometry = dock_geometry(position, &config.layout);
-            let (w, h) = match geometry.grow_axis {
-                Axis::Y => (34u32, 140u32),
-                Axis::X => (140u32, 34u32),
-            };
             let colour = config.lock_session_step_colour(0, locked, false);
             let options = vec![
                 (option_glyph.to_string(), colour),
@@ -1407,11 +1381,7 @@ mod tests {
                 ("\u{f0f6}".to_string(), colour),
                 ("\u{f08b}".to_string(), colour),
             ];
-            let (surface, cr) = Canvas::new_surface(w as i32, h as i32).unwrap();
-            let canvas = Canvas::new(&cr);
-            canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
-            draw_step_panel(
-                &canvas,
+            render_step_panel_bytes(
                 &config,
                 &geometry,
                 &StepPanelSpec {
@@ -1430,24 +1400,9 @@ mod tests {
                     spin_angle: 0.0,
                     glyph_reveal: StepGlyphReveal::Curved,
                 },
-            );
-            surface.flush();
-            let mut bytes = Vec::new();
-            surface
-                .with_data(|data| bytes.extend_from_slice(data))
-                .unwrap();
-            bytes
+            )
         };
-        let red_dominant = |bytes: &[u8]| {
-            bytes
-                .chunks_exact(4)
-                .filter(|pixel| {
-                    pixel[3] > 0
-                        && u16::from(pixel[2]) > u16::from(pixel[1]) + 30
-                        && u16::from(pixel[2]) > u16::from(pixel[0]) + 30
-                })
-                .count()
-        };
+        let red_dominant = |bytes: &[u8]| count_red(bytes, 0);
         for position in ["bottom-middle", "right-middle"] {
             let unlocked = render(position, "\u{f033f}", false);
             let locked_glyph = render(position, "\u{f033e}", false);
@@ -1481,15 +1436,7 @@ mod tests {
                       options: &[(String, crate::config::ConfigColour)]|
          -> Vec<u8> {
             let geometry = dock_geometry(position, &config.layout);
-            let (w, h) = match geometry.grow_axis {
-                Axis::Y => (34u32, 140u32),
-                Axis::X => (140u32, 34u32),
-            };
-            let (surface, cr) = Canvas::new_surface(w as i32, h as i32).unwrap();
-            let canvas = Canvas::new(&cr);
-            canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
-            draw_step_panel(
-                &canvas,
+            render_step_panel_bytes(
                 &config,
                 &geometry,
                 &StepPanelSpec {
@@ -1505,24 +1452,9 @@ mod tests {
                     spin_angle: 0.0,
                     glyph_reveal: StepGlyphReveal::Curved,
                 },
-            );
-            surface.flush();
-            let mut bytes = Vec::new();
-            surface
-                .with_data(|data| bytes.extend_from_slice(data))
-                .unwrap();
-            bytes
+            )
         };
-        let red_dominant = |bytes: &[u8]| {
-            bytes
-                .chunks_exact(4)
-                .filter(|pixel| {
-                    pixel[3] > 20
-                        && u16::from(pixel[2]) > u16::from(pixel[1]) + 30
-                        && u16::from(pixel[2]) > u16::from(pixel[0]) + 30
-                })
-                .count()
-        };
+        let red_dominant = |bytes: &[u8]| count_red(bytes, 20);
         let danger = config.appearance.menu.danger;
         let option0 = vec![
             ("\u{f033e}".to_string(), danger),
@@ -1598,10 +1530,6 @@ mod tests {
         let config = DockConfig::default();
         let render = |key: &str, position: &str, growth: f64, reveal: StepGlyphReveal| -> Vec<u8> {
             let geometry = dock_geometry(position, &config.layout);
-            let (w, h) = match geometry.grow_axis {
-                Axis::Y => (34u32, 140u32),
-                Axis::X => (140u32, 34u32),
-            };
             let colour = config.appearance.glyph_colour;
             let options = vec![
                 ("\u{f033e}".to_string(), colour),
@@ -1609,11 +1537,7 @@ mod tests {
                 ("\u{f0f6}".to_string(), colour),
                 ("\u{f08b}".to_string(), colour),
             ];
-            let (surface, cr) = Canvas::new_surface(w as i32, h as i32).unwrap();
-            let canvas = Canvas::new(&cr);
-            canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
-            draw_step_panel(
-                &canvas,
+            render_step_panel_bytes(
                 &config,
                 &geometry,
                 &StepPanelSpec {
@@ -1629,13 +1553,7 @@ mod tests {
                     spin_angle: 0.0,
                     glyph_reveal: reveal,
                 },
-            );
-            surface.flush();
-            let mut bytes = Vec::new();
-            surface
-                .with_data(|data| bytes.extend_from_slice(data))
-                .unwrap();
-            bytes
+            )
         };
         for position in ["bottom-middle", "right-middle"] {
             for reveal in [StepGlyphReveal::Curved, StepGlyphReveal::V1Reference] {
@@ -1655,10 +1573,6 @@ mod tests {
         let config = DockConfig::default();
         let render = |position: &str, growth: f64, inhibit: bool, dnd_enabled: bool| -> Vec<u8> {
             let geometry = dock_geometry(position, &config.layout);
-            let (w, h) = match geometry.grow_axis {
-                Axis::Y => (34u32, 140u32),
-                Axis::X => (140u32, 34u32),
-            };
             let icons = &config.appearance.icons;
             let glyph0 = if inhibit {
                 icons.lock_session_locked_allowed.clone()
@@ -1672,11 +1586,7 @@ mod tests {
                 (String::new(), colour),
                 (String::new(), colour),
             ];
-            let (surface, cr) = Canvas::new_surface(w as i32, h as i32).unwrap();
-            let canvas = Canvas::new(&cr);
-            canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
-            draw_step_panel(
-                &canvas,
+            render_step_panel_bytes(
                 &config,
                 &geometry,
                 &StepPanelSpec {
@@ -1695,13 +1605,7 @@ mod tests {
                     spin_angle: 0.0,
                     glyph_reveal: StepGlyphReveal::Curved,
                 },
-            );
-            surface.flush();
-            let mut bytes = Vec::new();
-            surface
-                .with_data(|data| bytes.extend_from_slice(data))
-                .unwrap();
-            bytes
+            )
         };
         let white_pixels = |bytes: &[u8]| {
             bytes
@@ -1717,16 +1621,7 @@ mod tests {
                 })
                 .count()
         };
-        let red_pixels = |bytes: &[u8]| {
-            bytes
-                .chunks_exact(4)
-                .filter(|pixel| {
-                    pixel[3] > 20
-                        && u16::from(pixel[2]) > u16::from(pixel[1]) + 30
-                        && u16::from(pixel[2]) > u16::from(pixel[0]) + 30
-                })
-                .count()
-        };
+        let red_pixels = |bytes: &[u8]| count_red(bytes, 20);
         for position in ["bottom-middle", "right-middle"] {
             let unlocked: Vec<usize> = [0.0, 0.25, 0.5, 1.0]
                 .iter()
@@ -1785,42 +1680,16 @@ mod tests {
     fn lock_session_alert_states_paint_danger_red_and_allowed_stays_neutral() {
         let config = DockConfig::default();
         let render = |inhibit: bool, dnd_enabled: bool| -> Vec<u8> {
-            let (surface, cr) = Canvas::new_surface(34, 34).unwrap();
-            let canvas = Canvas::new(&cr);
-            canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
-            draw_step_icon(
-                &canvas,
+            render_step_icon_bytes(
                 &config,
-                &StepIconSpec {
-                    key: "lockSession",
-                    icon: &crate::live::StepIcon::LockSession {
-                        inhibit,
-                        dnd_enabled,
-                    },
-                    centre: Point::new(17.0, 17.0),
-                    size: 34.0,
-                    ring_fill: 1.0,
-                    glyph_fill: 1.0,
-                    skip_disc: false,
+                "lockSession",
+                &crate::live::StepIcon::LockSession {
+                    inhibit,
+                    dnd_enabled,
                 },
-            );
-            surface.flush();
-            let mut bytes = Vec::new();
-            surface
-                .with_data(|data| bytes.extend_from_slice(data))
-                .unwrap();
-            bytes
+            )
         };
-        let red_dominant = |bytes: &[u8]| {
-            bytes
-                .chunks_exact(4)
-                .filter(|pixel| {
-                    pixel[3] > 0
-                        && u16::from(pixel[2]) > u16::from(pixel[1]) + 30
-                        && u16::from(pixel[2]) > u16::from(pixel[0]) + 30
-                })
-                .count()
-        };
+        let red_dominant = |bytes: &[u8]| count_red(bytes, 0);
         let outer_red = |bytes: &[u8]| {
             bytes
                 .chunks_exact(4)
@@ -1848,61 +1717,27 @@ mod tests {
         up_ring: f64,
         config: &DockConfig,
     ) -> Vec<u8> {
-        let (surface, cr) = Canvas::new_surface(34, 34).unwrap();
-        let canvas = Canvas::new(&cr);
-        canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
-        draw_step_icon(
-            &canvas,
+        render_step_icon_bytes(
             config,
-            &StepIconSpec {
-                key: "bluetooth",
-                icon: &crate::live::StepIcon::Bluetooth {
-                    glyph: glyph.to_string(),
-                    down_ring,
-                    up_ring,
-                },
-                centre: Point::new(17.0, 17.0),
-                size: 34.0,
-                ring_fill: 1.0,
-                glyph_fill: 1.0,
-                skip_disc: false,
+            "bluetooth",
+            &crate::live::StepIcon::Bluetooth {
+                glyph: glyph.to_string(),
+                down_ring,
+                up_ring,
             },
-        );
-        surface.flush();
-        let mut bytes = Vec::new();
-        surface
-            .with_data(|data| bytes.extend_from_slice(data))
-            .unwrap();
-        bytes
+        )
     }
 
     fn render_wifi_step(glyph: &str, down_ring: f64, up_ring: f64, config: &DockConfig) -> Vec<u8> {
-        let (surface, cr) = Canvas::new_surface(34, 34).unwrap();
-        let canvas = Canvas::new(&cr);
-        canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
-        draw_step_icon(
-            &canvas,
+        render_step_icon_bytes(
             config,
-            &StepIconSpec {
-                key: "wifi",
-                icon: &crate::live::StepIcon::Wifi {
-                    glyph: glyph.to_string(),
-                    down_ring,
-                    up_ring,
-                },
-                centre: Point::new(17.0, 17.0),
-                size: 34.0,
-                ring_fill: 1.0,
-                glyph_fill: 1.0,
-                skip_disc: false,
+            "wifi",
+            &crate::live::StepIcon::Wifi {
+                glyph: glyph.to_string(),
+                down_ring,
+                up_ring,
             },
-        );
-        surface.flush();
-        let mut bytes = Vec::new();
-        surface
-            .with_data(|data| bytes.extend_from_slice(data))
-            .unwrap();
-        bytes
+        )
     }
 
     fn render_performance_step(
@@ -1911,33 +1746,16 @@ mod tests {
         temp: Option<f64>,
         config: &DockConfig,
     ) -> Vec<u8> {
-        let (surface, cr) = Canvas::new_surface(34, 34).unwrap();
-        let canvas = Canvas::new(&cr);
-        canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
-        draw_step_icon(
-            &canvas,
+        render_step_icon_bytes(
             config,
-            &StepIconSpec {
-                key: "performance",
-                icon: &crate::live::StepIcon::Performance {
-                    cpu,
-                    ram,
-                    temp,
-                    gpu_colour: "none".to_string(),
-                },
-                centre: Point::new(17.0, 17.0),
-                size: 34.0,
-                ring_fill: 1.0,
-                glyph_fill: 1.0,
-                skip_disc: false,
+            "performance",
+            &crate::live::StepIcon::Performance {
+                cpu,
+                ram,
+                temp,
+                gpu_colour: "none".to_string(),
             },
-        );
-        surface.flush();
-        let mut bytes = Vec::new();
-        surface
-            .with_data(|data| bytes.extend_from_slice(data))
-            .unwrap();
-        bytes
+        )
     }
 
     #[test]

@@ -1,7 +1,6 @@
 use super::*;
 use crate::config::{
-    APPLET_BATTERY, APPLET_BLUETOOTH, APPLET_BRIGHTNESS, APPLET_OVERFLOW, APPLET_SCREENGRAB,
-    APPLET_VOLUME, APPLET_WIFI, APPLET_WORKSPACES,
+    APPLET_BLUETOOTH, APPLET_OVERFLOW, APPLET_SCREENGRAB, APPLET_WIFI, APPLET_WORKSPACES,
 };
 
 impl DockApp {
@@ -325,135 +324,54 @@ impl DockApp {
         let coord = crate::applet_live::panel_value_coord(&geometry, x, y);
         let from_touch = source == InputSource::Touch;
         let origin = self.panel_hub.origin().unwrap_or(PanelOrigin::Pointer);
-        let start_muted = if name == APPLET_VOLUME {
-            self.live
-                .applet(APPLET_VOLUME)
-                .is_some_and(|applet| applet.muted)
+        let mut state = crate::applet_live::DragState {
+            live: &mut self.live,
+            models: &mut self.models,
+            live_commits: &mut self.live_commits,
+        };
+        if name == APPLET_WORKSPACES {
+            crate::applet_live::begin_workspace_panel_drag_state(
+                name, coord, &geometry, &config, origin, from_touch, &mut state,
+            );
         } else {
-            false
-        };
-        let (anchor_value, anchor_centre, start_display) = match name {
-            APPLET_VOLUME | APPLET_BRIGHTNESS => {
-                let applet = self.live.applet(name);
-                let target = applet.map(|applet| applet.target).unwrap_or(0.0);
-                let display = applet.map(|applet| applet.display).unwrap_or(0.0);
-                (
-                    target,
-                    crate::panels::value_to_icon_centre_y(&config, &geometry, target, 0.0, 100.0),
-                    display,
-                )
-            }
-            APPLET_BATTERY => {
-                let slider = &self.models.battery.slider;
-                (
-                    slider.target,
-                    crate::panels::value_to_icon_centre_y(
-                        &config,
-                        &geometry,
-                        slider.target,
-                        0.0,
-                        100.0,
-                    ),
-                    slider.display,
-                )
-            }
-            APPLET_WORKSPACES => {
-                let slider = &self.models.workspaces.slider;
-                (
-                    slider.target,
-                    crate::panels::value_to_icon_centre_y(
-                        &config,
-                        &geometry,
-                        slider.target,
-                        0.0,
-                        100.0,
-                    ),
-                    slider.display,
-                )
-            }
-            other => {
-                let count = self.models.step_emojis(other, &config).len().max(2);
-                let display = self
-                    .models
-                    .step_live(other)
-                    .map(|step| step.display)
-                    .unwrap_or(0.0);
-                (
-                    display,
-                    crate::applet_live::step_coord_for_value(&config, &geometry, display, count),
-                    display,
-                )
-            }
-        };
-        if matches!(name, APPLET_VOLUME | APPLET_BRIGHTNESS)
-            && let Some(applet) = self.live.applet_mut(name)
-        {
-            applet.begin_drag();
+            crate::applet_live::begin_panel_drag_state(
+                name, coord, &geometry, &config, origin, from_touch, &mut state,
+            );
         }
-        self.models.pointer_drag = Some(crate::applet_live::PanelPointer {
-            name: name.to_string(),
-            press_coord: coord,
-            anchor_value,
-            anchor_centre,
-            start_display,
-            start_muted,
-            dragging: false,
-            from_touch,
-            origin,
-        });
     }
     pub(super) fn update_panel_drag(&mut self, x: f64, y: f64, now: f64) {
         let geometry = self.row.geometry().clone();
         let config = self.typed_config.clone();
         let coord = crate::applet_live::panel_value_coord(&geometry, x, y);
-        let Some(drag) = self.models.pointer_drag.clone() else {
-            return;
+        let is_workspace = self
+            .models
+            .pointer_drag
+            .as_ref()
+            .is_some_and(|drag| drag.name == APPLET_WORKSPACES);
+        let updated = if is_workspace {
+            crate::applet_live::update_workspace_panel_drag_state(
+                coord,
+                &geometry,
+                &config,
+                &mut self.models,
+            )
+        } else {
+            let mut state = crate::applet_live::DragState {
+                live: &mut self.live,
+                models: &mut self.models,
+                live_commits: &mut self.live_commits,
+            };
+            crate::applet_live::update_panel_drag_state(
+                coord,
+                &geometry,
+                &config,
+                &mut state,
+                now.max(0.0) as u64,
+            )
         };
-        let off = coord - drag.press_coord;
-        if !drag.dragging && off.abs() <= config.appearance.thresholds.drag_dead_zone.max(0.0) {
-            return;
+        if updated {
+            self.refresh_live_samples();
         }
-        if let Some(pointer) = self.models.pointer_drag.as_mut() {
-            pointer.dragging = true;
-        }
-        match drag.name.as_str() {
-            APPLET_VOLUME | APPLET_BRIGHTNESS => {
-                let range = (config.layout.pill_height - config.layout.icon_size).max(1.0) / 100.0;
-                let raw =
-                    (drag.anchor_value + geometry.grow_dir as f64 * off / range).clamp(0.0, 100.0);
-                let target = raw.round().clamp(0.0, 100.0);
-                if let Some(applet) = self.live.applet_mut(&drag.name) {
-                    applet.display = raw;
-                    applet.target = target;
-                }
-                self.apply_live_commit_state(&drag.name, target);
-                self.live_commits
-                    .schedule(&drag.name, target, now.max(0.0) as u64);
-            }
-            APPLET_BATTERY => {
-                let range = (config.layout.pill_height - config.layout.icon_size).max(1.0) / 100.0;
-                let raw = drag.anchor_value + geometry.grow_dir as f64 * off / range;
-                self.models.battery.slider.drag_to(raw);
-            }
-            APPLET_WORKSPACES => {
-                let range = (config.layout.pill_height - config.layout.icon_size).max(1.0) / 100.0;
-                let raw = drag.anchor_value + geometry.grow_dir as f64 * off / range;
-                self.models.workspaces.slider.drag_to(raw);
-            }
-            other => {
-                let count = self.models.step_emojis(other, &config).len().max(2);
-                let display = crate::applet_live::step_value_from_coord(
-                    &config,
-                    &geometry,
-                    drag.anchor_centre + off,
-                    count,
-                );
-                if let Some(step) = self.models.step_live_mut(other) {
-                    step.drag_to(display.clamp(0.0, (count - 1) as f64));
-                }
-            }
-        }
-        self.refresh_live_samples();
     }
     pub(super) fn finish_panel_drag(&mut self, x: f64, y: f64, now: f64) {
         let geometry = self.row.geometry().clone();
@@ -462,89 +380,49 @@ impl DockApp {
         let Some(drag) = self.models.pointer_drag.take() else {
             return;
         };
-        match drag.name.as_str() {
-            APPLET_VOLUME | APPLET_BRIGHTNESS => {
-                let value = if drag.dragging {
-                    self.live
-                        .applet(&drag.name)
-                        .map(|applet| applet.target)
-                        .unwrap_or(drag.start_display)
-                } else {
-                    crate::panels::icon_centre_y_to_value(&config, &geometry, coord, 0.0, 100.0)
-                        .round()
-                        .clamp(0.0, 100.0)
+        if drag.name == APPLET_WORKSPACES {
+            let value = crate::applet_live::finish_workspace_panel_drag_state(
+                &drag,
+                coord,
+                &geometry,
+                &config,
+                now,
+                &self.live,
+                &mut self.models,
+            );
+            self.commit_continuous_value(APPLET_WORKSPACES, value, now);
+        } else {
+            let finish = {
+                let mut state = crate::applet_live::DragState {
+                    live: &mut self.live,
+                    models: &mut self.models,
+                    live_commits: &mut self.live_commits,
                 };
-                let opening = self.live.panel_opening(&drag.name);
-                if let Some(applet) = self.live.applet_mut(&drag.name) {
-                    applet.end_drag();
-                    if drag.dragging {
-                        applet.target = value;
-                        applet.start_settle(now, &config, opening);
-                    } else {
-                        applet.display = value;
-                        applet.target = value;
-                        applet.start_settle(now, &config, false);
+                crate::applet_live::finish_panel_drag_state(
+                    &drag, coord, &geometry, &config, now, &mut state,
+                )
+            };
+            for commit in finish.commits {
+                match commit {
+                    crate::applet_live::DragCommit::Live { key, value } => {
+                        self.commit_live_continuous(&key, value)
+                    }
+                    crate::applet_live::DragCommit::Value { key, value } => {
+                        self.commit_continuous_value(&key, value, now)
                     }
                 }
-                if let Some(commit_value) =
-                    self.live_commits
-                        .take_final(&drag.name, value, now.max(0.0) as u64)
-                {
-                    self.commit_live_continuous(&drag.name, commit_value);
-                }
             }
-            APPLET_BATTERY => {
-                let opening = self.live.panel_opening(APPLET_BATTERY);
-                let slider = &mut self.models.battery.slider;
-                if drag.dragging {
-                    slider.start_settle(now, &config, opening);
-                } else {
-                    let value = crate::panels::icon_centre_y_to_value(
-                        &config, &geometry, coord, 0.0, 100.0,
-                    );
-                    slider.click_value(value);
-                }
-                let value = slider.target;
-                self.commit_continuous_value(APPLET_BATTERY, value, now);
-            }
-            APPLET_WORKSPACES => {
-                let opening = self.live.panel_opening(APPLET_WORKSPACES);
-                let slider = &mut self.models.workspaces.slider;
-                if drag.dragging {
-                    slider.start_settle(now, &config, opening);
-                } else {
-                    let value = crate::panels::icon_centre_y_to_value(
-                        &config, &geometry, coord, 0.0, 100.0,
-                    );
-                    slider.click_value(value);
-                }
-                let value = slider.target;
-                self.commit_continuous_value(APPLET_WORKSPACES, value, now);
-            }
-            other => {
-                let count = self.models.step_emojis(other, &config).len().max(2);
-                let target = if drag.dragging {
-                    self.models
-                        .step_live(other)
-                        .map(|step| step.display)
-                        .unwrap_or(0.0)
-                } else {
-                    crate::applet_live::step_value_from_coord(&config, &geometry, coord, count)
-                }
-                .round()
-                .clamp(0.0, (count - 1) as f64) as usize;
-                let pins_menu = matches!(other, APPLET_WIFI | APPLET_BLUETOOTH | APPLET_SCREENGRAB)
-                    && self.step_selection_pins_menu(other, target);
-                if let Some(step) = self.models.step_live_mut(other) {
-                    step.start_snap(target, now, config.timing.step_snap.max(0.0));
-                }
-                if matches!(other, APPLET_WIFI | APPLET_BLUETOOTH | APPLET_SCREENGRAB) {
-                    if pins_menu {
-                        self.menus.option_pin = Some(other.to_string());
-                        self.live.cancel_leave(other);
-                    } else if self.menus.option_pin.as_deref() == Some(other) {
-                        self.menus.option_pin = None;
-                    }
+            if let Some((other, target)) = finish.step_target
+                && matches!(
+                    other.as_str(),
+                    APPLET_WIFI | APPLET_BLUETOOTH | APPLET_SCREENGRAB
+                )
+            {
+                if self.step_selection_pins_menu(&other, target) {
+                    self.live.cancel_leave(&other);
+                    self.menus.option_pin = Some(other);
+                } else if self.menus.option_pin.as_deref() == Some(other.as_str()) {
+                    self.menus.option_pin = None;
                 }
             }
         }
@@ -558,34 +436,15 @@ impl DockApp {
         let Some(drag) = self.models.pointer_drag.take() else {
             return;
         };
-        match drag.name.as_str() {
-            APPLET_VOLUME | APPLET_BRIGHTNESS => {
-                self.live_commits.cancel(&drag.name);
-                if let Some(applet) = self.live.applet_mut(&drag.name) {
-                    applet.end_drag();
-                    applet.display = drag.start_display;
-                    applet.target = drag.anchor_value;
-                    applet.reading = drag.anchor_value;
-                    if drag.name == APPLET_VOLUME {
-                        applet.muted = drag.start_muted;
-                    }
-                }
-            }
-            APPLET_BATTERY => {
-                let slider = &mut self.models.battery.slider;
-                slider.display = drag.start_display;
-                slider.target = (drag.start_display / slider.step).round() * slider.step;
-            }
-            APPLET_WORKSPACES => {
-                let slider = &mut self.models.workspaces.slider;
-                slider.display = drag.start_display;
-                slider.target = (drag.start_display / slider.step).round() * slider.step;
-            }
-            other => {
-                if let Some(step) = self.models.step_live_mut(other) {
-                    step.drag_to(drag.start_display);
-                }
-            }
+        if drag.name == APPLET_WORKSPACES {
+            crate::applet_live::cancel_workspace_panel_drag_state(&drag, &mut self.models);
+        } else {
+            let mut state = crate::applet_live::DragState {
+                live: &mut self.live,
+                models: &mut self.models,
+                live_commits: &mut self.live_commits,
+            };
+            crate::applet_live::cancel_panel_drag_state(&drag, &mut state);
         }
     }
     pub(super) fn apply_row_action(&mut self, action: RowAction, now_ms: f64) {

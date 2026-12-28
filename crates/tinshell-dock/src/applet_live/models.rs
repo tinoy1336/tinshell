@@ -506,6 +506,13 @@ impl LiveModels {
         actions
     }
     fn tick_state_timers(&mut self, config: &DockConfig, now: f64, vis: &TickVisibility) {
+        self.tick_continuous_timers(config, now, vis);
+        self.tick_battery_counter(now);
+        self.tick_media_progress(now);
+        self.tick_wifi_scan(now, vis.wifi);
+        self.tick_media_idle(config, now);
+    }
+    fn tick_continuous_timers(&mut self, config: &DockConfig, now: f64, vis: &TickVisibility) {
         // Continuous sliders only advance while their applets are painted.
         if vis.battery {
             self.battery.slider.tick(now, config);
@@ -514,7 +521,8 @@ impl LiveModels {
         if vis.workspaces {
             self.workspaces.slider.tick(now, config);
         }
-
+    }
+    fn tick_battery_counter(&mut self, now: f64) {
         // Battery charge counter and recording blink.
         if self.battery.charge_counter.active() {
             self.battery.counter = Some(self.battery.charge_counter.text(wall_epoch_seconds()));
@@ -524,49 +532,56 @@ impl LiveModels {
         if self.screengrab.recording {
             self.screengrab.blink_ms = (now - self.screengrab.start_ms.unwrap_or(now)).max(0.0);
         }
-
+    }
+    fn tick_media_progress(&mut self, now: f64) {
         // Media progress tick while playing. A closed ring updates on a
         // quantized slow cadence; an open panel animates smoothly.
-        let media_progress_active = self.media.playing
+        let active = self.media.playing
             && self.media.length_us > 0
             && !self.media.hidden
             && (self.media.visible || self.media.panel_open)
             && self.applet_visible(APPLET_MEDIA);
         let panel_changed = self.media.progress_panel_open != self.media.panel_open;
         self.media.progress_panel_open = self.media.panel_open;
-        if media_progress_active {
-            let interval = if self.media.panel_open {
-                MEDIA_PROGRESS_OPEN_MS
-            } else {
-                MEDIA_PROGRESS_CLOSED_MS
-            };
-            if self.media.progress_next_ms.is_none()
-                || panel_changed
-                || self
-                    .media
-                    .progress_next_ms
-                    .is_some_and(|deadline| now >= deadline)
-            {
-                self.media.progress_next_ms = Some(now + interval);
-            }
-        } else {
+        if !active {
             self.media.progress_next_ms = None;
+            return;
         }
-
-        // Wifi scan window and menu scan re-arm.
-        if vis.wifi
-            && let Some(deadline) = self.wifi.scan_deadline_ms
-            && now >= deadline
+        let interval = if self.media.panel_open {
+            MEDIA_PROGRESS_OPEN_MS
+        } else {
+            MEDIA_PROGRESS_CLOSED_MS
+        };
+        if self.media.progress_next_ms.is_none()
+            || panel_changed
+            || self
+                .media
+                .progress_next_ms
+                .is_some_and(|deadline| now >= deadline)
         {
-            if self.wifi.menu_scan {
-                self.wifi.scan_deadline_ms = Some(now + 2800.0);
-            } else {
-                self.wifi.scan_deadline_ms = None;
-                self.wifi.scanning = false;
-                self.wifi.step.set_spin(2, false, now);
-            }
+            self.media.progress_next_ms = Some(now + interval);
         }
-
+    }
+    fn tick_wifi_scan(&mut self, now: f64, visible: bool) {
+        // Wifi scan window and menu scan re-arm.
+        if !visible {
+            return;
+        }
+        let Some(deadline) = self.wifi.scan_deadline_ms else {
+            return;
+        };
+        if now < deadline {
+            return;
+        }
+        if self.wifi.menu_scan {
+            self.wifi.scan_deadline_ms = Some(now + 2800.0);
+        } else {
+            self.wifi.scan_deadline_ms = None;
+            self.wifi.scanning = false;
+            self.wifi.step.set_spin(2, false, now);
+        }
+    }
+    fn tick_media_idle(&mut self, config: &DockConfig, now: f64) {
         // Media idle overflow.
         if !self.media.playing
             && !self.media.no_player
