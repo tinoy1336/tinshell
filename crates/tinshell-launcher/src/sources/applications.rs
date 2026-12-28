@@ -411,23 +411,135 @@ pub fn supports_files(entry: &AppEntry) -> bool {
         .any(|token| token == "%f" || token == "%F" || token.contains("%f") || token.contains("%F"))
 }
 
+/// Shell apps that have file-specific suggestion rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellFileApp {
+    Annotate,
+    Files,
+    Media,
+    Notes,
+}
+
+impl ShellFileApp {
+    fn for_entry(entry: &AppEntry) -> Option<Self> {
+        let id = entry.desktop_id.as_str();
+        if id.ends_with("tinshell-annotate.desktop") {
+            return Some(Self::Annotate);
+        }
+        if id.ends_with("tinshell-files.desktop") {
+            return Some(Self::Files);
+        }
+        if id.ends_with("tinshell-media.desktop") {
+            return Some(Self::Media);
+        }
+        if id.ends_with("tinshell-notes.desktop") {
+            return Some(Self::Notes);
+        }
+        match entry.name.trim().to_ascii_lowercase().as_str() {
+            "tinshell annotate" => Some(Self::Annotate),
+            "tinshell files" => Some(Self::Files),
+            "tinshell media" => Some(Self::Media),
+            "tinshell notes" => Some(Self::Notes),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Annotate => "tinshell annotate",
+            Self::Files => "tinshell files",
+            Self::Media => "tinshell media",
+            Self::Notes => "tinshell notes",
+        }
+    }
+
+    fn handles(self, mime: &str) -> bool {
+        match self {
+            Self::Annotate => is_annotatable_image(mime),
+            Self::Files => mime == "inode/directory",
+            Self::Media => is_media_mime(mime),
+            Self::Notes => is_note_mime(mime),
+        }
+    }
+}
+
+/// Display label for a desktop entry, keeping the tinshell brand lowercase.
+pub fn display_name(entry: &AppEntry) -> String {
+    if let Some(app) = ShellFileApp::for_entry(entry) {
+        return app.label().to_string();
+    }
+    if entry.display.is_empty() {
+        entry.name.clone()
+    } else {
+        entry.display.clone()
+    }
+}
+
+fn entry_declares_mime(entry: &AppEntry, mime: &str) -> bool {
+    entry
+        .mime_type
+        .split(';')
+        .any(|candidate| candidate.trim() == mime)
+}
+
+fn is_note_mime(mime: &str) -> bool {
+    matches!(mime, "text/markdown" | "text/x-markdown" | "text/plain")
+}
+
+fn is_annotatable_image(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/png"
+            | "image/jpeg"
+            | "image/jpg"
+            | "image/gif"
+            | "image/webp"
+            | "image/bmp"
+            | "image/tiff"
+            | "image/x-icon"
+            | "image/vnd.microsoft.icon"
+    )
+}
+
+fn is_media_mime(mime: &str) -> bool {
+    mime.starts_with("image/")
+        || mime.starts_with("audio/")
+        || mime.starts_with("video/")
+        || matches!(
+            mime,
+            "application/ogg" | "application/x-ogg" | "application/x-matroska"
+        )
+}
+
+/// Whether an app genuinely handles this file's content type.
+fn entry_handles_file(entry: &AppEntry, mime: &str) -> bool {
+    if let Some(app) = ShellFileApp::for_entry(entry) {
+        return app.handles(mime) || entry_declares_mime(entry, mime);
+    }
+    entry_declares_mime(entry, mime)
+}
+
 /// Rows for applications that accept a file, relevance sorted.
 pub fn file_rows(index: &AppIndex, path: &str, content_type: Option<&str>) -> Vec<LauncherRow> {
+    let Some(content_type) = content_type else {
+        return Vec::new();
+    };
+    let default_handler = index
+        .handler_for_mime(content_type)
+        .map(|entry| entry.desktop_id.as_str());
     let relevance = |entry: &AppEntry| -> u8 {
-        if let Some(content_type) = content_type
-            && entry
-                .mime_type
-                .split(';')
-                .any(|mime| mime.trim() == content_type)
-        {
-            return 0;
+        if entry_declares_mime(entry, content_type) {
+            0
+        } else {
+            1
         }
-        if entry.mime_type.is_empty() { 1 } else { 2 }
     };
     let mut entries: Vec<&AppEntry> = index
         .entries
         .iter()
         .filter(|entry| supports_files(entry))
+        .filter(|entry| entry_handles_file(entry, content_type))
+        .filter(|entry| default_handler != Some(entry.desktop_id.as_str()))
         .collect();
     entries.sort_by_key(|entry| relevance(entry));
     entries
@@ -444,7 +556,7 @@ pub fn file_rows(index: &AppIndex, path: &str, content_type: Option<&str>) -> Ve
                 .unwrap_or_else(|| "application-x-executable".to_string());
             let mut row = LauncherRow::new(
                 format!("file:{}:{}", entry.desktop_id, path),
-                format!("Open with {}", entry.display),
+                format!("Open with {}", display_name(entry)),
                 RowCategory::App,
             )
             .description(basename)
@@ -503,11 +615,7 @@ impl AppIndex {
             .icon_name
             .clone()
             .unwrap_or_else(|| "application-x-executable".to_string());
-        let title = if entry.display.is_empty() {
-            entry.name.clone()
-        } else {
-            entry.display.clone()
-        };
+        let title = display_name(entry);
         let mut row =
             LauncherRow::new(format!("app:{}", entry.desktop_id), title, RowCategory::App)
                 .with_description(
@@ -625,11 +733,113 @@ mod tests {
         let no_file = command_for(editor, None).unwrap();
         assert!(!no_file.contains("a b"));
         let rows = file_rows(&index, "/tmp/a b.txt", Some("text/plain"));
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].title, "Open with Text Editor");
-        assert_eq!(rows[0].description.as_deref(), Some("a b.txt"));
-        assert_eq!(rows[1].title, "Open with Firefox");
+        assert!(rows.is_empty());
         let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    fn shell_file_fixture() -> (PathBuf, PathBuf) {
+        let apps = fixture_dir();
+        fs::write(
+            apps.join("markdown-editor.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Markdown Editor\nExec=markdown-editor %f\nMimeType=text/markdown;\n",
+        )
+        .unwrap();
+        fs::write(
+            apps.join("other.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Text Viewer\nExec=text-viewer %f\nMimeType=text/plain;\n",
+        )
+        .unwrap();
+        fs::write(
+            apps.join("player.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Other Player\nExec=other-player %f\nMimeType=audio/mpeg;\n",
+        )
+        .unwrap();
+        fs::write(
+            apps.join("nautilus.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Other Files\nExec=nautilus %f\nMimeType=inode/directory;\n",
+        )
+        .unwrap();
+        fs::write(
+            apps.join("tinshell-annotate.desktop"),
+            "[Desktop Entry]\nType=Application\nName=TINSHELL Annotate\nExec=/repo/scripts/ensure-annotate-open.sh %f\n",
+        )
+        .unwrap();
+        fs::write(
+            apps.join("tinshell-files.desktop"),
+            "[Desktop Entry]\nType=Application\nName=TINSHELL Files\nExec=/repo/scripts/ensure-files-open.sh %f\nMimeType=inode/directory;\n",
+        )
+        .unwrap();
+        fs::write(
+            apps.join("tinshell-media.desktop"),
+            "[Desktop Entry]\nType=Application\nName=TINSHELL Media\nExec=/repo/scripts/ensure-media-open.sh --new %f\nMimeType=image/png;audio/mpeg;video/mp4;\n",
+        )
+        .unwrap();
+        fs::write(
+            apps.join("tinshell-notes.desktop"),
+            "[Desktop Entry]\nType=Application\nName=TINSHELL Notes\nExec=/repo/scripts/ensure-notes-open.sh %f\nMimeType=text/markdown;\n",
+        )
+        .unwrap();
+        let mimeapps = apps.parent().unwrap().join("mimeapps.list");
+        fs::write(
+            &mimeapps,
+            "[Default Applications]\ntext/html=firefox.desktop\ntext/plain=editor.desktop\ntext/markdown=markdown-editor.desktop\nimage/png=tinshell-media.desktop\naudio/mpeg=player.desktop\ninode/directory=nautilus.desktop\n",
+        )
+        .unwrap();
+        (apps, mimeapps)
+    }
+
+    fn file_row_titles(index: &AppIndex, path: &str, content_type: Option<&str>) -> Vec<String> {
+        file_rows(index, path, content_type)
+            .into_iter()
+            .map(|row| row.title)
+            .collect()
+    }
+
+    #[test]
+    fn file_rows_offer_only_apps_compatible_with_content_type() {
+        let (apps, mimeapps) = shell_file_fixture();
+        let index = AppIndex::from_dir_with_mimeapps(&apps, std::slice::from_ref(&mimeapps));
+        assert!(file_row_titles(&index, "/tmp/page.html", Some("text/html")).is_empty());
+        assert_eq!(
+            file_row_titles(&index, "/tmp/note.md", Some("text/markdown")),
+            vec!["Open with tinshell notes"]
+        );
+        assert_eq!(
+            file_row_titles(&index, "/tmp/note.txt", Some("text/plain")),
+            vec!["Open with Text Viewer", "Open with tinshell notes"]
+        );
+        assert_eq!(
+            file_row_titles(&index, "/tmp/shot.png", Some("image/png")),
+            vec!["Open with tinshell annotate"]
+        );
+        assert_eq!(
+            file_row_titles(&index, "/tmp/song.mp3", Some("audio/mpeg")),
+            vec!["Open with tinshell media"]
+        );
+        assert_eq!(
+            file_row_titles(&index, "/tmp/folder", Some("inode/directory")),
+            vec!["Open with tinshell files"]
+        );
+        assert!(
+            file_row_titles(&index, "/tmp/blob.bin", Some("application/octet-stream")).is_empty()
+        );
+        assert!(file_row_titles(&index, "/tmp/plain", None).is_empty());
+
+        fs::write(
+            &mimeapps,
+            "[Default Applications]\nimage/png=tinshell-media.desktop\ninode/directory=tinshell-files.desktop\n",
+        )
+        .unwrap();
+        let index = AppIndex::from_dir_with_mimeapps(&apps, &[mimeapps]);
+        assert_eq!(
+            file_row_titles(&index, "/tmp/folder", Some("inode/directory")),
+            vec!["Open with Other Files"]
+        );
+        assert_eq!(
+            file_row_titles(&index, "/tmp/shot.png", Some("image/png")),
+            vec!["Open with tinshell annotate"]
+        );
+        let _ = fs::remove_dir_all(apps.parent().unwrap());
     }
 
     #[test]
@@ -653,6 +863,7 @@ mod tests {
         };
         assert_eq!(desktop_id, "annotate.desktop");
         assert_eq!(command, "'/repo/scripts/ensure-annotate-open.sh'");
+        assert_eq!(rows[0].title, "tinshell annotate");
         let _ = fs::remove_dir_all(dir.parent().unwrap());
     }
 

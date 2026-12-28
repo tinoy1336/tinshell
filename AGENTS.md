@@ -1349,6 +1349,13 @@ Launcher:
   `window_content_generation` invalidates frames when visible content changes
   without changing the extent. Rendering at a stale larger allocation paints
   only the content card, leaving no stale panel space.
+- Path rows keep the default-handler `Open — <path>` row first. File
+  suggestions offer only apps compatible with the file kind: `tinshell notes`
+  for markdown and plain-text notes, `tinshell annotate` for editable images,
+  `tinshell media` for image, audio and video files, and `tinshell files` for
+  directories. The default handler's own suggestion row is omitted, and apps
+  whose declared MIME types do not match the content are not suggested. HTML
+  files therefore show only the default browser row.
 
 Notes, files, annotate and media:
 
@@ -2286,6 +2293,11 @@ Use Canadian English: colour, behaviour, favour, honour, neighbour, centre,
 grey, cancelled, labelled, dialogue, catalogue, defence, licence; use -ize
 endings, never -ise. Write "artifact". Keep API names, protocol names, CSS and
 GTK keys, and identifiers exactly as their owners define them.
+
+Write the project name lowercase as `tinshell` in prose, UI labels, window
+titles and docs. Keep uppercase only for environment variables and identifiers
+as their owners define them, such as `TINSHELL_*` variables and protocol keys.
+Right: `tinshell annotate`. Wrong: `TINSHELL Annotate`.
 
 Commit messages use `type(scope): lowercase imperative subject`, at most 100
 columns, no trailing period. The body explains why the change is needed in

@@ -7,7 +7,7 @@ use crate::combiner::SourceContext;
 use crate::path_util::{expand_path_in, is_glob_query, is_path_shaped};
 use crate::types::{LauncherRow, LauncherSource, RowAction, RowCategory};
 
-use super::applications::{AppIndex, file_rows};
+use super::applications::{AppIndex, display_name, file_rows};
 use super::xdg_row::xdg_open_row;
 
 /// File kind used by the path source.
@@ -67,13 +67,7 @@ pub fn content_type_for(path: &str) -> Option<String> {
 
 /// Handler name for a content type, or null when nothing handles it.
 fn handler_name(index: &AppIndex, content_type: &str) -> Option<String> {
-    index.handler_for_mime(content_type).map(|entry| {
-        if entry.name.is_empty() {
-            entry.display.clone()
-        } else {
-            entry.name.clone()
-        }
-    })
+    index.handler_for_mime(content_type).map(display_name)
 }
 
 fn description(index: &AppIndex, is_directory: bool, content_type: Option<&str>) -> String {
@@ -174,7 +168,7 @@ pub fn path_rows(input: &str, ctx: &SourceContext<'_>) -> Vec<LauncherRow> {
     };
     if kind == FileKind::Directory {
         let description = description(ctx.apps, true, Some("inode/directory"));
-        return vec![xdg_open_row(
+        let mut rows = vec![xdg_open_row(
             &path,
             None,
             description,
@@ -182,6 +176,8 @@ pub fn path_rows(input: &str, ctx: &SourceContext<'_>) -> Vec<LauncherRow> {
             RowCategory::Path,
             false,
         )];
+        rows.extend(file_rows(ctx.apps, &path, Some("inode/directory")));
+        return rows;
     }
     let content_type = content_type_for(&path);
     let description = description(ctx.apps, false, content_type.as_deref());
@@ -262,5 +258,59 @@ mod tests {
             "open with Firefox"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn html_path_row_lists_only_default_browser() {
+        let mut fixture = crate::combiner::test_support::Fixture::new("path-html");
+        let apps = fixture.dir.join("apps");
+        std::fs::write(
+            apps.join("firefox.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Firefox\nMimeType=text/html;\nExec=firefox %f\n",
+        )
+        .unwrap();
+        std::fs::write(
+            apps.join("tinshell-annotate.desktop"),
+            "[Desktop Entry]\nType=Application\nName=TINSHELL Annotate\nExec=/repo/scripts/ensure-annotate-open.sh %f\n",
+        )
+        .unwrap();
+        std::fs::write(
+            apps.join("tinshell-files.desktop"),
+            "[Desktop Entry]\nType=Application\nName=TINSHELL Files\nMimeType=inode/directory;\nExec=/repo/scripts/ensure-files-open.sh %f\n",
+        )
+        .unwrap();
+        std::fs::write(
+            apps.join("tinshell-media.desktop"),
+            "[Desktop Entry]\nType=Application\nName=TINSHELL Media\nMimeType=image/png;audio/mpeg;video/mp4;\nExec=/repo/scripts/ensure-media-open.sh --new %f\n",
+        )
+        .unwrap();
+        std::fs::write(
+            apps.join("tinshell-notes.desktop"),
+            "[Desktop Entry]\nType=Application\nName=TINSHELL Notes\nMimeType=text/markdown;\nExec=/repo/scripts/ensure-notes-open.sh %f\n",
+        )
+        .unwrap();
+        let mimeapps = fixture.dir.join("mimeapps.list");
+        std::fs::write(
+            &mimeapps,
+            "[Default Applications]\ntext/html=firefox.desktop\ninode/directory=tinshell-files.desktop\n",
+        )
+        .unwrap();
+        fixture.apps = AppIndex::from_dir_with_mimeapps(&apps, &[mimeapps]);
+        std::fs::create_dir_all(fixture.dir.join("home/folder")).unwrap();
+        std::fs::write(fixture.dir.join("home/page.html"), "<html></html>").unwrap();
+        let ctx = fixture.context(&[]);
+        let rows = path_rows("~/page.html", &ctx);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].title,
+            format!("Open — {}", fixture.dir.join("home/page.html").display())
+        );
+        assert_eq!(rows[0].description.as_deref(), Some("open with Firefox"));
+        let dir_rows = path_rows("~/folder", &ctx);
+        assert_eq!(dir_rows.len(), 1);
+        assert_eq!(
+            dir_rows[0].description.as_deref(),
+            Some("open with tinshell files")
+        );
     }
 }
