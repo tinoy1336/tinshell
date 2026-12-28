@@ -1,19 +1,18 @@
 //! Dialog frontend interface and the live window-backed implementation.
 
 use std::path::PathBuf;
-
-use tinshell_app::{AxisSource, KeyModifiers, PointerKind, WindowEvent};
-use tinshell_draw::Point;
-use tinshell_ui::input::{Key, Modifiers};
+use tinshell_ui::PRIMARY_POINTER_BUTTON;
 use tinshell_ui::scroll::ScrollSource;
+
+use tinshell_app::{KeyModifiers, PointerKind, WindowEvent};
+use tinshell_draw::Point;
+use tinshell_ui::input::Key;
 
 use crate::dialog::{
     ApprovePayload, ApproveResult, ChoicePayload, ConfirmPayload, FormPayload, PromptRequest,
 };
 use crate::state::{DialogController, DialogState, PromptFailure, PromptOutcome};
 use crate::worker::{BackgroundDispatcher, SystemDispatcher};
-
-const PRIMARY_POINTER_BUTTON: u32 = 0x110;
 
 /// Final output of one dialog command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,24 +137,6 @@ pub fn map_key(keysym: Option<u32>, utf8: Option<&str>) -> Option<Key> {
 }
 
 /// Map runtime key modifiers into UI modifiers.
-pub fn map_modifiers(modifiers: &KeyModifiers) -> Modifiers {
-    Modifiers {
-        shift: modifiers.shift,
-        ctrl: modifiers.ctrl,
-        alt: modifiers.alt,
-        super_key: modifiers.super_key,
-    }
-}
-
-fn map_axis_source(source: AxisSource) -> ScrollSource {
-    match source {
-        AxisSource::Wheel => ScrollSource::Wheel,
-        AxisSource::Finger => ScrollSource::Finger,
-        AxisSource::Continuous => ScrollSource::Continuous,
-        AxisSource::Unknown => ScrollSource::Unknown,
-    }
-}
-
 fn outcome_answer(outcome: PromptOutcome) -> Result<PromptAnswer, PromptFailure> {
     match outcome {
         PromptOutcome::Text(text) => Ok(PromptAnswer::Text(text)),
@@ -328,109 +309,134 @@ impl PromptBackend for LivePromptBackend {
                 pressed,
                 modifiers,
                 ..
-            } => {
-                if !*pressed {
-                    return false;
-                }
-                self.controller.state_mut().cancel_choice_flick();
-                let mapped = map_modifiers(modifiers);
-                let plain = !mapped.ctrl && !mapped.alt && !mapped.super_key;
-                if plain
-                    && let Some(text) = utf8.as_deref()
-                    && text.chars().count() > 1
-                    && text.chars().all(|ch| !ch.is_control())
-                {
-                    let _ = self.controller.state_mut().type_text(text);
-                    self.collect_outcome();
-                    return true;
-                }
-                let Some(key) = map_key(*keysym, utf8.as_deref()) else {
-                    return false;
-                };
-                let result = self.controller.key(key, mapped, now_ms);
-                self.record(result)
-            }
+            } => self.handle_key_event(*keysym, utf8.as_deref(), *pressed, modifiers, now_ms),
             WindowEvent::Pointer { kind, x, y, .. } => {
-                let point = Point::new(*x, *y);
-                match kind {
-                    PointerKind::Enter | PointerKind::Motion => {
-                        let state = self.controller.state_mut();
-                        state.pointer_move(point);
-                        true
-                    }
-                    PointerKind::Leave => {
-                        self.controller.state_mut().pointer_leave();
-                        true
-                    }
-                    PointerKind::Press(button) if *button == PRIMARY_POINTER_BUTTON => {
-                        self.controller.state_mut().cancel_choice_flick();
-                        self.controller.state_mut().pointer_move(point);
-                        let result = self.controller.click(point, now_ms);
-                        self.record(result)
-                    }
-                    PointerKind::Press(button) if *button == 0x111 || *button == 3 => {
-                        self.controller.state_mut().cancel_choice_flick();
-                        self.controller.state_mut().pointer_move(point);
-                        self.controller.state_mut().secondary_click(point)
-                    }
-                    PointerKind::Release(button) if *button == PRIMARY_POINTER_BUTTON => {
-                        self.controller.state_mut().pointer_release();
-                        false
-                    }
-                    PointerKind::Axis { dy, .. } if *dy != 0.0 => {
-                        self.controller.state_mut().pointer_move(point);
-                        let _ = self.controller.state_mut().flick_scroll(
-                            point,
-                            0.0,
-                            *dy,
-                            ScrollSource::Wheel,
-                            false,
-                            now_ms,
-                        );
-                        true
-                    }
-                    PointerKind::ScrollAxis {
-                        dx,
-                        dy,
-                        source,
-                        stop,
-                        timestamp_ms,
-                    } => {
-                        self.controller.state_mut().pointer_move(point);
-                        self.controller.state_mut().flick_scroll(
-                            point,
-                            *dx,
-                            *dy,
-                            map_axis_source(*source),
-                            *stop,
-                            *timestamp_ms,
-                        )
-                    }
-                    _ => false,
-                }
+                self.handle_pointer_event(kind, *x, *y, now_ms)
             }
             WindowEvent::Touch { phase, x, y, .. } => {
-                use tinshell_app::TouchPhase;
-                let point = Point::new(*x, *y);
-                match phase {
-                    TouchPhase::Down => {
-                        self.controller.state_mut().cancel_choice_flick();
-                        self.controller.state_mut().pointer_move(point);
-                        true
-                    }
-                    TouchPhase::Up => {
-                        let result = self.controller.click(point, now_ms);
-                        self.controller.state_mut().pointer_release();
-                        self.record(result)
-                    }
-                    TouchPhase::Cancel => {
-                        self.controller.state_mut().pointer_leave();
-                        true
-                    }
-                    TouchPhase::Motion => false,
-                }
+                self.handle_touch_event(*phase, *x, *y, now_ms)
             }
             _ => false,
+        }
+    }
+}
+
+impl LivePromptBackend {
+    fn handle_key_event(
+        &mut self,
+        keysym: Option<u32>,
+        utf8: Option<&str>,
+        pressed: bool,
+        modifiers: &KeyModifiers,
+        now_ms: u64,
+    ) -> bool {
+        if !pressed {
+            return false;
+        }
+        self.controller.state_mut().cancel_choice_flick();
+        let mapped = tinshell_ui::Modifiers::from(modifiers);
+        let plain = !mapped.ctrl && !mapped.alt && !mapped.super_key;
+        if plain
+            && let Some(text) = utf8
+            && text.chars().count() > 1
+            && text.chars().all(|ch| !ch.is_control())
+        {
+            let _ = self.controller.state_mut().type_text(text);
+            self.collect_outcome();
+            return true;
+        }
+        let Some(key) = map_key(keysym, utf8) else {
+            return false;
+        };
+        let result = self.controller.key(key, mapped, now_ms);
+        self.record(result)
+    }
+
+    fn handle_pointer_event(&mut self, kind: &PointerKind, x: f64, y: f64, now_ms: u64) -> bool {
+        let point = Point::new(x, y);
+        match kind {
+            PointerKind::Enter | PointerKind::Motion => {
+                let state = self.controller.state_mut();
+                state.pointer_move(point);
+                true
+            }
+            PointerKind::Leave => {
+                self.controller.state_mut().pointer_leave();
+                true
+            }
+            PointerKind::Press(button) if *button == PRIMARY_POINTER_BUTTON => {
+                self.controller.state_mut().cancel_choice_flick();
+                self.controller.state_mut().pointer_move(point);
+                let result = self.controller.click(point, now_ms);
+                self.record(result)
+            }
+            PointerKind::Press(button) if *button == 0x111 || *button == 3 => {
+                self.controller.state_mut().cancel_choice_flick();
+                self.controller.state_mut().pointer_move(point);
+                self.controller.state_mut().secondary_click(point)
+            }
+            PointerKind::Release(button) if *button == PRIMARY_POINTER_BUTTON => {
+                self.controller.state_mut().pointer_release();
+                false
+            }
+            PointerKind::Axis { dy, .. } if *dy != 0.0 => {
+                self.controller.state_mut().pointer_move(point);
+                let _ = self.controller.state_mut().flick_scroll(
+                    point,
+                    0.0,
+                    *dy,
+                    ScrollSource::Wheel,
+                    false,
+                    now_ms,
+                );
+                true
+            }
+            PointerKind::ScrollAxis {
+                dx,
+                dy,
+                source,
+                stop,
+                timestamp_ms,
+            } => {
+                self.controller.state_mut().pointer_move(point);
+                self.controller.state_mut().flick_scroll(
+                    point,
+                    *dx,
+                    *dy,
+                    tinshell_ui::scroll::ScrollSource::from(*source),
+                    *stop,
+                    *timestamp_ms,
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_touch_event(
+        &mut self,
+        phase: tinshell_app::TouchPhase,
+        x: f64,
+        y: f64,
+        now_ms: u64,
+    ) -> bool {
+        use tinshell_app::TouchPhase;
+        let point = Point::new(x, y);
+        match phase {
+            TouchPhase::Down => {
+                self.controller.state_mut().cancel_choice_flick();
+                self.controller.state_mut().pointer_move(point);
+                true
+            }
+            TouchPhase::Up => {
+                let result = self.controller.click(point, now_ms);
+                self.controller.state_mut().pointer_release();
+                self.record(result)
+            }
+            TouchPhase::Cancel => {
+                self.controller.state_mut().pointer_leave();
+                true
+            }
+            TouchPhase::Motion => false,
         }
     }
 }

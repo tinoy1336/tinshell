@@ -64,14 +64,18 @@ impl MediaApp {
         id
     }
 
-    pub fn open_path(&mut self, path: Option<&str>) -> Result<(), String> {
-        let resolved = match path {
+    fn resolve_open_target(&self, path: Option<&str>) -> Result<Option<String>, String> {
+        match path {
             Some(target) => match resolve_target(target, &self.env.paths.home) {
-                Target::Resolved(path) => Some(path),
-                Target::Refused(reason) => return Err(reason),
+                Target::Resolved(path) => Ok(Some(path)),
+                Target::Refused(reason) => Err(reason),
             },
-            None => None,
-        };
+            None => Ok(None),
+        }
+    }
+
+    pub fn open_path(&mut self, path: Option<&str>) -> Result<(), String> {
+        let resolved = self.resolve_open_target(path)?;
         if let Some(index) = self.active_index() {
             let id = self.windows[index].id;
             self.focus_id(id);
@@ -112,13 +116,7 @@ impl MediaApp {
     /// Open a path through the deferred background loader used by commands
     /// and cold-start arguments.
     pub fn open_path_deferred(&mut self, path: Option<&str>) -> Result<(), String> {
-        let resolved = match path {
-            Some(target) => match resolve_target(target, &self.env.paths.home) {
-                Target::Resolved(path) => Some(path),
-                Target::Refused(reason) => return Err(reason),
-            },
-            None => None,
-        };
+        let resolved = self.resolve_open_target(path)?;
         if let Some(index) = self.active_index() {
             let id = self.windows[index].id;
             self.focus_id(id);
@@ -136,13 +134,7 @@ impl MediaApp {
 
     /// Create one window and start its deferred background load.
     pub fn new_surface_deferred(&mut self, path: Option<&str>) -> Result<(), String> {
-        let resolved = match path {
-            Some(target) => match resolve_target(target, &self.env.paths.home) {
-                Target::Resolved(path) => Some(path),
-                Target::Refused(reason) => return Err(reason),
-            },
-            None => None,
-        };
+        let resolved = self.resolve_open_target(path)?;
         let id = self.create_window(None, None);
         if let Some(path) = resolved {
             self.begin_media_load(id, path, false)?;
@@ -269,16 +261,18 @@ impl MediaApp {
                     zoom,
                     animation_frame,
                 }) => {
-                    window.state.apply_prepared_viewer(
-                        &path,
-                        ring,
-                        ring_path,
-                        ring_index,
-                        animation,
-                        animation_frame,
-                        img_w,
-                        img_h,
-                    );
+                    window
+                        .state
+                        .apply_prepared_viewer(crate::window::PreparedViewer {
+                            path: &path,
+                            ring,
+                            ring_path,
+                            ring_index,
+                            animation,
+                            animation_frame,
+                            img_w,
+                            img_h,
+                        });
                     window.state.zoom = zoom.to_zoom();
                     window.state.time_pos = None;
                     window.state.duration = None;
@@ -291,9 +285,18 @@ impl MediaApp {
                     window.still_surface = None;
                 }
                 None if mode == MediaWindowMode::Viewer => {
-                    window.state.apply_prepared_viewer(
-                        &path, ring, ring_path, ring_index, animation, None, img_w, img_h,
-                    );
+                    window
+                        .state
+                        .apply_prepared_viewer(crate::window::PreparedViewer {
+                            path: &path,
+                            ring,
+                            ring_path,
+                            ring_index,
+                            animation,
+                            animation_frame: None,
+                            img_w,
+                            img_h,
+                        });
                     window.pipeline.clear_playlist();
                     window.state.time_pos = None;
                     window.state.duration = None;
@@ -610,7 +613,7 @@ impl MediaApp {
 
     /// Refresh config-derived footer and seek state on every open window.
     pub fn refresh_view(&mut self) {
-        self.render_style = MediaStyle::from_store(&self.config);
+        self.render_style = CardStyle::from_store(&self.config);
         self.poll_interval_ms = PipelineConfig::from_store(&self.config).poll_interval_ms;
         self.next_poll_ms = self.now_ms + self.poll_interval_ms;
         self.frame_counter = self.frame_counter.wrapping_add(1);

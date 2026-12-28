@@ -222,6 +222,18 @@ pub struct ScrubUpdate {
     pub rate: Option<f64>,
 }
 
+/// Background-prepared viewer content applied to a restored window.
+pub struct PreparedViewer<'a> {
+    pub path: &'a str,
+    pub ring: Vec<String>,
+    pub ring_path: Option<String>,
+    pub ring_index: isize,
+    pub animation: Option<AnimatedPlayer>,
+    pub animation_frame: Option<u64>,
+    pub img_w: u32,
+    pub img_h: u32,
+}
+
 /// Per-window live state. The pipeline owns transport truth; this state
 /// mirrors what the window shows.
 #[derive(Debug)]
@@ -385,18 +397,17 @@ impl MediaWindowState {
     }
 
     /// Apply a background-prepared viewer still or animation.
-    #[allow(clippy::too_many_arguments)]
-    pub fn apply_prepared_viewer(
-        &mut self,
-        path: &str,
-        ring: Vec<String>,
-        ring_path: Option<String>,
-        ring_index: isize,
-        animation: Option<AnimatedPlayer>,
-        animation_frame: Option<u64>,
-        img_w: u32,
-        img_h: u32,
-    ) {
+    pub fn apply_prepared_viewer(&mut self, prepared: PreparedViewer<'_>) {
+        let PreparedViewer {
+            path,
+            ring,
+            ring_path,
+            ring_index,
+            animation,
+            animation_frame,
+            img_w,
+            img_h,
+        } = prepared;
         self.loading = false;
         self.loading_frame = 0;
         self.ring = ring;

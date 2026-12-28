@@ -171,11 +171,13 @@ fn draw_status(
                 right - menu.emoji_size / 2.0,
                 centre_y,
                 glyph,
-                &config.fonts.family,
-                menu.emoji_size,
-                colour,
-                TextStyleWeight::Normal,
-                None,
+                &tinshell_draw::GlyphStyle {
+                    family: &config.fonts.family,
+                    size_px: menu.emoji_size,
+                    colour,
+                    weight: TextStyleWeight::Normal,
+                    shadow: None,
+                },
             );
         }
         MenuStatus::Text(text) => {
@@ -229,11 +231,13 @@ pub fn draw_menu(config: &SliceConfig, canvas: &Canvas, state: &MenuState) {
             glyph_cx,
             centre_y,
             &row.leading,
-            &config.fonts.family,
-            menu.emoji_size,
-            glyph_colour,
-            TextStyleWeight::Normal,
-            None,
+            &tinshell_draw::GlyphStyle {
+                family: &config.fonts.family,
+                size_px: menu.emoji_size,
+                colour: glyph_colour,
+                weight: TextStyleWeight::Normal,
+                shadow: None,
+            },
         );
         let label_x = rect.x + ROW_L + menu.emoji_size + ROW_GLYPH_GAP;
         let label_style = TextStyle::new(menu.font_size, glyph_colour).bold();

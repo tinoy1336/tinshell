@@ -1,10 +1,10 @@
 use super::*;
-use crate::base64;
 use crate::system::{PasswordValidator, SudoProbe};
 use serde_json::json;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use tinshell_app::base64;
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 

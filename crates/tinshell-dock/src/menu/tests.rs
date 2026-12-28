@@ -547,13 +547,15 @@ fn menu_render_scales_alpha_with_opacity_and_suppresses_zero() {
     let render = |opacity: f64| {
         let surface = render_menu_surface_in(
             &config,
-            &model.rows,
-            panel,
-            0.0,
-            1.0,
-            0.0,
-            &scrollbar,
-            opacity,
+            &MenuSurface {
+                rows: &model.rows,
+                panel,
+                scroll: 0.0,
+                scale: 1.0,
+                spinner_angle: 0.0,
+                scrollbar: &scrollbar,
+                opacity,
+            },
         )
         .unwrap();
         surface_rgba(&surface)

@@ -6,7 +6,6 @@ pub mod capture;
 pub mod commands;
 pub mod config;
 pub mod gif;
-pub mod md5;
 pub mod picker;
 pub mod preview;
 pub mod store;

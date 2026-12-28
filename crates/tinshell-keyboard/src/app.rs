@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
+use tinshell_app::session::HYPRCTL_TIMEOUT_MS;
 
 use cairo::ImageSurface;
 use serde_json::Value;
@@ -32,9 +33,6 @@ use crate::style;
 use crate::tablet::{TabletFallback, TabletOverride, TabletWatchdog};
 use tinshell_applets::domains::events::WakeFlag;
 use tinshell_applets::domains::tablet::{TabletSubscription, subscribe_tablet_helper};
-
-/// Failure of a probe command.
-const HYPRCTL_TIMEOUT_MS: u64 = 3_000;
 
 /// Monitor information read from the compositor.
 #[derive(Debug, Clone, PartialEq)]

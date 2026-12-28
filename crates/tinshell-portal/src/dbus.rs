@@ -667,11 +667,16 @@ impl PortalDbus {
                     mode,
                     handle,
                     app_id,
-                    parent,
-                    title,
+                    crate::request::RequestWindow {
+                        parent_window: parent,
+
+                        title,
+                    },
                     &options,
-                    sender,
-                    message.serial,
+                    crate::request::ReplyTarget {
+                        destination: sender,
+                        reply_serial: message.serial,
+                    },
                 )
                 .map_err(DbusError::Backend)?;
             return Ok(());

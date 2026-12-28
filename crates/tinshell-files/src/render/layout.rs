@@ -103,15 +103,32 @@ impl BrowserLayout {
     /// Hit map for controls, path segments, rows and the list scroll area.
     pub fn hit_map(&self, window: &BrowserWindow) -> HitMap {
         let mut map = HitMap::new();
-        if let Some(list) = self.list
-            && !window.rows.is_empty()
-        {
-            map.push(HitRegion::new(WidgetId(10), list).scrollable());
-            for index in self.visible_row_range(window) {
-                let row = row_rect(list, index, window.scroll.offset);
-                map.push(HitRegion::new(WidgetId(1000 + index as u64), row));
-            }
+        self.push_list_row_hits(&mut map, window);
+        self.push_preview_hits(&mut map);
+        self.push_status_hits(&mut map, window);
+        self.push_header_hits(&mut map);
+        self.push_path_and_column_hits(&mut map, window);
+        self.push_breadcrumb_row_hits(&mut map, window);
+        self.push_scrollbar_hits(&mut map, window);
+        self.push_confirm_popup_hits(&mut map);
+        map
+    }
+
+    fn push_list_row_hits(&self, map: &mut HitMap, window: &BrowserWindow) {
+        let Some(list) = self.list else {
+            return;
+        };
+        if window.rows.is_empty() {
+            return;
         }
+        map.push(HitRegion::new(WidgetId(10), list).scrollable());
+        for index in self.visible_row_range(window) {
+            let row = row_rect(list, index, window.scroll.offset);
+            map.push(HitRegion::new(WidgetId(1000 + index as u64), row));
+        }
+    }
+
+    fn push_preview_hits(&self, map: &mut HitMap) {
         if let Some(preview) = &self.preview
             && let Some(details) = preview.details
             && details.width > 0.0
@@ -133,6 +150,9 @@ impl BrowserLayout {
         {
             map.push(HitRegion::new(WidgetId(300), button).focusable());
         }
+    }
+
+    fn push_status_hits(&self, map: &mut HitMap, window: &BrowserWindow) {
         map.push(status_bar_hit(WidgetId(11), self.status));
         if let Some(name) = self.status_name {
             map.push(status_name_hit(WidgetId(12), name));
@@ -143,7 +163,9 @@ impl BrowserLayout {
                     .cursor(tinshell_ui::text_input_cursor()),
             );
         }
+    }
 
+    fn push_header_hits(&self, map: &mut HitMap) {
         map.push(header_absorb_hit(
             WidgetId(HEADER_ABSORB_HIT_ID),
             self.surface.width,
@@ -154,28 +176,33 @@ impl BrowserLayout {
                 Rect::new(list.x, list.y, list.width, COLUMN_HEADER_HEIGHT),
             ));
         }
-
         for placement in &self.controls {
             map.push(header_control_hit(
                 WidgetId(placement.control.id()),
                 placement.rect,
             ));
         }
-        self.push_path_and_column_hits(&mut map, window);
-        if let Some(menu) = &self.breadcrumb_menu
-            && window.breadcrumb_menu_interactive()
-        {
-            map.push(HitRegion::new(WidgetId(BREADCRUMB_MENU_HIT_ID), menu.rect).scrollable());
-            for (rect, index) in path_navigator::breadcrumb_popup_hit_rows(menu) {
-                map.push(
-                    HitRegion::new(WidgetId(BREADCRUMB_ROW_HIT_BASE + index as u64), rect)
-                        .focusable(),
-                );
-            }
-            if let Some(hit) = path_navigator::breadcrumb_popup_scrollbar_hit(menu) {
-                map.push(HitRegion::new(WidgetId(660), hit).cursor(CursorRole::Grab));
-            }
+    }
+
+    fn push_breadcrumb_row_hits(&self, map: &mut HitMap, window: &BrowserWindow) {
+        let Some(menu) = &self.breadcrumb_menu else {
+            return;
+        };
+        if !window.breadcrumb_menu_interactive() {
+            return;
         }
+        map.push(HitRegion::new(WidgetId(BREADCRUMB_MENU_HIT_ID), menu.rect).scrollable());
+        for (rect, index) in path_navigator::breadcrumb_popup_hit_rows(menu) {
+            map.push(
+                HitRegion::new(WidgetId(BREADCRUMB_ROW_HIT_BASE + index as u64), rect).focusable(),
+            );
+        }
+        if let Some(hit) = path_navigator::breadcrumb_popup_scrollbar_hit(menu) {
+            map.push(HitRegion::new(WidgetId(660), hit).cursor(CursorRole::Grab));
+        }
+    }
+
+    fn push_scrollbar_hits(&self, map: &mut HitMap, window: &BrowserWindow) {
         if let Some(list) = self.list {
             let viewport = listing_scrollbar_viewport(list);
             if let Some(rect) = window.listing_scrollbar.hit_rect(viewport, &window.scroll) {
@@ -196,12 +223,14 @@ impl BrowserLayout {
                 map.push(HitRegion::new(WidgetId(651), rect).cursor(CursorRole::Grab));
             }
         }
+    }
+
+    fn push_confirm_popup_hits(&self, map: &mut HitMap) {
         if let Some(popup) = self.confirm_popup {
             map.push(HitRegion::new(WidgetId(602), popup.panel));
             map.push(HitRegion::new(WidgetId(600), popup.cancel).focusable());
             map.push(HitRegion::new(WidgetId(601), popup.confirm).focusable());
         }
-        map
     }
 
     fn push_path_and_column_hits(&self, map: &mut HitMap, window: &BrowserWindow) {
@@ -334,13 +363,15 @@ pub(crate) fn text_layout(
     text: &str,
 ) -> (Layout, LayoutMetrics) {
     let cached = cached_text_layout(
-        &style.font_family,
-        text,
-        size,
-        colour,
-        weight,
-        None,
-        false,
+        TextLayoutRequest {
+            family: &style.font_family,
+            text,
+            size,
+            colour,
+            weight,
+            wrap_width: None,
+            ellipsize: false,
+        },
         || {
             let mut text_style = TextStyle::new(size, colour);
             text_style.family = style.font_family.clone();
@@ -360,13 +391,15 @@ pub(crate) fn styled_layout(
     spec: LayoutSpec,
 ) -> (Layout, LayoutMetrics) {
     let cached = cached_text_layout(
-        &style.font_family,
-        text,
-        spec.size,
-        spec.colour,
-        spec.weight,
-        spec.wrap_width,
-        spec.ellipsize,
+        TextLayoutRequest {
+            family: &style.font_family,
+            text,
+            size: spec.size,
+            colour: spec.colour,
+            weight: spec.weight,
+            wrap_width: spec.wrap_width,
+            ellipsize: spec.ellipsize,
+        },
         || {
             let mut text_style = TextStyle::new(spec.size, spec.colour);
             text_style.family = style.font_family.clone();
@@ -406,13 +439,15 @@ pub(crate) fn text_metrics(
     text: &str,
 ) -> LayoutMetrics {
     let cached = cached_text_layout(
-        &style.font_family,
-        text,
-        size,
-        colour,
-        weight,
-        None,
-        false,
+        TextLayoutRequest {
+            family: &style.font_family,
+            text,
+            size,
+            colour,
+            weight,
+            wrap_width: None,
+            ellipsize: false,
+        },
         || {
             measure_canvas(|canvas| {
                 let mut text_style = TextStyle::new(size, colour);
@@ -430,13 +465,15 @@ pub(crate) fn text_metrics(
 pub(crate) fn text_width(style: &UiStyle, size: f64, text: &str, weight: TextStyleWeight) -> f64 {
     let colour = Paint::new(1.0, 1.0, 1.0, 1.0);
     let cached = cached_text_layout(
-        &style.font_family,
-        text,
-        size,
-        colour,
-        weight,
-        None,
-        false,
+        TextLayoutRequest {
+            family: &style.font_family,
+            text,
+            size,
+            colour,
+            weight,
+            wrap_width: None,
+            ellipsize: false,
+        },
         || {
             measure_canvas(|canvas| {
                 let mut text_style = TextStyle::new(size, colour);
@@ -1012,13 +1049,15 @@ pub(crate) fn compute_preview_layout(
     };
     let (placeholder_glyph_ink, placeholder_label_ink, loading_dots) = preview_placeholder_parts(
         style,
-        preview,
-        note_size,
-        view,
-        glyph_size,
-        compact_view,
-        placeholder_glyph,
-        placeholder_note,
+        PreviewPlaceholderParts {
+            preview,
+            note_size,
+            view,
+            glyph_size,
+            compact_view,
+            placeholder_glyph,
+            placeholder_note,
+        },
     );
     PreviewLayout {
         pane,
@@ -1039,21 +1078,33 @@ pub(crate) fn compute_preview_layout(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn preview_placeholder_parts(
-    style: &UiStyle,
-    preview: &PreviewView,
+struct PreviewPlaceholderParts<'a> {
+    preview: &'a PreviewView,
     note_size: f64,
     view: Rect,
     glyph_size: f64,
     compact_view: Option<f64>,
     placeholder_glyph: &'static str,
     placeholder_note: &'static str,
+}
+
+fn preview_placeholder_parts(
+    style: &UiStyle,
+    parts: PreviewPlaceholderParts<'_>,
 ) -> (
     Option<Rect>,
     Option<Rect>,
     Option<tinshell_ui::loading::LoadingDots>,
 ) {
+    let PreviewPlaceholderParts {
+        preview,
+        note_size,
+        view,
+        glyph_size,
+        compact_view,
+        placeholder_glyph,
+        placeholder_note,
+    } = parts;
     match &preview.content {
         PreviewContent::Loading { frame } => {
             let dots = tinshell_ui::loading::layout(&style.font_family, note_size, view, *frame);

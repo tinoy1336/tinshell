@@ -289,10 +289,12 @@ impl ConfirmPopup {
             let _ = canvas.draw_glyph_boxed(
                 rect,
                 glyph,
-                &family,
-                GLYPH_SIZE,
-                GLYPH_REST,
-                TextStyleWeight::Normal,
+                &tinshell_draw::GlyphStyle::new(
+                    &family,
+                    GLYPH_SIZE,
+                    GLYPH_REST,
+                    TextStyleWeight::Normal,
+                ),
             );
         }
     }

@@ -294,6 +294,15 @@ pub enum CaptureOutcome {
     },
 }
 
+/// Shared inputs for one selection probe pass.
+struct ProbeContext<'a> {
+    backend: &'a mut dyn CaptureBackend,
+    store: &'a ClipboardStore,
+    settings: CaptureSettings,
+    clock: CaptureClock,
+    id: &'a str,
+}
+
 /// Capture-loop state transitions. No process or file access beyond the store
 /// methods the caller hands in.
 #[derive(Debug, Default, Clone)]
@@ -495,29 +504,21 @@ impl CaptureMachine {
     ) -> CaptureOutcome {
         let types = backend.list_types();
         let order = probe_order(&types);
+        let mut context = ProbeContext {
+            backend,
+            store,
+            settings,
+            clock,
+            id,
+        };
         for kind in order {
-            match kind {
-                ProbeKind::Text => {
-                    if let Some(outcome) =
-                        self.probe_text(backend, store, settings, clock, id, kind)
-                    {
-                        return outcome;
-                    }
-                }
-                ProbeKind::Files => {
-                    if let Some(outcome) =
-                        self.probe_files(backend, store, settings, clock, id, kind)
-                    {
-                        return outcome;
-                    }
-                }
-                ProbeKind::Png | ProbeKind::Gif => {
-                    if let Some(outcome) =
-                        self.probe_image(backend, store, settings, clock, id, kind)
-                    {
-                        return outcome;
-                    }
-                }
+            let outcome = match kind {
+                ProbeKind::Text => self.probe_text(&mut context, kind),
+                ProbeKind::Files => self.probe_files(&mut context, kind),
+                ProbeKind::Png | ProbeKind::Gif => self.probe_image(&mut context, kind),
+            };
+            if let Some(outcome) = outcome {
+                return outcome;
             }
         }
         if !settings.persist_images
@@ -531,16 +532,20 @@ impl CaptureMachine {
         CaptureOutcome::NoCapture
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn probe_text(
         &mut self,
-        backend: &mut dyn CaptureBackend,
-        store: &ClipboardStore,
-        settings: CaptureSettings,
-        clock: CaptureClock,
-        id: &str,
+        context: &mut ProbeContext<'_>,
         kind: ProbeKind,
     ) -> Option<CaptureOutcome> {
+        let ProbeContext {
+            backend,
+            store,
+            settings,
+            clock,
+            id,
+        } = context;
+        let settings = *settings;
+        let clock = *clock;
         let text = backend.read_text()?;
         if text.len() > MAX_CAPTURE_TEXT_BYTES {
             self.last_event = Some(CaptureEvent {
@@ -591,16 +596,20 @@ impl CaptureMachine {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn probe_files(
         &mut self,
-        backend: &mut dyn CaptureBackend,
-        store: &ClipboardStore,
-        settings: CaptureSettings,
-        clock: CaptureClock,
-        id: &str,
+        context: &mut ProbeContext<'_>,
         kind: ProbeKind,
     ) -> Option<CaptureOutcome> {
+        let ProbeContext {
+            backend,
+            store,
+            settings,
+            clock,
+            id,
+        } = context;
+        let settings = *settings;
+        let clock = *clock;
         let paths = backend.read_files()?;
         if paths.is_empty() {
             return None;
@@ -647,16 +656,20 @@ impl CaptureMachine {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn probe_image(
         &mut self,
-        backend: &mut dyn CaptureBackend,
-        store: &ClipboardStore,
-        settings: CaptureSettings,
-        clock: CaptureClock,
-        id: &str,
+        context: &mut ProbeContext<'_>,
         kind: ProbeKind,
     ) -> Option<CaptureOutcome> {
+        let ProbeContext {
+            backend,
+            store,
+            settings,
+            clock,
+            id,
+        } = context;
+        let settings = *settings;
+        let clock = *clock;
         if !settings.persist_images {
             self.last_event = Some(CaptureEvent {
                 at_ms: clock.epoch_ms,

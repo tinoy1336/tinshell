@@ -15,9 +15,9 @@ use crate::centre::{CentreHit, CentreState, compute_groups};
 use crate::notifd::NotificationEntry;
 use crate::paint::Rect2;
 use crate::parity::{
-    BACKDROP_SNAPSHOT, BodyClip, CardSpec, CentreActionButton, centre_card_with_actions,
-    centre_group_header_at, draw_card_layer_with, draw_centre_glyph, draw_centre_glyph_hover,
-    paint, render_scrolled_backdrop, rounded,
+    BACKDROP_SNAPSHOT, BodyClip, CardSpec, CentreActionButton, CentreCardSpec, GroupHeaderSpec,
+    centre_card_with_actions, centre_group_header_at, draw_card_layer_with, draw_centre_glyph,
+    draw_centre_glyph_hover, paint, render_scrolled_backdrop, rounded,
 };
 use crate::popups::{
     ExitingFrame, PopupFrame, PopupSurfaceState, popup_app_name, popup_display_body,
@@ -43,19 +43,32 @@ fn to_ui_rect(rect: Rect2) -> Rect {
     Rect::new(rect.x, rect.y, rect.width, rect.height)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_card_layout(
-    canvas: &Canvas,
-    layout: &CardLayout,
-    entry: &NotificationEntry,
-    style: &NotificationStyle,
+struct CardPaintSpec<'a, 'b> {
+    canvas: &'a Canvas<'b>,
+    layout: &'a CardLayout,
+    entry: &'a NotificationEntry,
+    style: &'a NotificationStyle,
     now_sec: i64,
     hovered_action: Option<usize>,
     opacity: f64,
     translate_y: f64,
     clip: Option<Rect>,
     close_hovered: bool,
-) {
+}
+
+fn paint_card_layout(spec: CardPaintSpec<'_, '_>) {
+    let CardPaintSpec {
+        canvas,
+        layout,
+        entry,
+        style,
+        now_sec,
+        hovered_action,
+        opacity,
+        translate_y,
+        clip,
+        close_hovered,
+    } = spec;
     if opacity <= 0.0 {
         return;
     }
@@ -150,18 +163,18 @@ fn paint_exiting_card(
         exiting.slot_rect.width,
         exiting.slot_rect.height,
     );
-    paint_card_layout(
+    paint_card_layout(CardPaintSpec {
         canvas,
-        &layout,
-        &exiting.entry,
+        layout: &layout,
+        entry: &exiting.entry,
         style,
         now_sec,
-        None,
-        exiting.visual.opacity,
-        exiting.visual.translate_y,
-        Some(clip),
-        false,
-    );
+        hovered_action: None,
+        opacity: exiting.visual.opacity,
+        translate_y: exiting.visual.translate_y,
+        clip: Some(clip),
+        close_hovered: false,
+    });
 }
 
 pub(crate) fn paint_popups_frame(
@@ -180,18 +193,18 @@ pub(crate) fn paint_popups_frame(
     cr.translate(column_x, 0.0);
     for card in &frame.cards {
         let layout = card.layout.clone().shifted(-column_x, 0.0);
-        paint_card_layout(
+        paint_card_layout(CardPaintSpec {
             canvas,
-            &layout,
-            &card.entry,
+            layout: &layout,
+            entry: &card.entry,
             style,
             now_sec,
-            card.visual.hovered_action,
-            card.visual.opacity * card.visual.swipe_fade,
-            0.0,
-            None,
-            card.visual.close_hovered,
-        );
+            hovered_action: card.visual.hovered_action,
+            opacity: card.visual.opacity * card.visual.swipe_fade,
+            translate_y: 0.0,
+            clip: None,
+            close_hovered: card.visual.close_hovered,
+        });
     }
     for exiting in &frame.exiting {
         paint_exiting_card(canvas, exiting, style, now_sec, column_x);
@@ -249,7 +262,6 @@ pub(crate) fn paint_popups_with(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn render_popups_surface(
     state: &PopupSurfaceState,
     entries: &[NotificationEntry],
@@ -265,7 +277,6 @@ pub fn render_popups_surface(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn render_popups_png(
     state: &PopupSurfaceState,
     entries: &[NotificationEntry],
@@ -594,25 +605,25 @@ fn paint_centre_card(
             label: action.button.label.as_str(),
         })
         .collect();
-    centre_card_with_actions(
+    centre_card_with_actions(CentreCardSpec {
         canvas,
         style,
-        card.y,
-        card.height,
-        card.entry.is_critical(),
-        card.entry.app_icon.as_str(),
-        card.entry.desktop_entry.as_deref().unwrap_or(""),
-        card.entry.summary.as_str(),
-        card.entry.body.as_str(),
-        card.entry.app_label(),
-        &relative_time(now_sec, card.entry.time),
-        card.image.as_deref().map(Path::new),
-        card.body_clip,
-        &buttons,
+        y: card.y,
+        height: card.height,
+        critical: card.entry.is_critical(),
+        icon: card.entry.app_icon.as_str(),
+        desktop_entry: card.entry.desktop_entry.as_deref().unwrap_or(""),
+        summary: card.entry.summary.as_str(),
+        body: card.entry.body.as_str(),
+        app_name: card.entry.app_label(),
+        time_label: &relative_time(now_sec, card.entry.time),
+        image: card.image.as_deref().map(Path::new),
+        body_clip: card.body_clip,
+        actions: &buttons,
         hovered_action,
         close_hovered,
-        selected || row_hovered,
-    );
+        seam: selected || row_hovered,
+    });
 }
 
 fn paint_centre_with(
@@ -733,7 +744,6 @@ fn paint_centre_chrome(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_centre_plain_list(
     cr: &cairo::Context,
     canvas: &Canvas,
@@ -767,7 +777,6 @@ fn paint_centre_plain_list(
     let _ = cr.restore();
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_centre_grouped_list(
     cr: &cairo::Context,
     canvas: &Canvas,
@@ -815,17 +824,17 @@ fn paint_centre_grouped_list(
         }
         let clear_hovered =
             matches!(&state.hovered_hit, Some(CentreHit::GroupClear(k)) if *k == header.key);
-        centre_group_header_at(
+        centre_group_header_at(GroupHeaderSpec {
             canvas,
             style,
-            header.y,
-            &header.name,
-            &header.count,
-            &header.app_icon,
-            header.desktop_entry.as_deref().unwrap_or(""),
-            header.chevron_down,
+            y: header.y,
+            name: &header.name,
+            count: &header.count,
+            app_icon: &header.app_icon,
+            desktop_entry: header.desktop_entry.as_deref().unwrap_or(""),
+            chevron_down: header.chevron_down,
             clear_hovered,
-        );
+        });
     }
     for card in &layout.cards {
         if card.y + card.height <= viewport_top || card.y > viewport_bottom + 16.0 {

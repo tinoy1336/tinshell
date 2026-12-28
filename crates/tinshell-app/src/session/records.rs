@@ -10,6 +10,10 @@ pub const STATE_WRITE_DEBOUNCE_MS: u64 = 200;
 pub const RESTORE_FAILSAFE_MS: u64 = 3000;
 /// Bound for one Hyprland command execution.
 pub const HYPR_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Timeout for one bounded hyprctl subprocess call.
+pub const HYPRCTL_TIMEOUT_MS: u64 = 3_000;
+/// Explicitly closed windows kept in a card app reopen stack.
+pub const CLOSED_STACK_MAX: usize = 20;
 
 /// Persisted logical placement of one card window.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

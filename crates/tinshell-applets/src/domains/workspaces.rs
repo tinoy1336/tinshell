@@ -37,22 +37,7 @@ pub fn parse_active_workspace(json: &str) -> i64 {
     id as i64
 }
 
-/// Parse a positive numeric workspace id token.
-pub fn parse_workspace_id(raw: &str) -> Option<i64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || !trimmed
-            .strip_prefix('-')
-            .unwrap_or(trimmed)
-            .chars()
-            .all(|c| c.is_ascii_digit())
-    {
-        return None;
-    }
-    let id = trimmed.parse::<i64>().ok()?;
-    (id > 0).then_some(id)
-}
-
+pub use tinshell_services::hyprland::parse_workspace_id;
 /// Workspace id named by one socket2 event line. Returns `None` for unrelated
 /// lines; `Some(None)` for a relevant line with no numeric id (`configreload>>`,
 /// `workspace>>name`) so the caller falls back to fetching the active one.

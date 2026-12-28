@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 
 use crate::types::{MediaStatus, MediaTransport, PlaylistEntry};
 
-/// Feature-rank override applied before `Gst.init`.
+/// Feature-rank override applied when the GStreamer backend initializes.
 pub const GST_DECODER_RANK: &str = "nvh264dec:0,nvh265dec:0,nvvp8dec:0,nvvp9dec:0,nvav1dec:0,nvjpegdec:0,nvmpeg2videodec:0,nvmpeg4videodec:0,nvmpegvideodec:0";
 /// Element factory for the player pipeline.
 pub const PIPELINE_FACTORY: &str = "playbin3";
@@ -333,6 +333,17 @@ impl PlaybackBackend for SimulatedBackend {
 /// Playback state machine over one backend.
 type EventCallback = Box<dyn FnMut(&MediaEvent)>;
 
+/// Saved transport state applied by [`Pipeline::restore`] or
+/// [`Pipeline::restore_deferred`].
+pub struct RestoreOptions {
+    pub playlist: Vec<PlaylistEntry>,
+    pub playlist_pos: isize,
+    pub time_pos: Option<f64>,
+    pub volume: f64,
+    pub muted: bool,
+    pub rate: f64,
+}
+
 pub struct Pipeline {
     backend: Box<dyn PlaybackBackend>,
     home: String,
@@ -612,16 +623,15 @@ impl Pipeline {
     /// Restore saved transport metadata without touching the playback backend,
     /// so host startup stays non-blocking until [`Pipeline::finish_restore`]
     /// runs after the restore worker completes.
-    #[allow(clippy::too_many_arguments)]
-    pub fn restore_deferred(
-        &mut self,
-        playlist: Vec<PlaylistEntry>,
-        playlist_pos: isize,
-        time_pos: Option<f64>,
-        volume: f64,
-        muted: bool,
-        rate: f64,
-    ) {
+    pub fn restore_deferred(&mut self, restore: RestoreOptions) {
+        let RestoreOptions {
+            playlist,
+            playlist_pos,
+            time_pos,
+            volume,
+            muted,
+            rate,
+        } = restore;
         self.teardown();
         self.has_pipeline = false;
         self.playing = false;
@@ -747,17 +757,8 @@ impl Pipeline {
     }
 
     /// Restore a saved transport paused at its saved position and rate.
-    #[allow(clippy::too_many_arguments)]
-    pub fn restore(
-        &mut self,
-        playlist: Vec<PlaylistEntry>,
-        playlist_pos: isize,
-        time_pos: Option<f64>,
-        volume: f64,
-        muted: bool,
-        rate: f64,
-    ) {
-        self.restore_deferred(playlist, playlist_pos, time_pos, volume, muted, rate);
+    pub fn restore(&mut self, restore: RestoreOptions) {
+        self.restore_deferred(restore);
         self.finish_restore();
     }
 

@@ -256,17 +256,28 @@ pub(crate) fn popup_card_width(
 
 /// Lay out one popup card with v1 auto height: header, wrapped body, action
 /// rows and optional thumbnail. Returns absolute surface coordinates.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn popup_card_layout(
-    entry: &NotificationEntry,
-    live: bool,
-    style: &NotificationStyle,
-    now_sec: i64,
-    column_width: f64,
-    origin_x: f64,
-    origin_y: f64,
-    options: CardImageOptions,
-) -> CardLayout {
+pub(crate) struct PopupCardSpec<'a> {
+    pub(crate) entry: &'a NotificationEntry,
+    pub(crate) live: bool,
+    pub(crate) style: &'a NotificationStyle,
+    pub(crate) now_sec: i64,
+    pub(crate) column_width: f64,
+    pub(crate) origin_x: f64,
+    pub(crate) origin_y: f64,
+    pub(crate) options: CardImageOptions,
+}
+
+pub(crate) fn popup_card_layout(spec: PopupCardSpec<'_>) -> CardLayout {
+    let PopupCardSpec {
+        entry,
+        live,
+        style,
+        now_sec,
+        column_width,
+        origin_x,
+        origin_y,
+        options,
+    } = spec;
     let card_width = column_width.max(80.0);
     let thumb = options
         .popup_image_size
@@ -276,7 +287,7 @@ pub(crate) fn popup_card_layout(
     let row_width = (card_width - POPUP_CARD_PAD_X * 2.0).max(1.0);
     let content_width = (row_width - shift).max(1.0);
     let content_x = origin_x + POPUP_CARD_PAD_X + shift;
-    let header = popup_card_header_layout(
+    let header = popup_card_header_layout(PopupHeaderSpec {
         entry,
         style,
         now_sec,
@@ -285,7 +296,7 @@ pub(crate) fn popup_card_layout(
         card_width,
         content_x,
         content_width,
-    );
+    });
 
     let main_y = origin_y + POPUP_MAIN_TOP;
     let body_width = (content_width - 24.0).max(1.0);
@@ -362,17 +373,28 @@ struct PopupCardHeaderLayout {
     close: Rect2,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn popup_card_header_layout(
-    entry: &NotificationEntry,
-    style: &NotificationStyle,
+struct PopupHeaderSpec<'a> {
+    entry: &'a NotificationEntry,
+    style: &'a NotificationStyle,
     now_sec: i64,
     origin_x: f64,
     origin_y: f64,
     card_width: f64,
     content_x: f64,
     content_width: f64,
-) -> PopupCardHeaderLayout {
+}
+
+fn popup_card_header_layout(spec: PopupHeaderSpec<'_>) -> PopupCardHeaderLayout {
+    let PopupHeaderSpec {
+        entry,
+        style,
+        now_sec,
+        origin_x,
+        origin_y,
+        card_width,
+        content_x,
+        content_width,
+    } = spec;
     let head_x = content_x;
     let head_y = origin_y + POPUP_CARD_PAD_Y;
     let head = Rect2::new(head_x, head_y, content_width, POPUP_HEADER_HEIGHT);
@@ -634,16 +656,16 @@ impl PopupSurfaceState {
                 continue;
             }
             if let Some(entry) = self.known.get(&old_id).cloned() {
-                let layout = popup_card_layout(
-                    &entry,
-                    true,
+                let layout = popup_card_layout(PopupCardSpec {
+                    entry: &entry,
+                    live: true,
                     style,
                     now_sec,
-                    removal_width,
-                    0.0,
-                    0.0,
-                    self.image_options(&entry),
-                );
+                    column_width: removal_width,
+                    origin_x: 0.0,
+                    origin_y: 0.0,
+                    options: self.image_options(&entry),
+                });
                 self.exiting.push(ExitingCard {
                     id: old_id,
                     entry,
@@ -737,16 +759,16 @@ impl PopupSurfaceState {
         let mut height = 0.0;
         for card in &self.cards {
             if let Some(entry) = entries.iter().find(|entry| entry.id == card.id) {
-                let layout = popup_card_layout(
+                let layout = popup_card_layout(PopupCardSpec {
                     entry,
-                    true,
+                    live: true,
                     style,
                     now_sec,
-                    width,
-                    0.0,
-                    0.0,
-                    self.image_options(entry),
-                );
+                    column_width: width,
+                    origin_x: 0.0,
+                    origin_y: 0.0,
+                    options: self.image_options(entry),
+                });
                 height += layout.card.height + style.popup_spacing;
             }
         }
@@ -782,16 +804,16 @@ impl PopupSurfaceState {
             let Some(entry) = entries.iter().find(|entry| entry.id == card_state.id) else {
                 continue;
             };
-            let layout = popup_card_layout(
+            let layout = popup_card_layout(PopupCardSpec {
                 entry,
-                true,
+                live: true,
                 style,
                 now_sec,
-                width,
-                column_x,
-                y,
-                self.image_options(entry),
-            );
+                column_width: width,
+                origin_x: column_x,
+                origin_y: y,
+                options: self.image_options(entry),
+            });
             let transition = style.transition_ms.max(0.0);
             let elapsed = now_ms.saturating_sub(card_state.created_ms) as f64;
             let t = if transition <= 0.0 {
@@ -835,16 +857,16 @@ impl PopupSurfaceState {
                     .clamp(0.0, 1.0)
             };
             let slot_height = card.slot_height * (1.0 - t);
-            let layout = popup_card_layout(
-                &card.entry,
-                true,
+            let layout = popup_card_layout(PopupCardSpec {
+                entry: &card.entry,
+                live: true,
                 style,
                 now_sec,
-                width,
-                column_x,
-                y,
-                self.image_options(&card.entry),
-            );
+                column_width: width,
+                origin_x: column_x,
+                origin_y: y,
+                options: self.image_options(&card.entry),
+            });
             let visual = CardVisualState {
                 opacity: if card.duration_ms == 0 { 0.0 } else { 1.0 - t },
                 translate_y: -(card.slot_height * t),
@@ -934,7 +956,6 @@ impl PopupSurfaceState {
     }
 
     /// Render the popup stack to an ARGB32 surface.
-    #[allow(clippy::too_many_arguments)]
     pub fn render_surface(
         &self,
         entries: &[NotificationEntry],
@@ -958,7 +979,6 @@ impl PopupSurfaceState {
     }
 
     /// Render the popup stack to PNG bytes.
-    #[allow(clippy::too_many_arguments)]
     pub fn render_png(
         &self,
         entries: &[NotificationEntry],

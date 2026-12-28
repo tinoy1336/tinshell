@@ -153,7 +153,6 @@ pub struct ColumnResize {
 }
 
 impl ColumnResize {
-    #[allow(clippy::too_many_arguments)]
     pub fn begin(
         boundary: ColumnResizeBoundary,
         start_x: f64,
@@ -710,18 +709,28 @@ pub fn draw_column_separators(canvas: &Canvas, header: Rect, body_height: f64, b
     }
 }
 
+/// Row and column glow inputs for one file-browser row.
+pub struct RowGlowSpec<'a, 'b> {
+    pub row: Rect,
+    pub name_box: Rect,
+    pub name_metrics: &'a LayoutMetrics,
+    pub name_glow: (&'a Layout, &'b LayoutMetrics),
+    pub size_glow: Option<(Rect, &'a Layout, &'b LayoutMetrics)>,
+    pub modified_glow: Option<(Rect, &'a Layout, &'b LayoutMetrics)>,
+    pub colour: Paint,
+}
+
 /// Paint the glow behind selected and hovered row text.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_row_glow(
-    canvas: &Canvas,
-    row: Rect,
-    name_box: Rect,
-    name_metrics: &LayoutMetrics,
-    name_glow: (&Layout, &LayoutMetrics),
-    size_glow: Option<(Rect, &Layout, &LayoutMetrics)>,
-    modified_glow: Option<(Rect, &Layout, &LayoutMetrics)>,
-    colour: Paint,
-) {
+pub fn draw_row_glow(canvas: &Canvas, spec: &RowGlowSpec<'_, '_>) {
+    let RowGlowSpec {
+        row,
+        name_box,
+        name_metrics,
+        name_glow,
+        size_glow,
+        modified_glow,
+        colour,
+    } = *spec;
     let cr = canvas.context();
     let _ = cr.save();
     cr.rectangle(row.x, row.y, row.width.max(0.0), row.height.max(0.0));
@@ -758,17 +767,27 @@ pub struct ActionButtonPalette {
     pub font_size: f64,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn draw_action_button(
-    canvas: &Canvas,
-    style: &UiStyle,
-    rect: Rect,
-    label: &str,
-    primary: bool,
-    hovered: bool,
-    enabled: bool,
-    palette: ActionButtonPalette,
-) {
+/// Geometry, state and palette for one action button.
+pub struct ActionButtonSpec<'a> {
+    pub style: &'a UiStyle,
+    pub rect: Rect,
+    pub label: &'a str,
+    pub primary: bool,
+    pub hovered: bool,
+    pub enabled: bool,
+    pub palette: ActionButtonPalette,
+}
+
+pub fn draw_action_button(canvas: &Canvas, button: &ActionButtonSpec<'_>) {
+    let ActionButtonSpec {
+        style,
+        rect,
+        label,
+        primary,
+        hovered,
+        enabled,
+        palette,
+    } = *button;
     let fill = if primary {
         if !enabled {
             palette.muted
@@ -801,33 +820,33 @@ pub fn draw_action_button(
     draw_gtk_text(canvas, rect, label, &label_style, TextAlign::Center);
 }
 
+/// Geometry, text and caret colours for one borderless text field.
+pub struct TextFieldSpec<'a> {
+    pub rect: Rect,
+    pub text_style: &'a TextStyle,
+    pub placeholder: Option<&'a str>,
+    pub focused: bool,
+    pub caret_opacity: f64,
+    pub caret_colour: Paint,
+    pub selection_colour: Paint,
+}
+
 /// Shared borderless single-line text field used by Files and Portal path
 /// edits, inline file renames and Save As name entries.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_text_field(
-    canvas: &Canvas,
-    rect: Rect,
-    input: &TextInput,
-    text_style: &TextStyle,
-    placeholder: Option<&str>,
-    focused: bool,
-    caret_opacity: f64,
-    caret_colour: Paint,
-    selection_colour: Paint,
-) -> f64 {
+pub fn draw_text_field(canvas: &Canvas, input: &TextInput, field: &TextFieldSpec<'_>) -> f64 {
     draw_text_input(
         canvas,
         input,
         &TextFieldPaint {
-            text_style,
-            inner: rect,
-            placeholder,
-            placeholder_colour: text_style.colour.with_alpha(0.55),
-            focused,
+            text_style: field.text_style,
+            inner: field.rect,
+            placeholder: field.placeholder,
+            placeholder_colour: field.text_style.colour.with_alpha(0.55),
+            focused: field.focused,
             caret_visible: true,
-            caret_opacity,
-            caret_colour,
-            selection_colour,
+            caret_opacity: field.caret_opacity,
+            caret_colour: field.caret_colour,
+            selection_colour: field.selection_colour,
         },
     )
 }

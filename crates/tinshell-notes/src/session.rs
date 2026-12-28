@@ -2,10 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use tinshell_app::session::workspace_focus_dispatch;
 
 use serde::Serialize;
 use tinshell_app::session::{
-    self as shared, PlacementConfig, PlacementContext, PlacementTracker, PlacementWindow,
+    self as shared, CLOSED_STACK_MAX, PlacementConfig, PlacementContext, PlacementTracker,
+    PlacementWindow,
 };
 
 use crate::state::{ClosedNote, NoteGeometry, NotesState, OpenNoteEntry};
@@ -16,8 +18,6 @@ pub use tinshell_app::session::{
     HYPR_COMMAND_TIMEOUT, POLL_MIN_MS, RESTORE_FAILSAFE_MS, STATE_WRITE_DEBOUNCE_MS, TRACK_POLL_MS,
 };
 
-/// Closed-note stack cap.
-pub const CLOSED_STACK_MAX: usize = 20;
 /// Remembered save-target cap.
 pub const NAMED_TARGET_MAX: usize = 100;
 /// Title a note window carries at map time: the basename without `.md`.
@@ -66,16 +66,6 @@ pub fn map_rule_code(seq: u64, placement: &MapPlacement) -> String {
 /// Build the three geometry dispatch statements for one window address.
 pub fn geometry_dispatches(entry: &OpenNoteEntry, address: &str) -> [String; 3] {
     shared::geometry_dispatches(&entry.to_geometry(), address)
-}
-
-/// Focus the workspace a reopened note was placed on.
-pub fn workspace_focus_dispatch(workspace: f64) -> String {
-    let number = if workspace.is_finite() && workspace.fract() == 0.0 {
-        format!("{}", workspace as i64)
-    } else {
-        format!("{workspace}")
-    };
-    format!("hl.dsp.focus({{ workspace = {number} }})")
 }
 
 /// Live open-note session entries keyed by path.

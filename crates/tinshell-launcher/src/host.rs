@@ -1,17 +1,13 @@
 //! Window input routing for the launcher.
 
-use tinshell_app::{
-    AxisSource, InputSource, KeyModifiers, PointerKind, RuntimeEvent, TouchPhase, WindowEvent,
-};
+use tinshell_app::{InputSource, KeyModifiers, PointerKind, RuntimeEvent, TouchPhase, WindowEvent};
 use tinshell_draw::Point;
-use tinshell_ui::input::{Key, Modifiers};
-use tinshell_ui::scroll::ScrollSource;
+use tinshell_ui::PRIMARY_POINTER_BUTTON;
+use tinshell_ui::input::Key;
 
 use crate::app::LauncherApp;
 use crate::scroll::ScrollUnit;
 use crate::window::KeyOutcome;
-
-const PRIMARY_POINTER_BUTTON: u32 = 0x110;
 
 /// Map a keysym and UTF-8 text into the launcher key identity.
 pub fn map_window_key(keysym: Option<u32>, utf8: Option<&str>) -> Option<Key> {
@@ -45,25 +41,7 @@ pub fn map_window_key(keysym: Option<u32>, utf8: Option<&str>) -> Option<Key> {
     }
 }
 
-fn map_axis_source(source: AxisSource) -> ScrollSource {
-    match source {
-        AxisSource::Wheel => ScrollSource::Wheel,
-        AxisSource::Finger => ScrollSource::Finger,
-        AxisSource::Continuous => ScrollSource::Continuous,
-        AxisSource::Unknown => ScrollSource::Unknown,
-    }
-}
-
 /// Map runtime key modifiers to the UI input modifiers.
-pub fn map_modifiers(modifiers: &KeyModifiers) -> Modifiers {
-    Modifiers {
-        shift: modifiers.shift,
-        ctrl: modifiers.ctrl,
-        alt: modifiers.alt,
-        super_key: modifiers.super_key,
-    }
-}
-
 impl LauncherApp {
     pub fn consume_runtime_events(&mut self, events: Vec<RuntimeEvent>) -> bool {
         let mut changed = false;
@@ -161,7 +139,7 @@ impl LauncherApp {
         pressed: bool,
         modifiers: &KeyModifiers,
     ) -> bool {
-        let mapped = map_modifiers(modifiers);
+        let mapped = tinshell_ui::Modifiers::from(modifiers);
         self.modifiers = mapped;
         if !pressed {
             return false;
@@ -264,20 +242,20 @@ impl LauncherApp {
                 if !self.window.visible {
                     return false;
                 }
-                let source = map_axis_source(*source);
+                let source = tinshell_ui::scroll::ScrollSource::from(*source);
                 let size = self.surface_size;
                 self.window.anim_clock_ms = *timestamp_ms;
-                self.window.touchpad_scroll(
+                self.window.touchpad_scroll(crate::window::TouchpadScroll {
                     point,
-                    *dx,
-                    *dy,
+                    dx: *dx,
+                    dy: *dy,
                     source,
-                    *stop,
-                    *timestamp_ms,
-                    size.0,
-                    size.1,
-                    &self.config,
-                );
+                    stop: *stop,
+                    timestamp_ms: *timestamp_ms,
+                    width: size.0,
+                    height: size.1,
+                    store: &self.config,
+                });
                 true
             }
             _ => false,

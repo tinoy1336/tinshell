@@ -492,3 +492,13 @@ pub(super) fn saved_geometry_is_placement(geometry: &WindowGeometry) -> bool {
         || geometry.output_name.is_some()
         || geometry.output_description.is_some()
 }
+
+/// Hyprland Lua focus dispatch for a saved workspace id.
+pub fn workspace_focus_dispatch(workspace: f64) -> String {
+    let number = if workspace.is_finite() && workspace.fract() == 0.0 {
+        format!("{}", workspace as i64)
+    } else {
+        format!("{workspace}")
+    };
+    format!("hl.dsp.focus({{ workspace = {number} }})")
+}

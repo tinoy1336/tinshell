@@ -483,45 +483,34 @@ pub fn layout_popovers(
     }
 }
 
+/// Editor state that determines the interactive frame hit map.
+pub struct HitMapState {
+    pub scroll: f64,
+    pub colour_open: bool,
+    pub recent_count: usize,
+    pub width_open: bool,
+    pub text_open: bool,
+    pub text_anchor: Option<[f64; 2]>,
+    pub status_name: Option<Rect>,
+}
+
 /// Build the frame hit map for the editor.
-#[allow(clippy::too_many_arguments)]
-pub fn hit_map(
-    width: f64,
-    height: f64,
-    scroll: f64,
-    colour_open: bool,
-    recent_count: usize,
-    width_open: bool,
-    text_open: bool,
-    text_anchor: Option<[f64; 2]>,
-) -> HitMap {
-    hit_map_with_status(
-        width,
-        height,
+pub fn hit_map(width: f64, height: f64, state: HitMapState) -> HitMap {
+    hit_map_with_status(width, height, state)
+}
+
+/// Build the frame hit map including the shared status bar and optional
+/// interactive status name segment.
+pub fn hit_map_with_status(width: f64, height: f64, state: HitMapState) -> HitMap {
+    let HitMapState {
         scroll,
         colour_open,
         recent_count,
         width_open,
         text_open,
         text_anchor,
-        None,
-    )
-}
-
-/// Build the frame hit map including the shared status bar and optional
-/// interactive status name segment.
-#[allow(clippy::too_many_arguments)]
-pub fn hit_map_with_status(
-    width: f64,
-    height: f64,
-    scroll: f64,
-    colour_open: bool,
-    recent_count: usize,
-    width_open: bool,
-    text_open: bool,
-    text_anchor: Option<[f64; 2]>,
-    status_name: Option<Rect>,
-) -> HitMap {
+        status_name,
+    } = state;
     let layout = layout(width, height, scroll);
     let mut map = HitMap::new();
     map.push(HitRegion::new(ids::CANVAS, layout.body).focusable());
@@ -722,7 +711,19 @@ mod tests {
 
     #[test]
     fn hit_map_orders_popovers_above_header_and_canvas() {
-        let map = hit_map(630.0, 450.0, 0.0, true, 6, false, false, None);
+        let map = hit_map(
+            630.0,
+            450.0,
+            HitMapState {
+                scroll: 0.0,
+                colour_open: true,
+                recent_count: 6,
+                width_open: false,
+                text_open: false,
+                text_anchor: None,
+                status_name: None,
+            },
+        );
         assert_eq!(map.hit(Point::new(10.0, 20.0)), Some(ids::FREEHAND));
         assert_eq!(map.hit(Point::new(530.0, 20.0)), Some(ids::COPY));
         assert_eq!(map.hit(Point::new(300.0, 200.0)), Some(ids::CANVAS));

@@ -5,13 +5,14 @@
 #![allow(unsafe_code)]
 
 use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// A watch on one path's parent directory for changes affecting that entry.
 pub struct PathWatch {
-    fd: libc::c_int,
+    fd: OwnedFd,
     name: Vec<u8>,
 }
 
@@ -25,10 +26,13 @@ impl PathWatch {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let parent_c = CString::new(parent.as_os_str().as_bytes()).ok()?;
-        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
-        if fd < 0 {
+        // SAFETY: inotify_init1 returns a fresh descriptor or -1; flags are constants.
+        let raw_fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        if raw_fd < 0 {
             return None;
         }
+        // SAFETY: raw_fd is a valid descriptor owned exclusively by this value.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
         let mask = libc::IN_CLOSE_WRITE
             | libc::IN_MODIFY
             | libc::IN_MOVED_TO
@@ -38,9 +42,9 @@ impl PathWatch {
             | libc::IN_ATTRIB
             | libc::IN_DELETE_SELF
             | libc::IN_MOVE_SELF;
-        let watch = unsafe { libc::inotify_add_watch(fd, parent_c.as_ptr(), mask) };
+        // SAFETY: fd is a live inotify descriptor and parent_c is a valid C string.
+        let watch = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), parent_c.as_ptr(), mask) };
         if watch < 0 {
-            unsafe { libc::close(fd) };
             return None;
         }
         Some(Self {
@@ -67,10 +71,11 @@ impl PathWatch {
                 }
             };
             let mut descriptor = libc::pollfd {
-                fd: self.fd,
+                fd: self.fd.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             };
+            // SAFETY: descriptor is one initialized pollfd backed by the live watch fd.
             let ready = unsafe { libc::poll(&mut descriptor, 1, wait_ms) };
             if ready < 0 {
                 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
@@ -94,9 +99,10 @@ impl PathWatch {
         let mut matched = false;
         let mut buffer = [0u8; 4096];
         loop {
+            // SAFETY: buffer is a writable stack array and the fd is the live inotify watch.
             let count = unsafe {
                 libc::read(
-                    self.fd,
+                    self.fd.as_raw_fd(),
                     buffer.as_mut_ptr().cast::<libc::c_void>(),
                     buffer.len(),
                 )
@@ -108,6 +114,7 @@ impl PathWatch {
             let header = std::mem::size_of::<libc::inotify_event>();
             let mut offset = 0usize;
             while offset + header <= count {
+                // SAFETY: offset + header <= count bounds the event header in buffer.
                 let event = unsafe {
                     std::ptr::read_unaligned(
                         buffer.as_ptr().add(offset).cast::<libc::inotify_event>(),
@@ -131,12 +138,6 @@ impl PathWatch {
             }
         }
         matched
-    }
-}
-
-impl Drop for PathWatch {
-    fn drop(&mut self) {
-        unsafe { libc::close(self.fd) };
     }
 }
 

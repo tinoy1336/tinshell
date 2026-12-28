@@ -41,18 +41,30 @@ pub(super) fn text_prefix_width(
     canvas.layout_metrics(&layout).logical_width
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_entry_text(
-    canvas: &Canvas,
+pub(super) struct EntryTextSpec<'a, 'b> {
+    canvas: &'a Canvas<'b>,
     rect: Rect,
-    display: &str,
-    placeholder: &str,
+    display: &'a str,
+    placeholder: &'a str,
     size: f64,
     colour: Paint,
     selection: Option<(usize, usize)>,
     cursor: usize,
     focused: bool,
-) {
+}
+
+pub(super) fn draw_entry_text(spec: EntryTextSpec<'_, '_>) {
+    let EntryTextSpec {
+        canvas,
+        rect,
+        display,
+        placeholder,
+        size,
+        colour,
+        selection,
+        cursor,
+        focused,
+    } = spec;
     let cr = canvas.context();
     let _ = cr.save();
     cr.rectangle(rect.x, rect.y, rect.width, rect.height);
@@ -82,10 +94,7 @@ pub(super) fn draw_entry_text(
                 group.draw_layout_clipped(
                     rect.x,
                     y,
-                    rect.x,
-                    clip_y,
-                    rect.width,
-                    rect.height * 2.0,
+                    tinshell_draw::Rect::new(rect.x, clip_y, rect.width, rect.height * 2.0),
                     &layout,
                 );
             });
@@ -151,10 +160,12 @@ pub(super) fn draw_glyph(
             let _ = painter.draw_glyph_boxed(
                 rect,
                 kind.codepoint(),
-                &family,
-                GLYPH_FONT_SIZE,
-                colour,
-                TextStyleWeight::Normal,
+                &tinshell_draw::GlyphStyle::new(
+                    &family,
+                    GLYPH_FONT_SIZE,
+                    colour,
+                    TextStyleWeight::Normal,
+                ),
             );
         }
     };
@@ -465,17 +476,17 @@ fn draw_dialog_inputs(canvas: &Canvas, layout: &DialogLayout, state: &DialogStat
             ENTRY_HEIGHT,
         );
         let display = state.field_display(row.index);
-        draw_entry_text(
+        draw_entry_text(EntryTextSpec {
             canvas,
-            entry_rect,
-            &display,
-            "",
-            FORM_ENTRY_SIZE,
-            ink_paint(),
-            state.field_visual_selection(row.index),
-            state.form_fields[row.index].input.cursor(),
-            state.focus == crate::state::FocusTarget::FormField(row.index),
-        );
+            rect: entry_rect,
+            display: &display,
+            placeholder: "",
+            size: FORM_ENTRY_SIZE,
+            colour: ink_paint(),
+            selection: state.field_visual_selection(row.index),
+            cursor: state.form_fields[row.index].input.cursor(),
+            focused: state.focus == crate::state::FocusTarget::FormField(row.index),
+        });
     }
 
     if let Some(row) = layout.entry_row {
@@ -499,16 +510,16 @@ fn draw_dialog_inputs(canvas: &Canvas, layout: &DialogLayout, state: &DialogStat
         } else {
             &state.placeholder
         };
-        draw_entry_text(
+        draw_entry_text(EntryTextSpec {
             canvas,
             rect,
-            &display,
+            display: &display,
             placeholder,
-            ENTRY_SIZE,
+            size: ENTRY_SIZE,
             colour,
-            state.entry_selection(),
-            state.entry.cursor(),
-            state.focus == crate::state::FocusTarget::Entry,
-        );
+            selection: state.entry_selection(),
+            cursor: state.entry.cursor(),
+            focused: state.focus == crate::state::FocusTarget::Entry,
+        });
     }
 }

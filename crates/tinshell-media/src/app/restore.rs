@@ -372,14 +372,14 @@ impl MediaApp {
             state.path.clear();
             state.enter_mode(payload.mode);
             state.zoom = payload.zoom.to_zoom();
-            pipeline.restore_deferred(
-                Vec::new(),
-                -1,
-                None,
-                payload.volume,
-                payload.muted,
-                payload.speed,
-            );
+            pipeline.restore_deferred(crate::pipeline::RestoreOptions {
+                playlist: Vec::new(),
+                playlist_pos: -1,
+                time_pos: None,
+                volume: payload.volume,
+                muted: payload.muted,
+                rate: payload.speed,
+            });
         } else if payload.mode == MediaWindowMode::Viewer {
             state.empty = false;
             state.path = payload.path.clone();
@@ -394,14 +394,14 @@ impl MediaApp {
             state.time_pos = None;
             state.duration = None;
             state.begin_loading();
-            pipeline.restore_deferred(
-                Vec::new(),
-                -1,
-                None,
-                payload.volume,
-                payload.muted,
-                payload.speed,
-            );
+            pipeline.restore_deferred(crate::pipeline::RestoreOptions {
+                playlist: Vec::new(),
+                playlist_pos: -1,
+                time_pos: None,
+                volume: payload.volume,
+                muted: payload.muted,
+                rate: payload.speed,
+            });
             deferred_restore = Some(payload.clone());
         } else {
             state.empty = false;
@@ -409,14 +409,14 @@ impl MediaApp {
             state.enter_mode(MediaWindowMode::Transport);
             state.zoom = payload.zoom.to_zoom();
             let (playlist, pos) = restored_transport_playlist(payload, &payload.path);
-            pipeline.restore_deferred(
+            pipeline.restore_deferred(crate::pipeline::RestoreOptions {
                 playlist,
-                pos,
-                payload.time_pos,
-                payload.volume,
-                payload.muted,
-                payload.speed,
-            );
+                playlist_pos: pos,
+                time_pos: payload.time_pos,
+                volume: payload.volume,
+                muted: payload.muted,
+                rate: payload.speed,
+            });
             state.time_pos = payload
                 .time_pos
                 .filter(|value| value.is_finite())

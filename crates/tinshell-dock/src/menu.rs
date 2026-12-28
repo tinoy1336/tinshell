@@ -237,18 +237,26 @@ fn right_aligned_label_x(
     right_edge - text_advance_width(canvas, config, text, size)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_label_centered(
-    canvas: &Canvas,
-    config: &DockConfig,
+struct CenteredLabel<'a> {
     x: f64,
     row: Rect,
-    text: &str,
+    text: &'a str,
     size: f64,
     colour: Paint,
     max_width: Option<f64>,
     clip_runs: bool,
-) -> f64 {
+}
+
+fn draw_label_centered(canvas: &Canvas, config: &DockConfig, label: &CenteredLabel<'_>) -> f64 {
+    let CenteredLabel {
+        x,
+        row,
+        text,
+        size,
+        colour,
+        max_width,
+        clip_runs,
+    } = *label;
     let mut style = TextStyle::new(size, colour);
     style.family = config.fonts.family.clone();
     if let Some(width) = max_width {
@@ -275,20 +283,38 @@ fn draw_glyph_box(
     colour: ConfigColour,
     alpha: f64,
 ) {
-    draw_glyph_box_rotated(canvas, config, rect, text, size, colour, alpha, 0.0);
+    draw_glyph_box_rotated(
+        canvas,
+        config,
+        &GlyphBox {
+            rect,
+            text,
+            size,
+            colour,
+            alpha,
+            angle: 0.0,
+        },
+    );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_glyph_box_rotated(
-    canvas: &Canvas,
-    config: &DockConfig,
+struct GlyphBox<'a> {
     rect: Rect,
-    text: &str,
+    text: &'a str,
     size: f64,
     colour: ConfigColour,
     alpha: f64,
     angle: f64,
-) {
+}
+
+fn draw_glyph_box_rotated(canvas: &Canvas, config: &DockConfig, glyph: &GlyphBox<'_>) {
+    let GlyphBox {
+        rect,
+        text,
+        size,
+        colour,
+        alpha,
+        angle,
+    } = *glyph;
     let family = config.fonts.family.clone();
     draw_recorded(canvas, rect.x, rect.y, rect.width, rect.height, |cr| {
         cr.select_font_face(&family, FontSlant::Normal, FontWeight::Normal);
@@ -429,17 +455,28 @@ pub(crate) fn menu_scrollbar_overflows(rows: &[Row], panel: Rect) -> bool {
     rows.len() as f64 * ROW_HEIGHT > inner_h
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct MenuContent<'a> {
+    pub rows: &'a [Row],
+    pub panel: Rect,
+    pub scroll: f64,
+    pub clip_runs: bool,
+    pub spinner_angle: f64,
+    pub scrollbar: &'a Scrollbar,
+}
+
 pub(crate) fn draw_shell_menu_content_rotated(
     canvas: &Canvas,
     config: &DockConfig,
-    rows: &[Row],
-    panel: Rect,
-    scroll: f64,
-    clip_runs: bool,
-    spinner_angle: f64,
-    scrollbar: &Scrollbar,
+    content: &MenuContent<'_>,
 ) {
+    let MenuContent {
+        rows,
+        panel,
+        scroll,
+        clip_runs,
+        spinner_angle,
+        scrollbar,
+    } = *content;
     let menu = &config.appearance.menu;
     fill_rounded(
         canvas,
@@ -570,17 +607,29 @@ pub(crate) fn render_capture_overlay_surface(
 }
 
 /// Render a menu panel into a surface sized to the live layer extent.
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct MenuSurface<'a> {
+    pub rows: &'a [Row],
+    pub panel: Rect,
+    pub scroll: f64,
+    pub scale: f64,
+    pub spinner_angle: f64,
+    pub scrollbar: &'a Scrollbar,
+    pub opacity: f64,
+}
+
 pub(crate) fn render_menu_surface_in(
     config: &DockConfig,
-    rows: &[Row],
-    panel: Rect,
-    scroll: f64,
-    scale: f64,
-    spinner_angle: f64,
-    scrollbar: &Scrollbar,
-    opacity: f64,
+    surface: &MenuSurface<'_>,
 ) -> Result<cairo::ImageSurface, UiError> {
+    let MenuSurface {
+        rows,
+        panel,
+        scroll,
+        scale,
+        spinner_angle,
+        scrollbar,
+        opacity,
+    } = *surface;
     let target = RenderTarget::new(SHELL_WIDTH, SHELL_HEIGHT, scale);
     HeadlessSurface::render(target, |canvas| {
         let opacity = opacity.clamp(0.0, 1.0);
@@ -591,12 +640,14 @@ pub(crate) fn render_menu_surface_in(
             draw_shell_menu_content_rotated(
                 group,
                 config,
-                rows,
-                panel,
-                scroll,
-                false,
-                spinner_angle,
-                scrollbar,
+                &MenuContent {
+                    rows,
+                    panel,
+                    scroll,
+                    clip_runs: false,
+                    spinner_angle,
+                    scrollbar,
+                },
             );
         };
         if opacity < 0.999 {
@@ -620,13 +671,15 @@ pub(crate) fn render_menu_surface_rotated(
     let scrollbar = Scrollbar::new(tinshell_ui::scroll::ScrollbarSpec::dock_menu());
     render_menu_surface_in(
         config,
-        rows,
-        panel,
-        scroll,
-        scale,
-        spinner_angle,
-        &scrollbar,
-        1.0,
+        &MenuSurface {
+            rows,
+            panel,
+            scroll,
+            scale,
+            spinner_angle,
+            scrollbar: &scrollbar,
+            opacity: 1.0,
+        },
     )
 }
 

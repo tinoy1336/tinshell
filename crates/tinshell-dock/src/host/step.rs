@@ -5,6 +5,16 @@ use crate::config::{
     APPLET_SCREENGRAB, APPLET_VOLUME, APPLET_WIFI, APPLET_WORKSPACES,
 };
 
+struct StepMenuRule<'a> {
+    kind: crate::app::MenuKind,
+    applet: &'a str,
+    step: usize,
+    panel_open: bool,
+    config: &'a DockConfig,
+    now: f64,
+    now_ms: u64,
+}
+
 impl DockApp {
     pub(super) fn screengrab_resting_step(&self) -> usize {
         if self.models.screengrab.recording {
@@ -49,37 +59,37 @@ impl DockApp {
         let config = self.typed_config.clone();
         let external = self.external.clone();
         let home = self.env.paths.home.clone();
-        crate::applet_live::execute_step_action(
-            &mut self.backend,
-            &mut self.models,
-            &config,
+        crate::applet_live::execute_step_action(&mut crate::applet_live::StepActionCtx {
+            backend: &mut self.backend,
+            models: &mut self.models,
+            config: &config,
             key,
             step,
             now_ms,
-            &external,
-            &home,
-        );
+            external: &external,
+            home: &home,
+        });
         let now = now_ms as f64;
         let panel_open = self.panel_hub.current() == Some(key);
         match key {
-            APPLET_WIFI => self.apply_step_menu_rule(
-                crate::app::MenuKind::Wifi,
-                APPLET_WIFI,
+            APPLET_WIFI => self.apply_step_menu_rule(&StepMenuRule {
+                kind: crate::app::MenuKind::Wifi,
+                applet: APPLET_WIFI,
                 step,
                 panel_open,
-                &config,
+                config: &config,
                 now,
                 now_ms,
-            ),
-            APPLET_BLUETOOTH => self.apply_step_menu_rule(
-                crate::app::MenuKind::Bluetooth,
-                APPLET_BLUETOOTH,
+            }),
+            APPLET_BLUETOOTH => self.apply_step_menu_rule(&StepMenuRule {
+                kind: crate::app::MenuKind::Bluetooth,
+                applet: APPLET_BLUETOOTH,
                 step,
                 panel_open,
-                &config,
+                config: &config,
                 now,
                 now_ms,
-            ),
+            }),
             APPLET_SCREENGRAB => {
                 self.apply_step_screengrab_rule(step, panel_open, &config, now, now_ms);
             }
@@ -95,17 +105,16 @@ impl DockApp {
         self.sync_model_visibility();
         self.refresh_live_samples();
     }
-    #[allow(clippy::too_many_arguments)]
-    fn apply_step_menu_rule(
-        &mut self,
-        kind: crate::app::MenuKind,
-        applet: &str,
-        step: usize,
-        panel_open: bool,
-        config: &DockConfig,
-        now: f64,
-        now_ms: u64,
-    ) {
+    fn apply_step_menu_rule(&mut self, rule: &StepMenuRule<'_>) {
+        let StepMenuRule {
+            kind,
+            applet,
+            step,
+            panel_open,
+            config,
+            now,
+            now_ms,
+        } = *rule;
         if step == 3 && panel_open {
             if self.menus.open == Some(kind) {
                 self.close_menu(now_ms);

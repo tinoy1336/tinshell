@@ -266,6 +266,8 @@ mod sys {
         }
     }
 
+    // SAFETY: every declared symbol matches the libgstreamer/libgobject C ABI;
+    // callers pass live non-null pointers and check returned handles.
     unsafe extern "C" {
         fn gst_init_check(
             argc: *mut c_int,
@@ -274,6 +276,11 @@ mod sys {
         ) -> c_int;
         fn gst_element_factory_make(factory: *const c_char, name: *const c_char)
         -> *mut GstElement;
+        fn gst_registry_get() -> *mut c_void;
+        fn gst_registry_lookup_feature(registry: *mut c_void, name: *const c_char) -> *mut c_void;
+        fn gst_plugin_feature_set_rank(feature: *mut c_void, rank: c_uint);
+        #[cfg(test)]
+        fn gst_plugin_feature_get_rank(feature: *mut c_void) -> c_uint;
         fn gst_element_set_state(element: *mut GstElement, state: c_int) -> c_int;
         fn gst_element_get_bus(element: *mut GstElement) -> *mut GstBus;
         fn gst_element_query_position(
@@ -356,16 +363,56 @@ mod sys {
         fn g_error_free(error: *mut GError);
     }
 
+    fn parse_rank_overrides(spec: &str) -> Vec<(String, c_uint)> {
+        spec.split(',')
+            .filter_map(|entry| {
+                let entry = entry.trim();
+                if entry.is_empty() {
+                    return None;
+                }
+                let (name, rank) = entry.split_once(':').unwrap_or((entry, "0"));
+                let name = name.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                Some((name.to_string(), rank.trim().parse().unwrap_or(0)))
+            })
+            .collect()
+    }
+
+    fn apply_rank_overrides(spec: &str) {
+        for (name, rank) in parse_rank_overrides(spec) {
+            let Ok(name) = CString::new(name) else {
+                continue;
+            };
+            // SAFETY: the registry singleton and looked-up feature pointers are
+            // live GStreamer objects; the feature reference is released once.
+            unsafe {
+                let registry = gst_registry_get();
+                if registry.is_null() {
+                    continue;
+                }
+                let feature = gst_registry_lookup_feature(registry, name.as_ptr());
+                if feature.is_null() {
+                    continue;
+                }
+                gst_plugin_feature_set_rank(feature, rank);
+                gst_object_unref(feature.cast::<GstObject>());
+            }
+        }
+    }
+
     fn ensure_initialized() -> Result<(), String> {
         static INIT: OnceLock<Result<(), String>> = OnceLock::new();
         INIT.get_or_init(|| {
-            // Keep decode off the NVIDIA dGPU before GStreamer loads decoders.
-            unsafe {
-                std::env::set_var("GST_PLUGIN_FEATURE_RANK", GST_DECODER_RANK);
-            }
             let mut error: *mut GError = ptr::null_mut();
+            // SAFETY: null argc/argv select defaults and GStreamer writes only
+            // into the owned error slot when initialization fails.
             let ok = unsafe { gst_init_check(ptr::null_mut(), ptr::null_mut(), &mut error) };
             if ok != 0 {
+                // Keep decode off the NVIDIA dGPU without mutating the
+                // process environment or relying on GStreamer child processes.
+                apply_rank_overrides(GST_DECODER_RANK);
                 Ok(())
             } else {
                 Err(take_gerror(error).unwrap_or_else(|| "GStreamer init failed".to_string()))
@@ -378,6 +425,8 @@ mod sys {
         if error.is_null() {
             return None;
         }
+        // SAFETY: error is non-null and came from a GStreamer call; its message
+        // stays valid until g_error_free.
         let message = unsafe {
             let message = if (*error).message.is_null() {
                 "GStreamer error".to_string()
@@ -393,12 +442,15 @@ mod sys {
     }
 
     fn set_string(object: *mut c_void, name: &CStr, value: &CStr) {
+        // SAFETY: object is a live GObject, name is NUL-terminated and value is
+        // a live C string for the variadic property setter.
         unsafe {
             g_object_set(object, name.as_ptr(), value.as_ptr(), ptr::null::<c_void>());
         }
     }
 
     fn set_double(object: *mut c_void, name: &CStr, value: f64) {
+        // SAFETY: object is a live GObject and the property expects a double.
         unsafe {
             g_object_set(object, name.as_ptr(), value, ptr::null::<c_void>());
         }
@@ -406,18 +458,21 @@ mod sys {
 
     fn set_bool(object: *mut c_void, name: &CStr, value: bool) {
         let value: c_int = if value { 1 } else { 0 };
+        // SAFETY: object is a live GObject and the property expects a gboolean.
         unsafe {
             g_object_set(object, name.as_ptr(), value, ptr::null::<c_void>());
         }
     }
 
     fn set_uint(object: *mut c_void, name: &CStr, value: c_uint) {
+        // SAFETY: object is a live GObject and the property expects a guint.
         unsafe {
             g_object_set(object, name.as_ptr(), value, ptr::null::<c_void>());
         }
     }
 
     fn set_object(object: *mut c_void, name: &CStr, value: *mut c_void) {
+        // SAFETY: both pointers are live GObjects owned by the pipeline.
         unsafe {
             g_object_set(object, name.as_ptr(), value, ptr::null::<c_void>());
         }
@@ -425,6 +480,8 @@ mod sys {
 
     fn make_element(factory: &CStr, name: Option<&CStr>) -> Result<NonNull<GstElement>, String> {
         let name = name.map_or(ptr::null(), |name| name.as_ptr());
+        // SAFETY: factory and name are live NUL-terminated strings; null means
+        // an unnamed element and the result is checked before use.
         let ptr = unsafe { gst_element_factory_make(factory.as_ptr(), name) };
         NonNull::new(ptr).ok_or_else(|| {
             format!(
@@ -446,6 +503,8 @@ mod sys {
 
     impl Drop for PipelineHandle {
         fn drop(&mut self) {
+            // SAFETY: element and bus are owned references created by the
+            // pipeline constructor; each is unreferenced exactly once here.
             unsafe {
                 gst_bus_set_flushing(self.bus.as_ptr(), 1);
                 let _ = gst_element_set_state(self.element.as_ptr(), GST_STATE_NULL);
@@ -464,8 +523,12 @@ mod sys {
     ) -> Result<PipelineHandle, String> {
         let pipeline_factory = make_factory(PIPELINE_FACTORY)?;
         let pipe = make_element(&pipeline_factory, Some(c"tinshell-media-pipeline"))?;
+        // SAFETY: pipe is a live newly created element; the returned bus
+        // reference is owned and checked below.
         let bus_ptr = unsafe { gst_element_get_bus(pipe.as_ptr()) };
         let Some(bus) = NonNull::new(bus_ptr) else {
+            // SAFETY: pipe has not been wrapped in the handle yet, so this is
+            // its only owned reference.
             unsafe { gst_object_unref(pipe.as_ptr().cast()) };
             return Err("playbin3 bus unavailable".to_string());
         };
@@ -482,6 +545,7 @@ mod sys {
                 VideoSinkConfig::Disabled => {}
                 VideoSinkConfig::Appsink => {
                     let sink = make_element(c"appsink", Some(c"tinshell-video-sink"))?;
+                    // SAFETY: sink is a live appsink owned by this pipeline.
                     unsafe {
                         gst_app_sink_set_max_buffers(sink.as_ptr().cast(), 2);
                         gst_app_sink_set_drop(sink.as_ptr().cast(), 1);
@@ -489,11 +553,17 @@ mod sys {
                     }
                     set_bool(sink.as_ptr().cast(), c"sync", options.sync);
                     let caps_text = make_factory(&options.video_caps)?;
+                    // SAFETY: caps_text is a live NUL-terminated string and the
+                    // returned caps reference is checked.
                     let caps = unsafe { gst_caps_from_string(caps_text.as_ptr()) };
                     if caps.is_null() {
+                        // SAFETY: sink has not been attached to the pipeline, so
+                        // this drops its only owned reference.
                         unsafe { gst_object_unref(sink.as_ptr().cast()) };
                         return Err(format!("invalid video caps: {}", options.video_caps));
                     }
+                    // SAFETY: sink is live and takes its own caps reference, so
+                    // the caller's reference is unreferenced afterwards.
                     unsafe {
                         gst_app_sink_set_caps(sink.as_ptr().cast(), caps);
                         gst_caps_unref(caps);
@@ -540,6 +610,8 @@ mod sys {
         } else {
             GST_STATE_PAUSED
         };
+        // SAFETY: pipe is a live playbin3 element and the state is one of the
+        // GStreamer state constants.
         let result = unsafe { gst_element_set_state(pipe.as_ptr(), state) };
         if result == GST_STATE_CHANGE_FAILURE {
             return Err(format!("playbin3 failed to enter {state} state"));
@@ -557,14 +629,19 @@ mod sys {
     }
 
     fn parse_message(message: *mut GstMessage, pipe: *mut GstElement) -> ParsedMessage {
+        // SAFETY: message is a live GstMessage owned by the caller.
         let message_type = unsafe { (*message).message_type };
         match message_type {
             GST_MESSAGE_EOS => ParsedMessage::Eos,
             GST_MESSAGE_ERROR => {
                 let mut error: *mut GError = ptr::null_mut();
                 let mut debug: *mut c_char = ptr::null_mut();
+                // SAFETY: message is a live error message and both out slots
+                // point to owned locals that GStreamer fills with owned values.
                 unsafe { gst_message_parse_error(message, &mut error, &mut debug) };
                 if !debug.is_null() {
+                    // SAFETY: debug is the GStreamer-allocated string from the
+                    // call above and is freed exactly once.
                     unsafe { g_free(debug.cast()) };
                 }
                 let text = take_gerror(error).unwrap_or_else(|| "GStreamer error".to_string());
@@ -572,11 +649,15 @@ mod sys {
             }
             GST_MESSAGE_TAG => {
                 let mut list: *mut GstTagList = ptr::null_mut();
+                // SAFETY: message is a live tag message and the out slot is an
+                // owned local that receives an owned tag-list reference.
                 unsafe { gst_message_parse_tag(message, &mut list) };
                 if list.is_null() {
                     return ParsedMessage::Ignore;
                 }
                 let tags = parse_tags(list);
+                // SAFETY: list is the owned reference returned above and is
+                // unreferenced exactly once after parsing.
                 unsafe { gst_mini_object_unref(list.cast()) };
                 if tags.title.is_none()
                     && tags.artist.is_none()
@@ -592,6 +673,8 @@ mod sys {
                 let mut old_state: c_int = 0;
                 let mut new_state: c_int = 0;
                 let mut pending: c_int = 0;
+                // SAFETY: message is a live state-changed message and all out
+                // slots are valid writable locals.
                 unsafe {
                     gst_message_parse_state_changed(
                         message,
@@ -600,6 +683,8 @@ mod sys {
                         &mut pending,
                     )
                 };
+                // SAFETY: message is live and its src field is a borrowed pointer
+                // valid for the duration of the message.
                 let src = unsafe { (*message).src };
                 if src.cast() != pipe {
                     return ParsedMessage::Ignore;
@@ -623,6 +708,8 @@ mod sys {
         let sample = tag_sample(list, c"image").or_else(|| tag_sample(list, c"preview-image"));
         if let Some(sample) = sample {
             tags.art = sample_art(sample);
+            // SAFETY: sample is the owned reference returned by tag_sample and
+            // is unreferenced exactly once.
             unsafe { gst_sample_unref(sample) };
         }
         tags
@@ -630,40 +717,55 @@ mod sys {
 
     fn tag_string(list: *mut GstTagList, tag: &CStr) -> Option<String> {
         let mut value: *mut c_char = ptr::null_mut();
+        // SAFETY: list is a live tag list, tag is NUL-terminated and value is an
+        // out slot for a GStreamer-allocated string.
         let found = unsafe { gst_tag_list_get_string(list, tag.as_ptr(), &mut value) };
         if found == 0 || value.is_null() {
             if !value.is_null() {
+                // SAFETY: value is the GStreamer-allocated string from the call
+                // above and is freed once.
                 unsafe { g_free(value.cast()) };
             }
             return None;
         }
+        // SAFETY: value is a non-null NUL-terminated string owned until g_free.
         let text = unsafe { CStr::from_ptr(value) }
             .to_string_lossy()
             .into_owned();
+        // SAFETY: value is the allocation returned by the tag getter and is
+        // freed exactly once after copying.
         unsafe { g_free(value.cast()) };
         (!text.is_empty()).then_some(text)
     }
 
     fn tag_sample(list: *mut GstTagList, tag: &CStr) -> Option<*mut GstSample> {
         let mut sample: *mut GstSample = ptr::null_mut();
+        // SAFETY: list is a live tag list, tag is NUL-terminated and sample is an
+        // out slot for an owned sample reference.
         let found = unsafe { gst_tag_list_get_sample(list, tag.as_ptr(), &mut sample) };
         (found != 0 && !sample.is_null()).then_some(sample)
     }
 
     fn sample_bytes(sample: *mut GstSample) -> Option<Vec<u8>> {
+        // SAFETY: sample is a live sample; its buffer is borrowed from it.
         let buffer = unsafe { gst_sample_get_buffer(sample) };
         if buffer.is_null() {
             return None;
         }
         let mut info = GstMapInfo::default();
+        // SAFETY: buffer is live, info is a writable map struct and read-only
+        // mapping is requested; a zero return means the map was not created.
         if unsafe { gst_buffer_map(buffer, &mut info, GST_MAP_READ) } == 0 {
             return None;
         }
         let bytes = if info.data.is_null() || info.size == 0 {
             Vec::new()
         } else {
+            // SAFETY: a successful map leaves data pointing to at least size
+            // readable bytes until the matching unmap.
             unsafe { std::slice::from_raw_parts(info.data, info.size) }.to_vec()
         };
+        // SAFETY: info is the live mapping created by gst_buffer_map above.
         unsafe { gst_buffer_unmap(buffer, &mut info) };
         Some(bytes)
     }
@@ -674,20 +776,29 @@ mod sys {
     }
 
     fn sample_frame(sample: *mut GstSample) -> Option<Frame> {
+        // SAFETY: sample is a live sample; caps are borrowed from it.
         let caps = unsafe { gst_sample_get_caps(sample) };
         if caps.is_null() {
             return None;
         }
+        // SAFETY: caps is live and index zero is valid only when the structure
+        // pointer returned is checked for null.
         let structure = unsafe { gst_caps_get_structure(caps, 0) };
         if structure.is_null() {
             return None;
         }
+        // SAFETY: structure is live and field is a NUL-terminated string; the
+        // returned string is borrowed and checked before reading.
         let format = unsafe { gst_structure_get_string(structure, c"format".as_ptr()) };
+        // SAFETY: format is non-null and points to a NUL-terminated string owned
+        // by the live structure.
         if format.is_null() || unsafe { CStr::from_ptr(format) }.to_bytes() != b"RGBA" {
             return None;
         }
         let mut width: c_int = 0;
         let mut height: c_int = 0;
+        // SAFETY: structure is live, the field names are NUL-terminated and the
+        // out slots are writable locals.
         unsafe {
             gst_structure_get_int(structure, c"width".as_ptr(), &mut width);
             gst_structure_get_int(structure, c"height".as_ptr(), &mut height);
@@ -695,11 +806,14 @@ mod sys {
         if width <= 0 || height <= 0 {
             return None;
         }
+        // SAFETY: sample is live; its buffer is borrowed from it.
         let buffer = unsafe { gst_sample_get_buffer(sample) };
         if buffer.is_null() {
             return None;
         }
         let mut info = GstMapInfo::default();
+        // SAFETY: buffer is live, info is a writable map struct and read-only
+        // mapping is requested; a zero return means the map was not created.
         if unsafe { gst_buffer_map(buffer, &mut info, GST_MAP_READ) } == 0 {
             return None;
         }
@@ -720,6 +834,8 @@ mod sys {
                 let mut rgba = Vec::with_capacity(row_bytes * height);
                 for row in 0..height {
                     let start = row * stride;
+                    // SAFETY: the map covers row_bytes * height bytes and
+                    // stride >= row_bytes, so each offset and length stays in bounds.
                     let slice =
                         unsafe { std::slice::from_raw_parts(info.data.add(start), row_bytes) };
                     rgba.extend_from_slice(slice);
@@ -731,6 +847,7 @@ mod sys {
                 })
             }
         };
+        // SAFETY: info is the live mapping created by gst_buffer_map above.
         unsafe { gst_buffer_unmap(buffer, &mut info) };
         frame
     }
@@ -825,6 +942,8 @@ mod sys {
             };
             let position = i64::try_from(position_ns).unwrap_or(i64::MAX);
             self.preroll_needed = true;
+            // SAFETY: pipeline.element is a live element and all arguments are
+            // plain values matching the seek signature.
             let ok = unsafe {
                 gst_element_seek(
                     pipeline.element.as_ptr(),
@@ -850,22 +969,30 @@ mod sys {
             let sink_ptr: *mut GstAppSink = sink.as_ptr().cast();
             let mut latest: *mut GstSample = ptr::null_mut();
             for _ in 0..4 {
+                // SAFETY: sink_ptr is the live appsink owned by the pipeline;
+                // zero timeout returns null when no sample is ready.
                 let sample = unsafe { gst_app_sink_try_pull_sample(sink_ptr, 0) };
                 if sample.is_null() {
                     break;
                 }
                 if !latest.is_null() {
+                    // SAFETY: latest is a previously pulled owned sample replaced
+                    // by the newer sample.
                     unsafe { gst_sample_unref(latest) };
                 }
                 latest = sample;
             }
             if latest.is_null() && self.preroll_needed {
+                // SAFETY: sink_ptr is the live appsink; zero timeout returns null
+                // when no preroll sample is ready.
                 latest = unsafe { gst_app_sink_try_pull_preroll(sink_ptr, 0) };
             }
             if latest.is_null() {
                 return;
             }
             let frame = sample_frame(latest);
+            // SAFETY: latest is the final owned sample pulled above and is
+            // unreferenced exactly once.
             unsafe { gst_sample_unref(latest) };
             if let Some(frame) = frame {
                 self.preroll_needed = false;
@@ -879,11 +1006,15 @@ mod sys {
                 None => return,
             };
             loop {
+                // SAFETY: bus is the live pipeline bus; zero timeout returns null
+                // when no matching message is queued.
                 let message = unsafe { gst_bus_timed_pop_filtered(bus, 0, MESSAGE_MASK) };
                 if message.is_null() {
                     break;
                 }
                 let parsed = parse_message(message, pipe);
+                // SAFETY: message is the owned reference returned above and is
+                // unreferenced exactly once after parsing.
                 unsafe { gst_mini_object_unref(message.cast()) };
                 match parsed {
                     ParsedMessage::Eos => events.push(BackendEvent::EndOfStream),
@@ -937,6 +1068,8 @@ mod sys {
             } else {
                 GST_STATE_PAUSED
             };
+            // SAFETY: pipeline.element is a live element and state is one of the
+            // GStreamer state constants.
             let result = unsafe { gst_element_set_state(pipeline.element.as_ptr(), state) };
             if result == GST_STATE_CHANGE_FAILURE {
                 self.pending.push(BackendEvent::Error(format!(
@@ -984,6 +1117,8 @@ mod sys {
         fn query_position_ns(&self) -> Option<u64> {
             let pipeline = self.pipeline.as_ref()?;
             let mut position: i64 = 0;
+            // SAFETY: pipeline.element is a live element and position is a
+            // writable local for the query result.
             let ok = unsafe {
                 gst_element_query_position(
                     pipeline.element.as_ptr(),
@@ -998,6 +1133,8 @@ mod sys {
         fn query_duration_ns(&self) -> Option<u64> {
             let pipeline = self.pipeline.as_ref()?;
             let mut duration: i64 = 0;
+            // SAFETY: pipeline.element is a live element and duration is a
+            // writable local for the query result.
             let ok = unsafe {
                 gst_element_query_duration(
                     pipeline.element.as_ptr(),
@@ -1121,6 +1258,8 @@ mod sys {
 
         fn get_uint(object: *mut GstElement, name: &CStr) -> c_uint {
             let mut value: c_uint = 0;
+            // SAFETY: object is a live element, name is a valid property name
+            // and value is a writable out slot of the expected type.
             unsafe {
                 g_object_get(
                     object.cast(),
@@ -1134,6 +1273,8 @@ mod sys {
 
         fn get_double(object: *mut GstElement, name: &CStr) -> f64 {
             let mut value = 0.0f64;
+            // SAFETY: object is a live element, name is a valid property name
+            // and value is a writable out slot of the expected type.
             unsafe {
                 g_object_get(
                     object.cast(),
@@ -1147,6 +1288,8 @@ mod sys {
 
         fn get_bool(object: *mut GstElement, name: &CStr) -> bool {
             let mut value: c_int = 0;
+            // SAFETY: object is a live element, name is a valid property name
+            // and value is a writable out slot of the expected type.
             unsafe {
                 g_object_get(
                     object.cast(),
@@ -1160,6 +1303,8 @@ mod sys {
 
         fn get_string(object: *mut GstElement, name: &CStr) -> Option<String> {
             let mut value: *mut c_char = ptr::null_mut();
+            // SAFETY: object is a live element and value is a writable string
+            // out slot; the returned string is freed with g_free below.
             unsafe {
                 g_object_get(
                     object.cast(),
@@ -1202,6 +1347,43 @@ mod sys {
             assert_eq!(std::mem::offset_of!(GstMapInfo, size), 24);
             assert_eq!(std::mem::offset_of!(GstMessage, message_type), 64);
             assert_eq!(std::mem::offset_of!(GstMessage, src), 80);
+        }
+
+        #[test]
+        fn rank_overrides_parse_names_and_ranks() {
+            assert_eq!(
+                parse_rank_overrides("nvh264dec:0, nvh265dec:0,avdec_h264:256"),
+                vec![
+                    ("nvh264dec".to_string(), 0),
+                    ("nvh265dec".to_string(), 0),
+                    ("avdec_h264".to_string(), 256),
+                ]
+            );
+            assert_eq!(
+                parse_rank_overrides("fakesink"),
+                vec![("fakesink".to_string(), 0)]
+            );
+            assert!(parse_rank_overrides(" , ").is_empty());
+        }
+
+        #[test]
+        fn runtime_rank_overrides_disable_named_features() {
+            ensure_initialized().unwrap();
+            let name = CString::new("playbin3").unwrap();
+            // SAFETY: the registry and feature pointers are live GStreamer
+            // objects; the old rank is restored and the reference released.
+            unsafe {
+                let registry = gst_registry_get();
+                assert!(!registry.is_null());
+                let feature = gst_registry_lookup_feature(registry, name.as_ptr());
+                assert!(!feature.is_null());
+                let old_rank = gst_plugin_feature_get_rank(feature);
+                gst_plugin_feature_set_rank(feature, 9);
+                apply_rank_overrides("playbin3:0");
+                assert_eq!(gst_plugin_feature_get_rank(feature), 0);
+                gst_plugin_feature_set_rank(feature, old_rank);
+                gst_object_unref(feature.cast::<GstObject>());
+            }
         }
 
         #[test]

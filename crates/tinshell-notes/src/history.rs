@@ -341,7 +341,6 @@ impl NoteHistory {
 }
 
 /// Record one user edit, coalescing adjacent typing or deletion runs.
-#[allow(clippy::too_many_arguments)]
 pub fn record(
     history: &NoteHistory,
     prev_text: &str,
@@ -594,15 +593,7 @@ fn parse_history_fields(
     let cursor = usize::try_from(nonneg_integer(object.get("cursor")?)?).ok()?;
     let folded = usize::try_from(nonneg_integer(object.get("folded")?)?).ok()?;
     let updated = nonneg_integer(object.get("updated")?)?;
-    let owner = object.get("owner")?.as_object()?;
-    let instance = owner.get("instance")?.as_str()?.to_string();
-    let pid_value = finite_number(owner.get("pid")?)?;
-    if pid_value.fract() != 0.0
-        || pid_value < f64::from(i32::MIN)
-        || pid_value > f64::from(i32::MAX)
-    {
-        return None;
-    }
+    let owner = parse_history_owner(object.get("owner")?)?;
     Some(NoteHistory {
         v: HISTORY_VERSION,
         path,
@@ -611,11 +602,24 @@ fn parse_history_fields(
         at,
         folded,
         cursor,
-        owner: HistoryOwner {
-            instance,
-            pid: pid_value as i32,
-        },
+        owner,
         updated,
+    })
+}
+
+fn parse_history_owner(value: &Value) -> Option<HistoryOwner> {
+    let owner = value.as_object()?;
+    let instance = owner.get("instance")?.as_str()?.to_string();
+    let pid_value = finite_number(owner.get("pid")?)?;
+    if pid_value.fract() != 0.0
+        || pid_value < f64::from(i32::MIN)
+        || pid_value > f64::from(i32::MAX)
+    {
+        return None;
+    }
+    Some(HistoryOwner {
+        instance,
+        pid: pid_value as i32,
     })
 }
 

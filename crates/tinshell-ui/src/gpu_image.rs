@@ -288,6 +288,33 @@ struct SamplerParams {
     table: Vec<i32>,
 }
 
+fn filter_axis_scale(scale: f64) -> f64 {
+    if !scale.is_finite() || scale >= 16.0 {
+        16.0
+    } else if scale < 1.0 / 0.75 {
+        1.0
+    } else {
+        scale
+    }
+}
+
+fn convolve_filter_tables(t: Affine, header: &mut [i32]) -> Vec<i32> {
+    let dx = filter_axis_scale(t.xx.hypot(t.xy));
+    let dy = filter_axis_scale(t.yx.hypot(t.yy));
+    let (x_table, x_width, x_sub, x_off) = axis_filter(dx);
+    let (y_table, y_width, y_sub, y_off) = axis_filter(dy);
+    header[12] = x_width;
+    header[13] = y_width;
+    header[14] = x_sub;
+    header[15] = y_sub;
+    header[16] = x_off;
+    header[17] = y_off;
+    let mut table = Vec::new();
+    table.extend_from_slice(&x_table);
+    table.extend_from_slice(&y_table);
+    table
+}
+
 /// Compute the fixed-point sampling plan for a device-to-pattern transform.
 fn sampler_params(
     t: Affine,
@@ -345,43 +372,10 @@ fn sampler_params(
     header[10] = ix;
     header[11] = iy;
     header[18] = i32::from(straight);
-    let mut table = Vec::new();
-    match filter {
-        Filter::Bilinear => {}
-        Filter::Convolve => {
-            let mut dx = t.xx.hypot(t.xy);
-            let mut dy = t.yx.hypot(t.yy);
-            const MAX_FILTER_SCALE: f64 = 32767.0;
-            if !dx.is_finite() || dx >= MAX_FILTER_SCALE {
-                dx = MAX_FILTER_SCALE;
-            }
-            if !dy.is_finite() || dy >= MAX_FILTER_SCALE {
-                dy = MAX_FILTER_SCALE;
-            }
-            if dx > 16.0 {
-                dx = 16.0;
-            }
-            if dy > 16.0 {
-                dy = 16.0;
-            }
-            if dx < 1.0 / 0.75 {
-                dx = 1.0;
-            }
-            if dy < 1.0 / 0.75 {
-                dy = 1.0;
-            }
-            let (x_table, x_width, x_sub, x_off) = axis_filter(dx);
-            let (y_table, y_width, y_sub, y_off) = axis_filter(dy);
-            header[12] = x_width;
-            header[13] = y_width;
-            header[14] = x_sub;
-            header[15] = y_sub;
-            header[16] = x_off;
-            header[17] = y_off;
-            table.extend_from_slice(&x_table);
-            table.extend_from_slice(&y_table);
-        }
-    }
+    let table = match filter {
+        Filter::Bilinear => Vec::new(),
+        Filter::Convolve => convolve_filter_tables(t, &mut header),
+    };
     Some(SamplerParams {
         filter,
         header,

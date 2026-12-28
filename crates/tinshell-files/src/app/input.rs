@@ -1,5 +1,18 @@
 use super::*;
 
+use super::gesture::SwipeSample;
+
+#[derive(Clone, Copy)]
+pub(super) struct ScrollSample {
+    pub(super) x: f64,
+    pub(super) y: f64,
+    pub(super) dx: f64,
+    pub(super) dy: f64,
+    pub(super) source: ScrollSource,
+    pub(super) stop: bool,
+    pub(super) timestamp_ms: u64,
+}
+
 impl FilesApp {
     pub(super) fn control_for_id(window: &BrowserWindow, id: u64) -> Option<BrowserControl> {
         let _ = window;
@@ -823,13 +836,15 @@ impl FilesApp {
                 self.cancel_swipe();
                 self.handle_scroll_input(
                     window_id,
-                    x,
-                    y,
-                    dx,
-                    dy,
-                    ScrollSource::Wheel,
-                    false,
-                    self.now,
+                    ScrollSample {
+                        x,
+                        y,
+                        dx,
+                        dy,
+                        source: ScrollSource::Wheel,
+                        stop: false,
+                        timestamp_ms: self.now,
+                    },
                 )
             }
             PointerKind::ScrollAxis {
@@ -840,7 +855,17 @@ impl FilesApp {
                 timestamp_ms,
             } => {
                 if source.is_touchpad()
-                    && self.handle_swipe_axis(window_id, x, y, dx, dy, stop, timestamp_ms)
+                    && self.handle_swipe_axis(
+                        window_id,
+                        SwipeSample {
+                            x,
+                            y,
+                            dx,
+                            dy,
+                            stop,
+                            timestamp_ms,
+                        },
+                    )
                 {
                     return true;
                 }
@@ -853,35 +878,31 @@ impl FilesApp {
                     AxisSource::Continuous => ScrollSource::Continuous,
                     AxisSource::Unknown => ScrollSource::Unknown,
                 };
-                self.handle_scroll_input(window_id, x, y, dx, dy, source, stop, timestamp_ms)
+                self.handle_scroll_input(
+                    window_id,
+                    ScrollSample {
+                        x,
+                        y,
+                        dx,
+                        dy,
+                        source,
+                        stop,
+                        timestamp_ms,
+                    },
+                )
             }
             _ => false,
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn handle_scroll_input(
-        &mut self,
-        window_id: u64,
-        x: f64,
-        y: f64,
-        dx: f64,
-        dy: f64,
-        source: ScrollSource,
-        stop: bool,
-        timestamp_ms: u64,
-    ) -> bool {
+    pub(super) fn handle_scroll_input(&mut self, window_id: u64, sample: ScrollSample) -> bool {
+        let ScrollSample { x, y, .. } = sample;
         let active_input = self
             .registry
             .get(window_id)
             .is_some_and(|window| window.path_bar.is_editing() || window.status_rename.is_some());
         if active_input {
-            self.path_edit_drag = None;
-            self.status_rename_drag = None;
-            if let Some(window) = self.registry.get_mut(window_id) {
-                window.blur_text_inputs();
-            }
-            self.registry.focus(window_id);
+            self.blur_active_text_input(window_id);
         }
         let Some(window) = self.registry.get(window_id) else {
             return false;
@@ -896,34 +917,12 @@ impl FilesApp {
             && point.y >= path_area.y
             && point.y < path_area.bottom();
         if path_scrollable {
-            if let Some(window) = self.registry.get_mut(window_id) {
-                window.flicks.path.input(dx, dy, source, stop, timestamp_ms);
-                let delta = if dx != 0.0 { dx } else { dy };
-                if delta != 0.0 {
-                    let current = path_offset.clamp(0.0, max_path_offset);
-                    let next = (current + delta).clamp(0.0, max_path_offset);
-                    if (next - current).abs() > f64::EPSILON || window.path_scroll.is_none() {
-                        window.path_scroll = Some(next);
-                    }
-                    window.hover_segment = None;
-                    window.path_tooltip = None;
-                    window.close_breadcrumb_menu();
-                }
-            }
+            self.scroll_path_flicks(window_id, sample, path_offset, max_path_offset);
             return true;
         }
         let layout = crate::render::compute_layout(window);
         let map = layout.hit_map(window);
-        if matches!(
-            map.hit(point),
-            Some(id) if id.0 == HIT_STATUS
-                || id.0 == HIT_STATUS_NAME
-                || id.0 == HIT_HEADER_ABSORB
-                || id.0 == HIT_COLUMN_HEADER
-                || matches!(id.0, 500..=502)
-                || (1..=9).contains(&id.0)
-                || (HIT_SEGMENT_BASE..=HIT_SEGMENT_END).contains(&id.0)
-        ) {
+        if scroll_absorbed_by_chrome(&map, point) {
             return true;
         }
         let target = match self.scrollbar_target_at(window_id, x, y) {
@@ -931,59 +930,132 @@ impl FilesApp {
             Some(ScrollbarTarget::PreviewDetails) => Some(WidgetId(HIT_PREVIEW_DETAILS)),
             Some(ScrollbarTarget::BreadcrumbHorizontal) | None => map.scroll_target(point),
         };
-        if target == Some(WidgetId(HIT_BREADCRUMB_MENU)) {
-            let Some(menu_layout) = layout.breadcrumb_menu.as_ref() else {
-                return false;
-            };
-            let (max_scroll, max_horizontal) =
-                (menu_layout.max_scroll, menu_layout.max_horizontal_scroll);
-            let Some(window) = self.registry.get_mut(window_id) else {
-                return false;
-            };
-            window
-                .flicks
-                .breadcrumb
-                .input(dx, dy, source, stop, timestamp_ms);
-            let _ = (max_scroll, max_horizontal);
-            if let Some(menu) = window.breadcrumb_menu.as_mut() {
-                tinshell_ui::path_navigator::scroll_breadcrumb_popup(menu, menu_layout, dx, dy);
+        match target {
+            Some(WidgetId(HIT_BREADCRUMB_MENU)) => {
+                scroll_breadcrumb_menu_target(self, window_id, &layout, sample)
             }
-            return true;
-        }
-        if target == Some(WidgetId(HIT_LIST)) {
-            let now = self.now;
-            if let Some(window) = self.registry.get_mut(window_id) {
-                window
-                    .flicks
-                    .listing
-                    .input(dx, dy, source, stop, timestamp_ms);
-                if dy != 0.0 {
-                    window.scroll_listing_by(dy, now);
-                }
+            Some(WidgetId(HIT_LIST)) => self.scroll_listing_flicks(window_id, sample),
+            Some(WidgetId(HIT_PREVIEW_DETAILS)) => {
+                self.scroll_preview_details_flicks(window_id, &layout, sample)
             }
-            return true;
+            _ => false,
         }
-        if target == Some(WidgetId(HIT_PREVIEW_DETAILS)) {
-            let Some(preview) = layout.preview.as_ref() else {
-                return false;
-            };
-            let Some(window) = self.registry.get_mut(window_id) else {
-                return false;
-            };
-            let viewport = preview.details.map(|rect| rect.height).unwrap_or(0.0);
-            window
-                .preview
-                .details_scroll
-                .resize(preview.details_content_height, viewport);
-            window
-                .flicks
-                .details
-                .input(dx, dy, source, stop, timestamp_ms);
-            if dy != 0.0 {
-                window.preview.details_scroll.scroll_by(dy);
-            }
-            return true;
-        }
-        false
     }
+
+    fn blur_active_text_input(&mut self, window_id: u64) {
+        self.path_edit_drag = None;
+        self.status_rename_drag = None;
+        if let Some(window) = self.registry.get_mut(window_id) {
+            window.blur_text_inputs();
+        }
+        self.registry.focus(window_id);
+    }
+
+    fn scroll_path_flicks(
+        &mut self,
+        window_id: u64,
+        sample: ScrollSample,
+        path_offset: f64,
+        max_path_offset: f64,
+    ) {
+        let ScrollSample { dx, dy, .. } = sample;
+        let Some(window) = self.registry.get_mut(window_id) else {
+            return;
+        };
+        window
+            .flicks
+            .path
+            .input(dx, dy, sample.source, sample.stop, sample.timestamp_ms);
+        let delta = if dx != 0.0 { dx } else { dy };
+        if delta == 0.0 {
+            return;
+        }
+        let current = path_offset.clamp(0.0, max_path_offset);
+        let next = (current + delta).clamp(0.0, max_path_offset);
+        if (next - current).abs() > f64::EPSILON || window.path_scroll.is_none() {
+            window.path_scroll = Some(next);
+        }
+        window.hover_segment = None;
+        window.path_tooltip = None;
+        window.close_breadcrumb_menu();
+    }
+
+    fn scroll_listing_flicks(&mut self, window_id: u64, sample: ScrollSample) -> bool {
+        let ScrollSample { dx, dy, .. } = sample;
+        let now = self.now;
+        if let Some(window) = self.registry.get_mut(window_id) {
+            window
+                .flicks
+                .listing
+                .input(dx, dy, sample.source, sample.stop, sample.timestamp_ms);
+            if dy != 0.0 {
+                window.scroll_listing_by(dy, now);
+            }
+        }
+        true
+    }
+
+    fn scroll_preview_details_flicks(
+        &mut self,
+        window_id: u64,
+        layout: &crate::render::BrowserLayout,
+        sample: ScrollSample,
+    ) -> bool {
+        let Some(preview) = layout.preview.as_ref() else {
+            return false;
+        };
+        let Some(window) = self.registry.get_mut(window_id) else {
+            return false;
+        };
+        let ScrollSample { dx, dy, .. } = sample;
+        let viewport = preview.details.map(|rect| rect.height).unwrap_or(0.0);
+        window
+            .preview
+            .details_scroll
+            .resize(preview.details_content_height, viewport);
+        window
+            .flicks
+            .details
+            .input(dx, dy, sample.source, sample.stop, sample.timestamp_ms);
+        if dy != 0.0 {
+            window.preview.details_scroll.scroll_by(dy);
+        }
+        true
+    }
+}
+
+fn scroll_absorbed_by_chrome(map: &tinshell_ui::HitMap, point: Point) -> bool {
+    matches!(
+        map.hit(point),
+        Some(id) if id.0 == HIT_STATUS
+            || id.0 == HIT_STATUS_NAME
+            || id.0 == HIT_HEADER_ABSORB
+            || id.0 == HIT_COLUMN_HEADER
+            || matches!(id.0, 500..=502)
+            || (1..=9).contains(&id.0)
+            || (HIT_SEGMENT_BASE..=HIT_SEGMENT_END).contains(&id.0)
+    )
+}
+
+fn scroll_breadcrumb_menu_target(
+    app: &mut FilesApp,
+    window_id: u64,
+    layout: &crate::render::BrowserLayout,
+    sample: ScrollSample,
+) -> bool {
+    let Some(menu_layout) = layout.breadcrumb_menu.as_ref() else {
+        return false;
+    };
+    let ScrollSample { dx, dy, .. } = sample;
+    let Some(window) = app.registry.get_mut(window_id) else {
+        return false;
+    };
+    window
+        .flicks
+        .breadcrumb
+        .input(dx, dy, sample.source, sample.stop, sample.timestamp_ms);
+    if let Some(menu) = window.breadcrumb_menu.as_mut() {
+        tinshell_ui::path_navigator::scroll_breadcrumb_popup(menu, menu_layout, dx, dy);
+    }
+    true
 }

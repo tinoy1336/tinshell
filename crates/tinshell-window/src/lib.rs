@@ -11,6 +11,35 @@ use layer_shell_protocol::zwlr_layer_shell_v1::Layer as WlrLayer;
 use layer_shell_protocol::zwlr_layer_surface_v1::Anchor as WlrAnchor;
 use layer_shell_protocol::zwlr_layer_surface_v1::KeyboardInteractivity as WlrKeyboard;
 
+/// Device source of a pointer scroll axis event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AxisSource {
+    #[default]
+    Unknown,
+    Wheel,
+    Finger,
+    Continuous,
+}
+
+impl AxisSource {
+    /// True for touchpad and continuous axis sources that carry pixel deltas
+    /// suitable for kinetic scrolling.
+    pub fn is_touchpad(self) -> bool {
+        matches!(self, Self::Finger | Self::Continuous)
+    }
+}
+
+/// Modifier state delivered with a key event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KeyModifiers {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub super_key: bool,
+    pub caps_lock: bool,
+    pub num_lock: bool,
+}
+
 /// Layer-shell namespaces owned by shell windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayerNamespace {

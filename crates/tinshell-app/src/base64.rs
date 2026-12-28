@@ -1,8 +1,10 @@
-//! Standard base64 encoding for prompt payload tokens.
+//! Standard base64 encoding and decoding for prompt and payload tokens.
+
+/// Standard base64 alphabet.
+pub const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Encode bytes with the standard alphabet and padding.
 pub fn encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     let mut index = 0;
     while index < bytes.len() {

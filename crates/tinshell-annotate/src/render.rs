@@ -22,7 +22,7 @@ use crate::layout::{
     EditorLayout, POPOVER_BORDER, POPOVER_PAD, POPOVER_RADIUS, POPOVER_WIDTH, PopoverBox,
     PopoverLayout, WELL_SWATCH, ids, slider_x_for_width,
 };
-use crate::style::AnnotateStyle;
+use tinshell_ui::style::CardStyle;
 
 /// Recorded header or status bar chrome keyed by its painted inputs.
 pub(crate) struct ChromeCache {
@@ -49,7 +49,7 @@ struct Palette {
 
 impl Palette {
     fn from_store(config: &ConfigStore) -> Self {
-        let style = AnnotateStyle::from_store(config);
+        let style = CardStyle::from_store(config);
         let ink = style.text;
         let accent = style.accent;
         let hairline = parse_colour("rgba(255, 255, 255, 0.06)", 1.0)
@@ -171,16 +171,16 @@ impl EditorWindow {
         let frame_surface = self.animation_preview_surface();
         let mut frost = self.colour_popover_frost.take();
         let result = HeadlessSurface::render(RenderTarget::new(width, height, scale), |canvas| {
-            draw_editor(
+            draw_editor(EditorDrawSpec {
                 canvas,
-                self,
-                &layout,
-                &popovers,
-                &palette,
-                &font_family,
-                frame_surface.as_ref(),
-                &mut frost,
-            );
+                editor: self,
+                layout: &layout,
+                popovers: &popovers,
+                palette: &palette,
+                font_family: &font_family,
+                frame_surface: frame_surface.as_ref(),
+                frost: &mut frost,
+            });
         });
         self.colour_popover_frost = frost;
         result
@@ -207,33 +207,44 @@ impl EditorWindow {
         let mut frost = self.colour_popover_frost.take();
         let result =
             HeadlessSurface::render_png(RenderTarget::new(width, height, scale), |canvas| {
-                draw_editor(
+                draw_editor(EditorDrawSpec {
                     canvas,
-                    self,
-                    &layout,
-                    &popovers,
-                    &palette,
-                    &font_family,
-                    frame_surface.as_ref(),
-                    &mut frost,
-                );
+                    editor: self,
+                    layout: &layout,
+                    popovers: &popovers,
+                    palette: &palette,
+                    font_family: &font_family,
+                    frame_surface: frame_surface.as_ref(),
+                    frost: &mut frost,
+                });
             });
         self.colour_popover_frost = frost;
         result
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_editor(
-    canvas: &Canvas,
-    editor: &EditorWindow,
-    layout: &EditorLayout,
-    popovers: &PopoverLayout,
-    palette: &Palette,
-    font_family: &str,
-    frame_surface: Option<&ImageSurface>,
-    frost: &mut Option<FrostedPopup>,
-) {
+struct EditorDrawSpec<'a, 'b> {
+    canvas: &'a Canvas<'b>,
+    editor: &'a EditorWindow,
+    layout: &'a EditorLayout,
+    popovers: &'a PopoverLayout,
+    palette: &'a Palette,
+    font_family: &'a str,
+    frame_surface: Option<&'a ImageSurface>,
+    frost: &'a mut Option<FrostedPopup>,
+}
+
+fn draw_editor(spec: EditorDrawSpec<'_, '_>) {
+    let EditorDrawSpec {
+        canvas,
+        editor,
+        layout,
+        popovers,
+        palette,
+        font_family,
+        frame_surface,
+        frost,
+    } = spec;
     canvas.fill_rect(layout.surface, palette.card);
     match &editor.header_cache {
         Some(cache) => paint_recording(canvas, cache.recording()),
@@ -399,16 +410,16 @@ fn draw_control(
             }
             paint_swatch(canvas, swatch, &editor.colour);
         }
-        _ => shared_header::draw_header_button_flat(
+        _ => shared_header::draw_header_button_flat(&shared_header::HeaderButtonSpec {
             canvas,
             font_family,
-            placement.rect,
-            placement.glyph,
-            palette.ink,
-            palette.ink_dim,
-            palette.selection,
+            rect: placement.rect,
+            glyph: placement.glyph,
+            ink: palette.ink,
+            dim: palette.ink_dim,
+            selection: palette.selection,
             state,
-        ),
+        }),
     }
 }
 
@@ -560,17 +571,26 @@ fn popup_canvas_scale(canvas: &Canvas) -> (f64, f64) {
     (scale_x, scale_y)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_frosted_popover(
-    canvas: &Canvas,
-    frost: &mut Option<FrostedPopup>,
+struct PopoverGround<'a, 'b> {
+    canvas: &'a Canvas<'b>,
+    frost: &'a mut Option<FrostedPopup>,
     rect: Rect,
     surface: Rect,
-    palette: &Palette,
+    palette: &'a Palette,
     opacity: f64,
     fingerprint: u64,
-    content: impl FnOnce(&Canvas),
-) {
+}
+
+fn paint_frosted_popover(ground: PopoverGround<'_, '_>, content: impl FnOnce(&Canvas)) {
+    let PopoverGround {
+        canvas,
+        frost,
+        rect,
+        surface,
+        palette,
+        opacity,
+        fingerprint,
+    } = ground;
     let ui_style = UiStyle::builtin();
     let mut popup = frost.take().unwrap_or_else(|| {
         FrostedPopup::new(
@@ -602,13 +622,15 @@ fn draw_popovers(
         && let Some((opacity, chips, interactive)) = colour_popover_visual(editor)
     {
         paint_frosted_popover(
-            canvas,
-            frost,
-            colour.rect,
-            surface,
-            palette,
-            opacity,
-            fingerprint,
+            PopoverGround {
+                canvas,
+                frost,
+                rect: colour.rect,
+                surface,
+                palette,
+                opacity,
+                fingerprint,
+            },
             |group| {
                 draw_colour_popover_contents(
                     group,
@@ -624,13 +646,15 @@ fn draw_popovers(
     }
     if let Some(width_box) = popovers.width {
         paint_frosted_popover(
-            canvas,
-            frost,
-            width_box.rect,
-            surface,
-            palette,
-            1.0,
-            fingerprint,
+            PopoverGround {
+                canvas,
+                frost,
+                rect: width_box.rect,
+                surface,
+                palette,
+                opacity: 1.0,
+                fingerprint,
+            },
             |group| {
                 let inner_x = width_box.rect.x + POPOVER_BORDER + POPOVER_PAD;
                 let inner_y = width_box.rect.y + POPOVER_BORDER + POPOVER_PAD;
@@ -666,13 +690,15 @@ fn draw_popovers(
     }
     if let Some(text_box) = popovers.text {
         paint_frosted_popover(
-            canvas,
-            frost,
-            text_box.rect,
-            surface,
-            palette,
-            1.0,
-            fingerprint,
+            PopoverGround {
+                canvas,
+                frost,
+                rect: text_box.rect,
+                surface,
+                palette,
+                opacity: 1.0,
+                fingerprint,
+            },
             |group| {
                 let inner = Rect::new(
                     text_box.rect.x + POPOVER_BORDER + POPOVER_PAD,

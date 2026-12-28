@@ -129,10 +129,10 @@ pub fn read_profile_value() -> Profile {
     }
 }
 
-/// Write the active profile through the power daemon.
-pub fn write_profile_value(profile: Profile) {
+/// Write the active profile through the power daemon, reporting refusals.
+pub fn write_profile_value(profile: Profile) -> Result<(), String> {
     if profile == Profile::Unknown {
-        return;
+        return Err("unknown power profile".to_string());
     }
     let args = [
         "--system",
@@ -144,7 +144,15 @@ pub fn write_profile_value(profile: Profile) {
         "s",
         profile.as_str(),
     ];
-    let _ = run_bounded("busctl", &args, 1000);
+    match run_bounded("busctl", &args, 1000) {
+        Ok(output) if output.success => Ok(()),
+        Ok(output) => Err(if output.stderr.is_empty() {
+            format!("busctl exited {:?}", output.exit_code)
+        } else {
+            output.stderr.clone()
+        }),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 fn profile_probe() -> &'static AsyncProbe<String> {
@@ -276,7 +284,10 @@ impl Domain for PowerProfileDomain {
                     .and_then(Value::as_str)
                     .ok_or_else(|| bad_arg("writeProfile expects a profile name"))?;
                 let profile = profile_from_string(name);
-                write_profile_value(profile);
+                write_profile_value(profile).map_err(|message| AppletError {
+                    kind: AppletErrorKind::CallFailed,
+                    message: format!("power-profile writeProfile: {message}"),
+                })?;
                 if profile != Profile::Unknown {
                     profile_probe().set_cached(profile.as_str().to_string());
                 }

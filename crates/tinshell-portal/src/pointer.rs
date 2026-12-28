@@ -1,6 +1,7 @@
 //! Pointer hit testing and interaction routing for the chooser window.
 
 use std::time::{Duration, Instant};
+use tinshell_ui::DOUBLE_CLICK_MS;
 
 use tinshell_app::{AxisSource, PointerKind, TouchPhase, WindowEvent};
 use tinshell_draw::{Point, Rect};
@@ -13,7 +14,6 @@ use tinshell_ui::path_navigator::{
     breadcrumb_segment_at, drag_breadcrumb_popup_scrollbar, scroll_breadcrumb_popup,
 };
 use tinshell_ui::preview_divider::{DIVIDER_HIT_WIDTH, PreviewDividerDrag};
-use tinshell_ui::scroll::ScrollSource;
 use tinshell_ui::{CursorRole, Modifiers};
 
 use crate::fs::SortKey;
@@ -24,8 +24,6 @@ use crate::render::{
     preview_max_width, preview_open_box, tooltip_place_id, tooltip_segment_id,
 };
 use crate::window::ChooserWindow;
-
-const DOUBLE_CLICK_MS: u64 = 400;
 
 /// One semantic target under a pointer position.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,62 +82,16 @@ fn inside(rect: Rect, x: f64, y: f64) -> bool {
 pub fn hit_test(window: &ChooserWindow, _filter_open: bool, x: f64, y: f64) -> ChooserHit {
     let layout = ChooserLayout::compute(window);
     if let Some(modal) = &window.modal {
-        let (primary, secondary) = modal_button_boxes(&layout, modal);
-        if inside(primary, x, y) {
-            return ChooserHit::ModalPrimary;
-        }
-        if secondary.is_some_and(|rect| inside(rect, x, y)) {
-            return ChooserHit::ModalSecondary;
-        }
-        return ChooserHit::None;
+        return hit_modal(&layout, modal, x, y);
     }
-    for (rect, hit) in [
-        (layout.back_button, ChooserHit::Back),
-        (layout.forward_button, ChooserHit::Forward),
-        (layout.up_button, ChooserHit::Up),
-        (layout.hidden_button, ChooserHit::Hidden),
-        (layout.preview_toggle, ChooserHit::PreviewToggle),
-        (layout.reload_button, ChooserHit::Reload),
-    ] {
-        if inside(rect, x, y) {
-            return hit;
-        }
+    if let Some(hit) = hit_header_buttons(&layout, x, y) {
+        return hit;
     }
-    if window.path_editing {
-        if inside(layout.path_area, x, y) {
-            return ChooserHit::PathEntry;
-        }
-    } else if inside(layout.path_area, x, y) {
-        return hit_path_bar(&layout, x, y);
+    if let Some(hit) = hit_path_or_places(window, &layout, x, y) {
+        return hit;
     }
-    if inside(layout.places, x, y) {
-        let max_scroll = places_max_scroll(window.places.len(), layout.places.height);
-        let scroll = window.places_scroll.clamp(0.0, max_scroll);
-        for index in 0..window.places.len() {
-            let row = place_row_rect(layout.places, index, scroll);
-            if inside(row, x, y) && y >= layout.places.y && y < layout.places.bottom() {
-                return ChooserHit::Place(index);
-            }
-        }
-    }
-    if let Some(pane) = layout.preview {
-        let divider = Rect::new(
-            pane.x - 2.0 - DIVIDER_HIT_WIDTH / 2.0,
-            pane.y,
-            DIVIDER_HIT_WIDTH,
-            pane.height,
-        );
-        if inside(divider, x, y) {
-            return ChooserHit::PreviewDivider;
-        }
-        if inside(pane, x, y) {
-            if let Some(button) = preview_open_box(window, pane)
-                && inside(button, x, y)
-            {
-                return ChooserHit::PreviewOpen;
-            }
-            return ChooserHit::PreviewPane;
-        }
+    if let Some(hit) = hit_preview_pane(window, &layout, x, y) {
+        return hit;
     }
     if inside(listing_hit_area(&layout), x, y) {
         return hit_listing(window, &layout, x, y);
@@ -149,15 +101,98 @@ pub fn hit_test(window: &ChooserWindow, _filter_open: bool, x: f64, y: f64) -> C
     {
         return ChooserHit::NameEntry;
     }
+    hit_footer_buttons(&layout, x, y).unwrap_or(ChooserHit::None)
+}
+
+fn hit_modal(layout: &ChooserLayout, modal: &crate::window::Modal, x: f64, y: f64) -> ChooserHit {
+    let (primary, secondary) = modal_button_boxes(layout, modal);
+    if inside(primary, x, y) {
+        return ChooserHit::ModalPrimary;
+    }
+    if secondary.is_some_and(|rect| inside(rect, x, y)) {
+        return ChooserHit::ModalSecondary;
+    }
+    ChooserHit::None
+}
+
+fn hit_header_buttons(layout: &ChooserLayout, x: f64, y: f64) -> Option<ChooserHit> {
+    for (rect, hit) in [
+        (layout.back_button, ChooserHit::Back),
+        (layout.forward_button, ChooserHit::Forward),
+        (layout.up_button, ChooserHit::Up),
+        (layout.hidden_button, ChooserHit::Hidden),
+        (layout.preview_toggle, ChooserHit::PreviewToggle),
+        (layout.reload_button, ChooserHit::Reload),
+    ] {
+        if inside(rect, x, y) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn hit_footer_buttons(layout: &ChooserLayout, x: f64, y: f64) -> Option<ChooserHit> {
     for (rect, hit) in [
         (layout.cancel_button, ChooserHit::Cancel),
         (layout.accept_button, ChooserHit::Accept),
     ] {
         if inside(rect, x, y) {
-            return hit;
+            return Some(hit);
         }
     }
-    ChooserHit::None
+    None
+}
+
+fn hit_path_or_places(
+    window: &ChooserWindow,
+    layout: &ChooserLayout,
+    x: f64,
+    y: f64,
+) -> Option<ChooserHit> {
+    if inside(layout.path_area, x, y) {
+        if window.path_editing {
+            return Some(ChooserHit::PathEntry);
+        }
+        return Some(hit_path_bar(layout, x, y));
+    }
+    if inside(layout.places, x, y) {
+        let max_scroll = places_max_scroll(window.places.len(), layout.places.height);
+        let scroll = window.places_scroll.clamp(0.0, max_scroll);
+        for index in 0..window.places.len() {
+            let row = place_row_rect(layout.places, index, scroll);
+            if inside(row, x, y) && y >= layout.places.y && y < layout.places.bottom() {
+                return Some(ChooserHit::Place(index));
+            }
+        }
+    }
+    None
+}
+
+fn hit_preview_pane(
+    window: &ChooserWindow,
+    layout: &ChooserLayout,
+    x: f64,
+    y: f64,
+) -> Option<ChooserHit> {
+    let pane = layout.preview?;
+    let divider = Rect::new(
+        pane.x - 2.0 - DIVIDER_HIT_WIDTH / 2.0,
+        pane.y,
+        DIVIDER_HIT_WIDTH,
+        pane.height,
+    );
+    if inside(divider, x, y) {
+        return Some(ChooserHit::PreviewDivider);
+    }
+    if inside(pane, x, y) {
+        if let Some(button) = preview_open_box(window, pane)
+            && inside(button, x, y)
+        {
+            return Some(ChooserHit::PreviewOpen);
+        }
+        return Some(ChooserHit::PreviewPane);
+    }
+    None
 }
 
 fn hit_path_bar(layout: &ChooserLayout, x: f64, y: f64) -> ChooserHit {
@@ -339,15 +374,6 @@ pub fn cursor_role(
     }
 }
 
-fn map_axis_source(source: AxisSource) -> ScrollSource {
-    match source {
-        AxisSource::Wheel => ScrollSource::Wheel,
-        AxisSource::Finger => ScrollSource::Finger,
-        AxisSource::Continuous => ScrollSource::Continuous,
-        AxisSource::Unknown => ScrollSource::Unknown,
-    }
-}
-
 /// Apply one pointer event to a chooser window. Returns true when the event
 /// changed app state.
 pub fn handle_pointer(
@@ -384,13 +410,15 @@ pub fn handle_pointer(
         } => handle_pointer_scroll_axis(
             window,
             state,
-            *x,
-            *y,
-            *dx,
-            *dy,
-            *source,
-            *stop,
-            *timestamp_ms,
+            PointerAxisSample {
+                x: *x,
+                y: *y,
+                dx: *dx,
+                dy: *dy,
+                source: *source,
+                stop: *stop,
+                timestamp_ms: *timestamp_ms,
+            },
         ),
         PointerKind::Press(_) | PointerKind::Release(_) | PointerKind::Axis { .. } => false,
     }
@@ -495,10 +523,7 @@ fn handle_pointer_axis(
     false
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_pointer_scroll_axis(
-    window: &mut ChooserWindow,
-    _state: &mut PortalPointerState,
+struct PointerAxisSample {
     x: f64,
     y: f64,
     dx: f64,
@@ -506,8 +531,23 @@ fn handle_pointer_scroll_axis(
     source: AxisSource,
     stop: bool,
     timestamp_ms: u64,
+}
+
+fn handle_pointer_scroll_axis(
+    window: &mut ChooserWindow,
+    _state: &mut PortalPointerState,
+    sample: PointerAxisSample,
 ) -> bool {
-    let source = map_axis_source(source);
+    let PointerAxisSample {
+        x,
+        y,
+        dx,
+        dy,
+        source,
+        stop,
+        timestamp_ms,
+    } = sample;
+    let source = tinshell_ui::scroll::ScrollSource::from(source);
     let layout = ChooserLayout::compute(window);
     if window.breadcrumb_popup_interactive()
         && let Some(popup_layout) = layout.breadcrumb_popup.as_ref()
@@ -723,16 +763,84 @@ fn press(
 ) -> bool {
     match hit {
         ChooserHit::ModalPrimary | ChooserHit::ModalSecondary => press_modal(window, state, hit),
-        ChooserHit::Back => {
-            if window.can_go_back() {
-                window.back();
-                state.last_row_click = None;
-            }
+        ChooserHit::PathEntry | ChooserHit::NameEntry => press_text_field(window, state, hit, x),
+        ChooserHit::PreviewPane
+        | ChooserHit::PreviewOpen
+        | ChooserHit::PreviewToggle
+        | ChooserHit::Cancel
+        | ChooserHit::Accept
+        | ChooserHit::ListingEmpty
+        | ChooserHit::None => press_action(window, hit),
+        _ => press_browse(window, state, hit, now, x),
+    }
+}
+
+fn press_text_field(
+    window: &mut ChooserWindow,
+    state: &mut PortalPointerState,
+    hit: ChooserHit,
+    x: f64,
+) -> bool {
+    let layout = ChooserLayout::compute(window);
+    if hit == ChooserHit::PathEntry {
+        let index = path_edit_press_at_x(window, &layout, x);
+        state.text_drag = Some((TextDragField::Path, index));
+        window.focus = crate::window::Focus::Path;
+    } else {
+        let index = name_entry_press_at_x(window, &layout, x);
+        state.text_drag = Some((TextDragField::Name, index));
+        window.focus = crate::window::Focus::Name;
+    }
+    window.caret_pulse.touch(window.now_ms);
+    true
+}
+
+fn press_action(window: &mut ChooserWindow, hit: ChooserHit) -> bool {
+    match hit {
+        ChooserHit::PreviewPane | ChooserHit::ListingEmpty | ChooserHit::None => false,
+        ChooserHit::PreviewOpen => {
+            let Some(path) = window.preview_path.clone() else {
+                return false;
+            };
+            window.preview_open(&path);
             true
         }
-        ChooserHit::Forward => {
-            if window.can_go_forward() {
-                window.forward();
+        ChooserHit::PreviewToggle => {
+            window.toggle_preview();
+            true
+        }
+        ChooserHit::Cancel => {
+            window.close();
+            true
+        }
+        ChooserHit::Accept => {
+            let _ = window.try_accept();
+            true
+        }
+        _ => false,
+    }
+}
+
+fn press_browse(
+    window: &mut ChooserWindow,
+    state: &mut PortalPointerState,
+    hit: ChooserHit,
+    now: Instant,
+    x: f64,
+) -> bool {
+    match hit {
+        ChooserHit::Back | ChooserHit::Forward => {
+            let can_move = if hit == ChooserHit::Back {
+                window.can_go_back()
+            } else {
+                window.can_go_forward()
+            };
+            if can_move {
+                if hit == ChooserHit::Back {
+                    window.back();
+                } else {
+                    window.forward();
+                }
                 state.last_row_click = None;
             }
             true
@@ -764,14 +872,6 @@ fn press(
             window.begin_path_edit();
             true
         }
-        ChooserHit::PathEntry => {
-            let layout = ChooserLayout::compute(window);
-            let index = path_edit_press_at_x(window, &layout, x);
-            state.text_drag = Some((TextDragField::Path, index));
-            window.focus = crate::window::Focus::Path;
-            window.caret_pulse.touch(window.now_ms);
-            true
-        }
         ChooserHit::Place(index) => {
             if let Some(place) = window.places.get(index).cloned() {
                 window.navigate(&place.path, true);
@@ -794,36 +894,7 @@ fn press(
             state.preview_drag = Some(PreviewDividerDrag::begin(x, start_width));
             true
         }
-        ChooserHit::PreviewPane => false,
-        ChooserHit::PreviewOpen => {
-            if let Some(path) = window.preview_path.clone() {
-                window.preview_open(&path);
-                true
-            } else {
-                false
-            }
-        }
-        ChooserHit::NameEntry => {
-            let layout = ChooserLayout::compute(window);
-            let index = name_entry_press_at_x(window, &layout, x);
-            state.text_drag = Some((TextDragField::Name, index));
-            window.focus = crate::window::Focus::Name;
-            window.caret_pulse.touch(window.now_ms);
-            true
-        }
-        ChooserHit::PreviewToggle => {
-            window.toggle_preview();
-            true
-        }
-        ChooserHit::Cancel => {
-            window.close();
-            true
-        }
-        ChooserHit::Accept => {
-            let _ = window.try_accept();
-            true
-        }
-        ChooserHit::ListingEmpty | ChooserHit::None => false,
+        _ => false,
     }
 }
 

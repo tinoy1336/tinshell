@@ -1,6 +1,15 @@
 use super::*;
 use crate::config::{APPLET_BLUETOOTH, APPLET_SCREENGRAB, APPLET_WIFI};
 
+struct MenuPress<'a> {
+    rows: &'a [crate::menu::Row],
+    bindings: &'a [crate::menu::MenuBinding],
+    panel: tinshell_draw::Rect,
+    point: tinshell_draw::Point,
+    pointer: bool,
+    now: f64,
+}
+
 impl DockApp {
     pub(super) fn poll_open_menu(&mut self, now_ms: u64) -> bool {
         let (key, poll_key) = match self.menus.open {
@@ -442,7 +451,7 @@ impl DockApp {
                 stop,
                 timestamp_ms,
             } => {
-                let source = map_axis_source(*source);
+                let source = tinshell_ui::scroll::ScrollSource::from(*source);
                 self.menus
                     .flick
                     .input(*dx, *dy, source, *stop, *timestamp_ms);
@@ -460,7 +469,14 @@ impl DockApp {
                 self.refresh_live_samples();
             }
             PointerKind::Press(button) if *button == PRIMARY_POINTER_BUTTON => {
-                self.handle_menu_pointer_press(&rows, &bindings, panel, x, y, pointer, now);
+                self.handle_menu_pointer_press(&MenuPress {
+                    rows: &rows,
+                    bindings: &bindings,
+                    panel,
+                    point: tinshell_draw::Point::new(x, y),
+                    pointer,
+                    now,
+                });
             }
             PointerKind::Release(button)
                 if *button == PRIMARY_POINTER_BUTTON && self.menus.text_drag.is_some() =>
@@ -482,17 +498,16 @@ impl DockApp {
             self.apply_menu_action(crate::menu::MenuAction::Capture { mode }, self.host_now_ms);
         }
     }
-    #[allow(clippy::too_many_arguments)]
-    fn handle_menu_pointer_press(
-        &mut self,
-        rows: &[crate::menu::Row],
-        bindings: &[crate::menu::MenuBinding],
-        panel: tinshell_draw::Rect,
-        x: f64,
-        y: f64,
-        pointer: bool,
-        now: f64,
-    ) {
+    fn handle_menu_pointer_press(&mut self, press: &MenuPress<'_>) {
+        let MenuPress {
+            rows,
+            bindings,
+            panel,
+            point,
+            pointer,
+            now,
+        } = *press;
+        let (x, y) = (point.x, point.y);
         self.menus.flick.cancel();
         self.menus.pointer = Some((x, y));
         self.update_menu_scrollbar_pointer(rows, panel, x, y, pointer, now);

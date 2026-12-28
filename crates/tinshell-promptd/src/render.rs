@@ -359,33 +359,17 @@ fn compute_content_layout(canvas: &Canvas, state: &DialogState) -> ContentLayout
     let title = Rect::new(0.0, y, width, title_h);
     y += title_h;
 
-    let mut body = None;
-    if let Some(text) = state.body.as_deref().filter(|text| !text.is_empty()) {
-        y += 4.0;
-        let h = wrapped_height(canvas, text, BODY_SIZE, width);
-        body = Some(Rect::new(0.0, y, width, h));
-        y += h;
-    }
-
-    let mut approve_error = None;
-    if let Some(text) = state
-        .approve_error
-        .as_deref()
-        .filter(|text| !text.is_empty())
-    {
-        y += 6.0;
-        let h = wrapped_height(canvas, text, NOTE_SIZE, width);
-        approve_error = Some(Rect::new(0.0, y, width, h));
-        y += h;
-    }
-
-    let mut note = None;
-    if let Some(line) = state.note.as_ref() {
-        y += 6.0;
-        let h = wrapped_height(canvas, &line.text, NOTE_SIZE, width);
-        note = Some(Rect::new(0.0, y, width, h));
-        y += h;
-    }
+    let body = layout_text_block(canvas, state.body.as_deref(), BODY_SIZE, width, &mut y, 4.0);
+    let approve_error = layout_text_block(
+        canvas,
+        state.approve_error.as_deref(),
+        NOTE_SIZE,
+        width,
+        &mut y,
+        6.0,
+    );
+    let note_text = state.note.as_ref().map(|line| line.text.as_str());
+    let note = layout_text_block(canvas, note_text, NOTE_SIZE, width, &mut y, 6.0);
 
     let list_section = compute_list_layout(canvas, state, width, y);
     let list = list_section.list;
@@ -395,105 +379,19 @@ fn compute_content_layout(canvas: &Canvas, state: &DialogState) -> ContentLayout
     y = list_section.next_y;
     let (form_rows, next_y) = compute_form_rows(canvas, state, width, y);
     y = next_y;
-    let mut entry_row = None;
-    let mut entry = None;
-    let mut glyphs = Vec::new();
-    let mut spinner = None;
-    let mut actions = None;
-    let action_labels = Vec::new();
 
-    if state.entry_visible {
-        y += 8.0;
-        let row = Rect::new(0.0, y, width, ENTRY_ROW_HEIGHT);
-        let content_w = width - 24.0;
-        let mut action_count = 2usize;
-        if state.eye_visible {
-            action_count += 1;
-        }
-        if state.spinner_visible {
-            action_count += 1;
-        }
-        let fixed = GLYPH_SLOT * action_count as f64;
-        let entry_w = (content_w - fixed).max(40.0);
-        let entry_rect = Rect::new(12.0, y + 6.0, entry_w, ENTRY_HEIGHT);
-        let mut cursor = 12.0 + entry_w;
-        if state.spinner_visible {
-            cursor += ACTION_MARGIN;
-            let rect = Rect::new(cursor, y + 6.0, GLYPH_BOX, ENTRY_HEIGHT);
-            spinner = Some(rect);
-            glyphs.push(GlyphLayout {
-                id: ID_ENTRY + 1000,
-                kind: GlyphKind::Spinner,
-                rect,
-            });
-            cursor += GLYPH_BOX;
-        }
-        if state.eye_visible {
-            cursor += ACTION_MARGIN;
-            let rect = Rect::new(cursor, y + 6.0, GLYPH_BOX, ENTRY_HEIGHT);
-            let kind = if state.entry_masked {
-                GlyphKind::EyeClosed
-            } else {
-                GlyphKind::EyeOpen
-            };
-            glyphs.push(GlyphLayout {
-                id: ID_EYE,
-                kind,
-                rect,
-            });
-            cursor += GLYPH_BOX;
-        }
-        cursor += ACTION_MARGIN;
-        let cancel_rect = Rect::new(cursor, y + 6.0, GLYPH_BOX, ENTRY_HEIGHT);
-        glyphs.push(GlyphLayout {
-            id: ID_CANCEL,
-            kind: GlyphKind::Cancel,
-            rect: cancel_rect,
-        });
-        cursor += GLYPH_BOX;
-        cursor += ACTION_MARGIN;
-        let confirm_rect = Rect::new(cursor, y + 6.0, GLYPH_BOX, ENTRY_HEIGHT);
-        glyphs.push(GlyphLayout {
-            id: ID_CONFIRM,
-            kind: GlyphKind::Confirm,
-            rect: confirm_rect,
-        });
-        entry_row = Some(row);
-        entry = Some(entry_rect);
-        y += ENTRY_ROW_HEIGHT;
+    let (entry_row, entry, glyphs, spinner, actions) = if state.entry_visible {
+        let (entry_row, entry, glyphs, spinner) = layout_entry_field(state, width, &mut y);
+        (entry_row, entry, glyphs, spinner, None)
     } else if matches!(
         state.kind,
         Some(DialogKind::Approve | DialogKind::Confirm | DialogKind::Choice | DialogKind::Form)
     ) {
-        y += 8.0;
-        let items = compute_actions_items(state);
-        let total = actions_natural_width(canvas, state);
-        let mut cursor = width - total;
-        let row_y = y;
-        for item in items {
-            match item {
-                ActionItem::Spinner => {
-                    cursor += ACTION_MARGIN;
-                    let rect = Rect::new(cursor, row_y, GLYPH_BOX, ACTION_HEIGHT);
-                    spinner = Some(rect);
-                    glyphs.push(GlyphLayout {
-                        id: ID_ENTRY + 1000,
-                        kind: GlyphKind::Spinner,
-                        rect,
-                    });
-                    cursor += GLYPH_BOX;
-                }
-                ActionItem::Glyph(kind, id) => {
-                    cursor += ACTION_MARGIN;
-                    let rect = Rect::new(cursor, row_y, GLYPH_BOX, ACTION_HEIGHT);
-                    glyphs.push(GlyphLayout { id, kind, rect });
-                    cursor += GLYPH_BOX;
-                }
-            }
-        }
-        actions = Some(Rect::new(width - total, row_y, total, ACTION_HEIGHT));
-        y += ACTION_HEIGHT;
-    }
+        let (actions, glyphs, spinner) = layout_actions_row(canvas, state, width, &mut y);
+        (None, None, glyphs, spinner, Some(actions))
+    } else {
+        (None, None, Vec::new(), None, None)
+    };
 
     ContentLayout {
         width,
@@ -511,9 +409,130 @@ fn compute_content_layout(canvas: &Canvas, state: &DialogState) -> ContentLayout
         entry,
         actions,
         glyphs,
-        action_labels,
+        action_labels: Vec::new(),
         spinner,
     }
+}
+
+fn layout_text_block(
+    canvas: &Canvas,
+    text: Option<&str>,
+    size: f64,
+    width: f64,
+    y: &mut f64,
+    gap: f64,
+) -> Option<Rect> {
+    let text = text.filter(|text| !text.is_empty())?;
+    *y += gap;
+    let h = wrapped_height(canvas, text, size, width);
+    let rect = Rect::new(0.0, *y, width, h);
+    *y += h;
+    Some(rect)
+}
+
+fn layout_entry_field(
+    state: &DialogState,
+    width: f64,
+    y: &mut f64,
+) -> (Option<Rect>, Option<Rect>, Vec<GlyphLayout>, Option<Rect>) {
+    *y += 8.0;
+    let row = Rect::new(0.0, *y, width, ENTRY_ROW_HEIGHT);
+    let content_w = width - 24.0;
+    let mut action_count = 2usize;
+    if state.eye_visible {
+        action_count += 1;
+    }
+    if state.spinner_visible {
+        action_count += 1;
+    }
+    let fixed = GLYPH_SLOT * action_count as f64;
+    let entry_w = (content_w - fixed).max(40.0);
+    let entry_rect = Rect::new(12.0, *y + 6.0, entry_w, ENTRY_HEIGHT);
+    let mut cursor = 12.0 + entry_w;
+    let mut glyphs = Vec::new();
+    let mut spinner = None;
+    if state.spinner_visible {
+        cursor += ACTION_MARGIN;
+        let rect = Rect::new(cursor, *y + 6.0, GLYPH_BOX, ENTRY_HEIGHT);
+        spinner = Some(rect);
+        glyphs.push(GlyphLayout {
+            id: ID_ENTRY + 1000,
+            kind: GlyphKind::Spinner,
+            rect,
+        });
+        cursor += GLYPH_BOX;
+    }
+    if state.eye_visible {
+        cursor += ACTION_MARGIN;
+        let rect = Rect::new(cursor, *y + 6.0, GLYPH_BOX, ENTRY_HEIGHT);
+        let kind = if state.entry_masked {
+            GlyphKind::EyeClosed
+        } else {
+            GlyphKind::EyeOpen
+        };
+        glyphs.push(GlyphLayout {
+            id: ID_EYE,
+            kind,
+            rect,
+        });
+        cursor += GLYPH_BOX;
+    }
+    cursor += ACTION_MARGIN;
+    let cancel_rect = Rect::new(cursor, *y + 6.0, GLYPH_BOX, ENTRY_HEIGHT);
+    glyphs.push(GlyphLayout {
+        id: ID_CANCEL,
+        kind: GlyphKind::Cancel,
+        rect: cancel_rect,
+    });
+    cursor += GLYPH_BOX;
+    cursor += ACTION_MARGIN;
+    let confirm_rect = Rect::new(cursor, *y + 6.0, GLYPH_BOX, ENTRY_HEIGHT);
+    glyphs.push(GlyphLayout {
+        id: ID_CONFIRM,
+        kind: GlyphKind::Confirm,
+        rect: confirm_rect,
+    });
+    *y += ENTRY_ROW_HEIGHT;
+    (Some(row), Some(entry_rect), glyphs, spinner)
+}
+
+fn layout_actions_row(
+    canvas: &Canvas,
+    state: &DialogState,
+    width: f64,
+    y: &mut f64,
+) -> (Rect, Vec<GlyphLayout>, Option<Rect>) {
+    *y += 8.0;
+    let items = compute_actions_items(state);
+    let total = actions_natural_width(canvas, state);
+    let mut cursor = width - total;
+    let row_y = *y;
+    let mut glyphs = Vec::new();
+    let mut spinner = None;
+    for item in items {
+        match item {
+            ActionItem::Spinner => {
+                cursor += ACTION_MARGIN;
+                let rect = Rect::new(cursor, row_y, GLYPH_BOX, ACTION_HEIGHT);
+                spinner = Some(rect);
+                glyphs.push(GlyphLayout {
+                    id: ID_ENTRY + 1000,
+                    kind: GlyphKind::Spinner,
+                    rect,
+                });
+                cursor += GLYPH_BOX;
+            }
+            ActionItem::Glyph(kind, id) => {
+                cursor += ACTION_MARGIN;
+                let rect = Rect::new(cursor, row_y, GLYPH_BOX, ACTION_HEIGHT);
+                glyphs.push(GlyphLayout { id, kind, rect });
+                cursor += GLYPH_BOX;
+            }
+        }
+    }
+    let actions = Rect::new(width - total, row_y, total, ACTION_HEIGHT);
+    *y += ACTION_HEIGHT;
+    (actions, glyphs, spinner)
 }
 
 fn compute_content_width(canvas: &Canvas, state: &DialogState) -> f64 {

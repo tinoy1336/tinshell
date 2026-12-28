@@ -15,7 +15,7 @@ use tinshell_window::{WindowAppId, WindowIdentity, WindowSpec};
 
 use crate::canvas::{paint_circle_ring, paint_round_glow, paint_swatch};
 use crate::editor::EditorWindow;
-use crate::style::AnnotateStyle;
+use tinshell_ui::style::CardStyle;
 
 const COLOUR_WIDTH: f64 = 620.0;
 const COLOUR_HEIGHT: f64 = 420.0;
@@ -266,10 +266,12 @@ fn draw_input(
         canvas,
         inner,
         &text_style,
-        focused,
-        true,
-        accent_paint(),
-        Paint::new(53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.3),
+        &tinshell_ui::text_input::CaretPaint {
+            focused,
+            caret_visible: true,
+            caret_colour: accent_paint(),
+            selection_colour: Paint::new(53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.3),
+        },
     );
 }
 
@@ -677,7 +679,7 @@ impl ColourDialog {
     }
 
     pub fn render(&self, scale: f64, config: &ConfigStore) -> Result<ImageSurface, UiError> {
-        let _style = AnnotateStyle::from_store(config);
+        let _style = CardStyle::from_store(config);
         let font = UiStyle::builtin().font_family;
         let layout = colour_layout(self.width, self.height);
         HeadlessSurface::render(

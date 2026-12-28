@@ -426,18 +426,30 @@ pub(crate) fn action_button_width(label: &str) -> f64 {
 }
 
 /// Lay out one card at `origin` with `width` logical pixels.
-#[allow(clippy::too_many_arguments)]
-pub fn layout_card(
-    entry: &NotificationEntry,
-    live: bool,
-    variant: CardVariant,
-    style: &NotificationStyle,
-    now_sec: i64,
-    width: f64,
-    origin_x: f64,
-    origin_y: f64,
-    options: CardImageOptions,
-) -> CardLayout {
+pub struct CardLayoutSpec<'a> {
+    pub entry: &'a NotificationEntry,
+    pub live: bool,
+    pub variant: CardVariant,
+    pub style: &'a NotificationStyle,
+    pub now_sec: i64,
+    pub width: f64,
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub options: CardImageOptions,
+}
+
+pub fn layout_card(spec: CardLayoutSpec<'_>) -> CardLayout {
+    let CardLayoutSpec {
+        entry,
+        live,
+        variant,
+        style,
+        now_sec,
+        width,
+        origin_x,
+        origin_y,
+        options,
+    } = spec;
     let card_width = width.max(80.0);
     let inner_x = origin_x + CARD_PAD_X;
     let inner_width = (card_width - CARD_PAD_X * 2.0).max(0.0);
@@ -463,7 +475,7 @@ pub fn layout_card(
     let thumb_width = thumb.map(|(w, _)| w + MAIN_SPACING).unwrap_or(0.0);
     let content_width = (inner_width - thumb_width).max(1.0);
 
-    let head_layout = layout_card_head(
+    let head_layout = layout_card_head(CardHeadSpec {
         entry,
         style,
         now_sec,
@@ -473,7 +485,7 @@ pub fn layout_card(
         origin_x,
         card_width,
         headline_h,
-    );
+    });
     let head_x = inner_x + HEAD_PAD_X;
     let head_y = y;
     let head_width = head_layout.head.width;
@@ -486,7 +498,7 @@ pub fn layout_card(
     let mut cursor_y = head_layout.next_y;
 
     // Main row.
-    let main_layout = layout_card_main(
+    let main_layout = layout_card_main(CardMainSpec {
         entry,
         variant,
         style,
@@ -494,8 +506,8 @@ pub fn layout_card(
         cursor_y,
         content_width,
         body_size,
-        options.sender_image_present,
-    );
+        sender_image_present: options.sender_image_present,
+    });
     let main = main_layout.main;
     let sender_image = main_layout.sender_image;
     let text_box = main_layout.text_box;
@@ -547,17 +559,28 @@ struct CardMainLayout {
     progress: Option<Rect2>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn layout_card_main(
-    entry: &NotificationEntry,
+struct CardMainSpec<'a> {
+    entry: &'a NotificationEntry,
     variant: CardVariant,
-    style: &NotificationStyle,
+    style: &'a NotificationStyle,
     inner_x: f64,
     cursor_y: f64,
     content_width: f64,
     body_size: f64,
     sender_image_present: bool,
-) -> CardMainLayout {
+}
+
+fn layout_card_main(spec: CardMainSpec<'_>) -> CardMainLayout {
+    let CardMainSpec {
+        entry,
+        variant,
+        style,
+        inner_x,
+        cursor_y,
+        content_width,
+        body_size,
+        sender_image_present,
+    } = spec;
     let main_inner_x = inner_x + MAIN_PAD;
     let main_inner_width = (content_width - MAIN_PAD * 2.0).max(1.0);
     let sender_image = (variant == CardVariant::Centre && sender_image_present)
@@ -633,10 +656,9 @@ struct CardHeadLayout {
     next_y: f64,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn layout_card_head(
-    entry: &NotificationEntry,
-    style: &NotificationStyle,
+struct CardHeadSpec<'a> {
+    entry: &'a NotificationEntry,
+    style: &'a NotificationStyle,
     now_sec: i64,
     inner_x: f64,
     y: f64,
@@ -644,7 +666,20 @@ fn layout_card_head(
     origin_x: f64,
     card_width: f64,
     headline_h: f64,
-) -> CardHeadLayout {
+}
+
+fn layout_card_head(spec: CardHeadSpec<'_>) -> CardHeadLayout {
+    let CardHeadSpec {
+        entry,
+        style,
+        now_sec,
+        inner_x,
+        y,
+        content_width,
+        origin_x,
+        card_width,
+        headline_h,
+    } = spec;
     let time_size = style.time_font_size;
     let head_x = inner_x + HEAD_PAD_X;
     let head_y = y;
@@ -760,21 +795,41 @@ fn head_height_total(
 }
 
 /// Render one card to PNG at `scale`.
-#[allow(clippy::too_many_arguments)]
-pub fn render_card_png(
-    entry: &NotificationEntry,
-    live: bool,
-    variant: CardVariant,
-    style: &NotificationStyle,
-    now_sec: i64,
-    width: f64,
-    options: CardImageOptions,
-    state: CardVisualState,
-    scale: f64,
-) -> Result<Vec<u8>, UiError> {
-    let layout = layout_card(
-        entry, live, variant, style, now_sec, width, 0.0, 0.0, options,
-    );
+pub struct CardRenderSpec<'a> {
+    pub entry: &'a NotificationEntry,
+    pub live: bool,
+    pub variant: CardVariant,
+    pub style: &'a NotificationStyle,
+    pub now_sec: i64,
+    pub width: f64,
+    pub options: CardImageOptions,
+    pub state: CardVisualState,
+    pub scale: f64,
+}
+
+pub fn render_card_png(spec: CardRenderSpec<'_>) -> Result<Vec<u8>, UiError> {
+    let CardRenderSpec {
+        entry,
+        live,
+        variant,
+        style,
+        now_sec,
+        width,
+        options,
+        state,
+        scale,
+    } = spec;
+    let layout = layout_card(CardLayoutSpec {
+        entry,
+        live,
+        variant,
+        style,
+        now_sec,
+        width,
+        origin_x: 0.0,
+        origin_y: 0.0,
+        options,
+    });
     let height = layout.card.height.max(1.0);
     let target = RenderTarget::new(width.max(1.0), height, scale);
     HeadlessSurface::render_png(target, |canvas| {
@@ -1179,37 +1234,37 @@ mod tests {
             id: "default".into(),
             label: "Default".into(),
         });
-        let layout = layout_card(
-            &noti,
-            true,
-            CardVariant::Popup,
-            &style,
-            1_060,
-            360.0,
-            0.0,
-            0.0,
-            CardImageOptions::default(),
-        );
+        let layout = layout_card(CardLayoutSpec {
+            entry: &noti,
+            live: true,
+            variant: CardVariant::Popup,
+            style: &style,
+            now_sec: 1_060,
+            width: 360.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            options: CardImageOptions::default(),
+        });
         assert_eq!(layout.card.width, 360.0);
         assert!(layout.card.height > 60.0);
         assert_eq!(layout.actions.len(), 1);
         assert_eq!(layout.actions[0].button.label, "Open");
         assert!(layout.actions[0].rect.bottom() <= layout.card.bottom());
         assert!(layout.close.right() <= layout.card.right());
-        let with_image = layout_card(
-            &noti,
-            true,
-            CardVariant::Popup,
-            &style,
-            1_060,
-            360.0,
-            0.0,
-            0.0,
-            CardImageOptions {
+        let with_image = layout_card(CardLayoutSpec {
+            entry: &noti,
+            live: true,
+            variant: CardVariant::Popup,
+            style: &style,
+            now_sec: 1_060,
+            width: 360.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            options: CardImageOptions {
                 popup_image_size: Some((160, 90)),
                 sender_image_present: false,
             },
-        );
+        });
         assert!(with_image.body_image.is_some());
         assert!(with_image.body_image.unwrap().width <= style.thumbnail_size);
     }
@@ -1222,80 +1277,80 @@ mod tests {
             id: "open".into(),
             label: "Open".into(),
         });
-        let normal = render_card_png(
-            &noti,
-            true,
-            CardVariant::Centre,
-            &style,
-            1_060,
-            468.0,
-            CardImageOptions::default(),
-            CardVisualState::default(),
-            1.0,
-        )
+        let normal = render_card_png(CardRenderSpec {
+            entry: &noti,
+            live: true,
+            variant: CardVariant::Centre,
+            style: &style,
+            now_sec: 1_060,
+            width: 468.0,
+            options: CardImageOptions::default(),
+            state: CardVisualState::default(),
+            scale: 1.0,
+        })
         .unwrap();
-        let again = render_card_png(
-            &noti,
-            true,
-            CardVariant::Centre,
-            &style,
-            1_060,
-            468.0,
-            CardImageOptions::default(),
-            CardVisualState::default(),
-            1.0,
-        )
+        let again = render_card_png(CardRenderSpec {
+            entry: &noti,
+            live: true,
+            variant: CardVariant::Centre,
+            style: &style,
+            now_sec: 1_060,
+            width: 468.0,
+            options: CardImageOptions::default(),
+            state: CardVisualState::default(),
+            scale: 1.0,
+        })
         .unwrap();
         assert_eq!(normal, again);
         assert!(normal.starts_with(&[0x89, b'P', b'N', b'G']));
-        let hover = render_card_png(
-            &noti,
-            true,
-            CardVariant::Centre,
-            &style,
-            1_060,
-            468.0,
-            CardImageOptions::default(),
-            CardVisualState {
+        let hover = render_card_png(CardRenderSpec {
+            entry: &noti,
+            live: true,
+            variant: CardVariant::Centre,
+            style: &style,
+            now_sec: 1_060,
+            width: 468.0,
+            options: CardImageOptions::default(),
+            state: CardVisualState {
                 hovered_action: Some(0),
                 close_hovered: true,
                 selected: true,
                 ..CardVisualState::default()
             },
-            1.0,
-        )
+            scale: 1.0,
+        })
         .unwrap();
         assert_ne!(normal, hover);
-        let half = render_card_png(
-            &noti,
-            true,
-            CardVariant::Centre,
-            &style,
-            1_060,
-            468.0,
-            CardImageOptions::default(),
-            CardVisualState {
+        let half = render_card_png(CardRenderSpec {
+            entry: &noti,
+            live: true,
+            variant: CardVariant::Centre,
+            style: &style,
+            now_sec: 1_060,
+            width: 468.0,
+            options: CardImageOptions::default(),
+            state: CardVisualState {
                 opacity: 0.5,
                 ..CardVisualState::default()
             },
-            1.0,
-        )
+            scale: 1.0,
+        })
         .unwrap();
         assert_ne!(normal, half);
-        let focused = render_card_png(
-            &noti,
-            true,
-            CardVariant::Centre,
-            &style,
-            1_060,
-            468.0,
-            CardImageOptions::default(),
-            CardVisualState {
+        let focused = render_card_png(CardRenderSpec {
+            entry: &noti,
+            live: true,
+            variant: CardVariant::Centre,
+            style: &style,
+            now_sec: 1_060,
+            width: 468.0,
+            options: CardImageOptions::default(),
+            state: CardVisualState {
                 focus_ring: true,
                 ..CardVisualState::default()
             },
-            1.0,
-        )
+            scale: 1.0,
+        })
         .unwrap();
         assert_ne!(normal, focused);
     }
@@ -1317,36 +1372,36 @@ mod tests {
         assert_eq!(buttons.len(), 2);
         assert_eq!(buttons[0].label, "COPY \"123456\"");
         assert_eq!(buttons[1].label, "Copy");
-        let layout = layout_card(
-            &noti,
-            true,
-            CardVariant::Popup,
-            &style,
-            1_060,
-            360.0,
-            0.0,
-            0.0,
-            CardImageOptions::default(),
-        );
+        let layout = layout_card(CardLayoutSpec {
+            entry: &noti,
+            live: true,
+            variant: CardVariant::Popup,
+            style: &style,
+            now_sec: 1_060,
+            width: 360.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            options: CardImageOptions::default(),
+        });
         assert_eq!(layout.actions.len(), 2);
         assert!(
             layout.actions[0].rect.x < layout.actions[1].rect.x
                 || layout.actions[1].rect.y > layout.actions[0].rect.y
         );
-        let png = render_card_png(
-            &noti,
-            true,
-            CardVariant::Popup,
-            &style,
-            1_060,
-            360.0,
-            CardImageOptions::default(),
-            CardVisualState {
+        let png = render_card_png(CardRenderSpec {
+            entry: &noti,
+            live: true,
+            variant: CardVariant::Popup,
+            style: &style,
+            now_sec: 1_060,
+            width: 360.0,
+            options: CardImageOptions::default(),
+            state: CardVisualState {
                 hovered_action: Some(0),
                 ..CardVisualState::default()
             },
-            1.0,
-        )
+            scale: 1.0,
+        })
         .unwrap();
         assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
     }
@@ -1378,29 +1433,29 @@ mod tests {
             popup_image_size: Some((40, 20)),
             sender_image_present: false,
         };
-        let painted = render_card_png(
-            &with_image,
-            true,
-            CardVariant::Popup,
-            &style,
-            1_060,
-            360.0,
+        let painted = render_card_png(CardRenderSpec {
+            entry: &with_image,
+            live: true,
+            variant: CardVariant::Popup,
+            style: &style,
+            now_sec: 1_060,
+            width: 360.0,
             options,
-            CardVisualState::default(),
-            1.0,
-        )
+            state: CardVisualState::default(),
+            scale: 1.0,
+        })
         .unwrap();
-        let placeholder = render_card_png(
-            &missing,
-            true,
-            CardVariant::Popup,
-            &style,
-            1_060,
-            360.0,
+        let placeholder = render_card_png(CardRenderSpec {
+            entry: &missing,
+            live: true,
+            variant: CardVariant::Popup,
+            style: &style,
+            now_sec: 1_060,
+            width: 360.0,
             options,
-            CardVisualState::default(),
-            1.0,
-        )
+            state: CardVisualState::default(),
+            scale: 1.0,
+        })
         .unwrap();
         assert_ne!(painted, placeholder);
         let _ = std::fs::remove_dir_all(dir);
@@ -1413,23 +1468,23 @@ mod tests {
         noti.urgency = Urgency::Critical;
         noti.image = Some("/tmp/finn-missing-image.png".into());
         noti.hints.insert("value".into(), HintValue::Int(60));
-        let png = render_card_png(
-            &noti,
-            true,
-            CardVariant::Popup,
-            &style,
-            1_060,
-            360.0,
-            CardImageOptions {
+        let png = render_card_png(CardRenderSpec {
+            entry: &noti,
+            live: true,
+            variant: CardVariant::Popup,
+            style: &style,
+            now_sec: 1_060,
+            width: 360.0,
+            options: CardImageOptions {
                 popup_image_size: Some((160, 90)),
                 sender_image_present: true,
             },
-            CardVisualState {
+            state: CardVisualState {
                 hovered_action: Some(0),
                 ..CardVisualState::default()
             },
-            2.0,
-        )
+            scale: 2.0,
+        })
         .unwrap();
         assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
     }

@@ -5,6 +5,9 @@ use tinshell_draw::Point;
 use crate::hit::{HitMap, WidgetId};
 use crate::scroll::ScrollSource;
 
+/// Maximum interval between two primary presses that counts as a double click.
+pub const DOUBLE_CLICK_MS: u64 = 400;
+
 /// Keyboard modifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Modifiers {
@@ -12,6 +15,23 @@ pub struct Modifiers {
     pub ctrl: bool,
     pub alt: bool,
     pub super_key: bool,
+}
+
+impl From<tinshell_window::KeyModifiers> for Modifiers {
+    fn from(modifiers: tinshell_window::KeyModifiers) -> Self {
+        Self {
+            shift: modifiers.shift,
+            ctrl: modifiers.ctrl,
+            alt: modifiers.alt,
+            super_key: modifiers.super_key,
+        }
+    }
+}
+
+impl From<&tinshell_window::KeyModifiers> for Modifiers {
+    fn from(modifiers: &tinshell_window::KeyModifiers) -> Self {
+        Self::from(*modifiers)
+    }
 }
 
 /// Key identity independent of the Wayland seat keymap.

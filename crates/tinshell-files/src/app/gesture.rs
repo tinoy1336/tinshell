@@ -1,5 +1,14 @@
 use super::*;
 
+pub(super) struct SwipeSample {
+    pub(super) x: f64,
+    pub(super) y: f64,
+    pub(super) dx: f64,
+    pub(super) dy: f64,
+    pub(super) stop: bool,
+    pub(super) timestamp_ms: u64,
+}
+
 impl FilesApp {
     pub(super) fn swipe_allowed(&self, window_id: u64, x: f64, y: f64) -> bool {
         let Some(window) = self.registry.get(window_id) else {
@@ -71,17 +80,15 @@ impl FilesApp {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn handle_swipe_axis(
-        &mut self,
-        window_id: u64,
-        x: f64,
-        y: f64,
-        dx: f64,
-        dy: f64,
-        stop: bool,
-        timestamp_ms: u64,
-    ) -> bool {
+    pub(super) fn handle_swipe_axis(&mut self, window_id: u64, sample: SwipeSample) -> bool {
+        let SwipeSample {
+            x,
+            y,
+            dx,
+            dy,
+            stop,
+            timestamp_ms,
+        } = sample;
         if self
             .swipe
             .is_some_and(|gesture| gesture.window_id != window_id)
@@ -175,105 +182,110 @@ impl FilesApp {
         y: f64,
     ) -> bool {
         match phase {
-            TouchPhase::Down => {
-                self.cancel_swipe_for_window(window_id);
-                if let Some(window) = self.registry.get_mut(window_id) {
-                    window.cancel_flicks();
-                }
-                let active_input = self.registry.get(window_id).is_some_and(|window| {
-                    window.path_bar.is_editing() || window.status_rename.is_some()
-                });
-                if active_input {
-                    self.path_edit_drag = None;
-                    self.status_rename_drag = None;
-                    if let Some(window) = self.registry.get_mut(window_id) {
-                        window.blur_text_inputs();
-                    }
-                    self.registry.focus(window_id);
-                }
-                let Some(window) = self.registry.get(window_id) else {
-                    return false;
-                };
-                let (path_area, path_offset, max_path_offset) =
-                    crate::render::path_bar_scroll_bounds(window);
-                if !window.path_bar.is_editing()
-                    && max_path_offset > 0.0
-                    && x >= path_area.x
-                    && x < path_area.right()
-                    && y >= path_area.y
-                    && y < path_area.bottom()
-                {
-                    self.path_touch = Some((window_id, x, path_offset));
-                    return true;
-                }
-                let Some(window) = self.registry.get_mut(window_id) else {
-                    return false;
-                };
-                let layout = crate::render::compute_layout(window);
-                let Some(preview) = layout.preview else {
-                    return false;
-                };
-                let Some(details) = preview.details else {
-                    return false;
-                };
-                if x < details.x || x >= details.right() || y < details.y || y >= details.bottom() {
-                    return false;
-                }
-                let viewport = details.height;
-                window
-                    .preview
-                    .details_scroll
-                    .resize(preview.details_content_height, viewport);
-                self.preview_touch = Some((window_id, y, window.preview.details_scroll.offset));
-                true
-            }
-            TouchPhase::Motion => {
-                if let Some((owner, start_x, start_offset)) = self.path_touch {
-                    if owner != window_id {
-                        return false;
-                    }
-                    if let Some(window) = self.registry.get_mut(window_id) {
-                        crate::render::scroll_path_bar_to(window, start_offset + (start_x - x));
-                        window.hover_segment = None;
-                        window.path_tooltip = None;
-                    }
-                    return true;
-                }
-                let Some((owner, start_y, start_offset)) = self.preview_touch else {
-                    return false;
-                };
-                if owner != window_id {
-                    return false;
-                }
-                let Some(window) = self.registry.get_mut(window_id) else {
-                    self.preview_touch = None;
-                    return false;
-                };
-                let layout = crate::render::compute_layout(window);
-                if let Some(preview) = layout.preview {
-                    let viewport = preview.details.map(|rect| rect.height).unwrap_or(0.0);
-                    window
-                        .preview
-                        .details_scroll
-                        .resize(preview.details_content_height, viewport);
-                }
-                window
-                    .preview
-                    .details_scroll
-                    .scroll_to(start_offset + start_y - y);
-                true
-            }
-            TouchPhase::Up | TouchPhase::Cancel => {
-                let preview = self
-                    .preview_touch
-                    .take()
-                    .is_some_and(|(owner, _, _)| owner == window_id);
-                let path = self
-                    .path_touch
-                    .take()
-                    .is_some_and(|(owner, _, _)| owner == window_id);
-                preview || path
-            }
+            TouchPhase::Down => self.handle_touch_down(window_id, x, y),
+            TouchPhase::Motion => self.handle_touch_motion(window_id, x, y),
+            TouchPhase::Up | TouchPhase::Cancel => self.handle_touch_up(window_id),
         }
+    }
+
+    fn handle_touch_down(&mut self, window_id: u64, x: f64, y: f64) -> bool {
+        self.cancel_swipe_for_window(window_id);
+        if let Some(window) = self.registry.get_mut(window_id) {
+            window.cancel_flicks();
+        }
+        let active_input = self
+            .registry
+            .get(window_id)
+            .is_some_and(|window| window.path_bar.is_editing() || window.status_rename.is_some());
+        if active_input {
+            self.path_edit_drag = None;
+            self.status_rename_drag = None;
+            if let Some(window) = self.registry.get_mut(window_id) {
+                window.blur_text_inputs();
+            }
+            self.registry.focus(window_id);
+        }
+        let Some(window) = self.registry.get(window_id) else {
+            return false;
+        };
+        let (path_area, path_offset, max_path_offset) =
+            crate::render::path_bar_scroll_bounds(window);
+        if !window.path_bar.is_editing()
+            && max_path_offset > 0.0
+            && x >= path_area.x
+            && x < path_area.right()
+            && y >= path_area.y
+            && y < path_area.bottom()
+        {
+            self.path_touch = Some((window_id, x, path_offset));
+            return true;
+        }
+        let Some(window) = self.registry.get_mut(window_id) else {
+            return false;
+        };
+        let Some(preview) = crate::render::compute_layout(window).preview else {
+            return false;
+        };
+        let Some(details) = preview.details else {
+            return false;
+        };
+        if x < details.x || x >= details.right() || y < details.y || y >= details.bottom() {
+            return false;
+        }
+        window
+            .preview
+            .details_scroll
+            .resize(preview.details_content_height, details.height);
+        self.preview_touch = Some((window_id, y, window.preview.details_scroll.offset));
+        true
+    }
+
+    fn handle_touch_motion(&mut self, window_id: u64, x: f64, y: f64) -> bool {
+        if let Some((owner, start_x, start_offset)) = self.path_touch {
+            if owner != window_id {
+                return false;
+            }
+            if let Some(window) = self.registry.get_mut(window_id) {
+                crate::render::scroll_path_bar_to(window, start_offset + (start_x - x));
+                window.hover_segment = None;
+                window.path_tooltip = None;
+            }
+            return true;
+        }
+        let Some((owner, start_y, start_offset)) = self.preview_touch else {
+            return false;
+        };
+        if owner != window_id {
+            return false;
+        }
+        let Some(window) = self.registry.get_mut(window_id) else {
+            self.preview_touch = None;
+            return false;
+        };
+        let layout = crate::render::compute_layout(window);
+        if let Some(preview) = layout.preview {
+            let viewport = preview.details.map(|rect| rect.height).unwrap_or(0.0);
+            window
+                .preview
+                .details_scroll
+                .resize(preview.details_content_height, viewport);
+        }
+        window
+            .preview
+            .details_scroll
+            .scroll_to(start_offset + start_y - y);
+        true
+    }
+
+    fn handle_touch_up(&mut self, window_id: u64) -> bool {
+        let preview = self
+            .preview_touch
+            .take()
+            .is_some_and(|(owner, _, _)| owner == window_id);
+        let path = self
+            .path_touch
+            .take()
+            .is_some_and(|(owner, _, _)| owner == window_id);
+        preview || path
     }
 }

@@ -16,7 +16,6 @@ pub mod picker;
 pub mod pipeline;
 pub mod render;
 pub mod state;
-pub mod style;
 pub mod types;
 pub mod window;
 pub mod zoom;
@@ -46,7 +45,6 @@ pub use state::{
     MediaState, MediaWindowPayload, MediaZoomPayload, media_window_session_key, ring_target_exists,
     target_is_restorable,
 };
-pub use style::MediaStyle;
 pub use tinshell_services::media_preview::{PreviewMode, PreviewSettings, PreviewStore};
 pub use types::{MediaStatus, MediaTransport, PlaylistEntry};
 pub use window::{

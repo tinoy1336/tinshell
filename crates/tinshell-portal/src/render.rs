@@ -7,23 +7,24 @@ use std::hash::{Hash, Hasher};
 use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight};
 use tinshell_theme::{Colour, FONT_FAMILY};
 use tinshell_ui::chrome::{
-    HEADER_HEIGHT as SHARED_HEADER_HEIGHT, HeaderButtonState, draw_header_button,
+    HEADER_HEIGHT as SHARED_HEADER_HEIGHT, HeaderButtonSpec, HeaderButtonState, draw_header_button,
     draw_status_fallback_line, layout_header as shared_header_layout,
 };
 use tinshell_ui::confirm_popup::{ConfirmAction, ConfirmPopup, ConfirmPopupLayout};
 use tinshell_ui::file_browser::draw_places_rail_active;
 use tinshell_ui::file_browser::{
     COLUMN_HEADER_HEIGHT, ColumnHeaderCell, ColumnHeaderState, ColumnKey, PlaceRow, PlacesPalette,
-    ROW_HEIGHT, RowHighlight, column_min_widths, draw_card_window_chrome, draw_card_window_outline,
-    draw_column_headers, draw_column_separators, draw_row_glow,
-    draw_text_field as draw_shared_text_field, draw_undershoot_top, file_row_rect,
+    PlacesRailSpec, ROW_HEIGHT, RowGlowSpec, RowHighlight, TextFieldSpec, column_min_widths,
+    draw_card_window_chrome, draw_card_window_outline, draw_column_headers, draw_column_separators,
+    draw_row_glow, draw_text_field as draw_shared_text_field, draw_undershoot_top, file_row_rect,
     resolve_column_widths,
 };
 use tinshell_ui::glow::{self, HOVER_GLOW_BLUR, HOVER_GLOW_COLOUR};
 use tinshell_ui::image::{fit_rect, paint_image};
 use tinshell_ui::path_navigator::{
-    self, BreadcrumbPopupLayout, BreadcrumbPopupState, BreadcrumbSegment, PathNavigatorLayout,
-    PathNavigatorPalette, PathNavigatorState, draw_breadcrumb_popup, layout_breadcrumb_popup,
+    self, BreadcrumbPopupLayout, BreadcrumbPopupPaint, BreadcrumbPopupState, BreadcrumbSegment,
+    PathNavigatorLayout, PathNavigatorPalette, PathNavigatorState, draw_breadcrumb_popup,
+    layout_breadcrumb_popup,
 };
 use tinshell_ui::popup_surface::{PopupFadePhase, frosted_popup_cache_key};
 use tinshell_ui::preview_divider;
@@ -245,10 +246,7 @@ fn draw_text(
         canvas.draw_layout_clipped(
             x,
             y,
-            -1000.0,
-            y + metrics.ink_y + slack,
-            4000.0,
-            4000.0,
+            tinshell_draw::Rect::new(-1000.0, y + metrics.ink_y + slack, 4000.0, 4000.0),
             &layout,
         );
     } else {
@@ -385,9 +383,11 @@ pub fn draw_chooser(canvas: &Canvas, window: &ChooserWindow, hover: &ChooserHove
         &mut ui_style,
         palette,
         hover,
-        list_icon_size,
-        list_meta_size,
-        body_size,
+        listing::ListingTextSizes {
+            icon: list_icon_size,
+            meta: list_meta_size,
+            body: body_size,
+        },
     );
     if let Some(pane) = layout.preview {
         draw_preview(
@@ -407,7 +407,6 @@ pub fn draw_chooser(canvas: &Canvas, window: &ChooserWindow, hover: &ChooserHove
     draw_card_window_outline(canvas, layout.surface, false);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_glyph_button(
     canvas: &Canvas,
     style: &UiStyle,
@@ -417,20 +416,20 @@ fn draw_glyph_button(
     disabled: bool,
     palette: ChooserPalette,
 ) {
-    draw_header_button(
+    draw_header_button(&HeaderButtonSpec {
         canvas,
-        &style.font_family,
+        font_family: &style.font_family,
         rect,
         glyph,
-        palette.ink,
-        palette.dim,
-        palette.accent,
-        HeaderButtonState {
+        ink: palette.ink,
+        dim: palette.dim,
+        selection: palette.accent,
+        state: HeaderButtonState {
             enabled: !disabled,
             hovered: hovered && !disabled,
             ..HeaderButtonState::default()
         },
-    );
+    });
 }
 
 fn entry_text_style(size: f64, colour: Paint) -> TextStyle {
@@ -673,19 +672,21 @@ fn draw_chooser_breadcrumb_popup(
         let _ = draw_breadcrumb_popup(
             canvas,
             ui_style,
-            palette.ink,
-            palette.accent,
-            menu,
-            menu_layout,
-            BreadcrumbPopupState {
-                hover_row: window.hover_breadcrumb_row,
-                drop_row: None,
-                drop_pulse: 1.0,
+            &mut BreadcrumbPopupPaint {
+                ink: palette.ink,
+                accent: palette.accent,
+                menu,
+                layout: menu_layout,
+                state: BreadcrumbPopupState {
+                    hover_row: window.hover_breadcrumb_row,
+                    drop_row: None,
+                    drop_pulse: 1.0,
+                },
+                underlay: palette.card,
+                key,
+                cache: &mut cache,
+                opacity,
             },
-            palette.card,
-            key,
-            &mut cache,
-            opacity,
         );
     }
     if let Some(closing) = &window.closing_breadcrumb_popup {
@@ -697,15 +698,17 @@ fn draw_chooser_breadcrumb_popup(
             let _ = draw_breadcrumb_popup(
                 canvas,
                 ui_style,
-                palette.ink,
-                palette.accent,
-                &closing.menu,
-                &closing.layout,
-                BreadcrumbPopupState::default(),
-                palette.card,
-                key,
-                &mut cache,
-                opacity,
+                &mut BreadcrumbPopupPaint {
+                    ink: palette.ink,
+                    accent: palette.accent,
+                    menu: &closing.menu,
+                    layout: &closing.layout,
+                    state: BreadcrumbPopupState::default(),
+                    underlay: palette.card,
+                    key,
+                    cache: &mut cache,
+                    opacity,
+                },
             );
         }
     }

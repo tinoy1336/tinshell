@@ -333,97 +333,121 @@ fn parse_list_line(
     escapes: &mut Vec<(usize, usize)>,
 ) -> Option<(BlockKind, usize, Option<CheckboxInfo>)> {
     let len = chars.len();
-    let list_level = (leading_spaces / 2).min(5);
     if leading_spaces >= len {
         return None;
     }
+    let list_level = (leading_spaces / 2).min(5);
     let marker = chars[leading_spaces];
     let unordered = matches!(marker, '-' | '*' | '+');
     if unordered
         && leading_spaces + 1 < len
         && (chars[leading_spaces + 1] == ' ' || chars[leading_spaces + 1] == '\t')
     {
-        let after_bullet = leading_spaces + 2;
-        let checkbox_at = after_bullet;
-        if checkbox_at + 2 < len
-            && chars[checkbox_at] == '['
-            && chars[checkbox_at + 2] == ']'
-            && matches!(chars[checkbox_at + 1], ' ' | 'x' | 'X')
-            && (checkbox_at + 3 == len
-                || chars[checkbox_at + 3] == ' '
-                || chars[checkbox_at + 3] == '\t')
-        {
-            let checked = matches!(chars[checkbox_at + 1], 'x' | 'X');
-            let mut marker_end = checkbox_at + 3;
-            if marker_end < len && chars[marker_end] == ' ' {
-                marker_end += 1;
-            }
-            for cell in cells.iter_mut().take(marker_end) {
-                cell.hide = Some(HideKind::BlockMarker);
-            }
-            let checkbox = Some(CheckboxInfo {
-                checked,
-                toggle_char: checkbox_at + 1,
-                marker_start: 0,
-                marker_end,
-            });
-            parse_inline(chars, marker_end, len, cells, tokens, escapes, true);
-            return Some((
-                BlockKind::Checkbox {
-                    checked,
-                    level: list_level,
-                },
-                marker_end,
-                checkbox,
-            ));
+        return parse_unordered_item(chars, leading_spaces, list_level, cells, tokens, escapes);
+    }
+    if marker.is_ascii_digit() {
+        return parse_ordered_item(chars, leading_spaces, list_level, cells, tokens, escapes);
+    }
+    None
+}
+
+fn parse_unordered_item(
+    chars: &[char],
+    leading_spaces: usize,
+    list_level: usize,
+    cells: &mut [Cell],
+    tokens: &mut Vec<Token>,
+    escapes: &mut Vec<(usize, usize)>,
+) -> Option<(BlockKind, usize, Option<CheckboxInfo>)> {
+    let len = chars.len();
+    let checkbox_at = leading_spaces + 2;
+    if checkbox_at + 2 < len
+        && chars[checkbox_at] == '['
+        && chars[checkbox_at + 2] == ']'
+        && matches!(chars[checkbox_at + 1], ' ' | 'x' | 'X')
+        && (checkbox_at + 3 == len
+            || chars[checkbox_at + 3] == ' '
+            || chars[checkbox_at + 3] == '\t')
+    {
+        let checked = matches!(chars[checkbox_at + 1], 'x' | 'X');
+        let mut marker_end = checkbox_at + 3;
+        if marker_end < len && chars[marker_end] == ' ' {
+            marker_end += 1;
         }
-        let marker_end = (leading_spaces + 2).min(len);
-        for cell in cells.iter_mut().take(marker_end) {
-            cell.hide = Some(HideKind::BlockMarker);
-        }
+        hide_block_marker(cells, marker_end);
+        let checkbox = Some(CheckboxInfo {
+            checked,
+            toggle_char: checkbox_at + 1,
+            marker_start: 0,
+            marker_end,
+        });
         parse_inline(chars, marker_end, len, cells, tokens, escapes, true);
         return Some((
-            BlockKind::List {
-                ordered: false,
-                number: 0,
+            BlockKind::Checkbox {
+                checked,
                 level: list_level,
             },
             marker_end,
-            None,
+            checkbox,
         ));
     }
-    if marker.is_ascii_digit() {
-        let mut digits_end = leading_spaces;
-        while digits_end < len && chars[digits_end].is_ascii_digit() {
-            digits_end += 1;
-        }
-        if digits_end < len
-            && matches!(chars[digits_end], '.' | ')')
-            && digits_end + 1 < len
-            && (chars[digits_end + 1] == ' ' || chars[digits_end + 1] == '\t')
-        {
-            let number: u32 = chars[leading_spaces..digits_end]
-                .iter()
-                .collect::<String>()
-                .parse()
-                .unwrap_or(1);
-            let marker_end = digits_end + 2;
-            for cell in cells.iter_mut().take(marker_end) {
-                cell.hide = Some(HideKind::BlockMarker);
-            }
-            parse_inline(chars, marker_end, len, cells, tokens, escapes, true);
-            return Some((
-                BlockKind::List {
-                    ordered: true,
-                    number,
-                    level: list_level,
-                },
-                marker_end,
-                None,
-            ));
-        }
+    let marker_end = (leading_spaces + 2).min(len);
+    hide_block_marker(cells, marker_end);
+    parse_inline(chars, marker_end, len, cells, tokens, escapes, true);
+    Some((
+        BlockKind::List {
+            ordered: false,
+            number: 0,
+            level: list_level,
+        },
+        marker_end,
+        None,
+    ))
+}
+
+fn parse_ordered_item(
+    chars: &[char],
+    leading_spaces: usize,
+    list_level: usize,
+    cells: &mut [Cell],
+    tokens: &mut Vec<Token>,
+    escapes: &mut Vec<(usize, usize)>,
+) -> Option<(BlockKind, usize, Option<CheckboxInfo>)> {
+    let len = chars.len();
+    let mut digits_end = leading_spaces;
+    while digits_end < len && chars[digits_end].is_ascii_digit() {
+        digits_end += 1;
     }
-    None
+    if digits_end >= len
+        || !matches!(chars[digits_end], '.' | ')')
+        || digits_end + 1 >= len
+        || !(chars[digits_end + 1] == ' ' || chars[digits_end + 1] == '\t')
+    {
+        return None;
+    }
+    let number: u32 = chars[leading_spaces..digits_end]
+        .iter()
+        .collect::<String>()
+        .parse()
+        .unwrap_or(1);
+    let marker_end = digits_end + 2;
+    hide_block_marker(cells, marker_end);
+    parse_inline(chars, marker_end, len, cells, tokens, escapes, true);
+    Some((
+        BlockKind::List {
+            ordered: true,
+            number,
+            level: list_level,
+        },
+        marker_end,
+        None,
+    ))
+}
+
+fn hide_block_marker(cells: &mut [Cell], marker_end: usize) {
+    for cell in cells.iter_mut().take(marker_end) {
+        cell.hide = Some(HideKind::BlockMarker);
+    }
 }
 
 fn parse_block_prefix(
@@ -688,38 +712,20 @@ impl ParsedLine {
                 map.push(visible_count);
             }
             let cell = &self.cells[raw_index];
-            let visible = match cell.hide {
-                None => true,
-                Some(HideKind::Always) => false,
-                Some(HideKind::BlockMarker) => {
-                    let shown = reveal.block;
-                    if !shown {
-                        hidden_marker = true;
-                    }
-                    shown
-                }
-                Some(HideKind::Token(token)) => reveal.tokens.get(token).copied().unwrap_or(false),
-                Some(HideKind::Escape(index)) => {
-                    reveal.escapes.get(index).copied().unwrap_or(false)
-                }
-            };
+            let visible = cell_visible(cell.hide, reveal);
+            if matches!(cell.hide, Some(HideKind::BlockMarker)) && !reveal.block {
+                hidden_marker = true;
+            }
             if visible {
-                text.push(raw_char);
-                if let Some(last) = spans.last_mut()
-                    && last.style == cell.style
-                    && last.end == visible_count
-                {
-                    last.end = visible_count + 1;
-                } else {
-                    spans.push(DisplaySpan {
-                        start: visible_count,
-                        end: visible_count + 1,
-                        style: cell.style,
-                    });
-                }
-                if let Some(map) = disp_to_raw.as_mut() {
-                    map.push(raw_index);
-                }
+                append_visible_char(
+                    &mut text,
+                    &mut spans,
+                    disp_to_raw.as_mut(),
+                    raw_index,
+                    raw_char,
+                    cell.style,
+                    visible_count,
+                );
                 visible_count += 1;
             }
         }
@@ -730,39 +736,8 @@ impl ParsedLine {
             map.push(raw_len);
         }
 
-        let mut links = Vec::new();
-        if let Some(map) = disp_to_raw.as_ref() {
-            for token in &self.tokens {
-                let Some(link) = &token.link else {
-                    continue;
-                };
-                let mut start = None;
-                let mut end = None;
-                for (disp_index, raw_index) in map.iter().enumerate().take(visible_count) {
-                    if *raw_index >= link.label_start && *raw_index < link.label_end {
-                        start.get_or_insert(disp_index);
-                        end = Some(disp_index + 1);
-                    }
-                }
-                if let (Some(disp_start), Some(disp_end)) = (start, end) {
-                    links.push(LinkHit {
-                        disp_start,
-                        disp_end,
-                        destination: link.destination.clone(),
-                    });
-                }
-            }
-        }
-
-        let checkbox = self.checkbox.and_then(|info| {
-            let marker_hidden = self
-                .cells
-                .iter()
-                .take(info.marker_end)
-                .any(|cell| cell.hide == Some(HideKind::BlockMarker))
-                && !reveal.block;
-            marker_hidden.then_some(info)
-        });
+        let links = self.projected_links(disp_to_raw.as_ref(), visible_count);
+        let checkbox = self.projected_checkbox(reveal);
 
         DisplayLine {
             text,
@@ -775,6 +750,49 @@ impl ParsedLine {
             links,
             checkbox,
         }
+    }
+
+    fn projected_links(
+        &self,
+        disp_to_raw: Option<&Vec<usize>>,
+        visible_count: usize,
+    ) -> Vec<LinkHit> {
+        let Some(map) = disp_to_raw else {
+            return Vec::new();
+        };
+        let mut links = Vec::new();
+        for token in &self.tokens {
+            let Some(link) = &token.link else {
+                continue;
+            };
+            let mut start = None;
+            let mut end = None;
+            for (disp_index, raw_index) in map.iter().enumerate().take(visible_count) {
+                if *raw_index >= link.label_start && *raw_index < link.label_end {
+                    start.get_or_insert(disp_index);
+                    end = Some(disp_index + 1);
+                }
+            }
+            if let (Some(disp_start), Some(disp_end)) = (start, end) {
+                links.push(LinkHit {
+                    disp_start,
+                    disp_end,
+                    destination: link.destination.clone(),
+                });
+            }
+        }
+        links
+    }
+
+    fn projected_checkbox(&self, reveal: &LineReveal) -> Option<CheckboxInfo> {
+        let info = self.checkbox?;
+        let marker_hidden = self
+            .cells
+            .iter()
+            .take(info.marker_end)
+            .any(|cell| cell.hide == Some(HideKind::BlockMarker))
+            && !reveal.block;
+        marker_hidden.then_some(info)
     }
 
     /// Literal display projection used when image resolution falls back.
@@ -791,6 +809,43 @@ impl ParsedLine {
             links: Vec::new(),
             checkbox: None,
         }
+    }
+}
+
+fn cell_visible(hide: Option<HideKind>, reveal: &LineReveal) -> bool {
+    match hide {
+        None => true,
+        Some(HideKind::Always) => false,
+        Some(HideKind::BlockMarker) => reveal.block,
+        Some(HideKind::Token(token)) => reveal.tokens.get(token).copied().unwrap_or(false),
+        Some(HideKind::Escape(index)) => reveal.escapes.get(index).copied().unwrap_or(false),
+    }
+}
+
+fn append_visible_char(
+    text: &mut String,
+    spans: &mut Vec<DisplaySpan>,
+    disp_to_raw: Option<&mut Vec<usize>>,
+    raw_index: usize,
+    raw_char: char,
+    style: InlineStyle,
+    visible_count: usize,
+) {
+    text.push(raw_char);
+    if let Some(last) = spans.last_mut()
+        && last.style == style
+        && last.end == visible_count
+    {
+        last.end = visible_count + 1;
+    } else {
+        spans.push(DisplaySpan {
+            start: visible_count,
+            end: visible_count + 1,
+            style,
+        });
+    }
+    if let Some(map) = disp_to_raw {
+        map.push(raw_index);
     }
 }
 

@@ -518,22 +518,38 @@ fn draw_popup_text_shadow(
     let _ = cr.restore();
 }
 
+/// Colours, content and fade state for the shared breadcrumb sibling popup.
+pub struct BreadcrumbPopupPaint<'a> {
+    pub ink: Paint,
+    pub accent: Paint,
+    pub menu: &'a BreadcrumbPopupMenu,
+    pub layout: &'a BreadcrumbPopupLayout,
+    pub state: BreadcrumbPopupState,
+    pub underlay: Paint,
+    pub key: u64,
+    pub cache: &'a mut Option<PopupSurfaceCache>,
+    pub opacity: f64,
+}
+
 /// Paint a frosted sibling popup with fade opacity, active/hover row glow and
 /// overflow scrollbar. Shared by Files and the portal chooser.
-#[allow(clippy::too_many_arguments)]
 pub fn draw_breadcrumb_popup(
     canvas: &Canvas,
     style: &UiStyle,
-    ink: Paint,
-    accent: Paint,
-    menu: &BreadcrumbPopupMenu,
-    layout: &BreadcrumbPopupLayout,
-    state: BreadcrumbPopupState,
-    underlay: Paint,
-    key: u64,
-    cache: &mut Option<PopupSurfaceCache>,
-    opacity: f64,
+    paint: &mut BreadcrumbPopupPaint<'_>,
 ) -> bool {
+    let BreadcrumbPopupPaint {
+        ink,
+        accent,
+        menu,
+        layout,
+        state,
+        underlay,
+        key,
+        opacity,
+        ..
+    } = *paint;
+    let cache = &mut *paint.cache;
     if opacity <= 0.0 {
         return false;
     }

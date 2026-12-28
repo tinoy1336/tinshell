@@ -2,17 +2,19 @@
 
 use std::collections::BTreeMap;
 use std::time::Duration;
+#[cfg(test)]
+use tinshell_app::KeyModifiers;
 
 use cairo::ImageSurface;
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, KeyModifiers, RuntimeControl, RuntimeFdWatch,
-    Service, ServiceError, ServiceHooks, WindowApplication, WindowBinding, WindowEvent,
+    AppEnv, AppError, CommandRegistry, ConfigApp, RuntimeControl, RuntimeFdWatch, Service,
+    ServiceError, ServiceHooks, WindowApplication, WindowBinding, WindowEvent,
     register_config_commands,
 };
 
 use tinshell_config::ConfigStore;
 use tinshell_services::dbus::DbusError as SharedDbusError;
-use tinshell_ui::{CursorRole, Key, Modifiers};
+use tinshell_ui::{CursorRole, Key};
 use tinshell_window::{WindowAppId, WindowSizeRules, WindowSpec};
 
 use crate::commands;
@@ -411,7 +413,7 @@ impl WindowApplication for PortalApp {
             }
             WindowEvent::Key { modifiers, .. } => {
                 if let Some(state) = self.pointers.get_mut(&handle) {
-                    state.modifiers = map_modifiers(*modifiers);
+                    state.modifiers = tinshell_ui::Modifiers::from(*modifiers);
                 }
                 let WindowEvent::Key {
                     keysym,
@@ -439,7 +441,7 @@ impl WindowApplication for PortalApp {
                 let Some(key) = map_key(*keysym, utf8.as_deref()) else {
                     return;
                 };
-                let mods = map_modifiers(*modifiers);
+                let mods = tinshell_ui::Modifiers::from(*modifiers);
                 let _ = window.handle_key(key, mods);
                 if window.was_destroyed() {
                     self.pointers.remove(&handle);
@@ -531,15 +533,6 @@ fn map_key(keysym: Option<u32>, utf8: Option<&str>) -> Option<Key> {
                 _ => None,
             }
         }
-    }
-}
-
-fn map_modifiers(modifiers: KeyModifiers) -> Modifiers {
-    Modifiers {
-        shift: modifiers.shift,
-        ctrl: modifiers.ctrl,
-        alt: modifiers.alt,
-        super_key: modifiers.super_key,
     }
 }
 
@@ -704,11 +697,16 @@ mod tests {
                 mode,
                 format!("/org/freedesktop/portal/desktop/request/test/{name}"),
                 "test.app".to_string(),
-                String::new(),
-                title.to_string(),
+                crate::request::RequestWindow {
+                    parent_window: String::new(),
+
+                    title: title.to_string(),
+                },
                 options,
-                ":1.99".to_string(),
-                9,
+                crate::request::ReplyTarget {
+                    destination: ":1.99".to_string(),
+                    reply_serial: 9,
+                },
             )
             .unwrap();
         let handle = app.backend.active_handles()[0].clone();

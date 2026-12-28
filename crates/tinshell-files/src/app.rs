@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
+use tinshell_ui::DOUBLE_CLICK_MS;
 
 use cairo::ImageSurface;
 use tinshell_app::session::{
@@ -228,7 +229,6 @@ const HIT_HEADER_ABSORB: u64 = crate::render::HEADER_ABSORB_HIT_ID;
 const HIT_BREADCRUMB_MENU: u64 = crate::render::BREADCRUMB_MENU_HIT_ID;
 const HIT_BREADCRUMB_ROW_BASE: u64 = crate::render::BREADCRUMB_ROW_HIT_BASE;
 const HIT_ROW_BASE: u64 = 1000;
-const DOUBLE_CLICK_MS: u64 = 400;
 const PATH_DRAG_THRESHOLD: f64 = 4.0;
 #[cfg(test)]
 const PANED_STRIP: f64 = 9.0;

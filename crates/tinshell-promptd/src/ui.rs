@@ -284,7 +284,6 @@ impl DialogState {
 
     /// Feed one axis input to the command or choice list. Wheel notches stay
     /// stepwise while touchpad gestures build velocity for a kinetic glide.
-    #[allow(clippy::too_many_arguments)]
     pub fn flick_scroll(
         &mut self,
         point: Point,

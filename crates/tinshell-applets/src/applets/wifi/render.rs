@@ -186,7 +186,14 @@ impl WifiApplet {
                     thickness: None,
                 },
             ];
-            canvas.draw_overlap_rings(cx, cy, ring_radius, thickness, &rings, ring_fill, -PI / 2.0);
+            canvas.draw_overlap_rings(
+                tinshell_draw::Point::new(cx, cy),
+                ring_radius,
+                thickness,
+                &rings,
+                ring_fill,
+                -PI / 2.0,
+            );
         }
         let glyph = pick_icon(&self.status, &self.config);
         let glyph_colour = self
@@ -202,11 +209,13 @@ impl WifiApplet {
             cx,
             cy,
             &glyph,
-            &self.config.font_family,
-            self.config.font_icon_size,
-            glyph_colour,
-            TextStyleWeight::Normal,
-            Some(shadow),
+            &tinshell_draw::GlyphStyle {
+                family: &self.config.font_family,
+                size_px: self.config.font_icon_size,
+                colour: glyph_colour,
+                weight: TextStyleWeight::Normal,
+                shadow: Some(shadow),
+            },
         );
     }
 }

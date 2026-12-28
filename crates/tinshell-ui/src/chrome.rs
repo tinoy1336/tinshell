@@ -10,7 +10,9 @@ use crate::glow::HOVER_GLOW_COLOUR;
 use crate::headless::{HeadlessSurface, RenderTarget};
 use crate::hit::{HitRegion, WidgetId};
 use crate::pango::Layout;
-use crate::text::{draw_aligned, draw_aligned_with_glow, draw_aligned_with_glow_colour};
+use crate::text::{
+    AlignedGlowLayout, draw_aligned, draw_aligned_with_glow, draw_aligned_with_glow_colour,
+};
 
 /// Header side padding in logical pixels.
 pub const HEADER_PAD_SIDE: f64 = 6.0;
@@ -250,61 +252,49 @@ fn draw_header_glyph_coloured(
     if let Some(glow_colour) = glow {
         draw_aligned_with_glow_colour(
             canvas,
-            label,
-            &layout,
-            &metrics,
-            0.5,
-            0.5,
-            Some((&layout, &metrics)),
-            glow_colour,
+            &AlignedGlowLayout {
+                rect: label,
+                layout: &layout,
+                metrics: &metrics,
+                xalign: 0.5,
+                yalign: 0.5,
+                glow: Some((&layout, &metrics)),
+                glow_colour,
+            },
         );
     } else {
         draw_aligned(canvas, label, &layout, &metrics, 0.5, 0.5);
     }
 }
 
+/// Geometry, glyph, colours and state for one header glyph button.
+pub struct HeaderButtonSpec<'a, 'b> {
+    pub canvas: &'a Canvas<'b>,
+    pub font_family: &'a str,
+    pub rect: Rect,
+    pub glyph: &'a str,
+    pub ink: Paint,
+    pub dim: Paint,
+    pub selection: Paint,
+    pub state: HeaderButtonState,
+}
+
 /// Paint one complete header glyph button: pressed selection fill, active
 /// selection-colour glyph and glow, hover glyph glow, disabled group dimming
 /// and glyph alignment.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_header_button(
-    canvas: &Canvas,
-    font_family: &str,
-    rect: Rect,
-    glyph: &str,
-    ink: Paint,
-    dim: Paint,
-    selection: Paint,
-    state: HeaderButtonState,
-) {
-    draw_header_button_impl(
-        canvas,
-        font_family,
-        rect,
-        glyph,
-        ink,
-        dim,
-        selection,
-        state,
-        false,
-    );
+pub fn draw_header_button(button: &HeaderButtonSpec<'_, '_>) {
+    draw_header_button_impl(button, false);
 }
 
 /// Paint a glyph-only header button that never paints a rectangular fill:
 /// pressed states keep only the glyph and optional hover glow, while active
 /// controls keep the selection-colour glyph and glow.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_header_button_flat(
-    canvas: &Canvas,
-    font_family: &str,
-    rect: Rect,
-    glyph: &str,
-    ink: Paint,
-    dim: Paint,
-    selection: Paint,
-    state: HeaderButtonState,
-) {
-    draw_header_button_impl(
+pub fn draw_header_button_flat(button: &HeaderButtonSpec<'_, '_>) {
+    draw_header_button_impl(button, true);
+}
+
+fn draw_header_button_impl(button: &HeaderButtonSpec<'_, '_>, flat: bool) {
+    let HeaderButtonSpec {
         canvas,
         font_family,
         rect,
@@ -313,22 +303,7 @@ pub fn draw_header_button_flat(
         dim,
         selection,
         state,
-        true,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_header_button_impl(
-    canvas: &Canvas,
-    font_family: &str,
-    rect: Rect,
-    glyph: &str,
-    ink: Paint,
-    dim: Paint,
-    selection: Paint,
-    state: HeaderButtonState,
-    flat: bool,
-) {
+    } = *button;
     let active = state.enabled && state.active;
     if !flat && !active {
         draw_header_button_background(canvas, rect, selection, state);
@@ -666,20 +641,20 @@ mod tests {
         let selected_ink = Paint::new(selection.r, selection.g, selection.b, 1.0);
         let target = RenderTarget::new(48.0, 48.0, 1.0);
         let active = HeadlessSurface::render(target, |canvas| {
-            draw_header_button(
+            draw_header_button(&HeaderButtonSpec {
                 canvas,
-                "Sans",
+                font_family: "Sans",
                 rect,
-                "A",
-                Paint::new(1.0, 1.0, 1.0, 1.0),
-                Paint::new(1.0, 1.0, 1.0, 0.4),
+                glyph: "A",
+                ink: Paint::new(1.0, 1.0, 1.0, 1.0),
+                dim: Paint::new(1.0, 1.0, 1.0, 0.4),
                 selection,
-                HeaderButtonState {
+                state: HeaderButtonState {
                     enabled: true,
                     active: true,
                     ..HeaderButtonState::default()
                 },
-            );
+            });
         })
         .unwrap();
         let glyph_only = HeadlessSurface::render(target, |canvas| {
@@ -716,20 +691,20 @@ mod tests {
         assert!(blue_glyph > 0, "active glyph uses the selection blue");
 
         let pressed = HeadlessSurface::render(target, |canvas| {
-            draw_header_button(
+            draw_header_button(&HeaderButtonSpec {
                 canvas,
-                "Sans",
+                font_family: "Sans",
                 rect,
-                "A",
-                Paint::new(1.0, 1.0, 1.0, 1.0),
-                Paint::new(1.0, 1.0, 1.0, 0.4),
+                glyph: "A",
+                ink: Paint::new(1.0, 1.0, 1.0, 1.0),
+                dim: Paint::new(1.0, 1.0, 1.0, 0.4),
                 selection,
-                HeaderButtonState {
+                state: HeaderButtonState {
                     enabled: true,
                     pressed: true,
                     ..HeaderButtonState::default()
                 },
-            );
+            });
         })
         .unwrap();
         assert_ne!(
@@ -739,20 +714,20 @@ mod tests {
         );
 
         let flat = HeadlessSurface::render(target, |canvas| {
-            draw_header_button_flat(
+            draw_header_button_flat(&HeaderButtonSpec {
                 canvas,
-                "Sans",
+                font_family: "Sans",
                 rect,
-                "A",
-                Paint::new(1.0, 1.0, 1.0, 1.0),
-                Paint::new(1.0, 1.0, 1.0, 0.4),
+                glyph: "A",
+                ink: Paint::new(1.0, 1.0, 1.0, 1.0),
+                dim: Paint::new(1.0, 1.0, 1.0, 0.4),
                 selection,
-                HeaderButtonState {
+                state: HeaderButtonState {
                     enabled: true,
                     pressed: true,
                     ..HeaderButtonState::default()
                 },
-            );
+            });
         })
         .unwrap();
         assert_eq!(

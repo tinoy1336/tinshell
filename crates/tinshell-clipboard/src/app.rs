@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use tinshell_ui::scroll::ScrollSource;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,12 +10,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cairo::ImageSurface;
 use serde_json::{Value, json};
 use tinshell_app::{
-    AppEnv, AppError, AxisSource, CommandRegistry, ConfigApp, KeyModifiers, PointerKind, Service,
-    ServiceHooks, WindowApplication, WindowBinding, WindowEvent, register_config_commands,
+    AppEnv, AppError, CommandRegistry, ConfigApp, KeyModifiers, PointerKind, Service, ServiceHooks,
+    WindowApplication, WindowBinding, WindowEvent, register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_paths::Deployment;
-use tinshell_ui::scroll::ScrollSource;
 use tinshell_ui::{Key, Modifiers};
 use tinshell_window::{
     Anchors, KeyboardInteractivity, Layer, LayerNamespace, LayerSurfaceSpec, SurfaceDimension,
@@ -45,6 +45,13 @@ const STORE_REVALIDATE_MS: i64 = 2_000;
 const BTN_LEFT: u32 = 0x110;
 
 /// One clipboard instance: config, store, capture loop and picker state.
+struct PickerPress<'a> {
+    layout: &'a PickerLayout,
+    button: u32,
+    x: f64,
+    y: f64,
+}
+
 pub struct ClipboardApp {
     pub env: AppEnv,
     pub config: ConfigStore,
@@ -549,6 +556,120 @@ impl ClipboardApp {
         }
     }
 
+    fn picker_scrollbar_zone(&self, layout: &PickerLayout, x: f64, y: f64) -> bool {
+        if layout.scroll.max_offset() <= 0.0 {
+            return false;
+        }
+        let zone = self.picker.scrollbar.hover_rect(layout.rows_viewport);
+        x >= zone.x && x < zone.right() && y >= zone.y && y < zone.bottom()
+    }
+
+    fn picker_pointer_motion(
+        &mut self,
+        layout: &PickerLayout,
+        x: f64,
+        y: f64,
+        now_ms: i64,
+    ) -> bool {
+        if self.query_dragging {
+            let style = ClipboardStyle::from_config(&self.config);
+            entry_drag_to_x(&mut self.picker.input, &style, layout, x);
+            return true;
+        }
+        let near_scrollbar = self.picker_scrollbar_zone(layout, x, y);
+        self.picker
+            .set_scrollbar_pointer(near_scrollbar, near_scrollbar, now_ms);
+        let hit = if near_scrollbar {
+            None
+        } else {
+            hit_test(layout, x, y)
+        };
+        self.picker.set_hovered_row(hit.and_then(|value| value.row));
+        self.picker.set_hovered_control(hit.and_then(|value| {
+            value
+                .control
+                .zip(value.row)
+                .map(|(control, row)| (row, control))
+        }));
+        hit.is_some() || near_scrollbar
+    }
+
+    fn picker_pointer_press(
+        &mut self,
+        press: PickerPress<'_>,
+        writer: &mut dyn ClipboardWriter,
+        preview: &mut dyn PreviewHost,
+        now_ms: i64,
+    ) -> bool {
+        let PickerPress {
+            layout,
+            button,
+            x,
+            y,
+        } = press;
+        if entry_hit(layout, x, y) {
+            if button != BTN_LEFT {
+                return false;
+            }
+            let style = ClipboardStyle::from_config(&self.config);
+            entry_press_at_x(&mut self.picker.input, &style, layout, x);
+            self.query_dragging = true;
+            return true;
+        }
+        if self.picker_scrollbar_zone(layout, x, y) {
+            self.picker.set_scrollbar_pointer(true, true, now_ms);
+            if self
+                .picker
+                .scrollbar
+                .hit_test(
+                    layout.rows_viewport,
+                    &layout.scroll,
+                    tinshell_draw::Point::new(x, y),
+                )
+                .is_some()
+            {
+                if button == BTN_LEFT
+                    && let Some(grab_offset) =
+                        self.picker.begin_scrollbar_press(layout, x, y, now_ms)
+                {
+                    self.picker_scrollbar_drag = Some(grab_offset);
+                }
+                self.picker.set_hovered_row(None);
+                self.picker.set_hovered_control(None);
+                return true;
+            }
+        }
+        let Some(hit) = hit_test(layout, x, y) else {
+            return false;
+        };
+        let Some(row) = hit.row else {
+            return false;
+        };
+        match hit.control {
+            Some(RowControl::Delete) => {
+                let changed = self.picker.delete_row(&self.store, row);
+                self.prune_picker_textures();
+                changed
+            }
+            Some(RowControl::Annotate) => {
+                let store = self.store.clone();
+                self.picker.annotate_row(&store, row, preview).is_some()
+            }
+            Some(RowControl::Preview) => {
+                let store = self.store.clone();
+                self.picker.preview_row(&store, row, preview).is_some()
+            }
+            None => {
+                if button != BTN_LEFT {
+                    return false;
+                }
+                let store = self.store.clone();
+                self.picker.row_press(&store, writer, row, 1);
+                true
+            }
+        }
+    }
+
     fn handle_picker_pointer(
         &mut self,
         kind: PointerKind,
@@ -567,7 +688,6 @@ impl ClipboardApp {
         let layout = self.picker_layout(now_ms);
         self.picker
             .sync_scroll_metrics(layout.content_height, layout.rows_viewport.height);
-        let scrollbar_overflow = layout.scroll.max_offset() > 0.0;
         if self.picker_scrollbar_drag.is_some() {
             return match kind {
                 PointerKind::Motion | PointerKind::Enter => {
@@ -588,32 +708,7 @@ impl ClipboardApp {
         }
         match kind {
             PointerKind::Motion | PointerKind::Enter => {
-                if self.query_dragging {
-                    let style = ClipboardStyle::from_config(&self.config);
-                    entry_drag_to_x(&mut self.picker.input, &style, &layout, x);
-                    return true;
-                }
-                let zone = self.picker.scrollbar.hover_rect(layout.rows_viewport);
-                let near_scrollbar = scrollbar_overflow
-                    && x >= zone.x
-                    && x < zone.right()
-                    && y >= zone.y
-                    && y < zone.bottom();
-                self.picker
-                    .set_scrollbar_pointer(near_scrollbar, near_scrollbar, now_ms);
-                let hit = if near_scrollbar {
-                    None
-                } else {
-                    hit_test(&layout, x, y)
-                };
-                self.picker.set_hovered_row(hit.and_then(|value| value.row));
-                self.picker.set_hovered_control(hit.and_then(|value| {
-                    value
-                        .control
-                        .zip(value.row)
-                        .map(|(control, row)| (row, control))
-                }));
-                hit.is_some() || near_scrollbar
+                self.picker_pointer_motion(&layout, x, y, now_ms)
             }
             PointerKind::Leave => {
                 self.query_dragging = false;
@@ -622,75 +717,17 @@ impl ClipboardApp {
                 self.picker.set_scrollbar_pointer(false, false, now_ms);
                 true
             }
-            PointerKind::Press(button) => {
-                if entry_hit(&layout, x, y) {
-                    if button != BTN_LEFT {
-                        return false;
-                    }
-                    let style = ClipboardStyle::from_config(&self.config);
-                    entry_press_at_x(&mut self.picker.input, &style, &layout, x);
-                    self.query_dragging = true;
-                    return true;
-                }
-                let zone = self.picker.scrollbar.hover_rect(layout.rows_viewport);
-                if scrollbar_overflow
-                    && x >= zone.x
-                    && x < zone.right()
-                    && y >= zone.y
-                    && y < zone.bottom()
-                {
-                    self.picker.set_scrollbar_pointer(true, true, now_ms);
-                    if self
-                        .picker
-                        .scrollbar
-                        .hit_test(
-                            layout.rows_viewport,
-                            &layout.scroll,
-                            tinshell_draw::Point::new(x, y),
-                        )
-                        .is_some()
-                    {
-                        if button == BTN_LEFT
-                            && let Some(grab_offset) =
-                                self.picker.begin_scrollbar_press(&layout, x, y, now_ms)
-                        {
-                            self.picker_scrollbar_drag = Some(grab_offset);
-                        }
-                        self.picker.set_hovered_row(None);
-                        self.picker.set_hovered_control(None);
-                        return true;
-                    }
-                }
-                let Some(hit) = hit_test(&layout, x, y) else {
-                    return false;
-                };
-                let Some(row) = hit.row else {
-                    return false;
-                };
-                match hit.control {
-                    Some(RowControl::Delete) => {
-                        let changed = self.picker.delete_row(&self.store, row);
-                        self.prune_picker_textures();
-                        changed
-                    }
-                    Some(RowControl::Annotate) => {
-                        let store = self.store.clone();
-                        self.picker.annotate_row(&store, row, preview).is_some()
-                    }
-                    Some(RowControl::Preview) => {
-                        let store = self.store.clone();
-                        self.picker.preview_row(&store, row, preview).is_some()
-                    }
-                    None => {
-                        if button != BTN_LEFT {
-                            return false;
-                        }
-                        let store = self.store.clone();
-                        self.picker.row_press(&store, writer, row, 1);
-                        true
-                    }
-                }
-            }
+            PointerKind::Press(button) => self.picker_pointer_press(
+                PickerPress {
+                    layout: &layout,
+                    button,
+                    x,
+                    y,
+                },
+                writer,
+                preview,
+                now_ms,
+            ),
             PointerKind::Release(_) => {
                 self.query_dragging = false;
                 false
@@ -705,10 +742,14 @@ impl ClipboardApp {
                 source,
                 stop,
                 timestamp_ms,
-            } => {
-                self.picker
-                    .flick_input(dx, dy, map_axis_source(source), stop, timestamp_ms, now_ms)
-            }
+            } => self.picker.flick_input(
+                dx,
+                dy,
+                tinshell_ui::scroll::ScrollSource::from(source),
+                stop,
+                timestamp_ms,
+                now_ms,
+            ),
         }
     }
 
@@ -878,15 +919,6 @@ impl ConfigApp for ClipboardApp {
 
     fn config_store_mut(&mut self) -> &mut ConfigStore {
         &mut self.config
-    }
-}
-
-fn map_axis_source(source: AxisSource) -> ScrollSource {
-    match source {
-        AxisSource::Wheel => ScrollSource::Wheel,
-        AxisSource::Finger => ScrollSource::Finger,
-        AxisSource::Continuous => ScrollSource::Continuous,
-        AxisSource::Unknown => ScrollSource::Unknown,
     }
 }
 

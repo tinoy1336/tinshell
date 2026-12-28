@@ -25,6 +25,8 @@ mod ffi {
     }
 
     #[link(name = "gdk_pixbuf-2.0")]
+    // SAFETY: the declared entry points match the installed library's C ABI and
+    // are called only with live objects owned by this module.
     unsafe extern "C" {
         fn gdk_pixbuf_animation_new_from_file(
             filename: *const c_char,
@@ -48,6 +50,8 @@ mod ffi {
     }
 
     #[link(name = "gobject-2.0")]
+    // SAFETY: g_object_unref matches the GObject C ABI and receives only
+    // pointers this module owns a reference to.
     unsafe extern "C" {
         fn g_object_unref(object: *mut c_void);
     }
@@ -111,20 +115,43 @@ mod ffi {
         }
     }
 
+    /// # Safety
+    /// `pixbuf` must be a live GdkPixbuf pointer whose pixel buffer stays valid
+    /// for the duration of this call.
+    // SAFETY: the caller guarantees the pixbuf stays live and valid; all reads
+    // are bounds-checked before constructing the pixel slice.
     unsafe fn copy_pixbuf(pixbuf: *mut c_void) -> Result<ImageSurface, String> {
-        let width = unsafe { gdk_pixbuf_get_width(pixbuf) };
-        let height = unsafe { gdk_pixbuf_get_height(pixbuf) };
-        let stride_in = unsafe { gdk_pixbuf_get_rowstride(pixbuf) } as usize;
-        let channels = unsafe { gdk_pixbuf_get_n_channels(pixbuf) } as usize;
-        let pixels = unsafe { gdk_pixbuf_get_pixels(pixbuf) };
-        if width <= 0 || height <= 0 || pixels.is_null() {
+        // SAFETY: accessors only read the live pixbuf passed by the caller.
+        let (width, height, stride_in_raw, channels_raw, pixels) = unsafe {
+            (
+                gdk_pixbuf_get_width(pixbuf),
+                gdk_pixbuf_get_height(pixbuf),
+                gdk_pixbuf_get_rowstride(pixbuf),
+                gdk_pixbuf_get_n_channels(pixbuf),
+                gdk_pixbuf_get_pixels(pixbuf),
+            )
+        };
+        if width <= 0 || height <= 0 || pixels.is_null() || stride_in_raw <= 0 || channels_raw < 3 {
             return Err("empty pixbuf".to_string());
+        }
+        let stride_in = stride_in_raw as usize;
+        let channels = channels_raw as usize;
+        let row_bytes = (width as usize)
+            .checked_mul(channels)
+            .ok_or_else(|| "gif frame overflow".to_string())?;
+        let source_len = stride_in
+            .checked_mul(height as usize)
+            .ok_or_else(|| "gif frame overflow".to_string())?;
+        if stride_in < row_bytes {
+            return Err("gif rowstride too small".to_string());
         }
         let stride = Format::ARgb32
             .stride_for_width(width as u32)
             .map_err(|error| error.to_string())?;
         let mut data = vec![0u8; stride as usize * height as usize];
-        let source = unsafe { std::slice::from_raw_parts(pixels, stride_in * height as usize) };
+        // SAFETY: pixels is non-null and the checked source_len spans every row
+        // stride of the live pixbuf buffer; row_bytes fits each row stride.
+        let source = unsafe { std::slice::from_raw_parts(pixels, source_len) };
         for y in 0..height as usize {
             for x in 0..width as usize {
                 let offset = y * stride_in + x * channels;

@@ -172,62 +172,86 @@ impl BrowserWindow {
         modifiers: Modifiers,
         hub: &ListingHub,
     ) -> Option<BrowserKeyOutcome> {
-        if modifiers.ctrl && modifiers.shift && matches!(key, Key::Character('N')) {
+        if modifiers.ctrl
+            && let Some(outcome) = self.handle_ctrl_shortcut(key, modifiers, hub)
+        {
+            return Some(outcome);
+        }
+        if modifiers.alt
+            && let Some(outcome) = self.handle_alt_shortcut(key, hub)
+        {
+            return Some(outcome);
+        }
+        if modifiers.ctrl || modifiers.alt {
+            return None;
+        }
+        match key {
+            Key::Backspace => {
+                self.up(hub);
+                Some(BrowserKeyOutcome::Handled)
+            }
+            Key::Delete => Some(BrowserKeyOutcome::TrashSelected),
+            _ => None,
+        }
+    }
+
+    fn handle_ctrl_shortcut(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+        hub: &ListingHub,
+    ) -> Option<BrowserKeyOutcome> {
+        if modifiers.shift && matches!(key, Key::Character('N')) {
             return Some(BrowserKeyOutcome::NewWindow(self.path.clone()));
         }
-        if modifiers.ctrl && !modifiers.shift && key == Key::Character('n') {
+        if !modifiers.shift && key == Key::Character('n') {
             return Some(BrowserKeyOutcome::NewFolderPrompt);
         }
-        if modifiers.ctrl && modifiers.shift && key == Key::Character('n') {
+        if modifiers.shift && key == Key::Character('n') {
             return Some(BrowserKeyOutcome::NewWindow(self.path.clone()));
         }
-        if modifiers.ctrl && key == Key::Character('h') {
+        if key == Key::Character('h') {
             return Some(BrowserKeyOutcome::ToggleHidden);
         }
-        if modifiers.ctrl && key == Key::Character('r') {
+        if key == Key::Character('r') {
             self.reload(hub);
             return Some(BrowserKeyOutcome::Handled);
         }
-        if modifiers.ctrl && !modifiers.alt && !modifiers.shift && key == Key::Character('c') {
+        if !modifiers.alt && !modifiers.shift && key == Key::Character('c') {
             return Some(BrowserKeyOutcome::CopySelected);
         }
-        if modifiers.ctrl && !modifiers.alt && !modifiers.shift && key == Key::Character('v') {
+        if !modifiers.alt && !modifiers.shift && key == Key::Character('v') {
             return Some(BrowserKeyOutcome::PasteClipboard);
         }
-        if modifiers.ctrl && !modifiers.alt && key == Key::Character('a') {
+        if !modifiers.alt && key == Key::Character('a') {
             self.select_all();
             return Some(BrowserKeyOutcome::Handled);
         }
-        if modifiers.ctrl && key == Key::Character('l') {
-            self.status_rename = None;
-            self.rename_autofill.reset();
-            self.path_autofill
-                .set_home(std::path::PathBuf::from(&self.home));
-            self.path_autofill.reset();
-            self.path_bar.begin_edit();
-            self.caret_pulse.touch(self.now_ms);
+        if key == Key::Character('l') {
+            self.begin_status_path_edit();
             return Some(BrowserKeyOutcome::Handled);
-        }
-        if modifiers.alt && key == Key::Left {
-            self.back(hub);
-            return Some(BrowserKeyOutcome::Handled);
-        }
-        if modifiers.alt && key == Key::Right {
-            self.forward(hub);
-            return Some(BrowserKeyOutcome::Handled);
-        }
-        if modifiers.alt && key == Key::Up {
-            self.up(hub);
-            return Some(BrowserKeyOutcome::Handled);
-        }
-        if !modifiers.ctrl && !modifiers.alt && key == Key::Backspace {
-            self.up(hub);
-            return Some(BrowserKeyOutcome::Handled);
-        }
-        if !modifiers.ctrl && !modifiers.alt && key == Key::Delete {
-            return Some(BrowserKeyOutcome::TrashSelected);
         }
         None
+    }
+
+    fn begin_status_path_edit(&mut self) {
+        self.status_rename = None;
+        self.rename_autofill.reset();
+        self.path_autofill
+            .set_home(std::path::PathBuf::from(&self.home));
+        self.path_autofill.reset();
+        self.path_bar.begin_edit();
+        self.caret_pulse.touch(self.now_ms);
+    }
+
+    fn handle_alt_shortcut(&mut self, key: Key, hub: &ListingHub) -> Option<BrowserKeyOutcome> {
+        match key {
+            Key::Left => self.back(hub),
+            Key::Right => self.forward(hub),
+            Key::Up => self.up(hub),
+            _ => return None,
+        }
+        Some(BrowserKeyOutcome::Handled)
     }
 
     pub(super) fn handle_shift_selection_key(&mut self, key: Key) -> bool {

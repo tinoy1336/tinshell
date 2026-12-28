@@ -498,6 +498,15 @@ fn value_type_name(value: &Value) -> &'static str {
 }
 
 fn validate(node: &Schema, value: &Value, path: &str) -> Result<(), String> {
+    validate_type(node, value, path)?;
+    validate_enum(node, value, path)?;
+    validate_number(node, value, path)?;
+    validate_string(node, value, path)?;
+    validate_array(node, value, path)?;
+    validate_object(node, value, path)
+}
+
+fn validate_type(node: &Schema, value: &Value, path: &str) -> Result<(), String> {
     if let Some(ty) = node.ty
         && !type_matches(ty, value)
     {
@@ -507,6 +516,10 @@ fn validate(node: &Schema, value: &Value, path: &str) -> Result<(), String> {
             value_type_name(value)
         ));
     }
+    Ok(())
+}
+
+fn validate_enum(node: &Schema, value: &Value, path: &str) -> Result<(), String> {
     if let Some(values) = &node.enum_values
         && !values.iter().any(|candidate| candidate == value)
     {
@@ -517,71 +530,91 @@ fn validate(node: &Schema, value: &Value, path: &str) -> Result<(), String> {
             rendered.join(", ")
         ));
     }
-    if let Value::Number(number) = value {
-        let numeric = number.as_f64().unwrap_or(f64::NAN);
-        if let Some(minimum) = node.minimum
-            && numeric < minimum
-        {
-            return Err(format!("{path}: expected >= {minimum}, got {numeric}"));
-        }
-        if let Some(maximum) = node.maximum
-            && numeric > maximum
-        {
-            return Err(format!("{path}: expected <= {maximum}, got {numeric}"));
+    Ok(())
+}
+
+fn validate_number(node: &Schema, value: &Value, path: &str) -> Result<(), String> {
+    let Value::Number(number) = value else {
+        return Ok(());
+    };
+    let numeric = number.as_f64().unwrap_or(f64::NAN);
+    if let Some(minimum) = node.minimum
+        && numeric < minimum
+    {
+        return Err(format!("{path}: expected >= {minimum}, got {numeric}"));
+    }
+    if let Some(maximum) = node.maximum
+        && numeric > maximum
+    {
+        return Err(format!("{path}: expected <= {maximum}, got {numeric}"));
+    }
+    Ok(())
+}
+
+fn validate_string(node: &Schema, value: &Value, path: &str) -> Result<(), String> {
+    let Value::String(text) = value else {
+        return Ok(());
+    };
+    let length = text.chars().count();
+    if let Some(minimum) = node.min_length
+        && length < minimum
+    {
+        return Err(format!(
+            "{path}: expected length >= {minimum}, got {length}"
+        ));
+    }
+    if let Some(maximum) = node.max_length
+        && length > maximum
+    {
+        return Err(format!(
+            "{path}: expected length <= {maximum}, got {length}"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_array(node: &Schema, value: &Value, path: &str) -> Result<(), String> {
+    let Value::Array(items) = value else {
+        return Ok(());
+    };
+    if let Some(minimum) = node.min_items
+        && items.len() < minimum
+    {
+        return Err(format!(
+            "{path}: expected at least {minimum} items, got {}",
+            items.len()
+        ));
+    }
+    if let Some(maximum) = node.max_items
+        && items.len() > maximum
+    {
+        return Err(format!(
+            "{path}: expected at most {maximum} items, got {}",
+            items.len()
+        ));
+    }
+    if let Some(item_schema) = &node.items {
+        for (index, item) in items.iter().enumerate() {
+            validate(item_schema, item, &format!("{path}[{index}]"))?;
         }
     }
-    if let Value::String(text) = value {
-        let length = text.chars().count();
-        if let Some(minimum) = node.min_length
-            && length < minimum
-        {
-            return Err(format!(
-                "{path}: expected length >= {minimum}, got {length}"
-            ));
-        }
-        if let Some(maximum) = node.max_length
-            && length > maximum
-        {
-            return Err(format!(
-                "{path}: expected length <= {maximum}, got {length}"
-            ));
-        }
-    }
-    if let Value::Array(items) = value {
-        if let Some(minimum) = node.min_items
-            && items.len() < minimum
-        {
-            return Err(format!(
-                "{path}: expected at least {minimum} items, got {}",
-                items.len()
-            ));
-        }
-        if let Some(maximum) = node.max_items
-            && items.len() > maximum
-        {
-            return Err(format!(
-                "{path}: expected at most {maximum} items, got {}",
-                items.len()
-            ));
-        }
-        if let (Some(item_schema), Value::Array(array)) = (&node.items, value) {
-            for (index, item) in array.iter().enumerate() {
-                validate(item_schema, item, &format!("{path}[{index}]"))?;
-            }
-        }
-    }
-    if let (Some(properties), Some(map)) = (Some(&node.properties), value.as_object()) {
-        for (key, child) in map {
-            match properties.get(key) {
-                Some(child_schema) => validate(child_schema, child, &format!("{path}.{key}"))?,
-                None => {
-                    if node
-                        .additional_properties
-                        .as_ref()
-                        .is_some_and(AdditionalProperties::is_closed)
-                    {
-                        return Err(format!("{path}.{key}: additional property not allowed"));
-                    }
+    Ok(())
+}
+
+fn validate_object(node: &Schema, value: &Value, path: &str) -> Result<(), String> {
+    let Some(map) = value.as_object() else {
+        return Ok(());
+    };
+    for (key, child) in map {
+        match node.properties.get(key) {
+            Some(child_schema) => validate(child_schema, child, &format!("{path}.{key}"))?,
+            None => {
+                if node
+                    .additional_properties
+                    .as_ref()
+                    .is_some_and(AdditionalProperties::is_closed)
+                {
+                    return Err(format!("{path}.{key}: additional property not allowed"));
                 }
             }
         }

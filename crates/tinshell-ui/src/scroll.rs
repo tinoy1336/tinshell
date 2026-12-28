@@ -17,6 +17,17 @@ pub enum ScrollSource {
     Continuous,
 }
 
+impl From<tinshell_window::AxisSource> for ScrollSource {
+    fn from(source: tinshell_window::AxisSource) -> Self {
+        match source {
+            tinshell_window::AxisSource::Wheel => Self::Wheel,
+            tinshell_window::AxisSource::Finger => Self::Finger,
+            tinshell_window::AxisSource::Continuous => Self::Continuous,
+            tinshell_window::AxisSource::Unknown => Self::Unknown,
+        }
+    }
+}
+
 impl ScrollSource {
     /// Finger and continuous sources carry touchpad-style pixel deltas that
     /// can build kinetic velocity. Wheel and unknown sources stay stepwise.

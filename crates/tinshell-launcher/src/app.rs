@@ -355,6 +355,18 @@ pub struct LauncherApp {
     content_fingerprint: Option<u64>,
 }
 
+struct ContextInputs<'a> {
+    config: &'a ConfigStore,
+    env: &'a AppEnv,
+    apps: &'a AppIndex,
+    state: &'a LauncherState,
+    services: &'a ServiceTable,
+    history: &'a [String],
+    now_ms: u64,
+    tree_root: PathBuf,
+    cwd: PathBuf,
+}
+
 impl LauncherApp {
     pub fn mount(env: AppEnv, args: &[String]) -> Result<Self, AppError> {
         if !args.is_empty() {
@@ -833,46 +845,35 @@ impl LauncherApp {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn context_for<'a>(
-        config: &'a ConfigStore,
-        env: &'a AppEnv,
-        apps: &'a AppIndex,
-        state: &'a LauncherState,
-        services: &'a ServiceTable,
-        history: &'a [String],
-        now_ms: u64,
-        tree_root: PathBuf,
-        cwd: PathBuf,
-    ) -> SourceContext<'a> {
+    fn context_for<'a>(inputs: ContextInputs<'a>) -> SourceContext<'a> {
         SourceContext {
-            config,
-            paths: &env.paths,
-            apps,
-            emoji: state,
+            config: inputs.config,
+            paths: &inputs.env.paths,
+            apps: inputs.apps,
+            emoji: inputs.state,
             emoji_mode: false,
-            history,
-            now_ms,
-            home: env.paths.home.to_string_lossy().into_owned(),
-            cwd,
-            tree_root,
-            services,
+            history: inputs.history,
+            now_ms: inputs.now_ms,
+            home: inputs.env.paths.home.to_string_lossy().into_owned(),
+            cwd: inputs.cwd,
+            tree_root: inputs.tree_root,
+            services: inputs.services,
         }
     }
 
     fn context_with_history<'a>(&'a self, history: &'a [String]) -> SourceContext<'a> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-        Self::context_for(
-            &self.config,
-            &self.env,
-            &self.apps,
-            &self.state,
-            &self.services,
+        Self::context_for(ContextInputs {
+            config: &self.config,
+            env: &self.env,
+            apps: &self.apps,
+            state: &self.state,
+            services: &self.services,
             history,
-            self.now_ms(),
-            self.tree_root(),
+            now_ms: self.now_ms(),
+            tree_root: self.tree_root(),
             cwd,
-        )
+        })
     }
 
     pub(crate) fn window_context<T>(
@@ -886,17 +887,17 @@ impl LauncherApp {
         self.window.anim_clock_ms = self.host_now_ms;
         self.window
             .set_card_width(crate::config::card_width(&self.config, self.monitor_width));
-        let ctx = Self::context_for(
-            &self.config,
-            &self.env,
-            &self.apps,
-            &self.state,
-            &self.services,
-            &history,
-            eval,
-            root,
+        let ctx = Self::context_for(ContextInputs {
+            config: &self.config,
+            env: &self.env,
+            apps: &self.apps,
+            state: &self.state,
+            services: &self.services,
+            history: &history,
+            now_ms: eval,
+            tree_root: root,
             cwd,
-        );
+        });
         let outcome = f(&mut self.window, &ctx);
         drop(ctx);
         self.update_content_generation();

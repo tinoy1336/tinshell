@@ -200,19 +200,31 @@ pub(crate) fn find_paren_close(chars: &[char], open: usize, end: usize) -> Optio
     None
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+pub(crate) struct SpanMarkers {
+    pub(crate) opener_start: usize,
+    pub(crate) opener_end: usize,
+    pub(crate) content_start: usize,
+    pub(crate) content_end: usize,
+    pub(crate) close_start: usize,
+    pub(crate) close_end: usize,
+}
+
 pub(crate) fn token_with_hidden_markers(
     cells: &mut [Cell],
     tokens: &mut Vec<Token>,
-    opener_start: usize,
-    opener_end: usize,
-    content_start: usize,
-    content_end: usize,
-    close_start: usize,
-    close_end: usize,
+    markers: SpanMarkers,
     style: InlineStyle,
     link: Option<LinkData>,
 ) {
+    let SpanMarkers {
+        opener_start,
+        opener_end,
+        content_start,
+        content_end,
+        close_start,
+        close_end,
+    } = markers;
     let id = tokens.len();
     if content_end < content_start {
         return;
@@ -269,12 +281,14 @@ pub(crate) fn try_code_span(
         token_with_hidden_markers(
             cells,
             tokens,
-            index,
-            content_start,
-            content_start,
-            close,
-            close,
-            close + run,
+            SpanMarkers {
+                opener_start: index,
+                opener_end: content_start,
+                content_start,
+                content_end: close,
+                close_start: close,
+                close_end: close + run,
+            },
             style,
             None,
         );
@@ -283,7 +297,6 @@ pub(crate) fn try_code_span(
     Some(index + run)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn try_link_token(
     chars: &[char],
     index: usize,
@@ -313,12 +326,14 @@ pub(crate) fn try_link_token(
     token_with_hidden_markers(
         cells,
         tokens,
-        index,
-        label_start,
-        label_start,
-        label_end,
-        label_close,
-        paren_close + 1,
+        SpanMarkers {
+            opener_start: index,
+            opener_end: label_start,
+            content_start: label_start,
+            content_end: label_end,
+            close_start: label_close,
+            close_end: paren_close + 1,
+        },
         style,
         Some(LinkData {
             destination,
@@ -338,7 +353,6 @@ pub(crate) fn try_link_token(
     Some(paren_close + 1)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn try_strike_token(
     chars: &[char],
     index: usize,
@@ -356,12 +370,14 @@ pub(crate) fn try_strike_token(
         token_with_hidden_markers(
             cells,
             tokens,
-            index,
-            index + 2,
-            index + 2,
-            close,
-            close,
-            close + 2,
+            SpanMarkers {
+                opener_start: index,
+                opener_end: index + 2,
+                content_start: index + 2,
+                content_end: close,
+                close_start: close,
+                close_end: close + 2,
+            },
             style,
             None,
         );
@@ -386,18 +402,30 @@ pub(crate) fn try_strike_token(
     Some(end)
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct EmphasisInput<'a> {
+    pub(crate) chars: &'a [char],
+    pub(crate) cells: &'a mut [Cell],
+    pub(crate) tokens: &'a mut Vec<Token>,
+    pub(crate) escapes: &'a mut Vec<(usize, usize)>,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) allow_links: bool,
+}
+
 pub(crate) fn try_emphasis_token(
-    chars: &[char],
+    input: EmphasisInput<'_>,
     index: usize,
-    start: usize,
-    end: usize,
     delim: char,
-    cells: &mut [Cell],
-    tokens: &mut Vec<Token>,
-    escapes: &mut Vec<(usize, usize)>,
-    allow_links: bool,
 ) -> Option<usize> {
+    let EmphasisInput {
+        chars,
+        cells,
+        tokens,
+        escapes,
+        start,
+        end,
+        allow_links,
+    } = input;
     if delim == '_' && !underscore_can_open(chars, index, start) {
         return Some(index + 1);
     }
@@ -409,12 +437,14 @@ pub(crate) fn try_emphasis_token(
         token_with_hidden_markers(
             cells,
             tokens,
-            index,
-            index + 3,
-            index + 3,
-            close,
-            close,
-            close + 3,
+            SpanMarkers {
+                opener_start: index,
+                opener_end: index + 3,
+                content_start: index + 3,
+                content_end: close,
+                close_start: close,
+                close_end: close + 3,
+            },
             style,
             None,
         );
@@ -429,12 +459,14 @@ pub(crate) fn try_emphasis_token(
             token_with_hidden_markers(
                 cells,
                 tokens,
-                index,
-                index + 2,
-                index + 2,
-                close,
-                close,
-                close + 2,
+                SpanMarkers {
+                    opener_start: index,
+                    opener_end: index + 2,
+                    content_start: index + 2,
+                    content_end: close,
+                    close_start: close,
+                    close_end: close + 2,
+                },
                 style,
                 None,
             );
@@ -452,12 +484,14 @@ pub(crate) fn try_emphasis_token(
         token_with_hidden_markers(
             cells,
             tokens,
-            index,
-            index + 1,
-            index + 1,
-            close,
-            close,
-            close + 1,
+            SpanMarkers {
+                opener_start: index,
+                opener_end: index + 1,
+                content_start: index + 1,
+                content_end: close,
+                close_start: close,
+                close_end: close + 1,
+            },
             style,
             None,
         );
@@ -503,15 +537,17 @@ pub(crate) fn parse_inline(
         }
         if (chars[index] == '*' || chars[index] == '_')
             && let Some(next) = try_emphasis_token(
-                chars,
+                EmphasisInput {
+                    chars,
+                    cells,
+                    tokens,
+                    escapes,
+                    start,
+                    end,
+                    allow_links,
+                },
                 index,
-                start,
-                end,
                 chars[index],
-                cells,
-                tokens,
-                escapes,
-                allow_links,
             )
         {
             index = next;

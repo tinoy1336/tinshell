@@ -13,12 +13,14 @@ pub const GREETER_LOGIN_SERVICE: &str = "greetd";
 /// mutable `USER` environment variable.
 #[allow(unsafe_code)]
 pub fn current_user_name() -> Option<String> {
+    // SAFETY: getuid has no preconditions and returns the process owner id.
     let uid = unsafe { libc::getuid() };
     let mut size: usize = 1024;
     for _ in 0..5 {
         let mut entry = std::mem::MaybeUninit::<libc::passwd>::zeroed();
         let mut buffer = vec![0 as libc::c_char; size];
         let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: entry and buffer are writable and sized for getpwuid_r's contract.
         let code = unsafe {
             libc::getpwuid_r(
                 uid,
@@ -35,10 +37,12 @@ pub fn current_user_name() -> Option<String> {
         if code != 0 || result.is_null() {
             return None;
         }
+        // SAFETY: getpwuid_r returned success, so entry is fully initialized.
         let entry = unsafe { entry.assume_init() };
         if entry.pw_name.is_null() {
             return None;
         }
+        // SAFETY: pw_name is a non-null NUL-terminated string in the live buffer.
         let name = unsafe { std::ffi::CStr::from_ptr(entry.pw_name) }
             .to_str()
             .ok()?;

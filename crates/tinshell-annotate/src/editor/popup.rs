@@ -2,6 +2,19 @@
 
 use super::*;
 
+fn tool_mode_for_id(id: WidgetId) -> Option<ToolMode> {
+    use crate::layout::ids;
+    match id {
+        ids::FREEHAND => Some(ToolMode::Freehand),
+        ids::HIGHLIGHT => Some(ToolMode::Highlight),
+        ids::ARROW => Some(ToolMode::Arrow),
+        ids::RECT => Some(ToolMode::Rect),
+        ids::ELLIPSE => Some(ToolMode::Ellipse),
+        ids::TEXT => Some(ToolMode::Text),
+        _ => None,
+    }
+}
+
 impl EditorWindow {
     /// Layout for the current window size and tool-row scroll.
     pub fn layout(&self, width: f64, height: f64) -> crate::layout::EditorLayout {
@@ -95,15 +108,18 @@ impl EditorWindow {
         hit_map_with_status(
             width,
             height,
-            self.tools_scroll,
-            self.colour_popover_open,
-            self.recent_chips.len(),
-            self.width_popover_open,
-            self.text_popover.is_some(),
-            self.text_popover
-                .as_ref()
-                .map(|popover| [popover.anchor.0, popover.anchor.1]),
-            self.status_name_rect(width, height),
+            crate::layout::HitMapState {
+                scroll: self.tools_scroll,
+                colour_open: self.colour_popover_open,
+                recent_count: self.recent_chips.len(),
+                width_open: self.width_popover_open,
+                text_open: self.text_popover.is_some(),
+                text_anchor: self
+                    .text_popover
+                    .as_ref()
+                    .map(|popover| [popover.anchor.0, popover.anchor.1]),
+                status_name: self.status_name_rect(width, height),
+            },
         )
     }
 
@@ -272,32 +288,74 @@ impl EditorWindow {
         if self.loading {
             return EditorAction::None;
         }
-        if self.popover_open() && !Self::is_popover_widget(id) && id != ids::CANVAS {
+        if let Some(action) = self.click_popover_control(id, config, state) {
+            return action;
+        }
+        if let Some(mode) = tool_mode_for_id(id) {
             self.close_popovers(config);
+            self.toggle_tool(mode);
             return EditorAction::None;
         }
+        match id {
+            ids::COLOUR_WELL => self.click_colour_well(config, state),
+            ids::WIDTH => self.click_width_control(config),
+            ids::UNDO => {
+                self.close_popovers(config);
+                self.undo();
+                EditorAction::None
+            }
+            ids::REDO => {
+                self.close_popovers(config);
+                self.redo();
+                EditorAction::None
+            }
+            ids::CLEAR => {
+                self.close_popovers(config);
+                self.clear_all();
+                EditorAction::None
+            }
+            ids::COPY => self.header_action(config, EditorAction::Copy),
+            ids::SAVE_AS => self.header_action(config, EditorAction::SaveAs),
+            ids::SAVE => self.header_action(config, EditorAction::Save),
+            ids::STATUS_NAME => self.header_action(config, EditorAction::PickFile),
+            ids::STATUS => EditorAction::None,
+            _ => EditorAction::None,
+        }
+    }
+
+    fn click_popover_control(
+        &mut self,
+        id: WidgetId,
+        config: &mut ConfigStore,
+        state: &mut AnnotateState,
+    ) -> Option<EditorAction> {
+        use crate::layout::ids;
+        if self.popover_open() && !Self::is_popover_widget(id) && id != ids::CANVAS {
+            self.close_popovers(config);
+            return Some(EditorAction::None);
+        }
         if id == ids::POPOVER_BLOCK {
-            return EditorAction::None;
+            return Some(EditorAction::None);
         }
         if let Some(index) = ids::chip_index(id) {
             if let Some(colour) = self.recent_chips.get(index).cloned() {
                 self.set_colour(colour.clone());
                 state.remember_colour(config, &colour);
                 self.close_colour_popover();
-                return EditorAction::ColourSelected(colour);
+                return Some(EditorAction::ColourSelected(colour));
             }
-            return EditorAction::None;
+            return Some(EditorAction::None);
         }
         if id == ids::CUSTOM_COLOUR {
             self.close_colour_popover();
-            return EditorAction::PickCustomColour;
+            return Some(EditorAction::PickCustomColour);
         }
         if id == ids::WIDTH_SLIDER {
-            return EditorAction::None;
+            return Some(EditorAction::None);
         }
         if id == ids::TEXT_ENTRY {
             self.focused = Some(id);
-            return EditorAction::None;
+            return Some(EditorAction::None);
         }
         if self.popover_open()
             && id != ids::COLOUR_WELL
@@ -307,90 +365,47 @@ impl EditorWindow {
             && id != ids::COPY
         {
             self.close_popovers(config);
-            return EditorAction::None;
+            return Some(EditorAction::None);
         }
-        match id {
-            ids::FREEHAND => {
-                self.close_popovers(config);
-                self.toggle_tool(ToolMode::Freehand);
-            }
-            ids::HIGHLIGHT => {
-                self.close_popovers(config);
-                self.toggle_tool(ToolMode::Highlight);
-            }
-            ids::ARROW => {
-                self.close_popovers(config);
-                self.toggle_tool(ToolMode::Arrow);
-            }
-            ids::RECT => {
-                self.close_popovers(config);
-                self.toggle_tool(ToolMode::Rect);
-            }
-            ids::ELLIPSE => {
-                self.close_popovers(config);
-                self.toggle_tool(ToolMode::Ellipse);
-            }
-            ids::TEXT => {
-                self.close_popovers(config);
-                self.toggle_tool(ToolMode::Text);
-            }
-            ids::COLOUR_WELL => {
-                if self.width_popover_open {
-                    self.width_popover_open = false;
-                    let _ = self.commit_width(config);
-                }
-                if self.colour_popover_open {
-                    self.close_colour_popover();
-                } else {
-                    self.open_colour_popover();
-                    self.refresh_recent(state, config);
-                }
-            }
-            ids::WIDTH => {
-                self.close_colour_popover();
-                self.width_popover_open = !self.width_popover_open;
-                if self.width_popover_open {
-                    let value = AnnotateConfig::from_store(config)
-                        .line_width
-                        .round()
-                        .clamp(1.0, 24.0) as i32;
-                    self.width_live = value;
-                } else {
-                    let _ = self.commit_width(config);
-                }
-            }
-            ids::UNDO => {
-                self.close_popovers(config);
-                self.undo();
-            }
-            ids::REDO => {
-                self.close_popovers(config);
-                self.redo();
-            }
-            ids::CLEAR => {
-                self.close_popovers(config);
-                self.clear_all();
-            }
-            ids::COPY => {
-                self.close_popovers(config);
-                return EditorAction::Copy;
-            }
-            ids::SAVE_AS => {
-                self.close_popovers(config);
-                return EditorAction::SaveAs;
-            }
-            ids::SAVE => {
-                self.close_popovers(config);
-                return EditorAction::Save;
-            }
-            ids::STATUS_NAME => {
-                self.close_popovers(config);
-                return EditorAction::PickFile;
-            }
-            ids::STATUS => return EditorAction::None,
-            _ => {}
+        None
+    }
+
+    fn click_colour_well(
+        &mut self,
+        config: &mut ConfigStore,
+        state: &mut AnnotateState,
+    ) -> EditorAction {
+        if self.width_popover_open {
+            self.width_popover_open = false;
+            let _ = self.commit_width(config);
+        }
+        if self.colour_popover_open {
+            self.close_colour_popover();
+        } else {
+            self.open_colour_popover();
+            self.refresh_recent(state, config);
         }
         EditorAction::None
+    }
+
+    fn click_width_control(&mut self, config: &mut ConfigStore) -> EditorAction {
+        self.close_colour_popover();
+        self.width_popover_open = !self.width_popover_open;
+        if self.width_popover_open {
+            let value = AnnotateConfig::from_store(config)
+                .line_width
+                .round()
+                .clamp(1.0, 24.0) as i32;
+            self.width_live = value;
+        } else {
+            let _ = self.commit_width(config);
+        }
+        EditorAction::None
+    }
+
+    fn header_action(&mut self, config: &mut ConfigStore, action: EditorAction) -> EditorAction {
+        self.close_popovers(config);
+        action
     }
 
     /// Record a colour picked from the custom dialog.

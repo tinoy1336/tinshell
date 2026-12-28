@@ -14,6 +14,7 @@ use tinshell_theme::{Colour, FONT_FAMILY};
 pub mod caret;
 mod shadow;
 mod text;
+pub use text::{GlyphRun, GlyphStyle};
 
 /// Straight alpha colour with 0..1 channels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -147,6 +148,17 @@ impl LineCapStyle {
     }
 }
 
+/// One circular arc segment in surface coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArcSpec {
+    pub centre: Point,
+    pub radius: f64,
+    pub angle_start: f64,
+    pub angle_end: f64,
+    pub line_width: f64,
+    pub cap: LineCapStyle,
+}
+
 /// One colour stop in a linear gradient.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GradientStop {
@@ -221,10 +233,14 @@ pub struct TextStyle {
     pub ellipsize: bool,
     pub wrap_width: Option<f64>,
     pub letter_spacing: f64,
+    pub ligatures: bool,
 }
 
 impl TextStyle {
     /// Body text style using the suite face and token.
+    ///
+    /// OpenType ligatures stay off by default for UI text and editable
+    /// fields; prose surfaces opt in with [`TextStyle::with_ligatures`].
     pub fn new(size_px: f64, colour: impl Into<Paint>) -> Self {
         Self {
             family: FONT_FAMILY.to_string(),
@@ -234,7 +250,20 @@ impl TextStyle {
             ellipsize: false,
             wrap_width: None,
             letter_spacing: 0.0,
+            ligatures: false,
         }
+    }
+
+    /// Keep OpenType ligature features off for editable fields.
+    pub fn without_ligatures(mut self) -> Self {
+        self.ligatures = false;
+        self
+    }
+
+    /// Enable OpenType ligatures for prose surfaces such as the Notes body.
+    pub fn with_ligatures(mut self) -> Self {
+        self.ligatures = true;
+        self
     }
 
     pub fn bold(mut self) -> Self {
@@ -639,23 +668,18 @@ impl<'a> Canvas<'a> {
     }
 
     /// Stroke one arc segment.
-    #[allow(clippy::too_many_arguments)]
-    pub fn stroke_arc(
-        &self,
-        cx: f64,
-        cy: f64,
-        radius: f64,
-        angle_start: f64,
-        angle_end: f64,
-        colour: impl Into<Paint>,
-        line_width: f64,
-        cap: LineCapStyle,
-    ) {
+    pub fn stroke_arc(&self, arc: &ArcSpec, colour: impl Into<Paint>) {
         colour.into().apply(self.cr);
-        self.cr.set_line_width(line_width);
-        self.cr.set_line_cap(cap.to_cairo());
+        self.cr.set_line_width(arc.line_width);
+        self.cr.set_line_cap(arc.cap.to_cairo());
         self.cr.new_path();
-        self.cr.arc(cx, cy, radius, angle_start, angle_end);
+        self.cr.arc(
+            arc.centre.x,
+            arc.centre.y,
+            arc.radius,
+            arc.angle_start,
+            arc.angle_end,
+        );
         let _ = self.cr.stroke();
     }
 
@@ -732,11 +756,9 @@ impl<'a> Canvas<'a> {
     }
 
     /// Draw non-overlapping ring arcs in declaration order.
-    #[allow(clippy::too_many_arguments)]
     pub fn draw_rings(
         &self,
-        cx: f64,
-        cy: f64,
+        centre: Point,
         radius: f64,
         thickness: f64,
         rings: &[RingSpec],
@@ -752,18 +774,16 @@ impl<'a> Canvas<'a> {
             if let Some((a1, a2)) = ring_angles(ring.start, ring.end, ring_fill, -PI / 2.0) {
                 ring.colour.apply(self.cr);
                 self.cr.new_path();
-                self.cr.arc(cx, cy, radius, a1, a2);
+                self.cr.arc(centre.x, centre.y, radius, a1, a2);
                 let _ = self.cr.stroke();
             }
         }
     }
 
     /// Draw overlapping rings sharing a start angle.
-    #[allow(clippy::too_many_arguments)]
     pub fn draw_overlap_rings(
         &self,
-        cx: f64,
-        cy: f64,
+        centre: Point,
         radius: f64,
         thickness: f64,
         rings: &[OverlapRing],
@@ -782,7 +802,7 @@ impl<'a> Canvas<'a> {
                 {
                     segment.colour.apply(self.cr);
                     self.cr.new_path();
-                    self.cr.arc(cx, cy, group.radius, a1, a2);
+                    self.cr.arc(centre.x, centre.y, group.radius, a1, a2);
                     let _ = self.cr.stroke();
                 }
             }
@@ -959,10 +979,7 @@ mod tests {
                 canvas.draw_layout_clipped(
                     origin.0,
                     origin.1,
-                    0.0,
-                    origin.1 + metrics.ink_y,
-                    320.0,
-                    metrics.ink_height,
+                    Rect::new(0.0, origin.1 + metrics.ink_y, 320.0, metrics.ink_height),
                     &layout,
                 );
             } else {
@@ -1065,16 +1082,15 @@ mod tests {
                         cr.rectangle(0.0, 14.0, 200.0, 18.0);
                         cr.clip();
                     }
-                    let _ = canvas.draw_digits(
-                        60.0,
-                        23.0,
-                        "3.7 MP",
-                        "JetBrainsMono Nerd Font",
-                        12.0,
-                        Paint::new(1.0, 1.0, 1.0, 1.0),
-                        TextStyleWeight::Normal,
-                        None,
-                    );
+                    let _ = canvas.draw_digits(&text::GlyphRun {
+                        centre: Point::new(60.0, 23.0),
+                        text: "3.7 MP",
+                        family: "JetBrainsMono Nerd Font",
+                        size_px: 12.0,
+                        colour: Paint::new(1.0, 1.0, 1.0, 1.0),
+                        weight: TextStyleWeight::Normal,
+                        shadow: None,
+                    });
                     if clip {
                         let _ = cr.restore();
                     }

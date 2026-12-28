@@ -28,6 +28,18 @@ pub use workspaces::WorkspacesApplet;
 
 use crate::applet::Applet;
 
+pub(crate) const SHADOW: tinshell_draw::Paint = tinshell_draw::Paint::new(0.0, 0.0, 0.0, 0.44);
+pub(crate) const RING_THICKNESS: f64 = 2.5;
+pub(crate) const LABEL_SIZE: f64 = 11.0;
+pub(crate) const DISC_COLOUR: tinshell_draw::Paint =
+    tinshell_draw::Paint::new(0.04, 0.05, 0.07, 0.10);
+pub(crate) const DISC_BASE: tinshell_draw::Paint =
+    tinshell_draw::Paint::new(0.04, 0.05, 0.07, 0.45);
+pub(crate) const PCT_TEXT: tinshell_draw::Paint = tinshell_draw::Paint::new(1.0, 1.0, 1.0, 1.0);
+pub(crate) const ICON_SIZE: f64 = 15.0;
+pub(crate) const GLYPH_SIZE: f64 = 15.0;
+pub(crate) const BACKDROP_ALPHA: f64 = 0.35;
+
 /// Build one applet module by its config key.
 pub fn from_key(key: &str) -> Option<Box<dyn Applet>> {
     match key {

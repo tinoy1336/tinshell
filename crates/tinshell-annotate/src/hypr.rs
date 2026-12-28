@@ -2,13 +2,11 @@
 
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use tinshell_app::session::HYPRCTL_TIMEOUT_MS;
 
 use serde_json::Value;
 
 use crate::window::CASCADE_STEP;
-
-/// Hyprland command timeout in milliseconds.
-pub const HYPRCTL_TIMEOUT_MS: u64 = 3_000;
 
 /// Focused monitor box in logical layout pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]

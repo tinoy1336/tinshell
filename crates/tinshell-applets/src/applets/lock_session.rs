@@ -474,11 +474,13 @@ impl LockSessionApplet {
             cx,
             cy,
             glyph,
-            &self.config.font_family,
-            self.config.font_icon_size,
-            Paint::new(colour.r, colour.g, colour.b, colour.a * ring_fill),
-            TextStyleWeight::Normal,
-            Some(shadow),
+            &tinshell_draw::GlyphStyle {
+                family: &self.config.font_family,
+                size_px: self.config.font_icon_size,
+                colour: Paint::new(colour.r, colour.g, colour.b, colour.a * ring_fill),
+                weight: TextStyleWeight::Normal,
+                shadow: Some(shadow),
+            },
         );
     }
 }

@@ -8,13 +8,10 @@ use crate::domains::screengrab_naming::{expand_tilde, has_strftime_tokens};
 pub const CAPTURE_KIND: &str = "screengrab-capture";
 pub const SETTINGS_KIND: &str = "screengrab-settings";
 
-const DISC_COLOUR: Paint = Paint::new(0.04, 0.05, 0.07, 0.10);
-const GLYPH_SIZE: f64 = 15.0;
-const LABEL_SIZE: f64 = 11.0;
-const SHADOW: Paint = Paint::new(0.0, 0.0, 0.0, 0.44);
+use super::{DISC_COLOUR, GLYPH_SIZE, LABEL_SIZE, SHADOW};
 const GLYPH_COLOUR: Paint = Paint::new(0.94, 0.94, 0.94, 0.92);
 const RECORDING_COLOUR: Paint = Paint::new(0.92, 0.25, 0.25, 0.95);
-const PCT_TEXT: Paint = Paint::new(1.0, 1.0, 1.0, 1.0);
+use super::PCT_TEXT;
 const STILL_GLYPH: &str = "\u{f030}";
 const VIDEO_GLYPH: &str = "\u{f03d}";
 const FILES_GLYPH: &str = "\u{f07c}";
@@ -660,11 +657,13 @@ pub fn draw_screengrab_icon(icon: &AppletIcon<'_>, state: &ScreengrabAppletState
             cx,
             cy,
             RECORDING_GLYPH,
-            &icon.style.font_family,
-            GLYPH_SIZE,
-            colour,
-            TextStyleWeight::Normal,
-            Some((shadow, 1.0)),
+            &tinshell_draw::GlyphStyle {
+                family: &icon.style.font_family,
+                size_px: GLYPH_SIZE,
+                colour,
+                weight: TextStyleWeight::Normal,
+                shadow: Some((shadow, 1.0)),
+            },
         );
         let text = recording_elapsed(state.recording_start_us, state.now_us);
         let text_colour = PCT_TEXT.with_alpha(PCT_TEXT.a * fill);
@@ -672,11 +671,13 @@ pub fn draw_screengrab_icon(icon: &AppletIcon<'_>, state: &ScreengrabAppletState
             cx,
             cy + diameter / 2.0 - 5.0,
             &text,
-            &icon.style.font_family,
-            LABEL_SIZE,
-            text_colour,
-            TextStyleWeight::Normal,
-            None,
+            &tinshell_draw::GlyphStyle {
+                family: &icon.style.font_family,
+                size_px: LABEL_SIZE,
+                colour: text_colour,
+                weight: TextStyleWeight::Normal,
+                shadow: None,
+            },
         );
     } else {
         let glyph = icon.glyph.unwrap_or(IDLE_GLYPH);
@@ -686,11 +687,13 @@ pub fn draw_screengrab_icon(icon: &AppletIcon<'_>, state: &ScreengrabAppletState
             cx,
             cy,
             glyph,
-            &icon.style.font_family,
-            GLYPH_SIZE,
-            colour,
-            TextStyleWeight::Normal,
-            Some((shadow, 1.0)),
+            &tinshell_draw::GlyphStyle {
+                family: &icon.style.font_family,
+                size_px: GLYPH_SIZE,
+                colour,
+                weight: TextStyleWeight::Normal,
+                shadow: Some((shadow, 1.0)),
+            },
         );
     }
 }

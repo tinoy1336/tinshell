@@ -79,10 +79,7 @@ pub(super) fn draw_gtk_text_glow_with_colour(
         canvas.draw_layout_clipped(
             x,
             y,
-            -1000.0,
-            y + metrics.ink_y + slack,
-            4000.0,
-            4000.0,
+            tinshell_draw::Rect::new(-1000.0, y + metrics.ink_y + slack, 4000.0, 4000.0),
             &layout,
         );
     } else {
@@ -110,10 +107,7 @@ pub(super) fn draw_place_glyph(
         canvas.draw_layout_clipped(
             x,
             y,
-            -1000.0,
-            y + metrics.ink_y + 0.05,
-            4000.0,
-            4000.0,
+            tinshell_draw::Rect::new(-1000.0, y + metrics.ink_y + 0.05, 4000.0, 4000.0),
             &layout,
         );
     } else {
@@ -121,32 +115,39 @@ pub(super) fn draw_place_glyph(
     }
 }
 
+/// Geometry, scroll and hover state for a places rail.
+pub struct PlacesRailSpec<'a> {
+    pub rail: Rect,
+    pub places: &'a [PlaceRow],
+    pub scroll: f64,
+    pub hovered: Option<usize>,
+    pub palette: PlacesPalette,
+}
+
 /// Paint a scrollable places rail and return visible row hit rectangles.
 pub fn draw_places_rail(
     canvas: &Canvas,
     style: &UiStyle,
-    rail: Rect,
-    places: &[PlaceRow],
-    scroll: f64,
-    hovered: Option<usize>,
-    palette: PlacesPalette,
+    rail: PlacesRailSpec<'_>,
 ) -> Vec<(Rect, usize)> {
-    draw_places_rail_active(canvas, style, rail, places, scroll, hovered, None, palette)
+    draw_places_rail_active(canvas, style, rail, None)
 }
 
 /// Paint a scrollable places rail with an optional current/active row rendered
 /// in selection-colour ink and glow, matching Files focused-row conventions.
-#[allow(clippy::too_many_arguments)]
 pub fn draw_places_rail_active(
     canvas: &Canvas,
     style: &UiStyle,
-    rail: Rect,
-    places: &[PlaceRow],
-    scroll: f64,
-    hovered: Option<usize>,
+    spec: PlacesRailSpec<'_>,
     active: Option<usize>,
-    palette: PlacesPalette,
 ) -> Vec<(Rect, usize)> {
+    let PlacesRailSpec {
+        rail,
+        places,
+        scroll,
+        hovered,
+        palette,
+    } = spec;
     let max_scroll = places_max_scroll(places.len(), rail.height);
     let scroll = scroll.clamp(0.0, max_scroll);
     let mut hits = Vec::new();

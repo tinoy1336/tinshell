@@ -323,11 +323,13 @@ impl KeyboardApplet {
             cx,
             cy,
             &self.config.icons.show,
-            &self.config.font_family,
-            self.config.font_icon_size,
-            glyph_colour,
-            TextStyleWeight::Normal,
-            Some(shadow),
+            &tinshell_draw::GlyphStyle {
+                family: &self.config.font_family,
+                size_px: self.config.font_icon_size,
+                colour: glyph_colour,
+                weight: TextStyleWeight::Normal,
+                shadow: Some(shadow),
+            },
         );
     }
 }

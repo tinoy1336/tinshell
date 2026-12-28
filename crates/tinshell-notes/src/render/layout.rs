@@ -361,7 +361,7 @@ pub(crate) fn line_text_style(style: &NotesStyle, spec: &LineSpec) -> TextStyle 
     } else {
         style.text
     };
-    let mut text_style = TextStyle::new(style.font_size * spec.scale, colour);
+    let mut text_style = TextStyle::new(style.font_size * spec.scale, colour).with_ligatures();
     text_style.family = if spec.code {
         "monospace".to_string()
     } else {
@@ -444,18 +444,37 @@ pub(crate) fn build_line_layout(
     canvas.pango_layout_attributed_logical(&display.text, &base, &spans)
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct DisplayLineInput<'a> {
+    pub(crate) display: &'a DisplayLine,
+    pub(crate) reveal: &'a LineReveal,
+    pub(crate) spec: &'a LineSpec,
+    pub(crate) style: &'a NotesStyle,
+    pub(crate) natural_line_height: f64,
+}
+
+pub(crate) struct MeasureSink<'a> {
+    pub(crate) measures: &'a mut HashMap<LineKey, LineMeasure>,
+    pub(crate) misses: &'a mut usize,
+    pub(crate) reuse: Option<&'a HashMap<LineKey, LineMeasure>>,
+}
+
 pub(crate) fn measure_display_line(
     canvas: &Canvas,
-    display: &DisplayLine,
-    reveal: &LineReveal,
-    spec: &LineSpec,
-    style: &NotesStyle,
-    natural_line_height: f64,
-    measures: &mut HashMap<LineKey, LineMeasure>,
-    misses: &mut usize,
-    reuse: Option<&HashMap<LineKey, LineMeasure>>,
+    input: DisplayLineInput<'_>,
+    sink: MeasureSink<'_>,
 ) -> (LineMeasure, u64) {
+    let DisplayLineInput {
+        display,
+        reveal,
+        spec,
+        style,
+        natural_line_height,
+    } = input;
+    let MeasureSink {
+        measures,
+        misses,
+        reuse,
+    } = sink;
     let (key_len, hash) = line_projection_key(display, reveal, spec);
     let key = (key_len, hash);
     let found = reuse
@@ -494,17 +513,28 @@ pub(crate) fn measure_display_line(
     (measure, hash)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn image_line_metric(
-    meta: images::ResolvedImageMeta,
-    start_byte: usize,
-    end_byte: usize,
-    start_char: usize,
-    end_char: usize,
-    top: f64,
-    wrap_width: f64,
-    context_after: BlockContext,
-) -> LineMetric {
+pub(crate) struct ImageLineSpec {
+    pub(crate) meta: images::ResolvedImageMeta,
+    pub(crate) start_byte: usize,
+    pub(crate) end_byte: usize,
+    pub(crate) start_char: usize,
+    pub(crate) end_char: usize,
+    pub(crate) top: f64,
+    pub(crate) wrap_width: f64,
+    pub(crate) context_after: BlockContext,
+}
+
+pub(crate) fn image_line_metric(spec: ImageLineSpec) -> LineMetric {
+    let ImageLineSpec {
+        meta,
+        start_byte,
+        end_byte,
+        start_char,
+        end_char,
+        top,
+        wrap_width,
+        context_after,
+    } = spec;
     let natural_w = f64::from(meta.width);
     let natural_h = f64::from(meta.height);
     let avail = wrap_width.max(0.0);
@@ -541,7 +571,6 @@ pub(crate) fn image_line_metric(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_model(
     text: &str,
     style: &NotesStyle,
@@ -575,7 +604,7 @@ pub(crate) fn build_model(
             if parsed.block == BlockKind::Image
                 && let Some(meta) = images::resolve_image_line(note_path, line, start_char)
             {
-                let metric = image_line_metric(
+                let metric = image_line_metric(ImageLineSpec {
                     meta,
                     start_byte,
                     end_byte,
@@ -584,7 +613,7 @@ pub(crate) fn build_model(
                     top,
                     wrap_width,
                     context_after,
-                );
+                });
                 top += metric.height.round();
                 line_count += 1;
                 lines.push(metric);
@@ -601,14 +630,18 @@ pub(crate) fn build_model(
             let spec = line_spec(Some(&display), parsed.block, wrap_width);
             let (measure, layout_hash) = measure_display_line(
                 canvas,
-                &display,
-                &reveal,
-                &spec,
-                style,
-                line_height,
-                &mut measures,
-                &mut measure_misses,
-                reuse,
+                DisplayLineInput {
+                    display: &display,
+                    reveal: &reveal,
+                    spec: &spec,
+                    style,
+                    natural_line_height: line_height,
+                },
+                MeasureSink {
+                    measures: &mut measures,
+                    misses: &mut measure_misses,
+                    reuse,
+                },
             );
             lines.push(LineMetric {
                 start_byte,
@@ -656,7 +689,6 @@ pub(crate) fn build_model(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) struct PatchRegion {
     pub(crate) start_idx: usize,
     pub(crate) end_idx: usize,
@@ -745,19 +777,33 @@ pub(crate) fn resolve_patch_region(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct PatchMeasureInput<'a> {
+    pub(crate) canvas: &'a Canvas<'a>,
+    pub(crate) text: &'a str,
+    pub(crate) style: &'a NotesStyle,
+    pub(crate) wrap_width: f64,
+    pub(crate) note_path: Option<&'a Path>,
+    pub(crate) region: &'a PatchRegion,
+    pub(crate) line_height: f64,
+    pub(crate) cursor: usize,
+    pub(crate) selection: Option<(usize, usize)>,
+}
+
 pub(crate) fn measure_patch_region(
-    canvas: &Canvas,
-    text: &str,
-    style: &NotesStyle,
-    wrap_width: f64,
-    note_path: Option<&Path>,
-    region: &PatchRegion,
-    line_height: f64,
-    cursor: usize,
-    selection: Option<(usize, usize)>,
+    input: PatchMeasureInput<'_>,
     measures: &mut HashMap<LineKey, LineMeasure>,
 ) -> (Vec<LineMetric>, f64, usize, usize) {
+    let PatchMeasureInput {
+        canvas,
+        text,
+        style,
+        wrap_width,
+        note_path,
+        region,
+        line_height,
+        cursor,
+        selection,
+    } = input;
     let region_text = &text[region.old_start_byte..region.new_end_byte];
     let mut new_lines: Vec<LineMetric> = Vec::new();
     let mut misses = 0usize;
@@ -780,7 +826,7 @@ pub(crate) fn measure_patch_region(
         if parsed.block == BlockKind::Image
             && let Some(meta) = images::resolve_image_line(note_path, line, start_char)
         {
-            let metric = image_line_metric(
+            let metric = image_line_metric(ImageLineSpec {
                 meta,
                 start_byte,
                 end_byte,
@@ -789,7 +835,7 @@ pub(crate) fn measure_patch_region(
                 top,
                 wrap_width,
                 context_after,
-            );
+            });
             top += metric.height.round();
             wrapped_total += 1;
             new_lines.push(metric);
@@ -806,14 +852,18 @@ pub(crate) fn measure_patch_region(
         let spec = line_spec(Some(&display), parsed.block, wrap_width);
         let (measure, layout_hash) = measure_display_line(
             canvas,
-            &display,
-            &reveal,
-            &spec,
-            style,
-            line_height,
-            measures,
-            &mut misses,
-            None,
+            DisplayLineInput {
+                display: &display,
+                reveal: &reveal,
+                spec: &spec,
+                style,
+                natural_line_height: line_height,
+            },
+            MeasureSink {
+                measures,
+                misses: &mut misses,
+                reuse: None,
+            },
         );
         new_lines.push(LineMetric {
             start_byte,
@@ -845,32 +895,47 @@ pub(crate) fn measure_patch_region(
     (new_lines, top - region.old_start_top, wrapped_total, misses)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn patch_model(
-    model: &mut LayoutModel,
-    measures: &mut HashMap<LineKey, LineMeasure>,
-    text: &str,
-    style: &NotesStyle,
-    wrap_width: f64,
-    note_path: Option<&Path>,
-    old_len: usize,
-    edit: NoteEdit,
-    cursor: usize,
-    selection: Option<(usize, usize)>,
-) -> Option<usize> {
+pub(crate) struct PatchModelInput<'a> {
+    pub(crate) model: &'a mut LayoutModel,
+    pub(crate) measures: &'a mut HashMap<LineKey, LineMeasure>,
+    pub(crate) text: &'a str,
+    pub(crate) style: &'a NotesStyle,
+    pub(crate) wrap_width: f64,
+    pub(crate) note_path: Option<&'a Path>,
+    pub(crate) old_len: usize,
+    pub(crate) edit: NoteEdit,
+    pub(crate) cursor: usize,
+    pub(crate) selection: Option<(usize, usize)>,
+}
+
+pub(crate) fn patch_model(input: PatchModelInput<'_>) -> Option<usize> {
+    let PatchModelInput {
+        model,
+        measures,
+        text,
+        style,
+        wrap_width,
+        note_path,
+        old_len,
+        edit,
+        cursor,
+        selection,
+    } = input;
     let region = resolve_patch_region(model, text, old_len, edit)?;
     let line_height = model.line_height;
     let (new_lines, region_height, region_wrapped, misses) = measure_canvas(|canvas| {
         measure_patch_region(
-            canvas,
-            text,
-            style,
-            wrap_width,
-            note_path,
-            &region,
-            line_height,
-            cursor,
-            selection,
+            PatchMeasureInput {
+                canvas,
+                text,
+                style,
+                wrap_width,
+                note_path,
+                region: &region,
+                line_height,
+                cursor,
+                selection,
+            },
             measures,
         )
     });
@@ -914,7 +979,6 @@ pub(crate) fn patch_model(
     Some(misses)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn update_reveals(
     model: &mut LayoutModel,
     measures: &mut HashMap<LineKey, LineMeasure>,
@@ -971,14 +1035,18 @@ pub(crate) fn update_reveals(
             for (index, reveal, display, spec) in pending {
                 let (measure, layout_hash) = measure_display_line(
                     canvas,
-                    &display,
-                    &reveal,
-                    &spec,
-                    style,
-                    line_height,
-                    measures,
-                    &mut misses,
-                    None,
+                    DisplayLineInput {
+                        display: &display,
+                        reveal: &reveal,
+                        spec: &spec,
+                        style,
+                        natural_line_height: line_height,
+                    },
+                    MeasureSink {
+                        measures,
+                        misses: &mut misses,
+                        reuse: None,
+                    },
                 );
                 updates.push((index, reveal, display, spec, measure, layout_hash));
             }
@@ -1136,18 +1204,18 @@ impl NoteLayoutCache {
                 })
                 && let Some(model) = self.model.as_mut()
             {
-                patched = patch_model(
+                patched = patch_model(PatchModelInput {
                     model,
-                    &mut self.measures,
+                    measures: &mut self.measures,
                     text,
                     style,
                     wrap_width,
                     note_path,
-                    old_content_len,
+                    old_len: old_content_len,
                     edit,
-                    frame.cursor,
-                    frame.selection,
-                );
+                    cursor: frame.cursor,
+                    selection: frame.selection,
+                });
             }
             if let Some(misses) = patched {
                 #[cfg(test)]
@@ -1262,14 +1330,11 @@ pub(crate) fn cache_parts<'a>(
     (model.as_ref().expect("layout model"), layouts, cap)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn ensure_layout(
     layouts: &mut LayoutLru,
     capacity: usize,
     canvas: &Canvas,
-    _text: &str,
     style: &NotesStyle,
-    _wrap_width: f64,
     model: &LayoutModel,
     index: usize,
 ) -> tinshell_ui::pango::Layout {

@@ -14,10 +14,10 @@ use tinshell_draw::{
 use tinshell_media::animated::AnimationFrame;
 use tinshell_ui::confirm_popup::ConfirmPopupLayout;
 use tinshell_ui::file_browser::{
-    ColumnHeaderCell, ColumnHeaderState, ColumnKey, ROW_GLYPHS, column_header_title_width,
-    column_indicator_rect, column_min_widths, column_separator_hits, draw_card_window_chrome,
-    draw_card_window_outline, draw_column_headers, draw_column_separators, draw_row_glow,
-    draw_text_field, draw_undershoot_top, resolve_column_widths,
+    ColumnHeaderCell, ColumnHeaderState, ColumnKey, ROW_GLYPHS, RowGlowSpec, TextFieldSpec,
+    column_header_title_width, column_indicator_rect, column_min_widths, column_separator_hits,
+    draw_card_window_chrome, draw_card_window_outline, draw_column_headers, draw_column_separators,
+    draw_row_glow, draw_text_field, draw_undershoot_top, resolve_column_widths,
 };
 use tinshell_ui::glow::{self, HOVER_GLOW_COLOUR};
 use tinshell_ui::headless::{HeadlessSurface, RenderTarget, UiError};
@@ -53,11 +53,11 @@ use crate::style::FilesStyle;
 
 use tinshell_ui::chrome::{
     CONTROL_GAP, CONTROL_WIDTH, HEADER_CONTENT_HEIGHT, HEADER_PAD_SIDE, HEADER_PAD_TOP,
-    HeaderButtonState, STATUS_CONTENT_HEIGHT, STATUS_FONT_SIZE, STATUS_PAD_SIDE, STATUS_PAD_TOP,
-    StatusBarLayout, StatusBarState, StatusSpan, draw_header_button, draw_header_hairline,
-    draw_status_bar, draw_status_fallback_line, header_absorb_hit, header_control_hit,
-    layout_header as shared_header_layout, layout_status, status_bar_hit, status_bar_rect,
-    status_name_hit,
+    HeaderButtonSpec, HeaderButtonState, STATUS_CONTENT_HEIGHT, STATUS_FONT_SIZE, STATUS_PAD_SIDE,
+    STATUS_PAD_TOP, StatusBarLayout, StatusBarState, StatusSpan, draw_header_button,
+    draw_header_hairline, draw_status_bar, draw_status_fallback_line, header_absorb_hit,
+    header_control_hit, layout_header as shared_header_layout, layout_status, status_bar_hit,
+    status_bar_rect, status_name_hit,
 };
 mod cache;
 mod layout;
@@ -460,19 +460,21 @@ fn draw_breadcrumb_menu_pane(
     let _ = path_navigator::draw_breadcrumb_popup(
         canvas,
         ui_style,
-        ui_style.ink,
-        ui_style.accent,
-        menu,
-        menu_layout,
-        path_navigator::BreadcrumbPopupState {
-            hover_row: window.hover_breadcrumb_menu_row,
-            drop_row: drop_hover_row,
-            drop_pulse: window.drop_pulse_alpha(),
+        &mut path_navigator::BreadcrumbPopupPaint {
+            ink: ui_style.ink,
+            accent: ui_style.accent,
+            menu,
+            layout: menu_layout,
+            state: path_navigator::BreadcrumbPopupState {
+                hover_row: window.hover_breadcrumb_menu_row,
+                drop_row: drop_hover_row,
+                drop_pulse: window.drop_pulse_alpha(),
+            },
+            underlay: window.style.card,
+            key,
+            cache: &mut cache,
+            opacity,
         },
-        window.style.card,
-        key,
-        &mut cache,
-        opacity,
     );
 }
 
@@ -569,21 +571,21 @@ fn draw_header(
             BrowserControl::Forward => window.swipe_glow == Some(SwipeDirection::Forward),
             _ => false,
         };
-        draw_header_button(
+        draw_header_button(&HeaderButtonSpec {
             canvas,
-            &ui_style.font_family,
-            placement.rect,
-            control_glyph(window, control),
-            window.style.ink,
-            window.style.dim,
-            window.style.selection,
-            HeaderButtonState {
+            font_family: &ui_style.font_family,
+            rect: placement.rect,
+            glyph: control_glyph(window, control),
+            ink: window.style.ink,
+            dim: window.style.dim,
+            selection: window.style.selection,
+            state: HeaderButtonState {
                 enabled,
                 hovered: hovered || swipe_glow,
                 pressed,
                 ..HeaderButtonState::default()
             },
-        );
+        });
     }
     if window.path_bar.is_editing() {
         draw_path_entry(canvas, window, layout, ui_style);
@@ -638,14 +640,16 @@ fn draw_path_entry(
     let text_style = entry_text_style(ui_style, PATH_FONT_SIZE, window.style.ink);
     let _ = draw_text_field(
         canvas,
-        content,
         window.path_bar.input(),
-        &text_style,
-        None,
-        true,
-        window.caret_pulse.opacity(window.now_ms),
-        FILES_CARET_INK,
-        Paint::new(53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.3),
+        &TextFieldSpec {
+            rect: content,
+            text_style: &text_style,
+            placeholder: None,
+            focused: true,
+            caret_opacity: window.caret_pulse.opacity(window.now_ms),
+            caret_colour: FILES_CARET_INK,
+            selection_colour: Paint::new(53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.3),
+        },
     );
 }
 
@@ -1034,34 +1038,37 @@ impl RowHighlight {
 
 type MetaRender = (Rect, f64, Rect, Layout, LayoutMetrics);
 
-#[allow(clippy::too_many_arguments)]
+struct MetaColumnSpec<'a> {
+    row_x: f64,
+    name_column_x: f64,
+    content_y: f64,
+    content_height: f64,
+    colour: Paint,
+    text: &'a str,
+}
+
 fn meta_column_render(
     canvas: &Canvas,
     window: &BrowserWindow,
     ui_style: &UiStyle,
-    row_x: f64,
-    name_column_x: f64,
     column: Option<Rect>,
-    content_y: f64,
-    content_height: f64,
-    colour: Paint,
-    text: &str,
+    spec: MetaColumnSpec<'_>,
 ) -> Option<MetaRender> {
     let col = column?;
-    if text.is_empty() {
+    if spec.text.is_empty() {
         return None;
     }
     let (layout, metrics) = text_layout(
         canvas,
         ui_style,
         window.style.meta_size,
-        colour,
+        spec.colour,
         TextStyleWeight::Normal,
-        text,
+        spec.text,
     );
     let w = natural_width(&metrics);
-    let cell_x = row_x + (col.x - name_column_x);
-    let label = right_aligned_meta_label(cell_x, col.width, content_y, content_height, w);
+    let cell_x = spec.row_x + (col.x - spec.name_column_x);
+    let label = right_aligned_meta_label(cell_x, col.width, spec.content_y, spec.content_height, w);
     Some((col, cell_x, label, layout, metrics))
 }
 
@@ -1154,13 +1161,15 @@ fn draw_row_highlight_glow(req: RowGlowRequest<'_>) {
     let draw_glow = |target: &Canvas| {
         draw_row_glow(
             target,
-            req.row,
-            req.name_box,
-            req.name_metrics,
-            (name_glow_layout, name_glow_metrics),
-            size_glow,
-            modified_glow,
-            colour,
+            &RowGlowSpec {
+                row: req.row,
+                name_box: req.name_box,
+                name_metrics: req.name_metrics,
+                name_glow: (name_glow_layout, name_glow_metrics),
+                size_glow,
+                modified_glow,
+                colour,
+            },
         );
     };
     if req.opacity < 1.0 || req.highlight.glow_opacity(req.window) < 1.0 {
@@ -1220,25 +1229,29 @@ fn draw_row_content(
         canvas,
         window,
         ui_style,
-        row.x,
-        columns.name_column.x,
         columns.size_column,
-        content_y,
-        content_height,
-        meta_colour,
-        size_text,
+        MetaColumnSpec {
+            row_x: row.x,
+            name_column_x: columns.name_column.x,
+            content_y,
+            content_height,
+            colour: meta_colour,
+            text: size_text,
+        },
     );
     let modified_render = meta_column_render(
         canvas,
         window,
         ui_style,
-        row.x,
-        columns.name_column.x,
         columns.modified_column,
-        content_y,
-        content_height,
-        meta_colour,
-        modified_text,
+        MetaColumnSpec {
+            row_x: row.x,
+            name_column_x: columns.name_column.x,
+            content_y,
+            content_height,
+            colour: meta_colour,
+            text: modified_text,
+        },
     );
     draw_row_highlight_glow(RowGlowRequest {
         canvas,
@@ -1261,15 +1274,17 @@ fn draw_row_content(
     });
     draw_row_icon_and_name(
         canvas,
-        row,
         columns,
-        opacity,
-        icon.x,
-        icon.y,
-        &icon_layout,
-        name_box,
-        &name_layout,
-        &name_metrics,
+        RowIconAndName {
+            row,
+            opacity,
+            icon_x: icon.x,
+            icon_y: icon.y,
+            icon_layout: &icon_layout,
+            name_box,
+            name_layout: &name_layout,
+            name_metrics: &name_metrics,
+        },
     );
     if let Some((size_col, cell_x, label, layout, metrics)) = &size_render {
         draw_clipped_meta(canvas, row, *size_col, *cell_x, *label, layout, metrics);
@@ -1279,19 +1294,28 @@ fn draw_row_content(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_row_icon_and_name(
-    canvas: &Canvas,
+struct RowIconAndName<'a> {
     row: Rect,
-    columns: &ColumnLayout,
     opacity: f64,
     icon_x: f64,
     icon_y: f64,
-    icon_layout: &Layout,
+    icon_layout: &'a Layout,
     name_box: Rect,
-    name_layout: &Layout,
-    name_metrics: &LayoutMetrics,
-) {
+    name_layout: &'a Layout,
+    name_metrics: &'a LayoutMetrics,
+}
+
+fn draw_row_icon_and_name(canvas: &Canvas, columns: &ColumnLayout, item: RowIconAndName<'_>) {
+    let RowIconAndName {
+        row,
+        opacity,
+        icon_x,
+        icon_y,
+        icon_layout,
+        name_box,
+        name_layout,
+        name_metrics,
+    } = item;
     let cr = canvas.context();
     let _ = cr.save();
     cr.rectangle(
@@ -1571,14 +1595,16 @@ fn draw_status_rename(
     let text_style = entry_text_style(ui_style, STATUS_FONT_SIZE, window.style.ink);
     let _ = draw_text_field(
         canvas,
-        area,
         &rename.input,
-        &text_style,
-        None,
-        true,
-        window.caret_pulse.opacity(window.now_ms),
-        FILES_CARET_INK,
-        Paint::new(53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.3),
+        &TextFieldSpec {
+            rect: area,
+            text_style: &text_style,
+            placeholder: None,
+            focused: true,
+            caret_opacity: window.caret_pulse.opacity(window.now_ms),
+            caret_colour: FILES_CARET_INK,
+            selection_colour: Paint::new(53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.3),
+        },
     );
 }
 

@@ -9,12 +9,13 @@ use std::path::Path;
 use std::rc::Rc;
 #[cfg(test)]
 use std::sync::Arc;
+use tinshell_app::session::workspace_focus_dispatch;
 
 use cairo::ImageSurface;
 use tinshell_app::session::{
-    CloseMode, PlacementConfig, PlacementContext, PlacementTracker, PlacementWindow,
-    STATE_WRITE_DEBOUNCE_MS, WindowGeometry, WindowRecord, WindowSession, map_rule_code_named,
-    resolve_placement, unique_restore_rule_name,
+    CLOSED_STACK_MAX, CloseMode, PlacementConfig, PlacementContext, PlacementTracker,
+    PlacementWindow, STATE_WRITE_DEBOUNCE_MS, WindowGeometry, WindowRecord, WindowSession,
+    map_rule_code_named, resolve_placement, unique_restore_rule_name,
 };
 use tinshell_app::{
     AppEnv, AppError, CommandRegistry, ConfigApp, DragStartRequest, HyprlandBridge, OutputEvent,
@@ -41,8 +42,7 @@ use crate::pipeline::{
     title_from_path,
 };
 use crate::state::{
-    CLOSED_STACK_MAX, ClosedMediaWindow, MediaState, MediaWindowPayload, MediaZoomPayload,
-    target_is_restorable,
+    ClosedMediaWindow, MediaState, MediaWindowPayload, MediaZoomPayload, target_is_restorable,
 };
 use crate::types::{MediaStatus, MediaTransport, PlaylistEntry};
 use crate::window::{
@@ -56,10 +56,10 @@ use crate::render::{
     MediaHover, MediaLayout, MediaRenderInput, NAME_BUTTON, SEEK_CATCHER, ZOOM_BUTTON,
     draw_media_window, media_hit_map, media_layout_for_state,
 };
-use crate::style::MediaStyle;
 use tinshell_services::portal::{
     FileChooserPrompt, FileChooserPromptRequest, FileChooserPromptResult, spawn_file_chooser_prompt,
 };
+use tinshell_ui::style::CardStyle;
 
 mod input;
 mod lifecycle;
@@ -221,15 +221,6 @@ fn file_backed_path(path: &str) -> Option<String> {
     Some(path.to_string())
 }
 
-fn workspace_focus_dispatch(workspace: f64) -> String {
-    let number = if workspace.is_finite() && workspace.fract() == 0.0 {
-        format!("{}", workspace as i64)
-    } else {
-        format!("{workspace}")
-    };
-    format!("hl.dsp.focus({{ workspace = {number} }})")
-}
-
 fn saved_geometry_with_workspace_name(mut geometry: WindowGeometry) -> WindowGeometry {
     if geometry.workspace_name.is_none()
         && let Some(id) = geometry.workspace_id.filter(|id| id.is_finite())
@@ -374,7 +365,7 @@ pub struct MediaApp {
     unload_requested: bool,
     frame_counter: u64,
     pub state: MediaState,
-    render_style: MediaStyle,
+    render_style: CardStyle,
     ui_style: UiStyle,
     pub placement: PlacementTracker,
     hypr: Box<dyn HyprlandBridge>,
@@ -422,7 +413,7 @@ impl MediaApp {
         let portal_class = env.identity.app_id(WindowAppId::Portal);
         let state = MediaState::for_paths(&env.paths);
         let placement = PlacementTracker::new(PlacementConfig::new(app_id, "media-restore"));
-        let render_style = MediaStyle::from_store(&config);
+        let render_style = CardStyle::from_store(&config);
         let ui_style = UiStyle::builtin();
         let mut app = Self {
             env,

@@ -3,7 +3,6 @@
 
 pub mod app;
 pub mod backend;
-pub mod base64;
 pub mod commands;
 pub mod config;
 pub mod dialog;

@@ -114,18 +114,27 @@ pub fn preview_open_box(window: &ChooserWindow, pane: Rect) -> Option<Rect> {
     compute_preview_layout(window, pane).open_button
 }
 
+pub(crate) struct PreviewPlaceholder<'a> {
+    pub(crate) glyph: &'a str,
+    pub(crate) note: &'a str,
+    pub(crate) note_size: f64,
+    pub(crate) icon_size: f64,
+}
+
 /// Popup panel for the open filter list.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_preview_placeholder(
     canvas: &Canvas,
     style: &UiStyle,
     palette: ChooserPalette,
     view: Rect,
-    glyph: &str,
-    note: &str,
-    note_size: f64,
-    icon_size: f64,
+    placeholder: PreviewPlaceholder<'_>,
 ) {
+    let PreviewPlaceholder {
+        glyph,
+        note,
+        note_size,
+        icon_size,
+    } = placeholder;
     let glyph_size = icon_size * 2.0;
     let glyph_style = style_text(
         style,
@@ -176,13 +185,24 @@ pub(crate) fn draw_preview_view(
             style,
             palette,
             view,
-            GLYPH_PREVIEW_FILE,
-            "nothing selected",
-            note_size,
-            icon_size,
+            PreviewPlaceholder {
+                glyph: GLYPH_PREVIEW_FILE,
+                note: "nothing selected",
+                note_size,
+                icon_size,
+            },
         ),
         PreviewContent::Placeholder { glyph, note } => draw_preview_placeholder(
-            canvas, style, palette, view, glyph, note, note_size, icon_size,
+            canvas,
+            style,
+            palette,
+            view,
+            PreviewPlaceholder {
+                glyph,
+                note,
+                note_size,
+                icon_size,
+            },
         ),
         PreviewContent::Still {
             surface,

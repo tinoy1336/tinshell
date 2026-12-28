@@ -482,19 +482,18 @@ impl LauncherWindow {
     }
 
     /// Feed one touchpad sample into the list or emoji grid under `point`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn touchpad_scroll(
-        &mut self,
-        point: tinshell_draw::Point,
-        dx: f64,
-        dy: f64,
-        source: tinshell_ui::scroll::ScrollSource,
-        stop: bool,
-        timestamp_ms: u64,
-        width: f64,
-        height: f64,
-        store: &ConfigStore,
-    ) -> bool {
+    pub fn touchpad_scroll(&mut self, sample: TouchpadScroll<'_>) -> bool {
+        let TouchpadScroll {
+            point,
+            dx,
+            dy,
+            source,
+            stop,
+            timestamp_ms,
+            width,
+            height,
+            store,
+        } = sample;
         let layout = self.layout(width, height, store);
         let on_emoji = layout
             .rows

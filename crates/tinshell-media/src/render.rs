@@ -19,9 +19,9 @@ use tinshell_ui::{
 use crate::animated::AnimationFrame;
 use crate::cache::{FrameKey, FrameSlot};
 use crate::pipeline::Frame;
-use crate::style::MediaStyle;
 use crate::window::{MediaWindowMode, MediaWindowState};
 use crate::zoom::{Zoom, zoomed_extent};
+use tinshell_ui::style::CardStyle;
 
 /// Hit id for the viewer filename button.
 pub const NAME_BUTTON: WidgetId = WidgetId(1);
@@ -40,7 +40,7 @@ pub struct MediaHover {
 /// Inputs for one media window frame.
 pub struct MediaRenderInput<'a> {
     pub state: &'a MediaWindowState,
-    pub style: &'a MediaStyle,
+    pub style: &'a CardStyle,
     pub ui: &'a UiStyle,
     pub still: Option<&'a ImageSurface>,
     pub hover: MediaHover,
@@ -80,7 +80,7 @@ impl Default for MediaLayout {
 /// Compute the layout for a live window without painting pixels.
 pub fn media_layout_for_state(
     state: &MediaWindowState,
-    style: &MediaStyle,
+    style: &CardStyle,
     ui: &UiStyle,
     width: f64,
     height: f64,
@@ -246,7 +246,7 @@ pub fn render_media_png(
 }
 
 /// Render the 42 px Wayland drag icon for a file dragged out of Media.
-pub fn render_drag_icon(style: &MediaStyle) -> Result<ImageSurface, UiError> {
+pub fn render_drag_icon(style: &CardStyle) -> Result<ImageSurface, UiError> {
     HeadlessSurface::render(RenderTarget::new(42.0, 42.0, 1.0), |canvas| {
         canvas.fill_rounded_rect(
             Rect::new(3.0, 3.0, 36.0, 36.0),
@@ -549,7 +549,7 @@ fn draw_transport(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut Me
             draw_seek_controls(canvas, state, seek_rect);
         }
         if let Some(zoom_rect) = layout.zoom {
-            draw_zoom_controls(canvas, input, state, controls, zoom_rect, muted, &body);
+            draw_zoom_controls(canvas, input, controls, zoom_rect, muted, &body);
         }
     };
     if opacity >= 1.0 {
@@ -640,16 +640,15 @@ fn draw_seek_controls(canvas: &Canvas, state: &MediaWindowState, seek_rect: Rect
     canvas.fill_circle(knob_x, knob_y, knob_r, Paint::new(1.0, 1.0, 1.0, 1.0));
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_zoom_controls(
     canvas: &Canvas,
     input: &MediaRenderInput<'_>,
-    state: &MediaWindowState,
     controls: Rect,
     zoom_rect: Rect,
     muted: Paint,
     body: &TextStyle,
 ) {
+    let state = input.state;
     let emphasis = input.ui.ink_emphasis;
     let time_text = state.time_label();
     let time_w = logical_metrics(canvas, &time_text, body)

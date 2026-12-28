@@ -124,7 +124,7 @@ impl NotificationsApp {
         };
         let mut app = Self::mount_with(env, args, persistence, now_ms())?;
         app.claim_daemon_name_at_mount();
-        std::thread::spawn(crate::svg_icon::prewarm);
+        std::thread::spawn(tinshell_ui::icon::prewarm_svg_icons);
         Ok(app)
     }
 
@@ -811,15 +811,6 @@ pub fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
-}
-
-fn map_axis_source(source: tinshell_app::AxisSource) -> tinshell_ui::scroll::ScrollSource {
-    match source {
-        tinshell_app::AxisSource::Wheel => tinshell_ui::scroll::ScrollSource::Wheel,
-        tinshell_app::AxisSource::Finger => tinshell_ui::scroll::ScrollSource::Finger,
-        tinshell_app::AxisSource::Continuous => tinshell_ui::scroll::ScrollSource::Continuous,
-        tinshell_app::AxisSource::Unknown => tinshell_ui::scroll::ScrollSource::Unknown,
-    }
 }
 
 fn wall_deadline_to_monotonic(deadline_ms: u64, wall_offset_ms: i64) -> u64 {

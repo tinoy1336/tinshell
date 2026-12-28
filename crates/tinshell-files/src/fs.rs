@@ -2,17 +2,16 @@
 //! operations for the file browser.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
-use std::env;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+use tinshell_app::localtime::local_offset_seconds;
+pub use tinshell_app::mime::guess_mime;
 use tinshell_config::ConfigStore;
 use tinshell_ui::file_browser::{
     GLYPH_ARCHIVE, GLYPH_AUDIO, GLYPH_C, GLYPH_CODE, GLYPH_CPP, GLYPH_CSS, GLYPH_DB, GLYPH_EXEC,
@@ -369,158 +368,6 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    let slice = bytes.get(offset..offset + 4)?;
-    Some(u32::from_be_bytes(slice.try_into().ok()?))
-}
-
-fn read_be_i32(bytes: &[u8], offset: usize) -> Option<i32> {
-    let slice = bytes.get(offset..offset + 4)?;
-    Some(i32::from_be_bytes(slice.try_into().ok()?))
-}
-
-fn read_be_i64(bytes: &[u8], offset: usize) -> Option<i64> {
-    let slice = bytes.get(offset..offset + 8)?;
-    Some(i64::from_be_bytes(slice.try_into().ok()?))
-}
-
-struct TzifBlock {
-    transitions: Vec<i64>,
-    indices: Vec<u8>,
-    offsets: Vec<i32>,
-    is_dst: Vec<u8>,
-}
-
-fn parse_tzif_block(bytes: &[u8], start: usize, wide: bool) -> Option<(TzifBlock, usize)> {
-    let header = bytes.get(start..start + 44)?;
-    if &header[0..4] != b"TZif" {
-        return None;
-    }
-    let isutcnt = read_be_u32(header, 20)? as usize;
-    let isstdcnt = read_be_u32(header, 24)? as usize;
-    let leapcnt = read_be_u32(header, 28)? as usize;
-    let timecnt = read_be_u32(header, 32)? as usize;
-    let typecnt = read_be_u32(header, 36)? as usize;
-    let charcnt = read_be_u32(header, 40)? as usize;
-    let mut cursor = start + 44;
-    let mut transitions = Vec::with_capacity(timecnt);
-    for _ in 0..timecnt {
-        transitions.push(if wide {
-            read_be_i64(bytes, cursor)?
-        } else {
-            i64::from(read_be_i32(bytes, cursor)?)
-        });
-        cursor += if wide { 8 } else { 4 };
-    }
-    let indices = bytes.get(cursor..cursor + timecnt)?.to_vec();
-    cursor += timecnt;
-    let mut offsets = Vec::with_capacity(typecnt);
-    let mut is_dst = Vec::with_capacity(typecnt);
-    for _ in 0..typecnt {
-        offsets.push(read_be_i32(bytes, cursor)?);
-        is_dst.push(*bytes.get(cursor + 4)?);
-        cursor += 6;
-    }
-    cursor += charcnt;
-    cursor += leapcnt * if wide { 12 } else { 8 };
-    cursor += isstdcnt + isutcnt;
-    Some((
-        TzifBlock {
-            transitions,
-            indices,
-            offsets,
-            is_dst,
-        },
-        cursor,
-    ))
-}
-
-fn parse_tzif(bytes: &[u8]) -> Option<TzifBlock> {
-    if bytes.len() < 44 || &bytes[0..4] != b"TZif" {
-        return None;
-    }
-    if matches!(bytes[4], b'2' | b'3') {
-        let (_, after_v1) = parse_tzif_block(bytes, 0, false)?;
-        Some(parse_tzif_block(bytes, after_v1, true)?.0)
-    } else {
-        Some(parse_tzif_block(bytes, 0, false)?.0)
-    }
-}
-
-fn block_offset(block: &TzifBlock, epoch_secs: i64) -> Option<i32> {
-    if block.offsets.is_empty() {
-        return None;
-    }
-    let mut chosen = block.is_dst.iter().position(|flag| *flag == 0).unwrap_or(0);
-    for (index, transition) in block.transitions.iter().enumerate() {
-        if *transition <= epoch_secs {
-            if let Some(kind) = block.indices.get(index) {
-                chosen = usize::from(*kind);
-            }
-        } else {
-            break;
-        }
-    }
-    block.offsets.get(chosen).copied()
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct TzFileStamp {
-    modified_s: i64,
-    modified_ns: i64,
-    len: u64,
-}
-
-struct CachedTzif {
-    stamp: TzFileStamp,
-    block: Arc<TzifBlock>,
-}
-
-fn cached_tzif(path: &str) -> Option<Arc<TzifBlock>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, CachedTzif>>> = OnceLock::new();
-    let meta = fs::metadata(path).ok()?;
-    let stamp = TzFileStamp {
-        modified_s: meta.mtime(),
-        modified_ns: meta.mtime_nsec(),
-        len: meta.len(),
-    };
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = cache.lock().ok()?;
-    if let Some(hit) = guard.get(path)
-        && hit.stamp == stamp
-    {
-        return Some(Arc::clone(&hit.block));
-    }
-    let bytes = fs::read(path).ok()?;
-    let block = Arc::new(parse_tzif(&bytes)?);
-    guard.insert(
-        path.to_string(),
-        CachedTzif {
-            stamp,
-            block: Arc::clone(&block),
-        },
-    );
-    Some(block)
-}
-
-/// Local timezone offset in seconds at `epoch_secs`, read from the TZif file.
-pub fn local_offset_seconds(epoch_secs: i64) -> i32 {
-    let path = match env::var("TZ") {
-        Ok(value) if value.starts_with(':') => value[1..].to_string(),
-        Ok(value) if value.starts_with('/') => value,
-        Ok(value) if !value.is_empty() => {
-            if value == "UTC" || value == "GMT" {
-                return 0;
-            }
-            format!("/usr/share/zoneinfo/{value}")
-        }
-        _ => "/etc/localtime".to_string(),
-    };
-    cached_tzif(&path)
-        .and_then(|block| block_offset(&block, epoch_secs))
-        .unwrap_or_default()
-}
-
 /// Civil date and time in a fixed offset from epoch milliseconds.
 fn parts_with_offset(ms: u64, offset_seconds: i32) -> (i64, u32, u32, u32, u32, u32) {
     let seconds = (ms / 1000) as i64 + i64::from(offset_seconds);
@@ -587,7 +434,13 @@ pub fn glyph_for(entry: &DirEntry) -> &'static str {
         return GLYPH_FILE;
     }
     let ext = entry.name[dot + 1..].to_ascii_lowercase();
-    match ext.as_str() {
+    media_glyph(ext.as_str())
+        .or_else(|| document_glyph(ext.as_str()))
+        .unwrap_or(GLYPH_FILE)
+}
+
+fn media_glyph(ext: &str) -> Option<&'static str> {
+    Some(match ext {
         "jpg" | "jpeg" => GLYPH_JPG,
         "png" => GLYPH_PNG,
         "gif" => GLYPH_GIF,
@@ -596,6 +449,12 @@ pub fn glyph_for(entry: &DirEntry) -> &'static str {
         "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "wmv" | "flv" => GLYPH_VIDEO,
         "zip" | "7z" | "rar" => GLYPH_ZIP,
         "tar" | "gz" | "xz" | "bz2" | "zst" | "tgz" => GLYPH_ARCHIVE,
+        _ => return None,
+    })
+}
+
+fn document_glyph(ext: &str) -> Option<&'static str> {
+    Some(match ext {
         "pdf" => GLYPH_PDF,
         "md" | "txt" | "log" | "rtf" => GLYPH_TEXT,
         "doc" | "docx" | "odt" => GLYPH_WORD,
@@ -611,8 +470,8 @@ pub fn glyph_for(entry: &DirEntry) -> &'static str {
         "rs" | "zig" | "json" | "yaml" | "yml" | "toml" | "xml" | "sh" | "bash" | "zsh"
         | "fish" | "lua" | "pl" | "rb" | "php" | "java" | "kt" | "swift" => GLYPH_CODE,
         "db" | "sqlite" | "sqlite3" | "sql" => GLYPH_DB,
-        _ => GLYPH_FILE,
-    }
+        _ => return None,
+    })
 }
 
 /// Single emoji representing one entry's file type for drag ghosts.
@@ -683,62 +542,6 @@ pub fn is_still_image(path: &str) -> bool {
         media_kind(path),
         MediaKind::Image | MediaKind::AnimatedImage
     )
-}
-
-/// Content type matching Gio's `standard::content-type` for a path.
-pub fn guess_mime(path: &str) -> String {
-    let name = basename(path);
-    if let Ok(meta) = fs::metadata(path) {
-        if meta.is_dir() {
-            return "inode/directory".to_string();
-        }
-        if meta.len() == 0 {
-            return "application/x-zerosize".to_string();
-        }
-        let mut head = [0u8; 4096];
-        let read = fs::File::open(path)
-            .and_then(|mut file| std::io::Read::read(&mut file, &mut head))
-            .unwrap_or(0);
-        if let Some(content_type) = gio_content_type(&name, Some(&head[..read])) {
-            return content_type;
-        }
-    }
-    gio_content_type(&name, None).unwrap_or_else(|| "application/octet-stream".to_string())
-}
-
-/// Ask the shared-mime database through Gio; sniffing uses the supplied head.
-#[allow(unsafe_code)]
-fn gio_content_type(name: &str, data: Option<&[u8]>) -> Option<String> {
-    use std::ffi::{CStr, CString, c_char, c_int, c_void};
-    #[link(name = "gio-2.0")]
-    unsafe extern "C" {
-        fn g_content_type_guess(
-            filename: *const c_char,
-            data: *const u8,
-            data_size: usize,
-            result_uncertain: *mut c_int,
-        ) -> *mut c_char;
-    }
-    #[link(name = "glib-2.0")]
-    unsafe extern "C" {
-        fn g_free(memory: *mut c_void);
-    }
-    let filename = CString::new(name).ok()?;
-    let (pointer, length) =
-        data.map_or((std::ptr::null(), 0), |bytes| (bytes.as_ptr(), bytes.len()));
-    let mut uncertain = 0;
-    let result =
-        unsafe { g_content_type_guess(filename.as_ptr(), pointer, length, &mut uncertain) };
-    if result.is_null() {
-        return None;
-    }
-    let content_type = unsafe { CStr::from_ptr(result) }
-        .to_string_lossy()
-        .into_owned();
-    unsafe {
-        g_free(result.cast());
-    }
-    Some(content_type)
 }
 
 /// Clean a directory or file name: strip slashes and NULs, then trim.

@@ -13,8 +13,6 @@ use crate::window::MediaWindowMode;
 use crate::zoom::{ZOOM_MAX, ZOOM_MIN, Zoom};
 
 pub const STATE_APP: &str = "media";
-/// Closed-window reopen stack cap.
-pub const CLOSED_STACK_MAX: usize = 20;
 
 fn default_ring_index() -> i64 {
     -1

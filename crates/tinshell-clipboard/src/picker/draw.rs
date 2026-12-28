@@ -5,18 +5,30 @@ fn unscale(rect: Rect, sx: f64, sy: f64) -> Rect {
     Rect::new(rect.x / sx, rect.y / sy, rect.width / sx, rect.height / sy)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_text_layout(
-    canvas: &Canvas,
-    text: &str,
+struct TextDrawSpec<'a, 'b> {
+    canvas: &'a Canvas<'b>,
+    text: &'a str,
     size: f64,
     colour: Paint,
-    family: &str,
+    family: &'a str,
     width: Option<f64>,
     ellipsize: bool,
     x: f64,
     y: f64,
-) -> LayoutMetrics {
+}
+
+fn draw_text_layout(spec: TextDrawSpec<'_, '_>) -> LayoutMetrics {
+    let TextDrawSpec {
+        canvas,
+        text,
+        size,
+        colour,
+        family,
+        width,
+        ellipsize,
+        x,
+        y,
+    } = spec;
     let mut style = TextStyle::new(size, colour);
     style.family = family.to_string();
     if ellipsize || width.is_some() {
@@ -38,16 +50,25 @@ fn measure_layout(
     width: Option<f64>,
     ellipsize: bool,
 ) -> LayoutMetrics {
-    cached_metrics(text, family, size, width, ellipsize, || {
-        let mut style = TextStyle::new(size, colour);
-        style.family = family.to_string();
-        if ellipsize || width.is_some() {
-            style.wrap_width = width;
-            style.ellipsize = ellipsize;
-        }
-        let layout = canvas.pango_layout_logical(text, &style);
-        canvas.layout_metrics(&layout)
-    })
+    cached_metrics(
+        TextMetricSpec {
+            text,
+            family,
+            size,
+            width,
+            ellipsize,
+        },
+        || {
+            let mut style = TextStyle::new(size, colour);
+            style.family = family.to_string();
+            if ellipsize || width.is_some() {
+                style.wrap_width = width;
+                style.ellipsize = ellipsize;
+            }
+            let layout = canvas.pango_layout_logical(text, &style);
+            canvas.layout_metrics(&layout)
+        },
+    )
 }
 
 fn build_text_layout(
@@ -168,17 +189,28 @@ fn draw_picker_entry(canvas: &Canvas, state: &PickerRenderState<'_>, layout: &Pi
     draw_picker_entry_field(canvas, state, style, entry_natural);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_row_controls(
-    canvas: &Canvas,
-    state: &PickerRenderState<'_>,
+struct RowControlsSpec<'a, 'b> {
+    canvas: &'a Canvas<'b>,
+    state: &'a PickerRenderState<'a>,
     index: usize,
-    row_layout: &PickerRowLayout,
+    row_layout: &'a PickerRowLayout,
     sx: f64,
     sy: f64,
     selected: bool,
     preview_dx: f64,
-) {
+}
+
+fn draw_row_controls(spec: RowControlsSpec<'_, '_>) {
+    let RowControlsSpec {
+        canvas,
+        state,
+        index,
+        row_layout,
+        sx,
+        sy,
+        selected,
+        preview_dx,
+    } = spec;
     let style = state.style;
     let control_colour = |control: RowControl| {
         if state.hovered_control == Some((index, control))
@@ -263,17 +295,17 @@ fn draw_picker_entry_field(
         None,
         false,
     );
-    let _ = draw_text_layout(
+    let _ = draw_text_layout(TextDrawSpec {
         canvas,
-        PIN_GLYPH,
-        ENTRY_ICON_SIZE,
-        style.accent,
-        &style.font_family,
-        None,
-        false,
-        icon_box.x,
-        icon_box.y + ((icon_box.height - icon_metrics.logical_height.round()) / 2.0).floor(),
-    );
+        text: PIN_GLYPH,
+        size: ENTRY_ICON_SIZE,
+        colour: style.accent,
+        family: &style.font_family,
+        width: None,
+        ellipsize: false,
+        x: icon_box.x,
+        y: icon_box.y + ((icon_box.height - icon_metrics.logical_height.round()) / 2.0).floor(),
+    });
     let field_x = icon_box.right() + ENTRY_SPACING;
     let field = Rect::new(
         field_x,
@@ -325,21 +357,21 @@ fn draw_picker_entry_field(
             },
             false,
         );
-        let _ = draw_text_layout(
+        let _ = draw_text_layout(TextDrawSpec {
             canvas,
-            state.query,
-            ENTRY_FONT_SIZE,
-            style.ink,
-            &style.font_family,
-            if query_scroll > 0.0 {
+            text: state.query,
+            size: ENTRY_FONT_SIZE,
+            colour: style.ink,
+            family: &style.font_family,
+            width: if query_scroll > 0.0 {
                 None
             } else {
                 Some(field.width)
             },
-            false,
-            field.x - query_scroll,
-            field.y + ((field.height - query_metrics.logical_height.round()) / 2.0).floor(),
-        );
+            ellipsize: false,
+            x: field.x - query_scroll,
+            y: field.y + ((field.height - query_metrics.logical_height.round()) / 2.0).floor(),
+        });
     }
     let mut query_style = TextStyle::new(ENTRY_FONT_SIZE, style.ink);
     query_style.family = style.font_family.clone();
@@ -391,9 +423,16 @@ fn draw_picker_row(
         CornerRadii::uniform(style.row_radius),
         background,
     );
-    draw_row_controls(
-        canvas, state, index, row_layout, sx, sy, selected, preview_dx,
-    );
+    draw_row_controls(RowControlsSpec {
+        canvas,
+        state,
+        index,
+        row_layout,
+        sx,
+        sy,
+        selected,
+        preview_dx,
+    });
     let snippet_colour = if selected {
         style.ink_emphasis
     } else {

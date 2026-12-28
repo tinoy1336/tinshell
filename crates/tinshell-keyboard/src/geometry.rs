@@ -270,6 +270,158 @@ pub fn build_frame(
     ))
 }
 
+struct FrameBuilder {
+    next_id: u64,
+    keys: Vec<KeyPlacement>,
+    spacers: Vec<SpacerPlacement>,
+    hits: HitMap,
+    targets: BTreeMap<WidgetId, KeyTarget>,
+}
+
+impl FrameBuilder {
+    fn new() -> Self {
+        Self {
+            next_id: 0,
+            keys: Vec::new(),
+            spacers: Vec::new(),
+            hits: HitMap::new(),
+            targets: BTreeMap::new(),
+        }
+    }
+
+    fn next_id(&mut self) -> WidgetId {
+        self.next_id += 1;
+        WidgetId(self.next_id)
+    }
+
+    fn push_key(
+        &mut self,
+        row: usize,
+        row_key_index: usize,
+        rect: Rect,
+        key: &KeyDef,
+        row_key_ids: &mut Vec<WidgetId>,
+    ) {
+        let id = self.next_id();
+        let placement_index = self.keys.len();
+        self.keys.push(KeyPlacement {
+            id,
+            row,
+            row_key_index,
+            rect,
+            key: key.clone(),
+        });
+        self.hits.push(HitRegion::new(id, rect));
+        self.targets.insert(id, KeyTarget::Key(placement_index));
+        row_key_ids.push(id);
+    }
+
+    fn push_spacer(&mut self, row: usize, rect: Rect) -> WidgetId {
+        let id = self.next_id();
+        self.spacers.push(SpacerPlacement { id, row, rect });
+        self.hits.push(HitRegion::new(id, rect));
+        self.targets.insert(id, KeyTarget::GapSpace);
+        id
+    }
+}
+
+struct RowBuildSpec<'a> {
+    row_idx: usize,
+    row: &'a RowDef,
+    is_thumbs: bool,
+    y: f64,
+    key_height: f64,
+    width: f64,
+    unit: f64,
+}
+
+fn build_row(builder: &mut FrameBuilder, spec: RowBuildSpec<'_>) -> RowFrame {
+    let RowBuildSpec {
+        row_idx,
+        row,
+        is_thumbs,
+        y,
+        key_height,
+        width,
+        unit,
+    } = spec;
+    let split = split_row(row, is_thumbs);
+    let row_has_right = !split.right.is_empty();
+    let split_layout = is_thumbs && row_has_right;
+    let mut row_key_ids = Vec::new();
+    let mut spacer_id = None;
+
+    if !split_layout {
+        let requested: Vec<f64> = split
+            .left
+            .iter()
+            .map(|key| key_min_width(key, unit))
+            .collect();
+        let gaps = (requested.len().saturating_sub(1) as f64) * ROW_SPACING;
+        let min_width: f64 = requested.iter().sum::<f64>() + gaps;
+        let widths = expanded_widths(&requested, width - min_width);
+        let mut x = 0.0;
+        for (offset, key) in split.left.iter().enumerate() {
+            let key_width = widths[offset];
+            let rect = Rect::new(x, y, key_width, key_height);
+            builder.push_key(row_idx, offset, rect, key, &mut row_key_ids);
+            x += key_width + ROW_SPACING;
+        }
+    } else {
+        let margin = row_inset(row_idx, unit);
+        let left_widths: Vec<f64> = split
+            .left
+            .iter()
+            .map(|key| key_min_width(key, unit))
+            .collect();
+        let right_widths: Vec<f64> = split
+            .right
+            .iter()
+            .map(|key| key_min_width(key, unit))
+            .collect();
+        let left_content = left_widths.iter().sum::<f64>()
+            + (left_widths.len().saturating_sub(1) as f64) * ROW_SPACING;
+        let right_content = right_widths.iter().sum::<f64>()
+            + (right_widths.len().saturating_sub(1) as f64) * ROW_SPACING;
+
+        let mut x = margin;
+        for (offset, key) in split.left.iter().enumerate() {
+            let key_width = left_widths[offset];
+            let rect = Rect::new(x, y, key_width, key_height);
+            builder.push_key(row_idx, offset, rect, key, &mut row_key_ids);
+            x += key_width + ROW_SPACING;
+        }
+
+        let left_end = margin + left_content;
+        let right_start = width - margin - right_content;
+        let gap_units = row.gap.unwrap_or(DEFAULT_GAP_UNITS);
+        let gap_w = js_round(gap_units * unit);
+        let spacer_x = left_end + ROW_SPACING;
+        let spacer_width = (right_start - ROW_SPACING - spacer_x).max(gap_w);
+        let spacer_rect = Rect::new(spacer_x, y, spacer_width, key_height);
+        let spacer = builder.push_spacer(row_idx, spacer_rect);
+        spacer_id = Some(spacer);
+        row_key_ids.push(spacer);
+
+        let mut right_x = right_start;
+        let right_offset = split.marker.map_or(split.left.len(), |marker| marker + 1);
+        for (offset, key) in split.right.iter().enumerate() {
+            let key_width = right_widths[offset];
+            let rect = Rect::new(right_x, y, key_width, key_height);
+            builder.push_key(row_idx, right_offset + offset, rect, key, &mut row_key_ids);
+            right_x += key_width + ROW_SPACING;
+        }
+    }
+
+    RowFrame {
+        y,
+        height: key_height,
+        split: split_layout,
+        key_ids: row_key_ids,
+        spacer: spacer_id,
+    }
+}
+
 /// Build frame geometry for an explicit layout definition.
 pub fn build_layout_frame(
     layout: &LayoutDef,
@@ -283,134 +435,23 @@ pub fn build_layout_frame(
     let unit = unit_px(layout_name, rows, key_scale, monitor_width);
     let key_height = key_height_px(unit);
     let is_thumbs = layout_name == "thumbs";
-    let mut next_id = 0u64;
-    let mut keys = Vec::new();
-    let mut spacers = Vec::new();
+    let mut builder = FrameBuilder::new();
     let mut row_frames = Vec::new();
-    let mut hits = HitMap::new();
-    let mut targets = BTreeMap::new();
 
     for (row_idx, row) in rows.iter().enumerate() {
         let y = ROOT_PADDING_VERTICAL + row_idx as f64 * (key_height + ROW_SPACING);
-        let split = split_row(row, is_thumbs);
-        let row_has_right = !split.right.is_empty();
-        let split_layout = is_thumbs && row_has_right;
-        let mut row_key_ids = Vec::new();
-        let mut spacer_id = None;
-
-        if !split_layout {
-            let requested: Vec<f64> = split
-                .left
-                .iter()
-                .map(|key| key_min_width(key, unit))
-                .collect();
-            let gaps = (requested.len().saturating_sub(1) as f64) * ROW_SPACING;
-            let min_width: f64 = requested.iter().sum::<f64>() + gaps;
-            let widths = expanded_widths(&requested, width - min_width);
-            let mut x = 0.0;
-            for (offset, key) in split.left.iter().enumerate() {
-                let key_width = widths[offset];
-                let rect = Rect::new(x, y, key_width, key_height);
-                next_id += 1;
-                let id = WidgetId(next_id);
-                let placement_index = keys.len();
-                keys.push(KeyPlacement {
-                    id,
-                    row: row_idx,
-                    row_key_index: offset,
-                    rect,
-                    key: key.clone(),
-                });
-                hits.push(HitRegion::new(id, rect));
-                targets.insert(id, KeyTarget::Key(placement_index));
-                row_key_ids.push(id);
-                x += key_width + ROW_SPACING;
-            }
-        } else {
-            let margin = row_inset(row_idx, unit);
-            let left_widths: Vec<f64> = split
-                .left
-                .iter()
-                .map(|key| key_min_width(key, unit))
-                .collect();
-            let right_widths: Vec<f64> = split
-                .right
-                .iter()
-                .map(|key| key_min_width(key, unit))
-                .collect();
-            let left_content = left_widths.iter().sum::<f64>()
-                + (left_widths.len().saturating_sub(1) as f64) * ROW_SPACING;
-            let right_content = right_widths.iter().sum::<f64>()
-                + (right_widths.len().saturating_sub(1) as f64) * ROW_SPACING;
-
-            let mut x = margin;
-            for (offset, key) in split.left.iter().enumerate() {
-                let key_width = left_widths[offset];
-                let rect = Rect::new(x, y, key_width, key_height);
-                next_id += 1;
-                let id = WidgetId(next_id);
-                let placement_index = keys.len();
-                keys.push(KeyPlacement {
-                    id,
-                    row: row_idx,
-                    row_key_index: offset,
-                    rect,
-                    key: key.clone(),
-                });
-                hits.push(HitRegion::new(id, rect));
-                targets.insert(id, KeyTarget::Key(placement_index));
-                row_key_ids.push(id);
-                x += key_width + ROW_SPACING;
-            }
-
-            let left_end = margin + left_content;
-            let right_start = width - margin - right_content;
-            let gap_units = row.gap.unwrap_or(DEFAULT_GAP_UNITS);
-            let gap_w = js_round(gap_units * unit);
-            let spacer_x = left_end + ROW_SPACING;
-            let spacer_width = (right_start - ROW_SPACING - spacer_x).max(gap_w);
-            next_id += 1;
-            let spacer = WidgetId(next_id);
-            let spacer_rect = Rect::new(spacer_x, y, spacer_width, key_height);
-            spacers.push(SpacerPlacement {
-                id: spacer,
-                row: row_idx,
-                rect: spacer_rect,
-            });
-            hits.push(HitRegion::new(spacer, spacer_rect));
-            targets.insert(spacer, KeyTarget::GapSpace);
-            spacer_id = Some(spacer);
-            row_key_ids.push(spacer);
-
-            let mut right_x = right_start;
-            let right_offset = split.marker.map_or(split.left.len(), |marker| marker + 1);
-            for (offset, key) in split.right.iter().enumerate() {
-                let key_width = right_widths[offset];
-                let rect = Rect::new(right_x, y, key_width, key_height);
-                next_id += 1;
-                let id = WidgetId(next_id);
-                let placement_index = keys.len();
-                keys.push(KeyPlacement {
-                    id,
-                    row: row_idx,
-                    row_key_index: right_offset + offset,
-                    rect,
-                    key: key.clone(),
-                });
-                hits.push(HitRegion::new(id, rect));
-                targets.insert(id, KeyTarget::Key(placement_index));
-                row_key_ids.push(id);
-                right_x += key_width + ROW_SPACING;
-            }
-        }
-
-        row_frames.push(RowFrame {
-            y,
-            height: key_height,
-            split: split_layout,
-            key_ids: row_key_ids,
-            spacer: spacer_id,
-        });
+        row_frames.push(build_row(
+            &mut builder,
+            RowBuildSpec {
+                row_idx,
+                row,
+                is_thumbs,
+                y,
+                key_height,
+                width,
+                unit,
+            },
+        ));
     }
 
     let content_height = rows.len() as f64 * key_height
@@ -423,10 +464,10 @@ pub fn build_layout_frame(
         key_height,
         panel: Rect::new(0.0, 0.0, width, content_height),
         rows: row_frames,
-        keys,
-        spacers,
-        hits,
-        targets,
+        keys: builder.keys,
+        spacers: builder.spacers,
+        hits: builder.hits,
+        targets: builder.targets,
     }
 }
 

@@ -215,17 +215,16 @@ impl WorkspacesApplet {
 
     /// Draw the icon. `skip_disc` leaves the disc unpainted for the panel's
     /// foreground pass.
-    #[allow(clippy::too_many_arguments)]
     pub fn draw_at(
         &self,
         canvas: &Canvas,
-        cx: f64,
-        cy: f64,
+        centre: (f64, f64),
         size: f64,
         value: f64,
         text_value: Option<f64>,
         skip_disc: bool,
     ) {
+        let (cx, cy) = centre;
         if !skip_disc {
             canvas.fill_circle(
                 cx,
@@ -245,11 +244,13 @@ impl WorkspacesApplet {
             cx,
             cy,
             &number.to_string(),
-            &self.config.font_family,
-            self.config.font_label_size,
-            glyph,
-            TextStyleWeight::Normal,
-            Some(shadow),
+            &tinshell_draw::GlyphStyle {
+                family: &self.config.font_family,
+                size_px: self.config.font_label_size,
+                colour: glyph,
+                weight: TextStyleWeight::Normal,
+                shadow: Some(shadow),
+            },
         );
     }
 }
@@ -268,8 +269,7 @@ impl Applet for WorkspacesApplet {
     fn draw_icon(&self, icon: &AppletIcon<'_>) {
         self.draw_at(
             icon.canvas,
-            icon.center.0,
-            icon.center.1,
+            icon.center,
             icon.size,
             self.value(),
             None,
@@ -442,7 +442,7 @@ mod tests {
         let target = RenderTarget::new(34.0, 34.0, 2.0);
         let png = |applet: &WorkspacesApplet, value: f64, skip_disc: bool| {
             HeadlessSurface::render_png(target, |canvas| {
-                applet.draw_at(canvas, 17.0, 17.0, 34.0, value, None, skip_disc);
+                applet.draw_at(canvas, (17.0, 17.0), 34.0, value, None, skip_disc);
             })
             .unwrap()
         };

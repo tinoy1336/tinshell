@@ -2,6 +2,18 @@
 
 use super::*;
 
+fn tool_mode_for_key(key: Key) -> Option<ToolMode> {
+    match key {
+        Key::Character('p') => Some(ToolMode::Freehand),
+        Key::Character('h') => Some(ToolMode::Highlight),
+        Key::Character('a') => Some(ToolMode::Arrow),
+        Key::Character('r') => Some(ToolMode::Rect),
+        Key::Character('e') => Some(ToolMode::Ellipse),
+        Key::Character('t') => Some(ToolMode::Text),
+        _ => None,
+    }
+}
+
 impl EditorWindow {
     /// Handle one key press. Returns a save or copy action for the app.
     pub fn key_down(
@@ -15,25 +27,8 @@ impl EditorWindow {
         }
         self.clear_tooltip();
         if self.text_popover.is_some() {
-            match key {
-                Key::Enter => {
-                    self.commit_text(config);
-                    return KeyCommand::None;
-                }
-                Key::Escape => {
-                    self.cancel_text();
-                    return KeyCommand::None;
-                }
-                _ => {
-                    if let Some(popover) = &mut self.text_popover {
-                        let mut clipboard = tinshell_ui::SystemTextClipboard;
-                        popover
-                            .input
-                            .handle_key_with_clipboard(&key, &modifiers, &mut clipboard);
-                    }
-                    return KeyCommand::None;
-                }
-            }
+            self.handle_text_popover_key(key, modifiers, config);
+            return KeyCommand::None;
         }
         if key == Key::Escape {
             if self.colour_popover_open || self.width_popover_open {
@@ -68,19 +63,30 @@ impl EditorWindow {
         if modifiers.ctrl || modifiers.alt || modifiers.shift || modifiers.super_key {
             return KeyCommand::None;
         }
-        let mode = match key {
-            Key::Character('p') => Some(ToolMode::Freehand),
-            Key::Character('h') => Some(ToolMode::Highlight),
-            Key::Character('a') => Some(ToolMode::Arrow),
-            Key::Character('r') => Some(ToolMode::Rect),
-            Key::Character('e') => Some(ToolMode::Ellipse),
-            Key::Character('t') => Some(ToolMode::Text),
-            _ => None,
-        };
-        if let Some(mode) = mode {
+        if let Some(mode) = tool_mode_for_key(key) {
             self.set_mode(mode);
         }
         KeyCommand::None
+    }
+
+    fn handle_text_popover_key(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+        config: &mut ConfigStore,
+    ) {
+        match key {
+            Key::Enter => self.commit_text(config),
+            Key::Escape => self.cancel_text(),
+            _ => {
+                if let Some(popover) = &mut self.text_popover {
+                    let mut clipboard = tinshell_ui::SystemTextClipboard;
+                    popover
+                        .input
+                        .handle_key_with_clipboard(&key, &modifiers, &mut clipboard);
+                }
+            }
+        }
     }
 
     /// Save the newest image and strokes to the working path or derived path.

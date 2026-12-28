@@ -110,14 +110,14 @@ fn deferred_restore_keeps_paused_metadata_without_loading_the_backend() {
         current: false,
         playing: false,
     };
-    pipeline.restore_deferred(
-        vec![entry("/tmp/user/a.mp3"), entry("/tmp/user/b.mp3")],
-        1,
-        Some(7.5),
-        42.0,
-        true,
-        1.5,
-    );
+    pipeline.restore_deferred(RestoreOptions {
+        playlist: vec![entry("/tmp/user/a.mp3"), entry("/tmp/user/b.mp3")],
+        playlist_pos: 1,
+        time_pos: Some(7.5),
+        volume: 42.0,
+        muted: true,
+        rate: 1.5,
+    });
     assert!(pipeline.restore_pending());
     assert!(
         backend.borrow().loads.is_empty(),

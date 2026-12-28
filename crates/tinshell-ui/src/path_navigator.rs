@@ -462,7 +462,6 @@ pub fn draw_path_navigator(
     drawn
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_path_segment_text(
     canvas: &Canvas,
     strip: Rect,

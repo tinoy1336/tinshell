@@ -206,7 +206,6 @@ impl<'a> Canvas<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_outset_corners(
     cr: &Context,
     box_rect: &Rect,
@@ -240,17 +239,12 @@ fn draw_outset_corners(
         } else {
             draw_gsk_shadow_corner(
                 cr,
-                box_rect,
-                corner_radii,
-                radius,
-                clip_radius as i32,
-                geometry.radius,
-                shadow.colour,
-                &drawn,
-                geometry.x,
-                geometry.y,
-                geometry.sx,
-                geometry.sy,
+                &ShadowCorner {
+                    geometry,
+                    corner_radius: geometry.radius,
+                    colour: shadow.colour,
+                    radius,
+                },
             );
         }
         let _ = cr.restore();
@@ -437,21 +431,22 @@ fn apply_current_scale(cr: &Context, x_scale: &mut f64, y_scale: &mut f64) {
     *y_scale *= sy.abs();
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_gsk_shadow_corner(
-    cr: &Context,
-    box_rect: &Rect,
-    corner_radii: [f64; 4],
-    radius: f64,
-    _clip_radius: i32,
+#[derive(Clone, Copy)]
+struct ShadowCorner {
+    geometry: OutsetCornerGeometry,
     corner_radius: f64,
     colour: Paint,
-    drawn: &IRect,
-    x: f64,
-    y: f64,
-    sx: f64,
-    sy: f64,
-) {
+    radius: f64,
+}
+
+fn draw_gsk_shadow_corner(cr: &Context, corner: &ShadowCorner) {
+    let ShadowCorner {
+        geometry,
+        corner_radius,
+        colour,
+        radius,
+    } = *corner;
+    let drawn = geometry.drawn;
     let clip_radius = blur_compute_pixels(radius);
     cr.rectangle(
         f64::from(drawn.x),
@@ -501,12 +496,11 @@ fn draw_gsk_shadow_corner(
     }
     let pattern = cairo::SurfacePattern::create(&mask);
     let mut matrix = cairo::Matrix::identity();
-    matrix.scale(sx, sy);
-    matrix.translate(-x, -y);
+    matrix.scale(geometry.sx, geometry.sy);
+    matrix.translate(-geometry.x, -geometry.y);
     pattern.set_matrix(matrix);
     cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
     let _ = cr.mask(&pattern);
-    let _ = (box_rect, corner_radii);
 }
 
 fn draw_gsk_shadow(
@@ -676,6 +670,7 @@ fn blur_xspan(row: &mut [u8], tmp: &mut [u8], width: usize, d: usize, shift: i32
     row.copy_from_slice(&tmp[..width]);
 }
 
+#[derive(Clone, Copy)]
 struct OutsetCornerGeometry {
     drawn: IRect,
     radius: f64,

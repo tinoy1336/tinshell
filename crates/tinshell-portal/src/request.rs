@@ -24,6 +24,19 @@ pub type WakeNotifier = Arc<dyn Fn() + Send + Sync>;
 /// Compositor focus callback for duplicate chooser requests.
 pub type FocusHook = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Parent window and title supplied by one portal request.
+pub struct RequestWindow {
+    pub parent_window: String,
+    pub title: String,
+}
+
+/// Destination and serial of one D-Bus method call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyTarget {
+    pub destination: String,
+    pub reply_serial: u32,
+}
+
 /// One queued method reply to send on the bus.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedReply {
@@ -130,18 +143,23 @@ impl PortalBackend {
 
     /// Start one FileChooser request. A duplicate or invalid handle answers
     /// code 2 immediately, like a failed Request object registration.
-    #[allow(clippy::too_many_arguments)]
     pub fn start_request(
         &mut self,
         mode: ChooserMode,
         handle: String,
         app_id: String,
-        parent_window: String,
-        title: String,
+        window_info: RequestWindow,
         options: &BTreeMap<String, DbusValue>,
-        destination: String,
-        reply_serial: u32,
+        target: ReplyTarget,
     ) -> Result<(), BackendError> {
+        let RequestWindow {
+            parent_window,
+            title,
+        } = window_info;
+        let ReplyTarget {
+            destination,
+            reply_serial,
+        } = target;
         if !valid_object_path(&handle) || self.active.contains_key(&handle) {
             self.replies.push(QueuedReply {
                 destination,
@@ -337,11 +355,16 @@ mod tests {
                 ChooserMode::OpenFile,
                 HANDLE.to_string(),
                 "app".to_string(),
-                "".to_string(),
-                "Pick a file".to_string(),
+                crate::request::RequestWindow {
+                    parent_window: "".to_string(),
+
+                    title: "Pick a file".to_string(),
+                },
                 &options(&home),
-                ":1.9".to_string(),
-                41,
+                ReplyTarget {
+                    destination: ":1.9".to_string(),
+                    reply_serial: 41,
+                },
             )
             .unwrap();
         assert!(backend.take_replies().is_empty());
@@ -383,11 +406,16 @@ mod tests {
                 ChooserMode::OpenFile,
                 HANDLE.to_string(),
                 "app".to_string(),
-                "".to_string(),
-                "".to_string(),
+                crate::request::RequestWindow {
+                    parent_window: "".to_string(),
+
+                    title: "".to_string(),
+                },
                 &options(&home),
-                ":1.7".to_string(),
-                12,
+                ReplyTarget {
+                    destination: ":1.7".to_string(),
+                    reply_serial: 12,
+                },
             )
             .unwrap();
         assert!(backend.close_handle(HANDLE));
@@ -410,11 +438,16 @@ mod tests {
                     ChooserMode::OpenFile,
                     handle.to_string(),
                     "app".to_string(),
-                    "".to_string(),
-                    "".to_string(),
+                    crate::request::RequestWindow {
+                        parent_window: "".to_string(),
+
+                        title: "".to_string(),
+                    },
                     &options(&home),
-                    ":1.3".to_string(),
-                    5,
+                    ReplyTarget {
+                        destination: ":1.3".to_string(),
+                        reply_serial: 5,
+                    },
                 )
                 .unwrap();
         }
@@ -431,11 +464,16 @@ mod tests {
                 ChooserMode::SaveFile,
                 HANDLE.to_string(),
                 "app".to_string(),
-                "".to_string(),
-                "".to_string(),
+                crate::request::RequestWindow {
+                    parent_window: "".to_string(),
+
+                    title: "".to_string(),
+                },
                 &options(&home),
-                ":1.3".to_string(),
-                6,
+                ReplyTarget {
+                    destination: ":1.3".to_string(),
+                    reply_serial: 6,
+                },
             )
             .unwrap();
         let replies = backend.take_replies();
@@ -460,11 +498,16 @@ mod tests {
                 ChooserMode::OpenFile,
                 handle.to_string(),
                 "app".to_string(),
-                "".to_string(),
-                "".to_string(),
+                crate::request::RequestWindow {
+                    parent_window: "".to_string(),
+
+                    title: "".to_string(),
+                },
                 &options(&home),
-                ":1.1".to_string(),
-                2,
+                ReplyTarget {
+                    destination: ":1.1".to_string(),
+                    reply_serial: 2,
+                },
             )
             .unwrap();
         let window = backend.window(handle).unwrap();
@@ -492,11 +535,16 @@ mod tests {
                 ChooserMode::OpenFile,
                 HANDLE.to_string(),
                 "app".to_string(),
-                "".to_string(),
-                "from argument".to_string(),
+                crate::request::RequestWindow {
+                    parent_window: "".to_string(),
+
+                    title: "from argument".to_string(),
+                },
                 &opts,
-                ":1.1".to_string(),
-                2,
+                ReplyTarget {
+                    destination: ":1.1".to_string(),
+                    reply_serial: 2,
+                },
             )
             .unwrap();
         let window = backend.window(HANDLE).unwrap();
@@ -525,11 +573,16 @@ mod tests {
                 ChooserMode::SaveFile,
                 handle.to_string(),
                 "app".to_string(),
-                String::new(),
-                "Save File".to_string(),
+                crate::request::RequestWindow {
+                    parent_window: String::new(),
+
+                    title: "Save File".to_string(),
+                },
                 &opts,
-                ":1.9".to_string(),
-                41,
+                ReplyTarget {
+                    destination: ":1.9".to_string(),
+                    reply_serial: 41,
+                },
             )
             .unwrap();
         assert!(backend.window_mut(handle).unwrap().try_accept());
@@ -545,11 +598,16 @@ mod tests {
                 ChooserMode::OpenFile,
                 "/org/freedesktop/portal/desktop/request/1_2/columns".to_string(),
                 "app".to_string(),
-                String::new(),
-                "Open File".to_string(),
+                crate::request::RequestWindow {
+                    parent_window: String::new(),
+
+                    title: "Open File".to_string(),
+                },
                 &options(&home),
-                ":1.9".to_string(),
-                42,
+                ReplyTarget {
+                    destination: ":1.9".to_string(),
+                    reply_serial: 42,
+                },
             )
             .unwrap();
         let opened = "/org/freedesktop/portal/desktop/request/1_2/columns";
@@ -565,11 +623,16 @@ mod tests {
                 ChooserMode::OpenFile,
                 "/org/freedesktop/portal/desktop/request/1_2/columns2".to_string(),
                 "app".to_string(),
-                String::new(),
-                "Open File".to_string(),
+                crate::request::RequestWindow {
+                    parent_window: String::new(),
+
+                    title: "Open File".to_string(),
+                },
                 &options(&home),
-                ":1.9".to_string(),
-                43,
+                ReplyTarget {
+                    destination: ":1.9".to_string(),
+                    reply_serial: 43,
+                },
             )
             .unwrap();
         let reopened = backend
@@ -594,11 +657,16 @@ mod tests {
                 ChooserMode::OpenFile,
                 HANDLE.to_string(),
                 "app".to_string(),
-                String::new(),
-                "Open media".to_string(),
+                crate::request::RequestWindow {
+                    parent_window: String::new(),
+
+                    title: "Open media".to_string(),
+                },
                 &options(&home),
-                ":1.9".to_string(),
-                41,
+                ReplyTarget {
+                    destination: ":1.9".to_string(),
+                    reply_serial: 41,
+                },
             )
             .unwrap();
         backend
@@ -606,11 +674,16 @@ mod tests {
                 ChooserMode::OpenFile,
                 "/org/freedesktop/portal/desktop/request/1_2/token2".to_string(),
                 "app".to_string(),
-                String::new(),
-                "Open media".to_string(),
+                crate::request::RequestWindow {
+                    parent_window: String::new(),
+
+                    title: "Open media".to_string(),
+                },
                 &options(&home),
-                ":1.9".to_string(),
-                42,
+                ReplyTarget {
+                    destination: ":1.9".to_string(),
+                    reply_serial: 42,
+                },
             )
             .unwrap();
         assert_eq!(backend.active_handles(), vec![HANDLE.to_string()]);
@@ -624,11 +697,16 @@ mod tests {
                 ChooserMode::SaveFile,
                 "/org/freedesktop/portal/desktop/request/1_2/token3".to_string(),
                 "app".to_string(),
-                String::new(),
-                "Save File".to_string(),
+                crate::request::RequestWindow {
+                    parent_window: String::new(),
+
+                    title: "Save File".to_string(),
+                },
                 &options(&home),
-                ":1.9".to_string(),
-                43,
+                ReplyTarget {
+                    destination: ":1.9".to_string(),
+                    reply_serial: 43,
+                },
             )
             .unwrap();
         assert_eq!(backend.active_handles(), vec![HANDLE.to_string()]);

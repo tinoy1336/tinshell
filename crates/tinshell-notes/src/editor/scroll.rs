@@ -36,18 +36,20 @@ impl NoteEditor {
 
     /// Record one axis input and apply its immediate delta. Wheel input cancels
     /// any glide and stays stepwise; touchpad input samples velocity.
-    #[allow(clippy::too_many_arguments)]
     pub fn flick_input(
         &mut self,
-        dx: f64,
-        dy: f64,
-        source: ScrollSource,
-        stop: bool,
-        timestamp_ms: u64,
+        sample: FlickSample,
         content_height: f64,
         viewport_height: f64,
         now_ms: u64,
     ) -> bool {
+        let FlickSample {
+            dx,
+            dy,
+            source,
+            stop,
+            timestamp_ms,
+        } = sample;
         self.flick.input(dx, dy, source, stop, timestamp_ms);
         if dy != 0.0 {
             self.scroll_by_at(dy, content_height, viewport_height, now_ms)

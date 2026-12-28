@@ -4,18 +4,19 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use tinshell_app::session::workspace_focus_dispatch;
 
 use cairo::ImageSurface;
 use tinshell_app::session::{
-    CloseMode, HYPR_COMMAND_TIMEOUT, HyprlandBridge, PlacementConfig, PlacementContext,
-    PlacementTracker, PlacementWindow, PlacementWorkspace, STATE_WRITE_DEBOUNCE_MS, SystemHyprland,
-    WindowGeometry, WindowRecord, WindowSession, map_rule_code_named, path_exists,
-    resolve_placement, run_bounded, unique_restore_rule_name,
+    CLOSED_STACK_MAX, CloseMode, HYPR_COMMAND_TIMEOUT, HyprlandBridge, PlacementConfig,
+    PlacementContext, PlacementTracker, PlacementWindow, PlacementWorkspace,
+    STATE_WRITE_DEBOUNCE_MS, SystemHyprland, WindowGeometry, WindowRecord, WindowSession,
+    map_rule_code_named, path_exists, resolve_placement, run_bounded, unique_restore_rule_name,
 };
 use tinshell_app::{
-    AppEnv, AppError, AxisSource, CommandRegistry, ConfigApp, DragStartRequest, LazyAppSpec,
-    OutputEvent, OutputInfo, PointerKind, Service, ServiceError, ServiceHooks, WindowApplication,
-    WindowBinding, WindowEvent, register_config_commands,
+    AppEnv, AppError, CommandRegistry, ConfigApp, DragStartRequest, LazyAppSpec, OutputEvent,
+    OutputInfo, PointerKind, Service, ServiceError, ServiceHooks, WindowApplication, WindowBinding,
+    WindowEvent, register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_log::{Logger, Sink};
@@ -24,7 +25,6 @@ use tinshell_services::portal::{
     FileChooserPrompt, FileChooserPromptRequest, FileChooserPromptResult, FileFilter,
     FileFilterRule, OpenFileRequest, SaveFileRequest, spawn_file_chooser_prompt,
 };
-use tinshell_ui::scroll::ScrollSource;
 use tinshell_ui::{Key, Modifiers};
 use tinshell_window::WindowAppId;
 
@@ -48,8 +48,6 @@ use crate::window::resolve_target;
 
 /// Cadence for sampling compositor window geometry while editors are open.
 const SESSION_POLL_MS: u64 = 2000;
-/// Closed-window reopen stack cap.
-const CLOSED_STACK_MAX: usize = 20;
 /// Poll cadence while a portal file prompt is open.
 const PROMPT_POLL_MS: u64 = 20;
 
@@ -148,16 +146,6 @@ fn drop_error_flash(error: &str) -> &'static str {
     }
 }
 
-/// Focus the workspace a reopened editor was placed on.
-fn workspace_focus_dispatch(workspace: f64) -> String {
-    let number = if workspace.is_finite() && workspace.fract() == 0.0 {
-        format!("{}", workspace as i64)
-    } else {
-        format!("{workspace}")
-    };
-    format!("hl.dsp.focus({{ workspace = {number} }})")
-}
-
 /// Declare saved workspaces missing from the compositor so a reopened editor
 /// keeps its own workspace instead of clamping to the active one.
 fn with_saved_workspaces(
@@ -186,15 +174,6 @@ fn with_saved_workspaces(
         }
     }
     context
-}
-
-fn map_axis_source(source: AxisSource) -> ScrollSource {
-    match source {
-        AxisSource::Wheel => ScrollSource::Wheel,
-        AxisSource::Finger => ScrollSource::Finger,
-        AxisSource::Continuous => ScrollSource::Continuous,
-        AxisSource::Unknown => ScrollSource::Unknown,
-    }
 }
 
 fn parse_workspaces(raw: &str) -> Vec<PlacementWorkspace> {
@@ -298,6 +277,17 @@ fn default_effects(deployment: Deployment) -> Box<dyn SideEffects> {
 }
 
 /// One annotate instance: config, colour history, editors and side effects.
+/// One pointer event routed to an editor window.
+struct EditorPointerEvent<'a> {
+    id: u64,
+    index: usize,
+    kind: PointerKind,
+    x: f64,
+    y: f64,
+    modifiers: &'a tinshell_app::KeyModifiers,
+    serial: Option<u32>,
+}
+
 pub struct AnnotateApp {
     pub env: AppEnv,
     pub config: ConfigStore,
@@ -426,17 +416,16 @@ impl AnnotateApp {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn handle_editor_pointer_event(
-        &mut self,
-        id: u64,
-        index: usize,
-        kind: PointerKind,
-        x: f64,
-        y: f64,
-        modifiers: &tinshell_app::KeyModifiers,
-        serial: Option<u32>,
-    ) {
+    fn handle_editor_pointer_event(&mut self, event: EditorPointerEvent<'_>) {
+        let EditorPointerEvent {
+            id,
+            index,
+            kind,
+            x,
+            y,
+            modifiers,
+            serial,
+        } = event;
         let (width, height) = self.editors[index].mapped_size(&self.config);
 
         match kind {
@@ -537,7 +526,7 @@ impl AnnotateApp {
                 self.editors[index].flick_scroll_tools(
                     dx,
                     dy,
-                    map_axis_source(source),
+                    tinshell_ui::scroll::ScrollSource::from(source),
                     stop,
                     timestamp_ms,
                     width,
@@ -1299,6 +1288,77 @@ impl AnnotateApp {
         id
     }
 
+    fn spawn_restored_editor(
+        &mut self,
+        record: WindowRecord,
+        payload: AnnotateWindowPayload,
+        base: String,
+        title: String,
+        now_ms: u64,
+    ) -> bool {
+        let Some((load_path, from_working)) = resolve_restore_image(&payload) else {
+            return false;
+        };
+        let id = self.allocate_restore_id(&record.key);
+        let mut payload = payload;
+        if from_working {
+            let path_text = load_path.to_string_lossy().into_owned();
+            payload.source_path = Some(path_text.clone());
+            payload.image_path = Some(path_text.clone());
+            payload.working_path = Some(path_text);
+            payload.strokes.clear();
+            payload.redo_stack.clear();
+            payload.undo_steps.clear();
+            payload.redo_steps.clear();
+            payload.dirty = false;
+        }
+        let job = match PendingImageLoad::spawn_path(id, load_path.clone()) {
+            Ok(job) => job,
+            Err(error) => {
+                self.logger.log(&format!("restore load refused — {error}"));
+                return false;
+            }
+        };
+        let width = payload.width.unwrap_or(record.geometry.w).max(1.0);
+        let height = payload.height.unwrap_or(record.geometry.h).max(1.0);
+        let mut editor = EditorWindow::new(id, &self.config, &mut self.state);
+        editor.begin_loading(&load_path);
+        editor.configure(width.round() as u32, height.round() as u32);
+        editor.set_title_base(base.clone());
+        editor.set_display_title(title.clone());
+        editor.present();
+        let key = format!("annotate-{id}");
+        self.editors.push(editor);
+        self.placement
+            .track_window(&key, title.clone(), None, now_ms);
+        if let Some(mut geometry) = self.placement.geometry(&key).cloned() {
+            geometry.w = width;
+            geometry.h = height;
+            self.placement.set_geometry(key, geometry);
+        } else {
+            self.placement.set_geometry(
+                key,
+                WindowGeometry::new(record.geometry.x, record.geometry.y, width, height),
+            );
+        }
+        self.prepare_loading_interaction_ui(id);
+        self.loads.insert(
+            id,
+            PendingLoad {
+                job,
+                kind: PendingLoadKind::Restore {
+                    payload: Box::new(payload),
+                    base,
+                    title,
+                    width,
+                    reopen: false,
+                },
+            },
+        );
+        self.arm_loading_clock();
+        true
+    }
+
     /// Restore recorded editors once. Missing images are pruned; saved
     /// placement clamps through the shared output and workspace context.
     pub fn restore_once(&mut self, now_ms: u64) {
@@ -1383,68 +1443,9 @@ impl AnnotateApp {
             &self.placement_context,
         );
         for (record, payload, base, title) in prepared {
-            let Some((load_path, from_working)) = resolve_restore_image(&payload) else {
+            if !self.spawn_restored_editor(record, payload, base, title, now_ms) {
                 pruned = true;
-                continue;
-            };
-            let id = self.allocate_restore_id(&record.key);
-            let mut payload = payload;
-            if from_working {
-                let path_text = load_path.to_string_lossy().into_owned();
-                payload.source_path = Some(path_text.clone());
-                payload.image_path = Some(path_text.clone());
-                payload.working_path = Some(path_text);
-                payload.strokes.clear();
-                payload.redo_stack.clear();
-                payload.undo_steps.clear();
-                payload.redo_steps.clear();
-                payload.dirty = false;
             }
-            let job = match PendingImageLoad::spawn_path(id, load_path.clone()) {
-                Ok(job) => job,
-                Err(error) => {
-                    self.logger.log(&format!("restore load refused — {error}"));
-                    pruned = true;
-                    continue;
-                }
-            };
-            let width = payload.width.unwrap_or(record.geometry.w).max(1.0);
-            let height = payload.height.unwrap_or(record.geometry.h).max(1.0);
-            let mut editor = EditorWindow::new(id, &self.config, &mut self.state);
-            editor.begin_loading(&load_path);
-            editor.configure(width.round() as u32, height.round() as u32);
-            editor.set_title_base(base.clone());
-            editor.set_display_title(title.clone());
-            editor.present();
-            let key = format!("annotate-{id}");
-            self.editors.push(editor);
-            self.placement
-                .track_window(&key, title.clone(), None, now_ms);
-            if let Some(mut geometry) = self.placement.geometry(&key).cloned() {
-                geometry.w = width;
-                geometry.h = height;
-                self.placement.set_geometry(key, geometry);
-            } else {
-                self.placement.set_geometry(
-                    key,
-                    WindowGeometry::new(record.geometry.x, record.geometry.y, width, height),
-                );
-            }
-            self.prepare_loading_interaction_ui(id);
-            self.loads.insert(
-                id,
-                PendingLoad {
-                    job,
-                    kind: PendingLoadKind::Restore {
-                        payload: Box::new(payload),
-                        base,
-                        title,
-                        width,
-                        reopen: false,
-                    },
-                },
-            );
-            self.arm_loading_clock();
         }
         self.active_key = active.filter(|key| {
             self.editors
@@ -2320,7 +2321,15 @@ impl WindowApplication for AnnotateApp {
                 serial,
                 ..
             } => {
-                self.handle_editor_pointer_event(id, index, *kind, *x, *y, modifiers, *serial);
+                self.handle_editor_pointer_event(EditorPointerEvent {
+                    id,
+                    index,
+                    kind: *kind,
+                    x: *x,
+                    y: *y,
+                    modifiers,
+                    serial: *serial,
+                });
             }
             WindowEvent::DndDrop { paths, .. } => {
                 self.pending_drag_start = None;

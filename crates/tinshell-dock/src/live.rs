@@ -116,6 +116,18 @@ fn snap_value(key: &str, value: f64) -> f64 {
     clamped.round().clamp(0.0, 100.0)
 }
 
+/// One backend reading plus the panel state it lands in.
+pub struct ReadingUpdate<'a> {
+    pub reading: f64,
+    pub muted: bool,
+    pub available: bool,
+    pub kind: &'a str,
+    pub now_ms: f64,
+    pub config: &'a DockConfig,
+    pub panel_open: bool,
+    pub panel_closing: bool,
+}
+
 impl LiveApplet {
     pub fn new(
         key: &str,
@@ -311,18 +323,17 @@ impl LiveApplet {
     }
 
     /// Apply a fresh reading from the backend.
-    #[allow(clippy::too_many_arguments)]
-    pub fn apply_reading(
-        &mut self,
-        reading: f64,
-        muted: bool,
-        available: bool,
-        kind: &str,
-        now_ms: f64,
-        config: &DockConfig,
-        panel_open: bool,
-        panel_closing: bool,
-    ) {
+    pub fn apply_reading(&mut self, update: &ReadingUpdate<'_>) {
+        let ReadingUpdate {
+            reading,
+            muted,
+            available,
+            kind,
+            now_ms,
+            config,
+            panel_open,
+            panel_closing,
+        } = *update;
         let reading = if self.key == APPLET_VOLUME {
             clamp_volume(reading)
         } else {

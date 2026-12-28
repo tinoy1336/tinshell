@@ -626,26 +626,37 @@ fn draw_entry(canvas: &Canvas, natural: &Natural, window: &LauncherWindow, store
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_preview_row(
-    canvas: &Canvas,
+struct PreviewRowSpec<'a, 'b> {
+    canvas: &'a Canvas<'b>,
     row_y: f64,
     content_w: f64,
     row_h: f64,
-    title: &str,
-    description: &str,
-    icon: Option<&str>,
-    store: &ConfigStore,
-) {
+    title: &'a str,
+    description: &'a str,
+    icon: Option<&'a str>,
+    store: &'a ConfigStore,
+}
+
+fn draw_preview_row(spec: PreviewRowSpec<'_, '_>) {
+    let PreviewRowSpec {
+        canvas,
+        row_y,
+        content_w,
+        row_h,
+        title,
+        description,
+        icon,
+        store,
+    } = spec;
     fill_rounded(
         canvas,
         Rect::new(0.0, row_y, content_w, row_h),
         12.0,
         SELECTED,
     );
-    if let Some(icon) = icon.and_then(|name| crate::svg_icon::lookup(name, 16)) {
+    if let Some(icon) = icon.and_then(|name| tinshell_ui::icon::lookup_svg_icon(name, 16)) {
         let icon_y = row_y + ((row_h - 16.0) / 2.0).max(0.0).floor();
-        crate::svg_icon::draw_icon(canvas, Rect::new(12.0, icon_y, 16.0, 16.0), &icon);
+        tinshell_ui::icon::draw_svg_icon(canvas, Rect::new(12.0, icon_y, 16.0, 16.0), &icon);
     }
     let text_w = (content_w - PREVIEW_TEXT_INSET).max(1.0);
     let title_cap = label_cap_width(content_w, CAP_PX_TITLE, 50.0).min(text_w);
@@ -672,27 +683,40 @@ fn draw_preview_row(
     let _ = store;
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_result_row(
-    canvas: &Canvas,
+struct ResultRowSpec<'a, 'b> {
+    canvas: &'a Canvas<'b>,
     row_y: f64,
     content_w: f64,
-    title: &str,
-    description: &str,
+    title: &'a str,
+    description: &'a str,
     selected: bool,
-    icon: Option<&str>,
+    icon: Option<&'a str>,
     prime_run: bool,
     prime_green: bool,
-    store: &ConfigStore,
-) {
+    store: &'a ConfigStore,
+}
+
+fn draw_result_row(spec: ResultRowSpec<'_, '_>) {
+    let ResultRowSpec {
+        canvas,
+        row_y,
+        content_w,
+        title,
+        description,
+        selected,
+        icon,
+        prime_run,
+        prime_green,
+        store,
+    } = spec;
     fill_rounded(
         canvas,
         Rect::new(0.0, row_y, content_w, ROW_H),
         12.0,
         if selected { SELECTED } else { wash(store) },
     );
-    if let Some(icon) = icon.and_then(|name| crate::svg_icon::lookup(name, 16)) {
-        crate::svg_icon::draw_icon(canvas, Rect::new(12.0, row_y + 13.0, 16.0, 16.0), &icon);
+    if let Some(icon) = icon.and_then(|name| tinshell_ui::icon::lookup_svg_icon(name, 16)) {
+        tinshell_ui::icon::draw_svg_icon(canvas, Rect::new(12.0, row_y + 13.0, 16.0, 16.0), &icon);
     }
     if prime_run {
         let bytes: &[u8] = if prime_green {
@@ -821,21 +845,36 @@ fn draw_emoji_glyph(
     tinshell_ui::image::paint_image_region(canvas, &surface, source, dest, 1.0);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_emoji_section(
-    canvas: &Canvas,
-    store: &ConfigStore,
+struct EmojiSectionSpec<'a, 'b> {
+    canvas: &'a Canvas<'b>,
+    store: &'a ConfigStore,
     section: Rect,
-    title: &str,
-    entries: &[EmojiEntry],
+    title: &'a str,
+    entries: &'a [EmojiEntry],
     selected: bool,
     grid_selected: bool,
     selected_index: usize,
     scroll_row: usize,
     hovered_emoji: Option<usize>,
-    pending_glyphs: &[String],
+    pending_glyphs: &'a [String],
     legacy_reference: bool,
-) {
+}
+
+fn draw_emoji_section(spec: EmojiSectionSpec<'_, '_>) {
+    let EmojiSectionSpec {
+        canvas,
+        store,
+        section,
+        title,
+        entries,
+        selected,
+        grid_selected,
+        selected_index,
+        scroll_row,
+        hovered_emoji,
+        pending_glyphs,
+        legacy_reference,
+    } = spec;
     fill_rounded(
         canvas,
         section,
@@ -976,46 +1015,46 @@ pub fn paint(
         let selected = slot.index == window.selected;
         if slot.emoji {
             let title = row.title.clone();
-            draw_emoji_section(
+            draw_emoji_section(EmojiSectionSpec {
                 canvas,
                 store,
-                Rect::new(slot.rect.x, row_y, slot.rect.width, slot.rect.height),
-                &title,
-                &row.emoji_entries,
+                section: Rect::new(slot.rect.x, row_y, slot.rect.width, slot.rect.height),
+                title: &title,
+                entries: &row.emoji_entries,
                 selected,
-                selected && window.emoji_grid_active(),
-                window.emoji_selected,
-                window.emoji_scroll_row,
-                window.hovered_emoji,
-                &window.pending_glyphs,
-                window.v1_reference_glyphs,
-            );
+                grid_selected: selected && window.emoji_grid_active(),
+                selected_index: window.emoji_selected,
+                scroll_row: window.emoji_scroll_row,
+                hovered_emoji: window.hovered_emoji,
+                pending_glyphs: &window.pending_glyphs,
+                legacy_reference: window.v1_reference_glyphs,
+            });
         } else if row.preview {
-            draw_preview_row(
+            draw_preview_row(PreviewRowSpec {
                 canvas,
                 row_y,
-                slot.rect.width,
-                slot.rect.height,
-                &row.title,
-                row.description.as_deref().unwrap_or(""),
-                row.icon.as_deref(),
+                content_w: slot.rect.width,
+                row_h: slot.rect.height,
+                title: &row.title,
+                description: row.description.as_deref().unwrap_or(""),
+                icon: row.icon.as_deref(),
                 store,
-            );
+            });
         } else {
             let prime_green =
                 (selected && window.ctrl_held) || window.hovered_prime == Some(slot.index);
-            draw_result_row(
+            draw_result_row(ResultRowSpec {
                 canvas,
                 row_y,
-                slot.rect.width,
-                &row.title,
-                row.description.as_deref().unwrap_or(""),
+                content_w: slot.rect.width,
+                title: &row.title,
+                description: row.description.as_deref().unwrap_or(""),
                 selected,
-                row.icon.as_deref(),
-                row.run_prime.is_some(),
+                icon: row.icon.as_deref(),
+                prime_run: row.run_prime.is_some(),
                 prime_green,
                 store,
-            );
+            });
         }
     }
     let _ = cr.restore();

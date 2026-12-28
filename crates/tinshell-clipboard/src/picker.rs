@@ -101,15 +101,25 @@ fn hash_measure_key(
     hash
 }
 
-#[allow(clippy::too_many_arguments)]
-fn cached_metrics(
-    text: &str,
-    family: &str,
+struct TextMetricSpec<'a> {
+    text: &'a str,
+    family: &'a str,
     size: f64,
     width: Option<f64>,
     ellipsize: bool,
+}
+
+fn cached_metrics(
+    spec: TextMetricSpec<'_>,
     compute: impl FnOnce() -> LayoutMetrics,
 ) -> LayoutMetrics {
+    let TextMetricSpec {
+        text,
+        family,
+        size,
+        width,
+        ellipsize,
+    } = spec;
     let size_bits = size.to_bits();
     let width_bits = width.map(f64::to_bits).unwrap_or(0);
     let width_some = width.is_some();
@@ -1035,14 +1045,14 @@ fn compute_layout_with_rows(state: &PickerRenderState<'_>) -> (PickerLayout, Vec
             row_height,
         );
         cursor_y += row_height;
-        let layout_row = layout_picker_row(
+        let layout_row = layout_picker_row(PickerRowSpec {
             state,
             index,
             row,
             natural_rect,
-            &timestamp_labels[index],
+            timestamp_label: &timestamp_labels[index],
             natural_viewport,
-        );
+        });
         layout_rows.push(layout_row);
     }
     (
@@ -1063,15 +1073,24 @@ fn compute_layout_with_rows(state: &PickerRenderState<'_>) -> (PickerLayout, Vec
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn layout_picker_row(
-    state: &PickerRenderState<'_>,
+struct PickerRowSpec<'a> {
+    state: &'a PickerRenderState<'a>,
     index: usize,
-    row: &ClipboardEntry,
+    row: &'a ClipboardEntry,
     natural_rect: Rect,
-    timestamp_label: &str,
+    timestamp_label: &'a str,
     natural_viewport: Rect,
-) -> PickerRowLayout {
+}
+
+fn layout_picker_row(spec: PickerRowSpec<'_>) -> PickerRowLayout {
+    let PickerRowSpec {
+        state,
+        index,
+        row,
+        natural_rect,
+        timestamp_label,
+        natural_viewport,
+    } = spec;
     let image = row.mime == crate::store::EntryMime::Image;
     let inner_top = natural_rect.y + ROW_PADDING_V;
     let inner_height = (natural_rect.height - ROW_PADDING_V * 2.0).max(0.0);
@@ -1152,25 +1171,34 @@ fn layout_picker_row(
 }
 
 fn measure_natural(family: &str, size: f64, text: &str) -> f64 {
-    let metrics = cached_metrics(text, family, size, None, false, || {
-        let Ok((_surface, cr)) = Canvas::new_surface(1, 1) else {
-            return LayoutMetrics {
-                logical_x: 0.0,
-                logical_y: 0.0,
-                logical_width: text.chars().count() as f64 * size * MONO_ADVANCE_RATIO,
-                logical_height: size,
-                ink_x: 0.0,
-                ink_y: 0.0,
-                ink_width: 0.0,
-                ink_height: 0.0,
+    let metrics = cached_metrics(
+        TextMetricSpec {
+            text,
+            family,
+            size,
+            width: None,
+            ellipsize: false,
+        },
+        || {
+            let Ok((_surface, cr)) = Canvas::new_surface(1, 1) else {
+                return LayoutMetrics {
+                    logical_x: 0.0,
+                    logical_y: 0.0,
+                    logical_width: text.chars().count() as f64 * size * MONO_ADVANCE_RATIO,
+                    logical_height: size,
+                    ink_x: 0.0,
+                    ink_y: 0.0,
+                    ink_width: 0.0,
+                    ink_height: 0.0,
+                };
             };
-        };
-        let canvas = Canvas::new(&cr);
-        let mut style = TextStyle::new(size, Paint::from_rgb8(255, 255, 255, 1.0));
-        style.family = family.to_string();
-        let layout = canvas.pango_layout_logical(text, &style);
-        canvas.layout_metrics(&layout)
-    });
+            let canvas = Canvas::new(&cr);
+            let mut style = TextStyle::new(size, Paint::from_rgb8(255, 255, 255, 1.0));
+            style.family = family.to_string();
+            let layout = canvas.pango_layout_logical(text, &style);
+            canvas.layout_metrics(&layout)
+        },
+    );
     metrics.logical_width.ceil()
 }
 

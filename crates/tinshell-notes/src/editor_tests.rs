@@ -48,10 +48,12 @@ fn scratch(name: &str) -> Scratch {
 fn editor_at(scratch: &Scratch, name: &str, contents: &str) -> NoteEditor {
     let path = store::storage_dir(&scratch.paths, &scratch.store).join(name);
     NoteEditor::create(
-        &scratch.paths,
-        &scratch.store,
-        &scratch.state,
-        "notes-test",
+        EditorEnv {
+            paths: &scratch.paths,
+            store: &scratch.store,
+            state: &scratch.state,
+            instance: "notes-test",
+        },
         &path.to_string_lossy(),
         name,
         contents,
@@ -282,10 +284,12 @@ fn restore_gate_reveals_with_fade_opacity() {
     let scratch = scratch("gate");
     let path = store::storage_dir(&scratch.paths, &scratch.store).join("gate.md");
     let mut editor = NoteEditor::create(
-        &scratch.paths,
-        &scratch.store,
-        &scratch.state,
-        "notes-test",
+        EditorEnv {
+            paths: &scratch.paths,
+            store: &scratch.store,
+            state: &scratch.state,
+            instance: "notes-test",
+        },
         &path.to_string_lossy(),
         "gate.md",
         "x",
@@ -454,10 +458,12 @@ fn read_only_foreign_history_is_used_for_undo_but_never_written() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, "hello!").unwrap();
     let mut editor = NoteEditor::create(
-        &scratch.paths,
-        &scratch.store,
-        &scratch.state,
-        "notes-test",
+        EditorEnv {
+            paths: &scratch.paths,
+            store: &scratch.store,
+            state: &scratch.state,
+            instance: "notes-test",
+        },
         &path_string,
         "shared.md",
         "hello!",
@@ -509,10 +515,10 @@ fn save_as_write_failure_keeps_named_target_and_does_not_notify() {
 
 #[test]
 fn encode_prompt_and_chain_status_helpers_are_consistent() {
-    assert_eq!(base64_encode(b""), "");
-    assert_eq!(base64_encode(b"f"), "Zg==");
-    assert_eq!(base64_encode(b"fo"), "Zm8=");
-    assert_eq!(base64_encode(b"foo"), "Zm9v");
+    assert_eq!(tinshell_app::base64::encode(b""), "");
+    assert_eq!(tinshell_app::base64::encode(b"f"), "Zg==");
+    assert_eq!(tinshell_app::base64::encode(b"fo"), "Zm8=");
+    assert_eq!(tinshell_app::base64::encode(b"foo"), "Zm9v");
     let _ = HistoryStatus::Loaded;
     assert_eq!(css_ease_out(0.0), 0.0);
     assert_eq!(css_ease_out(1.0), 1.0);
@@ -723,10 +729,12 @@ fn existing_large_single_line_note_open_skips_rewrite_and_defers_hidden_layout()
     entry.scroll_offset = Some(12.0);
     scratch.state.set_notes(&[entry]);
     let mut editor = NoteEditor::create(
-        &scratch.paths,
-        &scratch.store,
-        &scratch.state,
-        "notes-test",
+        EditorEnv {
+            paths: &scratch.paths,
+            store: &scratch.store,
+            state: &scratch.state,
+            instance: "notes-test",
+        },
         &path_string,
         "huge.md",
         contents,
@@ -809,10 +817,12 @@ fn moderate_note_with_assets_open_restores_state_and_renders_image_block() {
     entry.scroll_offset = Some(4.0);
     scratch.state.set_notes(&[entry]);
     let mut editor = NoteEditor::create(
-        &scratch.paths,
-        &scratch.store,
-        &scratch.state,
-        "notes-test",
+        EditorEnv {
+            paths: &scratch.paths,
+            store: &scratch.store,
+            state: &scratch.state,
+            instance: "notes-test",
+        },
         &path_string,
         "withpic.md",
         contents,

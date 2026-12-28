@@ -462,17 +462,28 @@ fn three_stacked_popups_size_to_content_and_hit_painted_rects() {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn live_entry(
-    style: &NotificationStyle,
-    app_name: &str,
-    app_icon: &str,
-    desktop_entry: Option<&str>,
-    summary: &str,
-    body: &str,
+struct LiveEntrySpec<'a> {
+    style: &'a NotificationStyle,
+    app_name: &'a str,
+    app_icon: &'a str,
+    desktop_entry: Option<&'a str>,
+    summary: &'a str,
+    body: &'a str,
     actions: Vec<NotificationAction>,
-    image: Option<&str>,
-) -> NotificationEntry {
+    image: Option<&'a str>,
+}
+
+fn live_entry(spec: LiveEntrySpec<'_>) -> NotificationEntry {
+    let LiveEntrySpec {
+        style,
+        app_name,
+        app_icon,
+        desktop_entry,
+        summary,
+        body,
+        actions,
+        image,
+    } = spec;
     let mut hints = std::collections::BTreeMap::new();
     if let Some(desktop) = desktop_entry {
         hints.insert(
@@ -587,7 +598,16 @@ fn live_notification_layout_matches_v1_metrics() {
         ),
     ];
     for (app, icon, desktop, summary, body, actions, image, (width, height)) in cases {
-        let entry = live_entry(&style, app, icon, desktop, summary, body, actions, image);
+        let entry = live_entry(LiveEntrySpec {
+            style: &style,
+            app_name: app,
+            app_icon: icon,
+            desktop_entry: desktop,
+            summary,
+            body,
+            actions,
+            image,
+        });
         let mut state = PopupSurfaceState::new();
         state.resolve_images(std::slice::from_ref(&entry), &style);
         state.reconcile(std::slice::from_ref(&entry), &style, now_ms - 200);

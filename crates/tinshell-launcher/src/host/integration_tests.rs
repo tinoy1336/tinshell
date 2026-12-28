@@ -12,8 +12,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
+use tinshell_app::AxisSource;
 use tinshell_app::{AppEnv, AppIdentity, WindowId};
 use tinshell_paths::{MapEnv, Paths};
+use tinshell_ui::Modifiers;
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 

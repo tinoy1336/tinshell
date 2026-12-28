@@ -14,58 +14,45 @@ pub(crate) struct TextLayoutKey {
     pub(crate) ellipsize: bool,
 }
 
+/// Text and style inputs for the shared text-layout cache.
+#[derive(Clone, Copy)]
+pub(crate) struct TextLayoutRequest<'a> {
+    pub(crate) family: &'a str,
+    pub(crate) text: &'a str,
+    pub(crate) size: f64,
+    pub(crate) colour: Paint,
+    pub(crate) weight: TextStyleWeight,
+    pub(crate) wrap_width: Option<f64>,
+    pub(crate) ellipsize: bool,
+}
+
 impl TextLayoutKey {
-    pub(super) fn hash_value(&self) -> u64 {
-        text_layout_hash(
-            &self.family,
-            &self.text,
-            self.size_bits,
-            self.weight,
-            self.colour,
-            self.wrap_bits,
-            self.ellipsize,
-        )
+    fn from_request(request: &TextLayoutRequest<'_>) -> Self {
+        Self {
+            text: request.text.to_string(),
+            family: request.family.to_string(),
+            size_bits: request.size.to_bits(),
+            weight: weight_bits(request.weight),
+            colour: paint_bits(request.colour),
+            wrap_bits: request.wrap_width.map(f64::to_bits),
+            ellipsize: request.ellipsize,
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn matches(
-        &self,
-        family: &str,
-        text: &str,
-        size_bits: u64,
-        weight: u8,
-        colour: [u64; 4],
-        wrap_bits: Option<u64>,
-        ellipsize: bool,
-    ) -> bool {
-        self.family == family
-            && self.text == text
-            && self.size_bits == size_bits
-            && self.weight == weight
-            && self.colour == colour
-            && self.wrap_bits == wrap_bits
-            && self.ellipsize == ellipsize
+    pub(super) fn hash_value(&self) -> u64 {
+        text_layout_hash(self)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn text_layout_hash(
-    family: &str,
-    text: &str,
-    size_bits: u64,
-    weight: u8,
-    colour: [u64; 4],
-    wrap_bits: Option<u64>,
-    ellipsize: bool,
-) -> u64 {
+pub(crate) fn text_layout_hash(key: &TextLayoutKey) -> u64 {
     let mut hasher = DefaultHasher::new();
-    family.hash(&mut hasher);
-    text.hash(&mut hasher);
-    size_bits.hash(&mut hasher);
-    weight.hash(&mut hasher);
-    colour.hash(&mut hasher);
-    wrap_bits.hash(&mut hasher);
-    ellipsize.hash(&mut hasher);
+    key.family.hash(&mut hasher);
+    key.text.hash(&mut hasher);
+    key.size_bits.hash(&mut hasher);
+    key.weight.hash(&mut hasher);
+    key.colour.hash(&mut hasher);
+    key.wrap_bits.hash(&mut hasher);
+    key.ellipsize.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -89,28 +76,12 @@ impl TextLayoutCache {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn get(
-        &self,
-        family: &str,
-        text: &str,
-        size_bits: u64,
-        weight: u8,
-        colour: [u64; 4],
-        wrap_bits: Option<u64>,
-        ellipsize: bool,
-    ) -> Option<Rc<CachedTextLayout>> {
-        let hash = text_layout_hash(
-            family, text, size_bits, weight, colour, wrap_bits, ellipsize,
-        );
+    pub(super) fn get(&self, key: &TextLayoutKey) -> Option<Rc<CachedTextLayout>> {
+        let hash = key.hash_value();
         self.entries.get(&hash).and_then(|bucket| {
             bucket
                 .iter()
-                .find(|(key, _)| {
-                    key.matches(
-                        family, text, size_bits, weight, colour, wrap_bits, ellipsize,
-                    )
-                })
+                .find(|(stored, _)| stored == key)
                 .map(|(_, value)| Rc::clone(value))
         })
     }
@@ -160,26 +131,12 @@ pub(crate) fn paint_bits(paint: Paint) -> [u64; 4] {
     ]
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cached_text_layout(
-    family: &str,
-    text: &str,
-    size: f64,
-    colour: Paint,
-    weight: TextStyleWeight,
-    wrap_width: Option<f64>,
-    ellipsize: bool,
+    request: TextLayoutRequest<'_>,
     build: impl FnOnce() -> (Layout, LayoutMetrics),
 ) -> Rc<CachedTextLayout> {
-    let size_bits = size.to_bits();
-    let weight = weight_bits(weight);
-    let colour = paint_bits(colour);
-    let wrap_bits = wrap_width.map(f64::to_bits);
-    if let Some(hit) = TEXT_LAYOUT_CACHE.with(|cache| {
-        cache.borrow().get(
-            family, text, size_bits, weight, colour, wrap_bits, ellipsize,
-        )
-    }) {
+    let key = TextLayoutKey::from_request(&request);
+    if let Some(hit) = TEXT_LAYOUT_CACHE.with(|cache| cache.borrow().get(&key)) {
         TEXT_LAYOUT_STATS.with(|stats| {
             let (hits, misses) = stats.get();
             stats.set((hits + 1, misses));
@@ -188,15 +145,6 @@ pub(crate) fn cached_text_layout(
     }
     let (layout, metrics) = build();
     let cached = Rc::new(CachedTextLayout { layout, metrics });
-    let key = TextLayoutKey {
-        text: text.to_string(),
-        family: family.to_string(),
-        size_bits,
-        weight,
-        colour,
-        wrap_bits,
-        ellipsize,
-    };
     TEXT_LAYOUT_CACHE.with(|cache| cache.borrow_mut().insert(key, Rc::clone(&cached)));
     TEXT_LAYOUT_STATS.with(|stats| {
         let (hits, misses) = stats.get();

@@ -12,14 +12,16 @@ pub(crate) fn draw_path_bar(
         let text_style = entry_text_style(PATH_FONT_SIZE, palette.ink);
         let _ = draw_shared_text_field(
             canvas,
-            inner,
             &window.path_input,
-            &text_style,
-            None,
-            window.focus == crate::window::Focus::Path,
-            window.caret_pulse.opacity(window.now_ms),
-            palette.accent,
-            palette.selection,
+            &TextFieldSpec {
+                rect: inner,
+                text_style: &text_style,
+                placeholder: None,
+                focused: window.focus == crate::window::Focus::Path,
+                caret_opacity: window.caret_pulse.opacity(window.now_ms),
+                caret_colour: palette.accent,
+                selection_colour: palette.selection,
+            },
         );
         return;
     }
@@ -66,19 +68,21 @@ pub(crate) fn draw_places(
     let _ = draw_places_rail_active(
         canvas,
         style,
-        rail,
-        &places,
-        window.places_scroll,
-        hover.place,
-        active,
-        PlacesPalette {
-            ink: palette.ink,
-            icon: palette.icon,
-            hover: palette.hover,
-            selection: palette.accent,
-            hairline: palette.hairline,
-            font_size: DEFAULT_FONT_SIZE,
+        PlacesRailSpec {
+            rail,
+            places: &places,
+            scroll: window.places_scroll,
+            hovered: hover.place,
+            palette: PlacesPalette {
+                ink: palette.ink,
+                icon: palette.icon,
+                hover: palette.hover,
+                selection: palette.accent,
+                hairline: palette.hairline,
+                font_size: DEFAULT_FONT_SIZE,
+            },
         },
+        active,
     );
 }
 
@@ -104,7 +108,13 @@ pub(crate) fn fitted_row_layout(
     (layout, metrics)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+pub(crate) struct ListingTextSizes {
+    pub(crate) icon: f64,
+    pub(crate) meta: f64,
+    pub(crate) body: f64,
+}
+
 pub(crate) fn draw_listing(
     canvas: &Canvas,
     window: &ChooserWindow,
@@ -112,9 +122,7 @@ pub(crate) fn draw_listing(
     style: &mut UiStyle,
     palette: ChooserPalette,
     hover: &ChooserHover,
-    icon_size: f64,
-    meta_size: f64,
-    body_size: f64,
+    sizes: ListingTextSizes,
 ) {
     let columns = layout.columns;
     let rows = window.visible_entries();
@@ -141,24 +149,23 @@ pub(crate) fn draw_listing(
         size: columns.column(SortKey::Size),
         modified: columns.column(SortKey::Modified),
     };
-    for (index, entry) in rows.iter().enumerate() {
-        let row = layout.row_rect(index, scroll);
-        if row.bottom() < clip_top || row.y > clip_bottom {
-            continue;
-        }
-        draw_listing_row(
+    {
+        let mut ctx = ListingContext {
             canvas,
             window,
-            &columns,
+            columns: &columns,
             cells,
             style,
             palette,
             hover,
-            index,
-            entry,
-            row,
-            (icon_size, meta_size, body_size),
-        );
+        };
+        for (index, entry) in rows.iter().enumerate() {
+            let row = layout.row_rect(index, scroll);
+            if row.bottom() < clip_top || row.y > clip_bottom {
+                continue;
+            }
+            draw_listing_row(&mut ctx, index, entry, row, sizes);
+        }
     }
     let _ = cr.restore();
     if scroll > 0.0 {
@@ -186,10 +193,7 @@ pub(crate) fn draw_listing(
             canvas.draw_layout_clipped(
                 x,
                 y,
-                -1000.0,
-                y + metrics.ink_y + 0.25,
-                4000.0,
-                4000.0,
+                tinshell_draw::Rect::new(-1000.0, y + metrics.ink_y + 0.25, 4000.0, 4000.0),
                 &layout_obj,
             );
         } else {
@@ -203,6 +207,36 @@ struct ListingCells {
     name: Rect,
     size: Rect,
     modified: Rect,
+}
+
+struct ListingContext<'a> {
+    canvas: &'a Canvas<'a>,
+    window: &'a ChooserWindow,
+    columns: &'a ColumnLayout,
+    cells: ListingCells,
+    style: &'a mut UiStyle,
+    palette: ChooserPalette,
+    hover: &'a ChooserHover,
+}
+
+#[derive(Clone, Copy)]
+struct ListingRowRects {
+    name: Rect,
+    size: Rect,
+    modified: Rect,
+    row: Rect,
+}
+
+struct ListingRowText<'a> {
+    name: &'a str,
+    size: &'a str,
+    date: &'a str,
+}
+
+#[derive(Clone, Copy)]
+struct ListingInk {
+    name: Paint,
+    meta: Paint,
 }
 
 fn draw_listing_headers(
@@ -272,62 +306,58 @@ fn draw_listing_headers(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_listing_row(
-    canvas: &Canvas,
-    window: &ChooserWindow,
-    columns: &ColumnLayout,
-    cells: ListingCells,
-    style: &mut UiStyle,
-    palette: ChooserPalette,
-    hover: &ChooserHover,
+    ctx: &mut ListingContext<'_>,
     index: usize,
     entry: &crate::fs::DirEntry,
     row: Rect,
-    sizes: (f64, f64, f64),
+    sizes: ListingTextSizes,
 ) {
-    let (icon_size, meta_size, body_size) = sizes;
-    let selected = window
+    let selected = ctx
+        .window
         .cursor
         .as_ref()
         .is_some_and(|path| path == &entry.path)
-        || window.picked.contains(&entry.path);
+        || ctx.window.picked.contains(&entry.path);
     let highlight = if selected {
         RowHighlight::Selected
-    } else if hover.row == Some(index) {
+    } else if ctx.hover.row == Some(index) {
         RowHighlight::Hovered
     } else {
         RowHighlight::None
     };
     let ink = if entry.hidden {
-        palette.dim
+        ctx.palette.dim
     } else {
-        palette.ink
+        ctx.palette.ink
     };
-    let name_ink = highlight.name_colour(ink, palette.selection);
+    let name_ink = highlight.name_colour(ink, ctx.palette.selection);
     let meta_ink = highlight.meta_colour(
         if entry.hidden {
-            palette.dim
+            ctx.palette.dim
         } else {
-            palette.text
+            ctx.palette.text
         },
-        palette.selection,
+        ctx.palette.selection,
     );
     let icon_rect = Rect::new(row.x + 6.0, row.y + 8.0, 14.0, 30.0);
     let icon_style = style_text(
-        style,
-        icon_size,
+        ctx.style,
+        sizes.icon,
         if entry.hidden {
-            palette.dim
+            ctx.palette.dim
         } else {
-            palette.icon
+            ctx.palette.icon
         },
         TextStyleWeight::Normal,
     );
-    let glyph_layout = canvas.pango_layout_logical(glyph_for(entry), &icon_style);
-    let (_, glyph_h) = canvas.layout_pixel_size(&glyph_layout);
+    let glyph_layout = ctx
+        .canvas
+        .pango_layout_logical(glyph_for(entry), &icon_style);
+    let (_, glyph_h) = ctx.canvas.layout_pixel_size(&glyph_layout);
     let glyph_y = icon_rect.y + ((icon_rect.height - f64::from(glyph_h)) / 2.0).floor();
-    canvas.draw_layout(icon_rect.x, glyph_y, &glyph_layout);
+    ctx.canvas.draw_layout(icon_rect.x, glyph_y, &glyph_layout);
+    let columns = ctx.columns;
     let name_rect = Rect::new(
         row.x + 30.0,
         row.y + 8.0,
@@ -348,155 +378,123 @@ fn draw_listing_row(
         (columns.modified_column.width - 12.0).max(0.0),
         30.0,
     );
-    draw_listing_row_glow(
-        canvas,
-        style,
-        palette,
-        highlight,
-        name_rect,
-        size_rect,
-        modified_rect,
+    let rects = ListingRowRects {
+        name: name_rect,
+        size: size_rect,
+        modified: modified_rect,
         row,
-        &entry.display_name,
-        &size_text,
-        &date_text,
-        name_ink,
-        meta_ink,
-        body_size,
-        meta_size,
-    );
-    draw_listing_row_text(
-        canvas,
-        row,
-        cells,
-        style,
-        name_rect,
-        size_rect,
-        modified_rect,
-        &entry.display_name,
-        &size_text,
-        &date_text,
-        name_ink,
-        meta_ink,
-        body_size,
-        meta_size,
-    );
+    };
+    let texts = ListingRowText {
+        name: &entry.display_name,
+        size: &size_text,
+        date: &date_text,
+    };
+    let inks = ListingInk {
+        name: name_ink,
+        meta: meta_ink,
+    };
+    draw_listing_row_glow(ctx, highlight, rects, &texts, inks, sizes);
+    draw_listing_row_text(ctx, rects, &texts, inks, sizes);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_listing_row_text(
-    canvas: &Canvas,
-    row: Rect,
-    cells: ListingCells,
-    style: &mut UiStyle,
-    name_rect: Rect,
-    size_rect: Rect,
-    modified_rect: Rect,
-    name: &str,
-    size_text: &str,
-    date_text: &str,
-    name_ink: Paint,
-    meta_ink: Paint,
-    body_size: f64,
-    meta_size: f64,
+    ctx: &mut ListingContext<'_>,
+    rects: ListingRowRects,
+    texts: &ListingRowText<'_>,
+    inks: ListingInk,
+    sizes: ListingTextSizes,
 ) {
-    let cr = canvas.context();
+    let cells = ctx.cells;
+    let cr = ctx.canvas.context();
     let name_cell = cells.name;
     let size_cell = cells.size;
     let modified_cell = cells.modified;
-    let name_style = style_text(style, body_size, name_ink, TextStyleWeight::Normal);
+    let name_style = style_text(ctx.style, sizes.body, inks.name, TextStyleWeight::Normal);
     let _ = cr.save();
-    cr.rectangle(name_cell.x, row.y, name_cell.width.max(0.0), row.height);
+    cr.rectangle(
+        name_cell.x,
+        rects.row.y,
+        name_cell.width.max(0.0),
+        rects.row.height,
+    );
     cr.clip();
-    draw_text(canvas, name_rect, name, &name_style, TextAlign::Left);
+    draw_text(
+        ctx.canvas,
+        rects.name,
+        texts.name,
+        &name_style,
+        TextAlign::Left,
+    );
     let _ = cr.restore();
-    let meta_style = style_text(style, meta_size, meta_ink, TextStyleWeight::Normal);
+    let meta_style = style_text(ctx.style, sizes.meta, inks.meta, TextStyleWeight::Normal);
     let _ = cr.save();
-    cr.rectangle(size_cell.x, row.y, size_cell.width.max(0.0), row.height);
+    cr.rectangle(
+        size_cell.x,
+        rects.row.y,
+        size_cell.width.max(0.0),
+        rects.row.height,
+    );
     cr.clip();
-    draw_text(canvas, size_rect, size_text, &meta_style, TextAlign::Right);
+    draw_text(
+        ctx.canvas,
+        rects.size,
+        texts.size,
+        &meta_style,
+        TextAlign::Right,
+    );
     let _ = cr.restore();
     let _ = cr.save();
     cr.rectangle(
         modified_cell.x,
-        row.y,
+        rects.row.y,
         modified_cell.width.max(0.0),
-        row.height,
+        rects.row.height,
     );
     cr.clip();
     draw_text(
-        canvas,
-        modified_rect,
-        date_text,
+        ctx.canvas,
+        rects.modified,
+        texts.date,
         &meta_style,
         TextAlign::Right,
     );
     let _ = cr.restore();
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_listing_row_glow(
-    canvas: &Canvas,
-    style: &mut UiStyle,
-    palette: ChooserPalette,
+    ctx: &mut ListingContext<'_>,
     highlight: RowHighlight,
-    name_rect: Rect,
-    size_rect: Rect,
-    modified_rect: Rect,
-    row: Rect,
-    name: &str,
-    size_text: &str,
-    date_text: &str,
-    name_ink: Paint,
-    meta_ink: Paint,
-    body_size: f64,
-    meta_size: f64,
+    rects: ListingRowRects,
+    texts: &ListingRowText<'_>,
+    inks: ListingInk,
+    sizes: ListingTextSizes,
 ) {
-    let Some(colour) = highlight.glow_colour(palette.selection) else {
+    let Some(colour) = highlight.glow_colour(ctx.palette.selection) else {
         return;
     };
-    let (name_layout, name_metrics) =
-        fitted_row_layout(canvas, style, body_size, name_ink, name, name_rect.width);
-    let (size_layout, size_metrics) = fitted_row_layout(
-        canvas,
-        style,
-        meta_size,
-        meta_ink,
-        size_text,
-        size_rect.width,
-    );
-    let (modified_layout, modified_metrics) = fitted_row_layout(
-        canvas,
-        style,
-        meta_size,
-        meta_ink,
-        date_text,
-        modified_rect.width,
-    );
+    let fitted = |text: &str, size: f64, colour: Paint, width: f64| {
+        fitted_row_layout(ctx.canvas, ctx.style, size, colour, text, width)
+    };
+    let (name_layout, name_metrics) = fitted(texts.name, sizes.body, inks.name, rects.name.width);
+    let (size_layout, size_metrics) = fitted(texts.size, sizes.meta, inks.meta, rects.size.width);
+    let (modified_layout, modified_metrics) =
+        fitted(texts.date, sizes.meta, inks.meta, rects.modified.width);
+    let glow = RowGlowSpec {
+        row: rects.row,
+        name_box: rects.name,
+        name_metrics: &name_metrics,
+        name_glow: (&name_layout, &name_metrics),
+        size_glow: Some((rects.size, &size_layout, &size_metrics)),
+        modified_glow: Some((rects.modified, &modified_layout, &modified_metrics)),
+        colour,
+    };
     if colour.a >= 1.0 && highlight.glow_opacity(1.0) >= 1.0 {
-        draw_row_glow(
-            canvas,
-            row,
-            name_rect,
-            &name_metrics,
-            (&name_layout, &name_metrics),
-            Some((size_rect, &size_layout, &size_metrics)),
-            Some((modified_rect, &modified_layout, &modified_metrics)),
-            colour,
-        );
+        draw_row_glow(ctx.canvas, &glow);
     } else {
-        canvas.paint_group(colour.a * highlight.glow_opacity(1.0), |group| {
-            draw_row_glow(
-                group,
-                row,
-                name_rect,
-                &name_metrics,
-                (&name_layout, &name_metrics),
-                Some((size_rect, &size_layout, &size_metrics)),
-                Some((modified_rect, &modified_layout, &modified_metrics)),
-                colour,
-            );
-        });
+        ctx.canvas
+            .paint_group(colour.a * highlight.glow_opacity(1.0), |group| {
+                draw_row_glow(group, &glow);
+            });
     }
 }
 
@@ -542,36 +540,50 @@ pub(crate) fn draw_status(
     draw_footer_glyph_button(
         canvas,
         style,
-        layout.cancel_button,
-        GLYPH_CANCEL,
-        palette.ink,
-        hover.cancel,
-        false,
+        FooterGlyphButton {
+            rect: layout.cancel_button,
+            glyph: GLYPH_CANCEL,
+            colour: palette.ink,
+            hovered: hover.cancel,
+            active: false,
+        },
         palette,
     );
     draw_footer_glyph_button(
         canvas,
         style,
-        layout.accept_button,
-        GLYPH_ACCEPT,
-        palette.accent,
-        hover.accept,
-        true,
+        FooterGlyphButton {
+            rect: layout.accept_button,
+            glyph: GLYPH_ACCEPT,
+            colour: palette.accent,
+            hovered: hover.accept,
+            active: true,
+        },
         palette,
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct FooterGlyphButton<'a> {
+    pub(crate) rect: Rect,
+    pub(crate) glyph: &'a str,
+    pub(crate) colour: Paint,
+    pub(crate) hovered: bool,
+    pub(crate) active: bool,
+}
+
 pub(crate) fn draw_footer_glyph_button(
     canvas: &Canvas,
     style: &UiStyle,
-    rect: Rect,
-    glyph: &str,
-    colour: Paint,
-    hovered: bool,
-    active: bool,
+    button: FooterGlyphButton<'_>,
     palette: ChooserPalette,
 ) {
+    let FooterGlyphButton {
+        rect,
+        glyph,
+        colour,
+        hovered,
+        active,
+    } = button;
     let draw_colour = if active { palette.accent } else { colour };
     let text_style = style_text(style, FOOTER_GLYPH_SIZE, draw_colour, TextStyleWeight::Bold);
     let layout = canvas.pango_layout_logical(glyph, &text_style);
@@ -611,13 +623,15 @@ pub(crate) fn draw_name_entry(
     let text_style = name_entry_text_style(window);
     let _ = draw_shared_text_field(
         canvas,
-        inner,
         &window.name_input,
-        &text_style,
-        Some("file name"),
-        window.focus == crate::window::Focus::Name,
-        window.caret_pulse.opacity(window.now_ms),
-        palette.accent,
-        palette.selection,
+        &TextFieldSpec {
+            rect: inner,
+            text_style: &text_style,
+            placeholder: Some("file name"),
+            focused: window.focus == crate::window::Focus::Name,
+            caret_opacity: window.caret_pulse.opacity(window.now_ms),
+            caret_colour: palette.accent,
+            selection_colour: palette.selection,
+        },
     );
 }

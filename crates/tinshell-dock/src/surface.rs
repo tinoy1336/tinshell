@@ -2,7 +2,7 @@
 
 use tinshell_app::AppIdentity;
 use tinshell_window::{
-    Anchors, KeyboardInteractivity, Layer, LayerNamespace, LayerSurfaceSpec, Margins,
+    Anchors, InputRegion, KeyboardInteractivity, Layer, LayerNamespace, LayerSurfaceSpec, Margins,
     SurfaceDimension,
 };
 
@@ -62,6 +62,17 @@ pub fn dock_layer_spec(
     band_len: f64,
     panel_open: bool,
 ) -> LayerSurfaceSpec {
+    let axes = crate::region::CaptureAxes::from_geometry(geometry);
+    let band = crate::region::band_capture_shape(
+        axes,
+        geometry.grow_dir,
+        config.layout.pill_height,
+        0.0,
+        band_len,
+        config.layout.icon_size,
+    );
+    let blur = crate::region::compile_capture_region(&[band], axes).input_region();
+    let _ = band_start;
     dock_layer_spec_for_margins(
         identity,
         config,
@@ -69,6 +80,7 @@ pub fn dock_layer_spec(
         band_len,
         panel_open,
         dock_band_margins(geometry, band_start, band_len),
+        blur,
     )
 }
 
@@ -104,7 +116,13 @@ pub fn dock_layer_spec_for_row(
     } else {
         dock_band_margins(geometry, band_start, band_len)
     };
-    dock_layer_spec_for_margins(identity, config, geometry, band_len, panel_open, margins)
+    let mut probe = SurfaceRouter::new(crate::region::CaptureAxes::from_geometry(geometry));
+    probe.band_start = band_start;
+    probe.band_len = band_len;
+    let blur = probe.input_region(row, config);
+    dock_layer_spec_for_margins(
+        identity, config, geometry, band_len, panel_open, margins, blur,
+    )
 }
 
 fn dock_layer_spec_for_margins(
@@ -114,6 +132,7 @@ fn dock_layer_spec_for_margins(
     band_len: f64,
     panel_open: bool,
     margins: Margins,
+    blur_region: InputRegion,
 ) -> LayerSurfaceSpec {
     let pill_height = config.layout.pill_height.round().max(1.0) as u32;
     let row_len = row_len_floor(config, band_len) as u32;
@@ -134,6 +153,7 @@ fn dock_layer_spec_for_margins(
     .size(SurfaceDimension::Px(width), SurfaceDimension::Px(height))
     .margins(margins)
     .exclusive_zone(-1)
+    .blur_region(blur_region)
 }
 
 /// Layer shell descriptor for the pre-created centred menu shell.

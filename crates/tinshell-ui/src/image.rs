@@ -85,6 +85,8 @@ pub fn scale_to_fit(
 mod pixbuf {
     use std::ffi::{c_char, c_int, c_void};
 
+    // SAFETY: these declarations match the public gdk-pixbuf C symbols
+    // exported by the linked library.
     #[link(name = "gdk_pixbuf-2.0")]
     unsafe extern "C" {
         pub fn gdk_pixbuf_new_from_file_at_scale(
@@ -100,6 +102,8 @@ mod pixbuf {
         pub fn gdk_pixbuf_get_n_channels(pixbuf: *const c_void) -> c_int;
         pub fn gdk_pixbuf_get_pixels(pixbuf: *const c_void) -> *const u8;
     }
+    // SAFETY: these declarations match the public GObject C symbols exported
+    // by the linked library.
     #[link(name = "gobject-2.0")]
     unsafe extern "C" {
         pub fn g_object_unref(object: *mut c_void);
@@ -131,6 +135,8 @@ pub fn load_still_capped(
             let height = pixbuf::gdk_pixbuf_get_height(handle) as i32;
             let stride_in = pixbuf::gdk_pixbuf_get_rowstride(handle) as usize;
             let channels = pixbuf::gdk_pixbuf_get_n_channels(handle) as usize;
+            // SAFETY: handle is a non-null pixbuf from the call above and the
+            // getter only reads its dimensions, stride and pixel pointer.
             let pixels = pixbuf::gdk_pixbuf_get_pixels(handle);
             let result = (|| -> Result<ImageSurface, ImageError> {
                 if width <= 0 || height <= 0 || pixels.is_null() {

@@ -11,8 +11,8 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-use crate::md5::md5_hex;
 use crate::time::now_ms;
+use tinshell_app::md5::md5_hex;
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 

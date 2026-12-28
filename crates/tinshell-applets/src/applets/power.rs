@@ -294,11 +294,13 @@ impl PowerApplet {
                 cx,
                 cy,
                 POWER_GLYPH,
-                &self.config.font_family,
-                self.config.font_icon_size,
-                glyph_colour,
-                TextStyleWeight::Normal,
-                Some(shadow),
+                &tinshell_draw::GlyphStyle {
+                    family: &self.config.font_family,
+                    size_px: self.config.font_icon_size,
+                    colour: glyph_colour,
+                    weight: TextStyleWeight::Normal,
+                    shadow: Some(shadow),
+                },
             );
             return;
         }
@@ -310,11 +312,13 @@ impl PowerApplet {
             cx,
             cy,
             &self.uptime,
-            &self.config.font_family,
-            self.config.font_label_size,
-            text_colour,
-            TextStyleWeight::Normal,
-            Some(shadow),
+            &tinshell_draw::GlyphStyle {
+                family: &self.config.font_family,
+                size_px: self.config.font_label_size,
+                colour: text_colour,
+                weight: TextStyleWeight::Normal,
+                shadow: Some(shadow),
+            },
         );
     }
 }

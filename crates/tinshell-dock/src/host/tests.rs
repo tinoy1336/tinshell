@@ -3368,16 +3368,16 @@ fn keyboard_step_actions_call_keyboard_domain_when_enabled_and_tablet_active() {
     let external: std::sync::Arc<dyn crate::runner::ExternalRunner> =
         std::sync::Arc::new(crate::runner::tests::FakeRunner::new());
     let home = std::path::Path::new("/tmp");
-    crate::applet_live::execute_step_action(
-        &mut backend,
-        &mut models,
-        &config,
-        "keyboard",
-        1,
-        100,
-        &external,
+    crate::applet_live::execute_step_action(&mut crate::applet_live::StepActionCtx {
+        backend: &mut backend,
+        models: &mut models,
+        config: &config,
+        key: "keyboard",
+        step: 1,
+        now_ms: 100,
+        external: &external,
         home,
-    );
+    });
     assert_eq!(models.keyboard.show_mode, "show");
     assert!(
         calls
@@ -3386,16 +3386,16 @@ fn keyboard_step_actions_call_keyboard_domain_when_enabled_and_tablet_active() {
             .iter()
             .any(|name| name == "setShowMode")
     );
-    crate::applet_live::execute_step_action(
-        &mut backend,
-        &mut models,
-        &config,
-        "keyboard",
-        3,
-        100,
-        &external,
+    crate::applet_live::execute_step_action(&mut crate::applet_live::StepActionCtx {
+        backend: &mut backend,
+        models: &mut models,
+        config: &config,
+        key: "keyboard",
+        step: 3,
+        now_ms: 100,
+        external: &external,
         home,
-    );
+    });
     assert!(
         calls
             .lock()
@@ -4133,29 +4133,29 @@ fn lock_session_notifications_step_toggles_dnd_through_the_applet_domain() {
     let config = crate::config::DockConfig::default();
     let external: std::sync::Arc<dyn crate::runner::ExternalRunner> =
         std::sync::Arc::new(crate::runner::tests::FakeRunner::new());
-    crate::applet_live::execute_step_action(
-        &mut backend,
-        &mut models,
-        &config,
-        "lockSession",
-        1,
-        1_000,
-        &external,
-        std::path::Path::new("/tmp"),
-    );
+    crate::applet_live::execute_step_action(&mut crate::applet_live::StepActionCtx {
+        backend: &mut backend,
+        models: &mut models,
+        config: &config,
+        key: "lockSession",
+        step: 1,
+        now_ms: 1_000,
+        external: &external,
+        home: std::path::Path::new("/tmp"),
+    });
     assert_eq!(calls.lock().unwrap().as_slice(), &[true]);
     assert!(models.lock_session.dnd_enabled);
     assert_eq!(models.step_emojis("lockSession", &config)[1], "\u{f1f6}");
-    crate::applet_live::execute_step_action(
-        &mut backend,
-        &mut models,
-        &config,
-        "lockSession",
-        1,
-        2_000,
-        &external,
-        std::path::Path::new("/tmp"),
-    );
+    crate::applet_live::execute_step_action(&mut crate::applet_live::StepActionCtx {
+        backend: &mut backend,
+        models: &mut models,
+        config: &config,
+        key: "lockSession",
+        step: 1,
+        now_ms: 2_000,
+        external: &external,
+        home: std::path::Path::new("/tmp"),
+    });
     assert_eq!(calls.lock().unwrap().as_slice(), &[true, false]);
     assert!(!models.lock_session.dnd_enabled);
     assert_eq!(models.step_emojis("lockSession", &config)[1], "\u{f0f3}");

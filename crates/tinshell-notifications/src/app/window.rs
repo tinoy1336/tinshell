@@ -217,7 +217,7 @@ impl NotificationsApp {
                     timestamp_ms,
                 } => {
                     self.flick_clock_ms = *timestamp_ms;
-                    let source = map_axis_source(*source);
+                    let source = tinshell_ui::scroll::ScrollSource::from(*source);
                     self.centre_flick
                         .input(*dx, *dy, source, *stop, *timestamp_ms);
                     if *dy != 0.0 {

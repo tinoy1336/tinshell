@@ -115,18 +115,30 @@ pub fn pick_video_codec(hw: bool, codec: &str) -> &'static str {
     "libx264"
 }
 
+/// Recording geometry and encoder selection for one recorder argv.
+pub struct RecorderOptions<'a> {
+    pub geo: Option<&'a str>,
+    pub file: &'a str,
+    pub hw: bool,
+    pub codec: &'a str,
+    pub crf: i64,
+    pub framerate: f64,
+    pub vaapi_device: &'a str,
+    pub audio: bool,
+}
+
 /// Build one recorder argv for the given geometry and options.
-#[allow(clippy::too_many_arguments)]
-pub fn build_recorder_args(
-    geo: Option<&str>,
-    file: &str,
-    hw: bool,
-    codec: &str,
-    crf: i64,
-    framerate: f64,
-    vaapi_device: &str,
-    audio: bool,
-) -> Vec<String> {
+pub fn build_recorder_args(options: &RecorderOptions<'_>) -> Vec<String> {
+    let RecorderOptions {
+        geo,
+        file,
+        hw,
+        codec,
+        crf,
+        framerate,
+        vaapi_device,
+        audio,
+    } = *options;
     let mut args = vec!["wf-recorder".to_string()];
     if let Some(geo) = geo {
         args.push("-g".to_string());
@@ -236,16 +248,16 @@ fn take_still(geo: Option<&str>, file: &str) -> bool {
 }
 
 fn start_recording(geo: Option<&str>, file: &str) -> bool {
-    let args = build_recorder_args(
+    let args = build_recorder_args(&RecorderOptions {
         geo,
         file,
-        true,
-        "h264",
-        23,
-        DEFAULT_FRAMERATE,
-        DEFAULT_VAAPI_DEVICE,
-        false,
-    );
+        hw: true,
+        codec: "h264",
+        crf: 23,
+        framerate: DEFAULT_FRAMERATE,
+        vaapi_device: DEFAULT_VAAPI_DEVICE,
+        audio: false,
+    });
     let child = Command::new(&args[0])
         .args(&args[1..])
         .stdin(Stdio::null())
@@ -362,61 +374,48 @@ impl Domain for ScreengrabDomain {
         if !self.members().contains(&member) {
             return unknown("screengrab", member);
         }
-        match member {
-            "isRecording" => {
-                let state = STATE.lock().map_err(|_| AppletError {
-                    kind: AppletErrorKind::CallFailed,
-                    message: "capture state lock poisoned".to_string(),
-                })?;
-                Ok(json!(state.recording.is_some()))
-            }
-            "recordingStartUs" => {
-                let state = STATE.lock().map_err(|_| AppletError {
-                    kind: AppletErrorKind::CallFailed,
-                    message: "capture state lock poisoned".to_string(),
-                })?;
-                Ok(match &state.recording {
-                    Some(recording) => json!(recording.start_us),
-                    None => Value::Null,
-                })
-            }
+        if let Some(result) = self.call_state_query(member) {
+            return result;
+        }
+        self.call_control(member, args)
+    }
+}
+
+fn args_first_bool(args: &[Value]) -> bool {
+    args.first().and_then(Value::as_bool).unwrap_or(true)
+}
+
+impl ScreengrabDomain {
+    fn call_state_query(&mut self, member: &str) -> Option<Result<Value, AppletError>> {
+        let lock = || {
+            STATE.lock().map_err(|_| AppletError {
+                kind: AppletErrorKind::CallFailed,
+                message: "capture state lock poisoned".to_string(),
+            })
+        };
+        Some(match member {
+            "isRecording" => lock().map(|state| json!(state.recording.is_some())),
+            "recordingStartUs" => lock().map(|state| match &state.recording {
+                Some(recording) => json!(recording.start_us),
+                None => Value::Null,
+            }),
             "recordingState" | "subscribeRecording" => {
-                let state = STATE.lock().map_err(|_| AppletError {
-                    kind: AppletErrorKind::CallFailed,
-                    message: "capture state lock poisoned".to_string(),
-                })?;
-                Ok(recording_state_value(state.recording.as_ref()))
+                lock().map(|state| recording_state_value(state.recording.as_ref()))
             }
-            "showDockState" | "subscribeShowDock" => {
-                let state = STATE.lock().map_err(|_| AppletError {
-                    kind: AppletErrorKind::CallFailed,
-                    message: "capture state lock poisoned".to_string(),
-                })?;
-                Ok(json!(state.show_dock))
-            }
-            "dockVisibleEffective" => {
-                let state = STATE.lock().map_err(|_| AppletError {
-                    kind: AppletErrorKind::CallFailed,
-                    message: "capture state lock poisoned".to_string(),
-                })?;
-                Ok(json!(dock_visible_effective(
+            "showDockState" | "subscribeShowDock" => lock().map(|state| json!(state.show_dock)),
+            "dockVisibleEffective" => lock().map(|state| {
+                json!(dock_visible_effective(
                     state.show_dock,
                     state.capture_active
-                )))
-            }
-            "syncShowDock" => {
-                let mut changed = false;
-                if let Some(show_dock) = args.first().and_then(Value::as_bool)
-                    && let Ok(mut state) = STATE.lock()
-                {
-                    changed = state.show_dock != show_dock;
-                    state.show_dock = show_dock;
-                }
-                if changed {
-                    self.push_event("showDockState", json!(args_first_bool(args)));
-                }
-                Ok(Value::Null)
-            }
+                ))
+            }),
+            _ => return None,
+        })
+    }
+
+    fn call_control(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
+        match member {
+            "syncShowDock" => self.sync_show_dock(args),
             "resolveGeometry" => {
                 let mode = args
                     .first()
@@ -438,36 +437,8 @@ impl Domain for ScreengrabDomain {
                     .ok_or_else(|| bad_arg("takeStill expects a file path"))?;
                 Ok(json!(take_still(geo.as_deref(), file)))
             }
-            "startRecording" => {
-                let geo = optional_string(args, 0)?;
-                let file = args
-                    .get(1)
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| bad_arg("startRecording expects a file path"))?;
-                let ok = start_recording(geo.as_deref(), file);
-                if ok {
-                    let value = STATE
-                        .lock()
-                        .map(|state| recording_state_value(state.recording.as_ref()))
-                        .unwrap_or_else(|_| json!({"recording": false, "startUs": Value::Null}));
-                    self.push_event("recordingState", value);
-                }
-                Ok(json!(ok))
-            }
-            "stopRecording" => {
-                let was = STATE
-                    .lock()
-                    .map(|state| state.recording.is_some())
-                    .unwrap_or(false);
-                stop_recording();
-                if was {
-                    self.push_event(
-                        "recordingState",
-                        json!({"recording": false, "startUs": Value::Null}),
-                    );
-                }
-                Ok(Value::Null)
-            }
+            "startRecording" => self.start_recording(args),
+            "stopRecording" => self.stop_recording(),
             "expandTilde" => {
                 let path = args
                     .first()
@@ -478,10 +449,52 @@ impl Domain for ScreengrabDomain {
             _ => unreachable!(),
         }
     }
-}
 
-fn args_first_bool(args: &[Value]) -> bool {
-    args.first().and_then(Value::as_bool).unwrap_or(true)
+    fn sync_show_dock(&mut self, args: &[Value]) -> Result<Value, AppletError> {
+        let mut changed = false;
+        if let Some(show_dock) = args.first().and_then(Value::as_bool)
+            && let Ok(mut state) = STATE.lock()
+        {
+            changed = state.show_dock != show_dock;
+            state.show_dock = show_dock;
+        }
+        if changed {
+            self.push_event("showDockState", json!(args_first_bool(args)));
+        }
+        Ok(Value::Null)
+    }
+
+    fn start_recording(&mut self, args: &[Value]) -> Result<Value, AppletError> {
+        let geo = optional_string(args, 0)?;
+        let file = args
+            .get(1)
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad_arg("startRecording expects a file path"))?;
+        let ok = start_recording(geo.as_deref(), file);
+        if ok {
+            let value = STATE
+                .lock()
+                .map(|state| recording_state_value(state.recording.as_ref()))
+                .unwrap_or_else(|_| json!({"recording": false, "startUs": Value::Null}));
+            self.push_event("recordingState", value);
+        }
+        Ok(json!(ok))
+    }
+
+    fn stop_recording(&mut self) -> Result<Value, AppletError> {
+        let was = STATE
+            .lock()
+            .map(|state| state.recording.is_some())
+            .unwrap_or(false);
+        stop_recording();
+        if was {
+            self.push_event(
+                "recordingState",
+                json!({"recording": false, "startUs": Value::Null}),
+            );
+        }
+        Ok(Value::Null)
+    }
 }
 
 #[cfg(test)]
@@ -544,16 +557,16 @@ mod tests {
         assert_eq!(pick_video_codec(false, "vp9"), "libvpx-vp9");
         assert_eq!(pick_video_codec(false, "av1"), "libx264");
 
-        let hw = build_recorder_args(
-            Some("0,0 100x100"),
-            "/tmp/out.mp4",
-            true,
-            "h264",
-            23,
-            59.6,
-            "/dev/dri/renderD128",
-            true,
-        );
+        let hw = build_recorder_args(&RecorderOptions {
+            geo: Some("0,0 100x100"),
+            file: "/tmp/out.mp4",
+            hw: true,
+            codec: "h264",
+            crf: 23,
+            framerate: 59.6,
+            vaapi_device: "/dev/dri/renderD128",
+            audio: true,
+        });
         assert_eq!(
             hw.iter().map(String::as_str).collect::<Vec<_>>(),
             vec![
@@ -575,7 +588,16 @@ mod tests {
                 "/tmp/out.mp4"
             ]
         );
-        let sw = build_recorder_args(None, "/tmp/out.webm", false, "vp9", 18, 60.0, "", false);
+        let sw = build_recorder_args(&RecorderOptions {
+            geo: None,
+            file: "/tmp/out.webm",
+            hw: false,
+            codec: "vp9",
+            crf: 18,
+            framerate: 60.0,
+            vaapi_device: "",
+            audio: false,
+        });
         assert_eq!(
             sw.iter().map(String::as_str).collect::<Vec<_>>(),
             vec![

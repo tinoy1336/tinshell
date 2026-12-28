@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::base64;
+use tinshell_app::base64;
 
 /// Command entry in an approval payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

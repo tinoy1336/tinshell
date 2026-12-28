@@ -7,10 +7,7 @@ use tinshell_draw::{Paint, RingSpec, TextStyleWeight};
 use crate::applet::{Applet, AppletIcon};
 use crate::domains::mpris::MprisState;
 
-const RING_THICKNESS: f64 = 2.5;
-const DISC_COLOUR: Paint = Paint::new(0.04, 0.05, 0.07, 0.10);
-const ICON_SIZE: f64 = 15.0;
-const SHADOW: Paint = Paint::new(0.0, 0.0, 0.0, 0.44);
+use super::{DISC_COLOUR, ICON_SIZE, RING_THICKNESS, SHADOW};
 const MEDIA_PLAYING_GLYPH: &str = "\u{f04b}";
 const MEDIA_PAUSED_GLYPH: &str = "\u{f04c}";
 const MEDIA_PAUSE_GLYPH: &str = "\u{f04c}";
@@ -303,8 +300,7 @@ pub fn draw_media_icon(icon: &AppletIcon<'_>, state: &MediaState, ring_fill: f64
         if progress > 0.001 {
             let radius = (diameter - RING_THICKNESS) / 2.0;
             icon.canvas.draw_rings(
-                cx,
-                cy,
+                tinshell_draw::Point::new(cx, cy),
                 radius,
                 RING_THICKNESS,
                 &[RingSpec {
@@ -324,11 +320,13 @@ pub fn draw_media_icon(icon: &AppletIcon<'_>, state: &MediaState, ring_fill: f64
         cx,
         cy,
         glyph,
-        &icon.style.font_family,
-        ICON_SIZE,
-        colour,
-        TextStyleWeight::Normal,
-        Some((shadow, 1.0)),
+        &tinshell_draw::GlyphStyle {
+            family: &icon.style.font_family,
+            size_px: ICON_SIZE,
+            colour,
+            weight: TextStyleWeight::Normal,
+            shadow: Some((shadow, 1.0)),
+        },
     );
 }
 

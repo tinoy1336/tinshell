@@ -39,22 +39,34 @@ fn draw_menu_row_fill(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_menu_row(
-    canvas: &Canvas,
-    config: &DockConfig,
-    row_rect: Rect,
-    emoji: &Option<String>,
-    text: &str,
-    status: &Status,
+pub(super) struct MenuRowSpec<'a> {
+    emoji: &'a Option<String>,
+    text: &'a str,
+    status: &'a Status,
     muted: bool,
-    action: &Option<String>,
+    action: &'a Option<String>,
     status_role: Role,
     row_hovered: bool,
     row_active: bool,
     clip_runs: bool,
     spinner_angle: f64,
+}
+
+pub(super) fn draw_menu_row(
+    canvas: &Canvas,
+    config: &DockConfig,
+    row_rect: Rect,
+    spec: &MenuRowSpec<'_>,
 ) {
+    let MenuRowSpec {
+        emoji,
+        text,
+        muted,
+        row_hovered,
+        clip_runs,
+        spinner_angle,
+        ..
+    } = *spec;
     let menu = &config.appearance.menu;
     let spinner_glyph = &config.appearance.icons.menu_spinner;
     let text_colour = colour(config, if muted { Role::Muted } else { Role::Text });
@@ -77,24 +89,46 @@ pub(super) fn draw_menu_row(
         draw_glyph_box_rotated(
             canvas,
             config,
-            box_rect,
-            emoji,
-            glyph_size,
-            text_colour,
-            glyph_alpha(
-                config,
-                if muted { Role::Muted } else { Role::Text },
-                row_hovered,
-            ),
-            angle,
+            &GlyphBox {
+                rect: box_rect,
+                text: emoji,
+                size: glyph_size,
+                colour: text_colour,
+                alpha: glyph_alpha(
+                    config,
+                    if muted { Role::Muted } else { Role::Text },
+                    row_hovered,
+                ),
+                angle,
+            },
         );
         cursor += glyph_size + 14.0;
     }
-    let right = draw_menu_row_trailing(
+    let right = draw_menu_row_trailing(canvas, config, row_rect, content_right, spec);
+    let max_width = (right - 10.0 - cursor).max(0.0);
+    draw_label_centered(
         canvas,
         config,
-        row_rect,
-        content_right,
+        &CenteredLabel {
+            x: cursor,
+            row: row_rect,
+            text,
+            size: menu.font_size,
+            colour: paint(text_colour, text_colour.alpha.min(1.0)),
+            max_width: Some(max_width),
+            clip_runs,
+        },
+    );
+}
+
+fn draw_menu_row_trailing(
+    canvas: &Canvas,
+    config: &DockConfig,
+    row_rect: Rect,
+    content_right: f64,
+    spec: &MenuRowSpec<'_>,
+) -> f64 {
+    let MenuRowSpec {
         status,
         action,
         muted,
@@ -103,36 +137,8 @@ pub(super) fn draw_menu_row(
         status_role,
         clip_runs,
         spinner_angle,
-    );
-    let max_width = (right - 10.0 - cursor).max(0.0);
-    draw_label_centered(
-        canvas,
-        config,
-        cursor,
-        row_rect,
-        text,
-        menu.font_size,
-        paint(text_colour, text_colour.alpha.min(1.0)),
-        Some(max_width),
-        clip_runs,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_menu_row_trailing(
-    canvas: &Canvas,
-    config: &DockConfig,
-    row_rect: Rect,
-    content_right: f64,
-    status: &Status,
-    action: &Option<String>,
-    muted: bool,
-    row_hovered: bool,
-    row_active: bool,
-    status_role: Role,
-    clip_runs: bool,
-    spinner_angle: f64,
-) -> f64 {
+        ..
+    } = *spec;
     let menu = &config.appearance.menu;
     let spinner_glyph = &config.appearance.icons.menu_spinner;
     let text_colour = colour(config, if muted { Role::Muted } else { Role::Text });
@@ -157,16 +163,18 @@ fn draw_menu_row_trailing(
             draw_glyph_box_rotated(
                 canvas,
                 config,
-                box_rect,
-                glyph,
-                glyph_size,
-                text_colour,
-                glyph_alpha(
-                    config,
-                    if muted { Role::Muted } else { Role::Text },
-                    row_hovered,
-                ),
-                angle,
+                &GlyphBox {
+                    rect: box_rect,
+                    text: glyph,
+                    size: glyph_size,
+                    colour: text_colour,
+                    alpha: glyph_alpha(
+                        config,
+                        if muted { Role::Muted } else { Role::Text },
+                        row_hovered,
+                    ),
+                    angle,
+                },
             );
             right = box_rect.x;
         }
@@ -181,13 +189,15 @@ fn draw_menu_row_trailing(
             draw_label_centered(
                 canvas,
                 config,
-                x,
-                row_rect,
-                value,
-                menu.font_size,
-                paint(status_colour, status_colour.alpha.min(1.0)),
-                None,
-                clip_runs,
+                &CenteredLabel {
+                    x,
+                    row: row_rect,
+                    text: value,
+                    size: menu.font_size,
+                    colour: paint(status_colour, status_colour.alpha.min(1.0)),
+                    max_width: None,
+                    clip_runs,
+                },
             );
             right = x;
         }
@@ -219,7 +229,6 @@ fn draw_menu_row_trailing(
     right
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) struct InlineEntryWindow {
     label_layout: tinshell_ui::pango::Layout,
     label_x: f64,
@@ -308,7 +317,6 @@ pub(crate) fn inline_entry_field_rect(
 }
 
 /// Character index under a surface x for a screengrab inline entry.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn inline_entry_index_at_x(
     canvas: &Canvas,
     config: &DockConfig,
@@ -328,7 +336,6 @@ pub(crate) fn inline_entry_index_at_x(
 
 /// Surface x of one character boundary in a screengrab inline entry.
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn inline_entry_char_x(
     canvas: &Canvas,
     config: &DockConfig,
@@ -406,7 +413,6 @@ pub(crate) fn password_entry_index_at_x(
 
 /// Surface x of one character boundary in the wifi password entry.
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn password_entry_char_x(
     canvas: &Canvas,
     config: &DockConfig,
@@ -421,20 +427,33 @@ pub(crate) fn password_entry_char_x(
     origin + tinshell_ui::layout_caret_x(&layout, &shown, index.min(shown.chars().count()))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_inline_entry_row(
-    canvas: &Canvas,
-    config: &DockConfig,
-    row_rect: Rect,
-    label: &str,
+pub(super) struct InlineEntrySpec<'a> {
+    label: &'a str,
     _label_is_emoji: bool,
-    value: &str,
-    placeholder: Option<&str>,
+    value: &'a str,
+    placeholder: Option<&'a str>,
     hovered: bool,
     focused: bool,
     cursor: Option<usize>,
     selection: Option<(usize, usize)>,
+}
+
+pub(super) fn draw_inline_entry_row(
+    canvas: &Canvas,
+    config: &DockConfig,
+    row_rect: Rect,
+    spec: &InlineEntrySpec<'_>,
 ) {
+    let InlineEntrySpec {
+        label,
+        _label_is_emoji,
+        value,
+        placeholder,
+        hovered,
+        focused,
+        cursor,
+        selection,
+    } = *spec;
     let menu = &config.appearance.menu;
     let InlineEntryWindow {
         label_layout: layout,
@@ -516,10 +535,7 @@ pub(super) fn draw_inline_entry_row(
                 canvas.draw_layout_clipped(
                     value_x,
                     value_y,
-                    x0,
-                    value_y,
-                    width,
-                    sel_h,
+                    tinshell_draw::Rect::new(x0, value_y, width, sel_h),
                     &value_layout,
                 );
             }
@@ -555,7 +571,7 @@ pub(super) fn draw_layout_by_runs(
             let y0 = y + f64::from(ink.y()) * scale;
             let w = f64::from(ink.width()) * scale;
             let h = f64::from(ink.height()) * scale;
-            canvas.draw_layout_clipped(x, y, x0, y0, w, h, layout);
+            canvas.draw_layout_clipped(x, y, tinshell_draw::Rect::new(x0, y0, w, h), layout);
         }
         if !iter.next_run() {
             break;
@@ -582,19 +598,31 @@ pub(super) fn draw_glyph_glow(canvas: &Canvas, rect: Rect, colour: ConfigColour,
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_password_entry_row(
-    canvas: &Canvas,
-    config: &DockConfig,
-    row_rect: Rect,
-    placeholder: &str,
-    eye: &str,
-    value: &str,
+pub(super) struct PasswordEntrySpec<'a> {
+    placeholder: &'a str,
+    eye: &'a str,
+    value: &'a str,
     focused: bool,
     visible: bool,
     cursor: Option<usize>,
     eye_hovered: bool,
+}
+
+pub(super) fn draw_password_entry_row(
+    canvas: &Canvas,
+    config: &DockConfig,
+    row_rect: Rect,
+    spec: &PasswordEntrySpec<'_>,
 ) {
+    let PasswordEntrySpec {
+        placeholder,
+        eye,
+        value,
+        focused,
+        visible,
+        cursor,
+        eye_hovered,
+    } = *spec;
     let menu = &config.appearance.menu;
     let eye_rect = password_eye_rect(row_rect, config);
     let entry_left = row_rect.x + ROW_L;
@@ -700,16 +728,18 @@ pub(super) fn draw_row(
                 canvas,
                 config,
                 row_rect,
-                emoji,
-                text,
-                status,
-                *muted,
-                action,
-                *status_role,
-                row.hovered,
-                *active,
-                clip_runs,
-                spinner_angle,
+                &MenuRowSpec {
+                    emoji,
+                    text,
+                    status,
+                    muted: *muted,
+                    action,
+                    status_role: *status_role,
+                    row_hovered: row.hovered,
+                    row_active: *active,
+                    clip_runs,
+                    spinner_angle,
+                },
             );
         }
         RowKind::Info { text, role } => {
@@ -717,13 +747,15 @@ pub(super) fn draw_row(
             draw_label_centered(
                 canvas,
                 config,
-                row_rect.x + ROW_L,
-                row_rect,
-                text,
-                menu.font_size,
-                paint(col, col.alpha.min(1.0)),
-                Some((row_rect.width - ROW_L).max(0.0)),
-                clip_runs,
+                &CenteredLabel {
+                    x: row_rect.x + ROW_L,
+                    row: row_rect,
+                    text,
+                    size: menu.font_size,
+                    colour: paint(col, col.alpha.min(1.0)),
+                    max_width: Some((row_rect.width - ROW_L).max(0.0)),
+                    clip_runs,
+                },
             );
         }
         RowKind::Spinner => {
@@ -738,12 +770,14 @@ pub(super) fn draw_row(
             draw_glyph_box_rotated(
                 canvas,
                 config,
-                box_rect,
-                &config.appearance.icons.menu_spinner,
-                glyph_size,
-                accent,
-                accent.alpha.min(1.0),
-                spinner_angle,
+                &GlyphBox {
+                    rect: box_rect,
+                    text: &config.appearance.icons.menu_spinner,
+                    size: glyph_size,
+                    colour: accent,
+                    alpha: accent.alpha.min(1.0),
+                    angle: spinner_angle,
+                },
             );
         }
         RowKind::Entry {
@@ -761,14 +795,16 @@ pub(super) fn draw_row(
                 canvas,
                 config,
                 row_rect,
-                label,
-                *label_is_emoji,
-                value,
-                placeholder.as_deref(),
-                row.hovered || *hovered,
-                *focused,
-                *cursor,
-                *selection,
+                &InlineEntrySpec {
+                    label,
+                    _label_is_emoji: *label_is_emoji,
+                    value,
+                    placeholder: placeholder.as_deref(),
+                    hovered: row.hovered || *hovered,
+                    focused: *focused,
+                    cursor: *cursor,
+                    selection: *selection,
+                },
             );
         }
         RowKind::PasswordEntry {
@@ -784,13 +820,15 @@ pub(super) fn draw_row(
                 canvas,
                 config,
                 row_rect,
-                placeholder,
-                eye,
-                value,
-                *focused,
-                *visible,
-                *cursor,
-                *eye_hovered,
+                &PasswordEntrySpec {
+                    placeholder,
+                    eye,
+                    value,
+                    focused: *focused,
+                    visible: *visible,
+                    cursor: *cursor,
+                    eye_hovered: *eye_hovered,
+                },
             );
         }
     }

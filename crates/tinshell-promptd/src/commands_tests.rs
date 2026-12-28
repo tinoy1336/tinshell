@@ -2,7 +2,6 @@ use super::*;
 use crate::backend::{
     BackendStep, LivePromptBackend, PromptAnswer, PromptBackend, UnavailableBackend,
 };
-use crate::base64;
 use crate::dialog::{ApprovePayload, ApproveResult, ChoicePayload, ConfirmPayload, FormPayload};
 use crate::state::{CacheProbePurpose, DialogState};
 use crate::system::ValidationResult;
@@ -17,6 +16,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tinshell_app::base64;
 use tinshell_app::{
     AppEnv, AppIdentity, KeyModifiers, Service, WindowApplication, WindowEvent, WindowId,
 };

@@ -2,8 +2,11 @@
 //! `TZ` overrides the zone file; with no override the offset comes from
 //! `/etc/localtime`, matching the system's civil time.
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Read an i32 big-endian at `offset`.
 fn read_be_i32(bytes: &[u8], offset: usize) -> Option<i32> {
@@ -76,18 +79,19 @@ fn parse_tzif_block(bytes: &[u8], start: usize, wide: bool) -> Option<(TzifBlock
     ))
 }
 
-fn tzif_offset(bytes: &[u8], epoch_secs: i64) -> Option<i32> {
+fn parse_tzif(bytes: &[u8]) -> Option<TzifBlock> {
     if bytes.len() < 44 || &bytes[0..4] != b"TZif" {
         return None;
     }
-    let version = bytes[4];
-    let (block, next) = if version == b'2' || version == b'3' {
+    if matches!(bytes[4], b'2' | b'3') {
         let (_, after_v1) = parse_tzif_block(bytes, 0, false)?;
-        parse_tzif_block(bytes, after_v1, true)?
+        Some(parse_tzif_block(bytes, after_v1, true)?.0)
     } else {
-        parse_tzif_block(bytes, 0, false)?
-    };
-    let _ = next;
+        Some(parse_tzif_block(bytes, 0, false)?.0)
+    }
+}
+
+fn block_offset(block: &TzifBlock, epoch_secs: i64) -> Option<i32> {
     if block.offsets.is_empty() {
         return None;
     }
@@ -104,6 +108,50 @@ fn tzif_offset(bytes: &[u8], epoch_secs: i64) -> Option<i32> {
     block.offsets.get(chosen).copied()
 }
 
+#[cfg(test)]
+fn tzif_offset(bytes: &[u8], epoch_secs: i64) -> Option<i32> {
+    block_offset(&parse_tzif(bytes)?, epoch_secs)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TzFileStamp {
+    modified_s: i64,
+    modified_ns: i64,
+    len: u64,
+}
+
+struct CachedTzif {
+    stamp: TzFileStamp,
+    block: Arc<TzifBlock>,
+}
+
+fn cached_tzif(path: &str) -> Option<Arc<TzifBlock>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedTzif>>> = OnceLock::new();
+    let meta = fs::metadata(path).ok()?;
+    let stamp = TzFileStamp {
+        modified_s: meta.mtime(),
+        modified_ns: meta.mtime_nsec(),
+        len: meta.len(),
+    };
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().ok()?;
+    if let Some(hit) = guard.get(path)
+        && hit.stamp == stamp
+    {
+        return Some(Arc::clone(&hit.block));
+    }
+    let bytes = fs::read(path).ok()?;
+    let block = Arc::new(parse_tzif(&bytes)?);
+    guard.insert(
+        path.to_string(),
+        CachedTzif {
+            stamp,
+            block: Arc::clone(&block),
+        },
+    );
+    Some(block)
+}
+
 /// Local timezone offset in seconds at `epoch_secs`. Falls back to UTC when
 /// no zone file can be read.
 pub fn local_offset_seconds(epoch_secs: i64) -> i32 {
@@ -118,9 +166,8 @@ pub fn local_offset_seconds(epoch_secs: i64) -> i32 {
         }
         _ => "/etc/localtime".to_string(),
     };
-    fs::read(&path)
-        .ok()
-        .and_then(|bytes| tzif_offset(&bytes, epoch_secs))
+    cached_tzif(&path)
+        .and_then(|block| block_offset(&block, epoch_secs))
         .unwrap_or_default()
 }
 

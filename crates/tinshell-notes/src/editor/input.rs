@@ -2,6 +2,68 @@
 
 use super::*;
 
+fn text_edit_key(key: Key, modifiers: &Modifiers, plain: bool) -> bool {
+    let plain_edit = plain
+        && (matches!(key, Key::Enter | Key::Backspace | Key::Delete)
+            || matches!(&key, Key::Character(ch) if !ch.is_control()));
+    let ctrl_delete = modifiers.ctrl
+        && !modifiers.alt
+        && !modifiers.super_key
+        && matches!(key, Key::Backspace | Key::Delete);
+    plain_edit || ctrl_delete
+}
+
+fn note_edit_for_key(
+    key: Key,
+    modifiers: &Modifiers,
+    plain: bool,
+    before_selection: Option<(usize, usize)>,
+    before_cursor: usize,
+    after_cursor: usize,
+) -> Option<crate::render::NoteEdit> {
+    match key {
+        Key::Character(_) | Key::Enter if plain => Some(crate::render::NoteEdit {
+            start_char: before_selection
+                .map(|(start, _)| start)
+                .unwrap_or(before_cursor),
+            removed_chars: before_selection
+                .map(|(start, end)| end.saturating_sub(start))
+                .unwrap_or(0),
+            inserted_chars: 1,
+        }),
+        Key::Backspace | Key::Delete => {
+            if let Some((start, end)) = before_selection {
+                return Some(crate::render::NoteEdit {
+                    start_char: start,
+                    removed_chars: end.saturating_sub(start),
+                    inserted_chars: 0,
+                });
+            }
+            if modifiers.ctrl {
+                return matches!(key, Key::Backspace).then(|| crate::render::NoteEdit {
+                    start_char: after_cursor,
+                    removed_chars: before_cursor.saturating_sub(after_cursor),
+                    inserted_chars: 0,
+                });
+            }
+            if matches!(key, Key::Backspace) {
+                Some(crate::render::NoteEdit {
+                    start_char: before_cursor.saturating_sub(1),
+                    removed_chars: usize::from(before_cursor > 0),
+                    inserted_chars: 0,
+                })
+            } else {
+                Some(crate::render::NoteEdit {
+                    start_char: before_cursor,
+                    removed_chars: 1,
+                    inserted_chars: 0,
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
 impl NoteEditor {
     pub fn focus_text(&mut self) {
         self.focused = true;
@@ -620,52 +682,18 @@ impl NoteEditor {
         if self.torn || self.loading {
             return NoteKeyAction::Ignored;
         }
-        if modifiers.ctrl
-            && let Key::Character(ch) = key
-        {
-            match ch {
-                's' | 'S' => {
-                    if modifiers.shift {
-                        return NoteKeyAction::SaveAs;
-                    }
-                    self.save_named();
-                    return NoteKeyAction::Handled;
-                }
-                't' | 'T' if modifiers.shift => return NoteKeyAction::Reopen,
-                'z' | 'Z' => {
-                    if modifiers.shift {
-                        self.redo(now_ms);
-                    } else {
-                        self.undo(now_ms);
-                    }
-                    return NoteKeyAction::Handled;
-                }
-                'y' | 'Y' => {
-                    self.redo(now_ms);
-                    return NoteKeyAction::Handled;
-                }
-                _ => {}
-            }
+        if let Some(action) = self.handle_chord(&key, &modifiers, now_ms) {
+            return action;
         }
         self.reset_blink(now_ms);
-        if !modifiers.ctrl
-            && !modifiers.alt
-            && !modifiers.super_key
-            && matches!(key, Key::Backspace | Key::Delete | Key::Left | Key::Right)
-        {
+        let plain = !modifiers.ctrl && !modifiers.alt && !modifiers.super_key;
+        if plain && matches!(key, Key::Backspace | Key::Delete | Key::Left | Key::Right) {
             let note_path = PathBuf::from(&self.path);
             if self.handle_image_key(&note_path, key, modifiers.shift, now_ms) {
                 return NoteKeyAction::Handled;
             }
         }
-        let plain = !modifiers.ctrl && !modifiers.alt && !modifiers.super_key;
-        let edits_text = (matches!(key, Key::Enter | Key::Backspace | Key::Delete)
-            || matches!(&key, Key::Character(ch) if !ch.is_control()))
-            && plain
-            || (modifiers.ctrl
-                && !modifiers.alt
-                && !modifiers.super_key
-                && matches!(key, Key::Backspace | Key::Delete));
+        let edits_text = text_edit_key(key, &modifiers, plain);
         let before_selection = self.buffer.selection();
         let before_cursor = self.buffer.cursor();
         let changed = self.buffer.handle_key(&key, &modifiers);
@@ -673,54 +701,55 @@ impl NoteEditor {
             return NoteKeyAction::Ignored;
         }
         if edits_text {
-            let edit = match key {
-                Key::Character(_) | Key::Enter if plain => Some(crate::render::NoteEdit {
-                    start_char: before_selection
-                        .map(|(start, _)| start)
-                        .unwrap_or(before_cursor),
-                    removed_chars: before_selection
-                        .map(|(start, end)| end.saturating_sub(start))
-                        .unwrap_or(0),
-                    inserted_chars: 1,
-                }),
-                Key::Backspace | Key::Delete => {
-                    if let Some((start, end)) = before_selection {
-                        Some(crate::render::NoteEdit {
-                            start_char: start,
-                            removed_chars: end.saturating_sub(start),
-                            inserted_chars: 0,
-                        })
-                    } else if modifiers.ctrl {
-                        if matches!(key, Key::Backspace) {
-                            let after = self.buffer.cursor();
-                            Some(crate::render::NoteEdit {
-                                start_char: after,
-                                removed_chars: before_cursor.saturating_sub(after),
-                                inserted_chars: 0,
-                            })
-                        } else {
-                            None
-                        }
-                    } else if matches!(key, Key::Backspace) {
-                        Some(crate::render::NoteEdit {
-                            start_char: before_cursor.saturating_sub(1),
-                            removed_chars: usize::from(before_cursor > 0),
-                            inserted_chars: 0,
-                        })
-                    } else {
-                        Some(crate::render::NoteEdit {
-                            start_char: before_cursor,
-                            removed_chars: 1,
-                            inserted_chars: 0,
-                        })
-                    }
-                }
-                _ => None,
-            };
+            let edit = note_edit_for_key(
+                key,
+                &modifiers,
+                plain,
+                before_selection,
+                before_cursor,
+                self.buffer.cursor(),
+            );
             self.on_user_edit_with_edit(now_ms, edit);
             self.arm_save_timer(now_ms);
         }
         NoteKeyAction::Handled
+    }
+
+    fn handle_chord(
+        &mut self,
+        key: &Key,
+        modifiers: &Modifiers,
+        now_ms: u64,
+    ) -> Option<NoteKeyAction> {
+        let Key::Character(ch) = key else {
+            return None;
+        };
+        if !modifiers.ctrl {
+            return None;
+        }
+        match ch {
+            's' | 'S' => {
+                if modifiers.shift {
+                    return Some(NoteKeyAction::SaveAs);
+                }
+                self.save_named();
+                Some(NoteKeyAction::Handled)
+            }
+            't' | 'T' if modifiers.shift => Some(NoteKeyAction::Reopen),
+            'z' | 'Z' => {
+                if modifiers.shift {
+                    self.redo(now_ms);
+                } else {
+                    self.undo(now_ms);
+                }
+                Some(NoteKeyAction::Handled)
+            }
+            'y' | 'Y' => {
+                self.redo(now_ms);
+                Some(NoteKeyAction::Handled)
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn handle_image_key(

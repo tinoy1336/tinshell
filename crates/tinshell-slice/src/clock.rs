@@ -193,47 +193,42 @@ fn shadow_paint(config: &SliceConfig, fade: f64) -> Paint {
         .paint(config.appearance.text_shadow.alpha * fade.clamp(0.0, 1.0))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_notch(
-    canvas: &Canvas,
-    cx: f64,
-    cy: f64,
+#[derive(Debug, Clone, Copy)]
+struct Notch {
+    centre: Point,
     angle: f64,
     r1: f64,
     r2: f64,
     thickness: f64,
-    paint: Paint,
-) {
-    let from = Point::new(cx + r1 * angle.cos(), cy + r1 * angle.sin());
-    let to = Point::new(cx + r2 * angle.cos(), cy + r2 * angle.sin());
-    canvas.stroke_line(from, to, paint, thickness, LineCapStyle::Round);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_shadowed_notch(
-    config: &SliceConfig,
-    canvas: &Canvas,
-    cx: f64,
-    cy: f64,
-    angle: f64,
-    r1: f64,
-    r2: f64,
-    thickness: f64,
-    paint: Paint,
-    fade: f64,
-) {
-    let offset = config.appearance.text_shadow.offset;
-    draw_notch(
-        canvas,
-        cx + offset,
-        cy + offset,
+fn draw_notch(canvas: &Canvas, notch: &Notch, paint: Paint) {
+    let Notch {
+        centre,
         angle,
         r1,
         r2,
         thickness,
-        shadow_paint(config, fade),
-    );
-    draw_notch(canvas, cx, cy, angle, r1, r2, thickness, paint);
+    } = *notch;
+    let from = Point::new(centre.x + r1 * angle.cos(), centre.y + r1 * angle.sin());
+    let to = Point::new(centre.x + r2 * angle.cos(), centre.y + r2 * angle.sin());
+    canvas.stroke_line(from, to, paint, thickness, LineCapStyle::Round);
+}
+
+fn draw_shadowed_notch(
+    config: &SliceConfig,
+    canvas: &Canvas,
+    notch: &Notch,
+    paint: Paint,
+    fade: f64,
+) {
+    let offset = config.appearance.text_shadow.offset;
+    let shadow = Notch {
+        centre: Point::new(notch.centre.x + offset, notch.centre.y + offset),
+        ..*notch
+    };
+    draw_notch(canvas, &shadow, shadow_paint(config, fade));
+    draw_notch(canvas, notch, paint);
 }
 
 fn draw_shadowed_dot(
@@ -262,12 +257,13 @@ fn paint_rim_ticks(config: &SliceConfig, canvas: &Canvas, cx: f64, cy: f64, r: f
             draw_shadowed_notch(
                 config,
                 canvas,
-                cx,
-                cy,
-                angle,
-                r * geom.tick.r1,
-                r * geom.tick.r2,
-                r * geom.tick.t,
+                &Notch {
+                    centre: Point::new(cx, cy),
+                    angle,
+                    r1: r * geom.tick.r1,
+                    r2: r * geom.tick.r2,
+                    thickness: r * geom.tick.t,
+                },
                 colour,
                 fade,
             );
@@ -275,12 +271,13 @@ fn paint_rim_ticks(config: &SliceConfig, canvas: &Canvas, cx: f64, cy: f64, r: f
             draw_shadowed_notch(
                 config,
                 canvas,
-                cx,
-                cy,
-                angle,
-                r * geom.minor.inset,
-                r * (geom.minor.inset + geom.minor.length),
-                r * geom.minor.t,
+                &Notch {
+                    centre: Point::new(cx, cy),
+                    angle,
+                    r1: r * geom.minor.inset,
+                    r2: r * (geom.minor.inset + geom.minor.length),
+                    thickness: r * geom.minor.t,
+                },
                 colour.with_alpha(colour.a * geom.minor.alpha),
                 fade,
             );
@@ -305,12 +302,10 @@ fn paint_rim_dots(config: &SliceConfig, canvas: &Canvas, cx: f64, cy: f64, r: f6
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_hands(
     config: &SliceConfig,
     canvas: &Canvas,
-    cx: f64,
-    cy: f64,
+    centre: Point,
     r: f64,
     time: &DialTime,
     geom: ClockGeometry,
@@ -320,36 +315,39 @@ fn paint_hands(
     draw_shadowed_notch(
         config,
         canvas,
-        cx,
-        cy,
-        -PI / 2.0 + time.hour * (TAU / 12.0),
-        r * geom.hour.r1,
-        r * geom.hour.r2,
-        r * geom.hour.t,
+        &Notch {
+            centre,
+            angle: -PI / 2.0 + time.hour * (TAU / 12.0),
+            r1: r * geom.hour.r1,
+            r2: r * geom.hour.r2,
+            thickness: r * geom.hour.t,
+        },
         tick_paint(clock.hour, fade),
         fade,
     );
     draw_shadowed_notch(
         config,
         canvas,
-        cx,
-        cy,
-        -PI / 2.0 + time.minute * (TAU / 60.0),
-        r * geom.minute.r1,
-        r * geom.minute.r2,
-        r * geom.minute.t,
+        &Notch {
+            centre,
+            angle: -PI / 2.0 + time.minute * (TAU / 60.0),
+            r1: r * geom.minute.r1,
+            r2: r * geom.minute.r2,
+            thickness: r * geom.minute.t,
+        },
         tick_paint(clock.minute, fade),
         fade,
     );
     draw_shadowed_notch(
         config,
         canvas,
-        cx,
-        cy,
-        second_hand_angle(time),
-        r * geom.second.r1,
-        r * geom.second.r2,
-        r * geom.second.t,
+        &Notch {
+            centre,
+            angle: second_hand_angle(time),
+            r1: r * geom.second.r1,
+            r2: r * geom.second.r2,
+            thickness: r * geom.second.t,
+        },
         tick_paint(clock.second, fade),
         fade,
     );
@@ -417,11 +415,13 @@ fn paint_digital_text(
             cx,
             y,
             line,
-            &config.fonts.family,
-            fs,
-            colour,
-            TextStyleWeight::Bold,
-            Some(shadow),
+            &tinshell_draw::GlyphStyle {
+                family: &config.fonts.family,
+                size_px: fs,
+                colour,
+                weight: TextStyleWeight::Bold,
+                shadow: Some(shadow),
+            },
         );
     }
 }
@@ -443,12 +443,13 @@ pub fn draw_clock_face(
             draw_shadowed_notch(
                 config,
                 canvas,
-                cx,
-                cy,
-                second_hand_angle(&state.time),
-                r * CLOCK_GEOMETRY.second.r1,
-                r * CLOCK_GEOMETRY.second.r2,
-                r * CLOCK_GEOMETRY.second.t,
+                &Notch {
+                    centre: Point::new(cx, cy),
+                    angle: second_hand_angle(&state.time),
+                    r1: r * CLOCK_GEOMETRY.second.r1,
+                    r2: r * CLOCK_GEOMETRY.second.r2,
+                    thickness: r * CLOCK_GEOMETRY.second.t,
+                },
                 tick_paint(config.appearance.clock.second, fade),
                 fade,
             );
@@ -460,24 +461,26 @@ pub fn draw_clock_face(
             draw_shadowed_notch(
                 config,
                 canvas,
-                cx,
-                cy,
-                -PI / 2.0 + state.time.hour * (TAU / 12.0),
-                r * CLEAN_GEOMETRY.hour.r1,
-                r * CLEAN_GEOMETRY.hour.r2,
-                r * CLEAN_GEOMETRY.hour.t,
+                &Notch {
+                    centre: Point::new(cx, cy),
+                    angle: -PI / 2.0 + state.time.hour * (TAU / 12.0),
+                    r1: r * CLEAN_GEOMETRY.hour.r1,
+                    r2: r * CLEAN_GEOMETRY.hour.r2,
+                    thickness: r * CLEAN_GEOMETRY.hour.t,
+                },
                 tick_paint(config.appearance.clock.hour, fade),
                 fade,
             );
             draw_shadowed_notch(
                 config,
                 canvas,
-                cx,
-                cy,
-                -PI / 2.0 + state.time.minute * (TAU / 60.0),
-                r * CLEAN_GEOMETRY.minute.r1,
-                r * CLEAN_GEOMETRY.minute.r2,
-                r * CLEAN_GEOMETRY.minute.t,
+                &Notch {
+                    centre: Point::new(cx, cy),
+                    angle: -PI / 2.0 + state.time.minute * (TAU / 60.0),
+                    r1: r * CLEAN_GEOMETRY.minute.r1,
+                    r2: r * CLEAN_GEOMETRY.minute.r2,
+                    thickness: r * CLEAN_GEOMETRY.minute.t,
+                },
                 tick_paint(config.appearance.clock.minute, fade),
                 fade,
             );
@@ -485,7 +488,15 @@ pub fn draw_clock_face(
         crate::config::ClockMode::Analogue => {
             paint_rim_ticks(config, canvas, cx, cy, r, fade);
             paint_centre_dot(config, canvas, cx, cy, r * CLOCK_GEOMETRY.centre_dot, fade);
-            paint_hands(config, canvas, cx, cy, r, &state.time, CLOCK_GEOMETRY, fade);
+            paint_hands(
+                config,
+                canvas,
+                Point::new(cx, cy),
+                r,
+                &state.time,
+                CLOCK_GEOMETRY,
+                fade,
+            );
         }
     }
 }
@@ -516,11 +527,13 @@ pub fn draw_caret_glyph(
         0.0,
         0.0,
         glyph,
-        family,
-        size,
-        shadow,
-        TextStyleWeight::Normal,
-        None,
+        &tinshell_draw::GlyphStyle {
+            family,
+            size_px: size,
+            colour: shadow,
+            weight: TextStyleWeight::Normal,
+            shadow: None,
+        },
     );
     let _ = cr.restore();
     let _ = cr.save();
@@ -530,11 +543,13 @@ pub fn draw_caret_glyph(
         0.0,
         0.0,
         glyph,
-        family,
-        size,
-        colour,
-        TextStyleWeight::Normal,
-        None,
+        &tinshell_draw::GlyphStyle {
+            family,
+            size_px: size,
+            colour,
+            weight: TextStyleWeight::Normal,
+            shadow: None,
+        },
     );
     let _ = cr.restore();
 }

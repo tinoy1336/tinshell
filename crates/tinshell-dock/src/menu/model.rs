@@ -27,28 +27,30 @@ fn wifi_connected_glyph(config: &DockConfig, signal: f64) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn row_menu(
-    emoji: Option<String>,
-    text: &str,
-    status: Status,
-    muted: bool,
-    active: bool,
-    action: Option<String>,
-    status_role: Role,
-    hovered: bool,
-) -> Row {
+/// Content and hover state for one menu row.
+pub(crate) struct MenuRowSpec {
+    pub emoji: Option<String>,
+    pub text: String,
+    pub status: Status,
+    pub muted: bool,
+    pub active: bool,
+    pub action: Option<String>,
+    pub status_role: Role,
+    pub hovered: bool,
+}
+
+pub(crate) fn row_menu(spec: MenuRowSpec) -> Row {
     Row {
         kind: RowKind::Menu {
-            emoji,
-            text: text.to_string(),
-            status,
-            muted,
-            active,
-            action,
-            status_role,
+            emoji: spec.emoji,
+            text: spec.text,
+            status: spec.status,
+            muted: spec.muted,
+            active: spec.active,
+            action: spec.action,
+            status_role: spec.status_role,
         },
-        hovered,
+        hovered: spec.hovered,
     }
 }
 
@@ -385,16 +387,16 @@ pub(crate) fn wifi_menu_model_at(
         let index = model.rows.len();
         push_menu_row(
             &mut model,
-            row_menu(
-                Some(wifi_connected_glyph(config, network.signal as f64)),
-                &network.ssid,
-                Status::Glyph(icons.menu_check.clone()),
-                false,
-                true,
-                Some(icons.menu_forget.clone()),
-                Role::Accent,
-                hovered_row == Some(index),
-            ),
+            row_menu(MenuRowSpec {
+                emoji: Some(wifi_connected_glyph(config, network.signal as f64)),
+                text: network.ssid.clone(),
+                status: Status::Glyph(icons.menu_check.clone()),
+                muted: false,
+                active: true,
+                action: Some(icons.menu_forget.clone()),
+                status_role: Role::Accent,
+                hovered: hovered_row == Some(index),
+            }),
             Some(MenuAction::WifiDisconnect),
             Some(MenuAction::WifiForget {
                 ssid: network.ssid.clone(),
@@ -469,16 +471,16 @@ fn push_wifi_network_rows(
         let saved = saved_set.contains(network.ssid.as_str());
         push_menu_row(
             model,
-            row_menu(
+            row_menu(MenuRowSpec {
                 emoji,
-                &network.ssid,
+                text: network.ssid.clone(),
                 status,
-                false,
-                false,
-                saved.then(|| icons.menu_forget.clone()),
-                Role::Muted,
-                hovered_row == Some(index),
-            ),
+                muted: false,
+                active: false,
+                action: saved.then(|| icons.menu_forget.clone()),
+                status_role: Role::Muted,
+                hovered: hovered_row == Some(index),
+            }),
             Some(MenuAction::WifiClick {
                 ssid: network.ssid.clone(),
                 security: network.security.clone(),
@@ -597,16 +599,16 @@ pub(crate) fn bluetooth_menu_model_at(
         };
         push_menu_row(
             &mut model,
-            row_menu(
-                Some(bt_type_glyph(config, &device.icon)),
-                &device.name,
+            row_menu(MenuRowSpec {
+                emoji: Some(bt_type_glyph(config, &device.icon)),
+                text: device.name.clone(),
                 status,
                 muted,
-                false,
-                forget.then(|| icons.menu_forget.clone()),
-                role,
-                hovered_row == Some(index),
-            ),
+                active: false,
+                action: forget.then(|| icons.menu_forget.clone()),
+                status_role: role,
+                hovered: hovered_row == Some(index),
+            }),
             Some(MenuAction::BtClick {
                 path: device.path.clone(),
                 connected: device.connected,
@@ -850,16 +852,16 @@ fn push_screengrab_behavior_rows(
     let index = model.rows.len();
     push_menu_row(
         model,
-        row_menu(
-            None,
-            "Reset to defaults",
-            Status::None,
-            false,
-            false,
-            None,
-            Role::Danger,
-            hovered_row == Some(index),
-        ),
+        row_menu(MenuRowSpec {
+            emoji: None,
+            text: "Reset to defaults".to_string(),
+            status: Status::None,
+            muted: false,
+            active: false,
+            action: None,
+            status_role: Role::Danger,
+            hovered: hovered_row == Some(index),
+        }),
         Some(MenuAction::SgReset),
         None,
     );
@@ -893,16 +895,16 @@ fn push_screengrab_cycle(
     let index = model.rows.len();
     push_menu_row(
         model,
-        row_menu(
-            None,
-            label,
-            Status::Label(status),
-            false,
-            false,
-            None,
-            Role::Muted,
-            hovered_row == Some(index),
-        ),
+        row_menu(MenuRowSpec {
+            emoji: None,
+            text: label.to_string(),
+            status: Status::Label(status),
+            muted: false,
+            active: false,
+            action: None,
+            status_role: Role::Muted,
+            hovered: hovered_row == Some(index),
+        }),
         Some(MenuAction::SgCycle { key: key.into() }),
         None,
     );
@@ -918,16 +920,16 @@ fn push_screengrab_toggle(
     let index = model.rows.len();
     push_menu_row(
         model,
-        row_menu(
-            None,
-            label,
-            Status::Label(status),
-            false,
-            false,
-            None,
-            Role::Muted,
-            hovered_row == Some(index),
-        ),
+        row_menu(MenuRowSpec {
+            emoji: None,
+            text: label.to_string(),
+            status: Status::Label(status),
+            muted: false,
+            active: false,
+            action: None,
+            status_role: Role::Muted,
+            hovered: hovered_row == Some(index),
+        }),
         Some(MenuAction::SgToggle { key: key.into() }),
         None,
     );

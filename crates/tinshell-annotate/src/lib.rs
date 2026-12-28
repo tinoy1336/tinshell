@@ -16,7 +16,6 @@ pub mod layout;
 pub mod load;
 pub mod render;
 pub mod state;
-pub mod style;
 pub mod tools;
 pub mod window;
 
@@ -36,6 +35,5 @@ pub use state::{
     AnnotateState, AnnotateWindowPayload, RECENT_COLOURS_MAX, STATE_APP,
     valid_annotate_windows_value, windows_state_key,
 };
-pub use style::AnnotateStyle;
 pub use tools::{Stroke, ToolMode, ToolState, render_stroke};
 pub use window::{AnnotateWindowSpec, expand_path, resolve_target};

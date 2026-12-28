@@ -358,6 +358,19 @@ impl Default for LauncherWindow {
     }
 }
 
+/// One touchpad scroll sample routed to the list or emoji grid.
+pub struct TouchpadScroll<'a> {
+    pub point: tinshell_draw::Point,
+    pub dx: f64,
+    pub dy: f64,
+    pub source: tinshell_ui::scroll::ScrollSource,
+    pub stop: bool,
+    pub timestamp_ms: u64,
+    pub width: f64,
+    pub height: f64,
+    pub store: &'a ConfigStore,
+}
+
 mod activation;
 mod anim;
 mod input;

@@ -367,11 +367,15 @@ fn portal_window_attaches_renders_and_routes_keys() {
             ChooserMode::OpenFile,
             "/org/freedesktop/portal/desktop/request/test/1".to_string(),
             "test.app".to_string(),
-            String::new(),
-            "Open File".to_string(),
+            tinshell_portal::request::RequestWindow {
+                parent_window: String::new(),
+                title: "Open File".to_string(),
+            },
             &BTreeMap::<String, DbusValue>::new(),
-            ":1.99".to_string(),
-            7,
+            tinshell_portal::request::ReplyTarget {
+                destination: ":1.99".to_string(),
+                reply_serial: 7,
+            },
         )
         .unwrap();
     let handle = app.backend.active_handles()[0].clone();
@@ -420,11 +424,15 @@ fn portal_window_routes_pointer_hover_selection_and_accept() {
             ChooserMode::OpenFile,
             "/org/freedesktop/portal/desktop/request/test/1".to_string(),
             "test.app".to_string(),
-            String::new(),
-            "Open File".to_string(),
+            tinshell_portal::request::RequestWindow {
+                parent_window: String::new(),
+                title: "Open File".to_string(),
+            },
             &BTreeMap::<String, DbusValue>::new(),
-            ":1.99".to_string(),
-            7,
+            tinshell_portal::request::ReplyTarget {
+                destination: ":1.99".to_string(),
+                reply_serial: 7,
+            },
         )
         .unwrap();
     let handle = app.backend.active_handles()[0].clone();
@@ -508,11 +516,15 @@ fn portal_pointer_clicks_header_toggle_and_cancel_button() {
             ChooserMode::OpenFile,
             "/org/freedesktop/portal/desktop/request/test/2".to_string(),
             "test.app".to_string(),
-            String::new(),
-            "Open File".to_string(),
+            tinshell_portal::request::RequestWindow {
+                parent_window: String::new(),
+                title: "Open File".to_string(),
+            },
             &BTreeMap::<String, DbusValue>::new(),
-            ":1.99".to_string(),
-            8,
+            tinshell_portal::request::ReplyTarget {
+                destination: ":1.99".to_string(),
+                reply_serial: 8,
+            },
         )
         .unwrap();
     let handle = app.backend.active_handles()[0].clone();

@@ -1,6 +1,7 @@
 //! Shared app runtime, command dispatch and Wayland window hosting.
 //! Apps expose a [`CommandRegistry`], receive events through [`Runtime`] and resolve paths and names through [`AppIdentity`].
 
+pub mod base64;
 pub mod bridge;
 pub mod clipboard;
 pub mod commands;
@@ -14,6 +15,8 @@ pub mod identity;
 pub mod ipc;
 pub mod lazy;
 pub mod localtime;
+pub mod md5;
+pub mod mime;
 pub mod runtime;
 pub mod service;
 pub mod session;

@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::os::unix::fs::PermissionsExt;
 use std::rc::Rc;
+use tinshell_app::AxisSource;
 use tinshell_app::{PointerKind, WindowEvent, WindowId};
 use tinshell_services::pam::{PamOutcome, PamReport};
 

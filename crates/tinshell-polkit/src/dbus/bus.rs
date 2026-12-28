@@ -13,11 +13,10 @@ use std::time::Duration;
 use thiserror::Error;
 use tinshell_services::dbus::{
     DbusError as SharedDbusError, DbusValue, HEADER_DESTINATION, HEADER_ERROR_NAME,
-    HEADER_REPLY_SERIAL, HEADER_SENDER, Message, TYPE_ERROR, TYPE_METHOD_CALL, TYPE_METHOD_RETURN,
+    HEADER_REPLY_SERIAL, HEADER_SENDER, Message, SYSTEM_BUS_SOCKET, TYPE_ERROR, TYPE_METHOD_CALL,
+    TYPE_METHOD_RETURN,
 };
 
-/// Default system bus socket when the environment names no address.
-pub const SYSTEM_BUS_SOCKET: &str = "/run/dbus/system_bus_socket";
 /// Largest accepted message, matching the D-Bus protocol ceiling.
 const MAX_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
 /// Authentication and handshake timeout.

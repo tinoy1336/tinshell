@@ -111,280 +111,342 @@ impl MetaRowParser {
 
     fn feed(&mut self, bytes: &[u8]) {
         let mut pos = 0;
-        while pos < bytes.len() {
-            let byte = bytes[pos];
-            match self.state {
-                MetaParseState::Invalid => break,
-                MetaParseState::Done => {
-                    if byte.is_ascii_whitespace() {
-                        pos += 1;
-                    } else {
-                        self.state = MetaParseState::Invalid;
-                        break;
-                    }
-                }
-                MetaParseState::Start => {
-                    if byte.is_ascii_whitespace() {
-                        pos += 1;
-                    } else if byte == b'{' {
-                        pos += 1;
-                        self.state = MetaParseState::KeyOrEnd;
-                    } else {
-                        self.state = MetaParseState::Invalid;
-                        break;
-                    }
-                }
-                MetaParseState::KeyOrEnd => {
-                    if byte.is_ascii_whitespace() {
-                        pos += 1;
-                    } else if byte == b'}' {
-                        pos += 1;
-                        self.state = MetaParseState::Done;
-                    } else if byte == b'"' {
-                        pos += 1;
-                        self.key.clear();
-                        self.state = MetaParseState::Key;
-                    } else {
-                        self.state = MetaParseState::Invalid;
-                        break;
-                    }
-                }
-                MetaParseState::Key => {
-                    if byte == b'\\' {
-                        pos += 1;
-                        self.state = MetaParseState::KeyEscape;
-                    } else if byte == b'"' {
-                        pos += 1;
-                        self.field = MetaField::from_key(&self.key);
-                        self.state = MetaParseState::Colon;
-                    } else if self.key.len() < 64 {
-                        self.key.push(byte);
-                        pos += 1;
-                    } else {
-                        self.state = MetaParseState::Invalid;
-                        break;
-                    }
-                }
-                MetaParseState::KeyEscape => {
-                    if self.key.len() < 64 {
-                        self.key.push(byte);
-                    }
-                    self.state = MetaParseState::Key;
-                    pos += 1;
-                }
-                MetaParseState::Colon => {
-                    if byte.is_ascii_whitespace() {
-                        pos += 1;
-                    } else if byte == b':' {
-                        pos += 1;
-                        self.state = MetaParseState::Value;
-                    } else {
-                        self.state = MetaParseState::Invalid;
-                        break;
-                    }
-                }
-                MetaParseState::Value => {
-                    if byte.is_ascii_whitespace() {
-                        pos += 1;
-                    } else if byte == b'"' {
-                        pos += 1;
-                        if self.field == MetaField::Text {
-                            self.text_string = true;
-                            self.text_preview.clear();
-                            self.text_bytes = 0;
-                            self.state = MetaParseState::SkipString;
-                        } else {
-                            self.value.clear();
-                            self.state = MetaParseState::StringValue;
-                        }
-                    } else if self.field == MetaField::Ts && (byte.is_ascii_digit() || byte == b'-')
-                    {
-                        self.number.clear();
-                        self.number.push(byte);
-                        pos += 1;
-                        self.state = MetaParseState::Number;
-                    } else if byte == b'{' || byte == b'[' || byte == b',' || byte == b'}' {
-                        self.state = MetaParseState::Invalid;
-                        break;
-                    } else {
-                        pos += 1;
-                        self.state = MetaParseState::SkipToken;
-                    }
-                }
-                MetaParseState::StringValue => {
-                    if byte == b'\\' {
-                        pos += 1;
-                        self.state = MetaParseState::StringValueEscape;
-                    } else if byte == b'"' {
-                        pos += 1;
-                        let text = String::from_utf8_lossy(&self.value).into_owned();
-                        match self.field {
-                            MetaField::Id => self.id = Some(text),
-                            MetaField::Mime => self.mime = Some(text),
-                            MetaField::ImagePath => self.image_path = Some(text),
-                            MetaField::ImageExt => self.image_ext = Some(text),
-                            MetaField::Hash => self.hash = Some(text),
-                            _ => {}
-                        }
-                        self.state = MetaParseState::AfterValue;
-                    } else if self.value.len() < 4096 {
-                        self.value.push(byte);
-                        pos += 1;
-                    } else {
-                        pos += 1;
-                    }
-                }
-                MetaParseState::StringValueEscape => {
-                    let decoded = match byte {
-                        b'"' => Some(b'"'),
-                        b'\\' => Some(b'\\'),
-                        b'/' => Some(b'/'),
-                        b'b' => Some(8),
-                        b'f' => Some(12),
-                        b'n' => Some(b'\n'),
-                        b'r' => Some(b'\r'),
-                        b't' => Some(b'\t'),
-                        _ => None,
-                    };
-                    if let Some(decoded) = decoded
-                        && self.value.len() < 4096
-                    {
-                        self.value.push(decoded);
-                    }
-                    self.state = MetaParseState::StringValue;
-                    pos += 1;
-                }
-                MetaParseState::SkipString => {
-                    let rest = &bytes[pos..];
-                    if let Some(offset) = rest.iter().position(|&b| b == b'"' || b == b'\\') {
-                        if offset > 0 {
-                            let text = &rest[..offset];
-                            self.push_text_decoded(text);
-                        }
-                        pos += offset;
-                        let marker = bytes[pos];
-                        pos += 1;
-                        if marker == b'\\' {
-                            self.state = MetaParseState::SkipStringEscape;
-                        } else {
-                            self.state = MetaParseState::AfterValue;
-                        }
-                    } else {
-                        self.push_text_decoded(rest);
-                        return;
-                    }
-                }
-                MetaParseState::SkipStringEscape => {
-                    pos += 1;
-                    match byte {
-                        b'u' => {
-                            self.state = MetaParseState::TextUnicode {
-                                remaining: 4,
-                                value: 0,
-                            };
-                        }
-                        b'"' => {
-                            self.push_text_decoded(b"\"");
-                            self.state = MetaParseState::SkipString;
-                        }
-                        b'\\' => {
-                            self.push_text_decoded(b"\\");
-                            self.state = MetaParseState::SkipString;
-                        }
-                        b'/' => {
-                            self.push_text_decoded(b"/");
-                            self.state = MetaParseState::SkipString;
-                        }
-                        b'b' => {
-                            self.push_text_decoded(&[8]);
-                            self.state = MetaParseState::SkipString;
-                        }
-                        b'f' => {
-                            self.push_text_decoded(&[12]);
-                            self.state = MetaParseState::SkipString;
-                        }
-                        b'n' => {
-                            self.push_text_decoded(b"\n");
-                            self.state = MetaParseState::SkipString;
-                        }
-                        b'r' => {
-                            self.push_text_decoded(b"\r");
-                            self.state = MetaParseState::SkipString;
-                        }
-                        b't' => {
-                            self.push_text_decoded(b"\t");
-                            self.state = MetaParseState::SkipString;
-                        }
-                        _ => self.state = MetaParseState::SkipString,
-                    }
-                }
-                MetaParseState::TextUnicode { remaining, value } => {
-                    let Some(digit) = (byte as char).to_digit(16) else {
-                        self.state = MetaParseState::Invalid;
-                        break;
-                    };
-                    pos += 1;
-                    let next = (value << 4) | digit;
-                    if remaining <= 1 {
-                        let ch = char::from_u32(next).unwrap_or('\u{FFFD}');
-                        let mut buffer = [0u8; 4];
-                        let encoded = ch.encode_utf8(&mut buffer);
-                        self.push_text_decoded(encoded.as_bytes());
-                        self.state = MetaParseState::SkipString;
-                    } else {
-                        self.state = MetaParseState::TextUnicode {
-                            remaining: remaining - 1,
-                            value: next,
-                        };
-                    }
-                }
-                MetaParseState::Number => {
-                    if byte == b',' || byte == b'}' || byte.is_ascii_whitespace() {
-                        if self.field == MetaField::Ts {
-                            let text = String::from_utf8_lossy(&self.number);
-                            self.ts = Some(text.parse::<i64>().unwrap_or(0));
-                        }
-                        pos += 1;
-                        self.state = match byte {
-                            b',' => MetaParseState::KeyOrEnd,
-                            b'}' => MetaParseState::Done,
-                            _ => MetaParseState::AfterValue,
-                        };
-                    } else if self.number.len() < 32 {
-                        self.number.push(byte);
-                        pos += 1;
-                    } else {
-                        self.state = MetaParseState::Invalid;
-                        break;
-                    }
-                }
-                MetaParseState::SkipToken => {
-                    if byte == b',' || byte == b'}' || byte.is_ascii_whitespace() {
-                        pos += 1;
-                        self.state = match byte {
-                            b',' => MetaParseState::KeyOrEnd,
-                            b'}' => MetaParseState::Done,
-                            _ => MetaParseState::AfterValue,
-                        };
-                    } else {
-                        pos += 1;
-                    }
-                }
-                MetaParseState::AfterValue => {
-                    if byte.is_ascii_whitespace() {
-                        pos += 1;
-                    } else if byte == b',' {
-                        pos += 1;
-                        self.state = MetaParseState::KeyOrEnd;
-                    } else if byte == b'}' {
-                        pos += 1;
-                        self.state = MetaParseState::Done;
-                    } else {
-                        self.state = MetaParseState::Invalid;
-                        break;
-                    }
-                }
+        while pos < bytes.len() && self.feed_step(bytes, &mut pos) {}
+    }
+
+    fn feed_step(&mut self, bytes: &[u8], pos: &mut usize) -> bool {
+        let byte = bytes[*pos];
+        match self.state {
+            MetaParseState::Invalid => false,
+            MetaParseState::Done => self.feed_done(pos, byte),
+            MetaParseState::Start => self.feed_start(pos, byte),
+            MetaParseState::KeyOrEnd => self.feed_key_or_end(pos, byte),
+            MetaParseState::Key => self.feed_key(pos, byte),
+            MetaParseState::KeyEscape => self.feed_key_escape(pos, byte),
+            MetaParseState::Colon => self.feed_colon(pos, byte),
+            MetaParseState::Value => self.feed_value(bytes, pos, byte),
+            MetaParseState::StringValue => self.feed_string_value(pos, byte),
+            MetaParseState::StringValueEscape => self.feed_string_escape(pos, byte),
+            MetaParseState::SkipString => self.feed_skip_string(bytes, pos),
+            MetaParseState::SkipStringEscape => self.feed_skip_string_escape(pos, byte),
+            MetaParseState::TextUnicode { remaining, value } => {
+                self.feed_text_unicode(pos, byte, remaining, value)
             }
+            MetaParseState::Number => self.feed_number(pos, byte),
+            MetaParseState::SkipToken => self.feed_skip_token(pos, byte),
+            MetaParseState::AfterValue => self.feed_after_value(pos, byte),
+        }
+    }
+
+    fn feed_done(&mut self, pos: &mut usize, byte: u8) -> bool {
+        if byte.is_ascii_whitespace() {
+            *pos += 1;
+            true
+        } else {
+            self.state = MetaParseState::Invalid;
+            false
+        }
+    }
+
+    fn feed_start(&mut self, pos: &mut usize, byte: u8) -> bool {
+        if byte.is_ascii_whitespace() {
+            *pos += 1;
+            true
+        } else if byte == b'{' {
+            *pos += 1;
+            self.state = MetaParseState::KeyOrEnd;
+            true
+        } else {
+            self.state = MetaParseState::Invalid;
+            false
+        }
+    }
+
+    fn feed_key_or_end(&mut self, pos: &mut usize, byte: u8) -> bool {
+        if byte.is_ascii_whitespace() {
+            *pos += 1;
+            true
+        } else if byte == b'}' {
+            *pos += 1;
+            self.state = MetaParseState::Done;
+            true
+        } else if byte == b'"' {
+            *pos += 1;
+            self.key.clear();
+            self.state = MetaParseState::Key;
+            true
+        } else {
+            self.state = MetaParseState::Invalid;
+            false
+        }
+    }
+
+    fn feed_key(&mut self, pos: &mut usize, byte: u8) -> bool {
+        if byte == b'\\' {
+            *pos += 1;
+            self.state = MetaParseState::KeyEscape;
+            true
+        } else if byte == b'"' {
+            *pos += 1;
+            self.field = MetaField::from_key(&self.key);
+            self.state = MetaParseState::Colon;
+            true
+        } else if self.key.len() < 64 {
+            self.key.push(byte);
+            *pos += 1;
+            true
+        } else {
+            self.state = MetaParseState::Invalid;
+            false
+        }
+    }
+
+    fn feed_key_escape(&mut self, pos: &mut usize, byte: u8) -> bool {
+        if self.key.len() < 64 {
+            self.key.push(byte);
+        }
+        self.state = MetaParseState::Key;
+        *pos += 1;
+        true
+    }
+
+    fn feed_colon(&mut self, pos: &mut usize, byte: u8) -> bool {
+        if byte.is_ascii_whitespace() {
+            *pos += 1;
+            true
+        } else if byte == b':' {
+            *pos += 1;
+            self.state = MetaParseState::Value;
+            true
+        } else {
+            self.state = MetaParseState::Invalid;
+            false
+        }
+    }
+
+    fn feed_value(&mut self, bytes: &[u8], pos: &mut usize, byte: u8) -> bool {
+        if byte.is_ascii_whitespace() {
+            *pos += 1;
+            true
+        } else if byte == b'"' {
+            *pos += 1;
+            if self.field == MetaField::Text {
+                self.text_string = true;
+                self.text_preview.clear();
+                self.text_bytes = 0;
+                self.state = MetaParseState::SkipString;
+            } else {
+                self.value.clear();
+                self.state = MetaParseState::StringValue;
+            }
+            true
+        } else if self.field == MetaField::Ts && (byte.is_ascii_digit() || byte == b'-') {
+            self.number.clear();
+            self.number.push(byte);
+            *pos += 1;
+            self.state = MetaParseState::Number;
+            true
+        } else if byte == b'{' || byte == b'[' || byte == b',' || byte == b'}' {
+            self.state = MetaParseState::Invalid;
+            false
+        } else {
+            let _ = bytes;
+            *pos += 1;
+            self.state = MetaParseState::SkipToken;
+            true
+        }
+    }
+
+    fn feed_string_value(&mut self, pos: &mut usize, byte: u8) -> bool {
+        if byte == b'\\' {
+            *pos += 1;
+            self.state = MetaParseState::StringValueEscape;
+        } else if byte == b'"' {
+            *pos += 1;
+            let text = String::from_utf8_lossy(&self.value).into_owned();
+            match self.field {
+                MetaField::Id => self.id = Some(text),
+                MetaField::Mime => self.mime = Some(text),
+                MetaField::ImagePath => self.image_path = Some(text),
+                MetaField::ImageExt => self.image_ext = Some(text),
+                MetaField::Hash => self.hash = Some(text),
+                _ => {}
+            }
+            self.state = MetaParseState::AfterValue;
+        } else if self.value.len() < 4096 {
+            self.value.push(byte);
+            *pos += 1;
+        } else {
+            *pos += 1;
+        }
+        true
+    }
+
+    fn feed_string_escape(&mut self, pos: &mut usize, byte: u8) -> bool {
+        let decoded = match byte {
+            b'"' => Some(b'"'),
+            b'\\' => Some(b'\\'),
+            b'/' => Some(b'/'),
+            b'b' => Some(8),
+            b'f' => Some(12),
+            b'n' => Some(b'\n'),
+            b'r' => Some(b'\r'),
+            b't' => Some(b'\t'),
+            _ => None,
+        };
+        if let Some(decoded) = decoded
+            && self.value.len() < 4096
+        {
+            self.value.push(decoded);
+        }
+        self.state = MetaParseState::StringValue;
+        *pos += 1;
+        true
+    }
+
+    fn feed_skip_string(&mut self, bytes: &[u8], pos: &mut usize) -> bool {
+        let rest = &bytes[*pos..];
+        if let Some(offset) = rest.iter().position(|&b| b == b'"' || b == b'\\') {
+            if offset > 0 {
+                let text = &rest[..offset];
+                self.push_text_decoded(text);
+            }
+            *pos += offset;
+            let marker = bytes[*pos];
+            *pos += 1;
+            if marker == b'\\' {
+                self.state = MetaParseState::SkipStringEscape;
+            } else {
+                self.state = MetaParseState::AfterValue;
+            }
+            true
+        } else {
+            self.push_text_decoded(rest);
+            *pos = bytes.len();
+            false
+        }
+    }
+
+    fn feed_skip_string_escape(&mut self, pos: &mut usize, byte: u8) -> bool {
+        *pos += 1;
+        match byte {
+            b'u' => {
+                self.state = MetaParseState::TextUnicode {
+                    remaining: 4,
+                    value: 0,
+                };
+            }
+            b'"' => {
+                self.push_text_decoded(b"\"");
+                self.state = MetaParseState::SkipString;
+            }
+            b'\\' => {
+                self.push_text_decoded(b"\\");
+                self.state = MetaParseState::SkipString;
+            }
+            b'/' => {
+                self.push_text_decoded(b"/");
+                self.state = MetaParseState::SkipString;
+            }
+            b'b' => {
+                self.push_text_decoded(&[8]);
+                self.state = MetaParseState::SkipString;
+            }
+            b'f' => {
+                self.push_text_decoded(&[12]);
+                self.state = MetaParseState::SkipString;
+            }
+            b'n' => {
+                self.push_text_decoded(b"\n");
+                self.state = MetaParseState::SkipString;
+            }
+            b'r' => {
+                self.push_text_decoded(b"\r");
+                self.state = MetaParseState::SkipString;
+            }
+            b't' => {
+                self.push_text_decoded(b"\t");
+                self.state = MetaParseState::SkipString;
+            }
+            _ => self.state = MetaParseState::SkipString,
+        }
+        true
+    }
+
+    fn feed_text_unicode(&mut self, pos: &mut usize, byte: u8, remaining: u8, value: u32) -> bool {
+        let Some(digit) = (byte as char).to_digit(16) else {
+            self.state = MetaParseState::Invalid;
+            return false;
+        };
+        *pos += 1;
+        let next = (value << 4) | digit;
+        if remaining <= 1 {
+            let ch = char::from_u32(next).unwrap_or('\u{FFFD}');
+            let mut buffer = [0u8; 4];
+            let encoded = ch.encode_utf8(&mut buffer);
+            self.push_text_decoded(encoded.as_bytes());
+            self.state = MetaParseState::SkipString;
+        } else {
+            self.state = MetaParseState::TextUnicode {
+                remaining: remaining - 1,
+                value: next,
+            };
+        }
+        true
+    }
+
+    fn feed_number(&mut self, pos: &mut usize, byte: u8) -> bool {
+        if byte == b',' || byte == b'}' || byte.is_ascii_whitespace() {
+            if self.field == MetaField::Ts {
+                let text = String::from_utf8_lossy(&self.number);
+                self.ts = Some(text.parse::<i64>().unwrap_or(0));
+            }
+            *pos += 1;
+            self.state = match byte {
+                b',' => MetaParseState::KeyOrEnd,
+                b'}' => MetaParseState::Done,
+                _ => MetaParseState::AfterValue,
+            };
+            true
+        } else if self.number.len() < 32 {
+            self.number.push(byte);
+            *pos += 1;
+            true
+        } else {
+            self.state = MetaParseState::Invalid;
+            false
+        }
+    }
+
+    fn feed_skip_token(&mut self, pos: &mut usize, byte: u8) -> bool {
+        if byte == b',' || byte == b'}' || byte.is_ascii_whitespace() {
+            *pos += 1;
+            self.state = match byte {
+                b',' => MetaParseState::KeyOrEnd,
+                b'}' => MetaParseState::Done,
+                _ => MetaParseState::AfterValue,
+            };
+        } else {
+            *pos += 1;
+        }
+        true
+    }
+
+    fn feed_after_value(&mut self, pos: &mut usize, byte: u8) -> bool {
+        if byte.is_ascii_whitespace() {
+            *pos += 1;
+            true
+        } else if byte == b',' {
+            *pos += 1;
+            self.state = MetaParseState::KeyOrEnd;
+            true
+        } else if byte == b'}' {
+            *pos += 1;
+            self.state = MetaParseState::Done;
+            true
+        } else {
+            self.state = MetaParseState::Invalid;
+            false
         }
     }
 

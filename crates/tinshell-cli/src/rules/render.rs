@@ -228,37 +228,12 @@ pub(super) fn render_owner(owner: &Value, order: i64) -> Result<(String, String)
         lines.extend(comment_lines(note, ""));
         lines.push(String::new());
     }
-    let mut sizes: Vec<(String, (i64, i64))> = Vec::new();
-    if let Some(windows) = owner.get("window").and_then(Value::as_array) {
-        for rule in windows {
-            if let Some(size) = rule.get("size") {
-                let app = size
-                    .get("app")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "size app missing".to_string())?;
-                let fallback = size
-                    .get("fallback")
-                    .and_then(Value::as_array)
-                    .filter(|items| items.len() == 2)
-                    .ok_or_else(|| format!("invalid size on rule {app}"))?;
-                let width = fallback[0]
-                    .as_i64()
-                    .ok_or_else(|| "size width must be an integer".to_string())?;
-                let height = fallback[1]
-                    .as_i64()
-                    .ok_or_else(|| "size height must be an integer".to_string())?;
-                if let Some(slot) = sizes.iter_mut().find(|(existing, _)| existing == app) {
-                    slot.1 = (width, height);
-                } else {
-                    sizes.push((app.to_string(), (width, height)));
-                }
-            }
-        }
-    }
+    let sizes = collect_window_sizes(owner)?;
     if !sizes.is_empty() {
         lines.extend(map_size_reader().iter().map(|line| (*line).to_string()));
         lines.push(String::new());
-        for (app, (width, height)) in &sizes {
+        for size in &sizes {
+            let WindowSize { app, width, height } = size;
             lines.push(format!(
                 "local {app}W, {app}H = configMapSize({}, {width}, {height})",
                 lua_string(app)
@@ -278,49 +253,105 @@ pub(super) fn render_owner(owner: &Value, order: i64) -> Result<(String, String)
             lines.push(String::new());
         }
     }
+    render_binds(owner, &mut lines)?;
+    render_starts(owner, &mut lines)?;
+    Ok((name, lines.join("\n") + "\n"))
+}
+
+struct WindowSize {
+    app: String,
+    width: i64,
+    height: i64,
+}
+
+fn collect_window_sizes(owner: &Value) -> Result<Vec<WindowSize>, String> {
+    let mut sizes: Vec<WindowSize> = Vec::new();
+    let Some(windows) = owner.get("window").and_then(Value::as_array) else {
+        return Ok(sizes);
+    };
+    for rule in windows {
+        let Some(size) = rule.get("size") else {
+            continue;
+        };
+        let app = size
+            .get("app")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "size app missing".to_string())?;
+        let fallback = size
+            .get("fallback")
+            .and_then(Value::as_array)
+            .filter(|items| items.len() == 2)
+            .ok_or_else(|| format!("invalid size on rule {app}"))?;
+        let width = fallback[0]
+            .as_i64()
+            .ok_or_else(|| "size width must be an integer".to_string())?;
+        let height = fallback[1]
+            .as_i64()
+            .ok_or_else(|| "size height must be an integer".to_string())?;
+        if let Some(slot) = sizes.iter_mut().find(|size| size.app == app) {
+            slot.width = width;
+            slot.height = height;
+        } else {
+            sizes.push(WindowSize {
+                app: app.to_string(),
+                width,
+                height,
+            });
+        }
+    }
+    Ok(sizes)
+}
+
+fn render_binds(owner: &Value, lines: &mut Vec<String>) -> Result<(), String> {
     let binds = owner
         .get("bind")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    if !binds.is_empty() {
-        if binds.iter().any(|entry| entry.get("cmd").is_some()) {
-            lines.push("local bin = (os.getenv(\"HOME\") or \"\") .. \"/.local/bin\"".to_string());
-            lines.push(String::new());
-        }
-        for entry in &binds {
-            if let Some(note) = entry.get("note").and_then(Value::as_str)
-                && !note.is_empty()
-            {
-                lines.extend(comment_lines(note, ""));
-            }
-            lines.push(render_bind(entry)?);
-            lines.push(String::new());
-        }
+    if binds.is_empty() {
+        return Ok(());
     }
+    if binds.iter().any(|entry| entry.get("cmd").is_some()) {
+        lines.push("local bin = (os.getenv(\"HOME\") or \"\") .. \"/.local/bin\"".to_string());
+        lines.push(String::new());
+    }
+    for entry in &binds {
+        if let Some(note) = entry.get("note").and_then(Value::as_str)
+            && !note.is_empty()
+        {
+            lines.extend(comment_lines(note, ""));
+        }
+        lines.push(render_bind(entry)?);
+        lines.push(String::new());
+    }
+    Ok(())
+}
+
+fn render_starts(owner: &Value, lines: &mut Vec<String>) -> Result<(), String> {
     let starts = owner
         .get("start")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    if !starts.is_empty() {
-        lines.push("hl.on(\"hyprland.start\", function()".to_string());
-        for entry in &starts {
-            if let Some(note) = entry.get("note").and_then(Value::as_str)
-                && !note.is_empty()
-            {
-                lines.extend(comment_lines(note, "    "));
-            }
-            let cmd = entry
-                .get("cmd")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "start entry has empty cmd".to_string())?;
-            lines.push(format!("    hl.exec_cmd({})", lua_string(cmd)));
-        }
-        lines.push("end)".to_string());
-        lines.push(String::new());
+    if starts.is_empty() {
+        return Ok(());
     }
-    Ok((name, lines.join("\n") + "\n"))
+    lines.push("hl.on(\"hyprland.start\", function()".to_string());
+    for entry in &starts {
+        if let Some(note) = entry.get("note").and_then(Value::as_str)
+            && !note.is_empty()
+        {
+            lines.extend(comment_lines(note, "    "));
+        }
+        let cmd = entry
+            .get("cmd")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "start entry has empty cmd".to_string())?;
+        lines.push(format!("    hl.exec_cmd({})", lua_string(cmd)));
+    }
+    lines.push("end)".to_string());
+    lines.push(String::new());
+    Ok(())
 }
 
 pub(super) fn placeholder_fragment() -> (String, String) {

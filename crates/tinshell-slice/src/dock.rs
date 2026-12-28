@@ -236,8 +236,7 @@ fn draw_strip_applet(config: &SliceConfig, canvas: &Canvas, cx: f64, cy: f64, ap
                 colour: config.appearance.ring_colours.volume.paint(),
             };
             canvas.draw_rings(
-                cx,
-                cy,
+                tinshell_draw::Point::new(cx, cy),
                 ring_radius,
                 thickness,
                 &[ring],
@@ -248,11 +247,13 @@ fn draw_strip_applet(config: &SliceConfig, canvas: &Canvas, cx: f64, cy: f64, ap
                 cx,
                 cy,
                 &config.appearance.icons.volume_high,
-                &config.fonts.family,
-                config.fonts.icon_size,
-                Paint::new(0.9, 0.9, 0.9, 1.0),
-                TextStyleWeight::Normal,
-                Some(shadow),
+                &tinshell_draw::GlyphStyle {
+                    family: &config.fonts.family,
+                    size_px: config.fonts.icon_size,
+                    colour: Paint::new(0.9, 0.9, 0.9, 1.0),
+                    weight: TextStyleWeight::Normal,
+                    shadow: Some(shadow),
+                },
             );
         }
         DockApplet::Brightness { percent } => {
@@ -264,8 +265,7 @@ fn draw_strip_applet(config: &SliceConfig, canvas: &Canvas, cx: f64, cy: f64, ap
                 colour: config.appearance.ring_colours.brightness.paint(),
             };
             canvas.draw_rings(
-                cx,
-                cy,
+                tinshell_draw::Point::new(cx, cy),
                 ring_radius,
                 thickness,
                 &[ring],
@@ -276,11 +276,13 @@ fn draw_strip_applet(config: &SliceConfig, canvas: &Canvas, cx: f64, cy: f64, ap
                 cx,
                 cy,
                 &config.appearance.icons.brightness,
-                &config.fonts.family,
-                config.fonts.icon_size,
-                Paint::new(0.9, 0.9, 0.9, 1.0),
-                TextStyleWeight::Normal,
-                Some(shadow),
+                &tinshell_draw::GlyphStyle {
+                    family: &config.fonts.family,
+                    size_px: config.fonts.icon_size,
+                    colour: Paint::new(0.9, 0.9, 0.9, 1.0),
+                    weight: TextStyleWeight::Normal,
+                    shadow: Some(shadow),
+                },
             );
         }
         DockApplet::Workspaces { current } => {
@@ -289,11 +291,13 @@ fn draw_strip_applet(config: &SliceConfig, canvas: &Canvas, cx: f64, cy: f64, ap
                 cx,
                 cy,
                 &current.to_string(),
-                &config.fonts.family,
-                config.fonts.label_size,
-                glyph,
-                TextStyleWeight::Normal,
-                Some(shadow),
+                &tinshell_draw::GlyphStyle {
+                    family: &config.fonts.family,
+                    size_px: config.fonts.label_size,
+                    colour: glyph,
+                    weight: TextStyleWeight::Normal,
+                    shadow: Some(shadow),
+                },
             );
         }
     }

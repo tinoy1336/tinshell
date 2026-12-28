@@ -175,7 +175,7 @@ impl PromptRequest {
             }),
         };
         let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-        encode_base64(text.as_bytes())
+        tinshell_app::base64::encode(text.as_bytes())
     }
 
     /// Router argv for this prompt.
@@ -274,38 +274,6 @@ pub fn launch_row_action(
 }
 
 /// Standard base64 encoder with padding.
-pub fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut chunks = input.chunks_exact(3);
-    for chunk in &mut chunks {
-        let value = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
-        out.push(TABLE[((value >> 18) & 63) as usize] as char);
-        out.push(TABLE[((value >> 12) & 63) as usize] as char);
-        out.push(TABLE[((value >> 6) & 63) as usize] as char);
-        out.push(TABLE[(value & 63) as usize] as char);
-    }
-    let rest = chunks.remainder();
-    match rest.len() {
-        1 => {
-            let value = u32::from(rest[0]) << 16;
-            out.push(TABLE[((value >> 18) & 63) as usize] as char);
-            out.push(TABLE[((value >> 12) & 63) as usize] as char);
-            out.push('=');
-            out.push('=');
-        }
-        2 => {
-            let value = (u32::from(rest[0]) << 16) | (u32::from(rest[1]) << 8);
-            out.push(TABLE[((value >> 18) & 63) as usize] as char);
-            out.push(TABLE[((value >> 12) & 63) as usize] as char);
-            out.push(TABLE[((value >> 6) & 63) as usize] as char);
-            out.push('=');
-        }
-        _ => {}
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,7 +429,7 @@ mod tests {
         assert_eq!(prompt_input("my folder\n"), Some("my folder".to_string()));
         assert_eq!(prompt_input("error: no window"), None);
         assert_eq!(prompt_input("  "), None);
-        assert_eq!(encode_base64(b"ok"), "b2s=");
+        assert_eq!(tinshell_app::base64::encode(b"ok"), "b2s=");
         assert_eq!(router_path("/tmp/t"), "/tmp/t/.local/bin/tinshell-route");
     }
 

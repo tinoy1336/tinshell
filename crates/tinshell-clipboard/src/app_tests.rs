@@ -3,6 +3,7 @@ use crate::capture::CaptureBackend;
 use crate::picker::ClipboardWriteError;
 use crate::store::{ClipboardEntry, ImageExt};
 use crate::test_support::scratch;
+use tinshell_app::AxisSource;
 use tinshell_paths::{MapEnv, Paths};
 
 fn env_at(dir: &std::path::Path, development: bool) -> MapEnv {

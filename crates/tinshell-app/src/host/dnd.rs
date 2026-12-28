@@ -129,17 +129,27 @@ pub(super) fn create_drag_icon(
     Ok(DragIconState { surface, slot })
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct DragRequest<'a> {
+    pub(crate) origin: WindowId,
+    pub(crate) serial: u32,
+    pub(crate) paths: &'a [String],
+    pub(crate) text: Option<&'a str>,
+    pub(crate) icon: &'a ImageSurface,
+}
+
 pub(crate) fn start_drag(
     shared: &mut HostShared,
     qh: &QueueHandle<LoopData>,
     shm_dir: &Path,
-    origin: WindowId,
-    serial: u32,
-    paths: &[String],
-    text: Option<&str>,
-    icon: &ImageSurface,
+    request: DragRequest<'_>,
 ) -> Result<(), HostError> {
+    let DragRequest {
+        origin,
+        serial,
+        paths,
+        text,
+        icon,
+    } = request;
     if paths.is_empty() {
         return Err(HostError::Protocol("drag has no paths".to_string()));
     }

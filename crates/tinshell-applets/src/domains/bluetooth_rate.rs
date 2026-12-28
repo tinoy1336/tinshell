@@ -93,6 +93,8 @@ impl HciRateProvider {
     #[allow(unsafe_code)]
     fn ensure_fd(&mut self) -> Option<RawFd> {
         if self.fd.is_none() {
+            // SAFETY: socket with static address family and protocol opens a
+            // Bluetooth control fd; a negative result is checked before use.
             let fd = unsafe {
                 libc::socket(
                     AF_BLUETOOTH,
@@ -110,8 +112,12 @@ impl HciRateProvider {
 
     #[allow(unsafe_code)]
     fn query(fd: RawFd, dev_id: u16) -> Option<(u32, u32)> {
+        // SAFETY: HciDevInfo is a plain C struct of integers, so all-zero it
+        // is a valid initial value.
         let mut info: HciDevInfo = unsafe { std::mem::zeroed() };
         info.dev_id = dev_id;
+        // SAFETY: fd is a live HCI socket and info is a writable HciDevInfo
+        // whose size matches the kernel's HCIGETDEVINFO copy-out struct.
         let result = unsafe { libc::ioctl(fd, HCIGETDEVINFO, &mut info as *mut HciDevInfo) };
         if result == 0 {
             Some((info.stat.byte_rx, info.stat.byte_tx))
@@ -131,6 +137,8 @@ impl Drop for HciRateProvider {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
         if let Some(fd) = self.fd.take() {
+            // SAFETY: fd was returned by socket and taken once, so closing it
+            // here neither double-closes nor touches a borrowed descriptor.
             unsafe {
                 libc::close(fd);
             }

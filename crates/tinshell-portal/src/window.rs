@@ -147,7 +147,9 @@ pub struct ChooserWindow {
 #[allow(unsafe_code)]
 fn free_space(path: &str) -> Option<(u64, u64)> {
     let c_path = std::ffi::CString::new(path).ok()?;
+    // SAFETY: statvfs is a plain C struct of integers, valid when zeroed.
     let mut info: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c_path is a live C string and info is writable for statvfs.
     let result = unsafe { libc::statvfs(c_path.as_ptr(), &mut info) };
     if result != 0 {
         return None;

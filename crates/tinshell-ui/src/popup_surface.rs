@@ -155,21 +155,25 @@ impl FrostedPopup {
     }
 }
 
+/// Style and cache identity for a frosted menu panel.
+pub struct FrostedMenuSpec<'a> {
+    pub style: &'a crate::UiStyle,
+    pub underlay: Paint,
+    pub key: u64,
+    pub opacity: f64,
+}
+
 /// Paint a frosted menu panel with shared tokens, returning whether the blur
 /// snapshot path was used. Zero opacity skips painting.
-#[allow(clippy::too_many_arguments)]
 pub fn paint_frosted_menu(
     canvas: &Canvas,
     rect: Rect,
-    style: &crate::UiStyle,
-    underlay: Paint,
-    key: u64,
+    menu: &FrostedMenuSpec<'_>,
     cache: &mut Option<PopupSurfaceCache>,
-    opacity: f64,
     content: impl FnOnce(&Canvas),
 ) -> bool {
-    let spec = frosted_menu_spec(style, underlay);
-    paint_frosted_popup(canvas, rect, &spec, key, cache, opacity, content)
+    let spec = frosted_menu_spec(menu.style, menu.underlay);
+    paint_frosted_popup(canvas, rect, &spec, menu.key, cache, menu.opacity, content)
 }
 
 /// Cached blurred backdrop snapshot for one popup surface.

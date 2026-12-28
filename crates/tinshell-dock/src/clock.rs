@@ -615,11 +615,13 @@ pub fn draw_caret_glyph_pulse(
         0.0,
         0.0,
         glyph,
-        family,
-        size,
-        shadow,
-        TextStyleWeight::Normal,
-        None,
+        &tinshell_draw::GlyphStyle {
+            family,
+            size_px: size,
+            colour: shadow,
+            weight: TextStyleWeight::Normal,
+            shadow: None,
+        },
     );
     let _ = cr.restore();
     let _ = cr.save();
@@ -629,17 +631,18 @@ pub fn draw_caret_glyph_pulse(
         0.0,
         0.0,
         glyph,
-        family,
-        size,
-        colour,
-        TextStyleWeight::Normal,
-        None,
+        &tinshell_draw::GlyphStyle {
+            family,
+            size_px: size,
+            colour,
+            weight: TextStyleWeight::Normal,
+            shadow: None,
+        },
     );
     let _ = cr.restore();
 }
 
 /// Draw clock face or caret for a disc centred at `(cx, cy)`.
-#[allow(clippy::too_many_arguments)]
 pub fn draw_clock_applet(
     config: &DockConfig,
     canvas: &Canvas,

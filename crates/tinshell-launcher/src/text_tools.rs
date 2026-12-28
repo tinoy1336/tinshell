@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::time_util;
 
-const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+use tinshell_app::base64::ALPHABET as B64_ALPHABET;
 
 /// Standard base64 of UTF-8 bytes.
 pub fn base64_encode(text: &str) -> String {
@@ -321,66 +321,83 @@ pub fn parse_colour(input: &str) -> Option<ColourInfo> {
     if text.is_empty() {
         return None;
     }
-    let mut r: f64;
-    let mut g: f64;
-    let mut b: f64;
-    let mut a = 1.0f64;
     let stripped = text.strip_prefix('#').unwrap_or(text);
     let is_hex = stripped.len() != text.len()
         && matches!(stripped.len(), 3 | 4 | 6 | 8)
         && stripped.chars().all(|ch| ch.is_ascii_hexdigit());
-    if is_hex {
-        let digits: Vec<char> = stripped.chars().collect();
-        if digits.len() == 3 || digits.len() == 4 {
-            let pair = |ch: char| format!("{ch}{ch}");
-            r = u8::from_str_radix(&pair(digits[0]), 16).ok()? as f64;
-            g = u8::from_str_radix(&pair(digits[1]), 16).ok()? as f64;
-            b = u8::from_str_radix(&pair(digits[2]), 16).ok()? as f64;
-            if digits.len() == 4 {
-                a = u8::from_str_radix(&pair(digits[3]), 16).ok()? as f64 / 255.0;
-            }
-        } else {
-            let hex = stripped;
-            r = u8::from_str_radix(&hex[0..2], 16).ok()? as f64;
-            g = u8::from_str_radix(&hex[2..4], 16).ok()? as f64;
-            b = u8::from_str_radix(&hex[4..6], 16).ok()? as f64;
-            if hex.len() == 8 {
-                a = u8::from_str_radix(&hex[6..8], 16).ok()? as f64 / 255.0;
-            }
-        }
+    let (r, g, b, a) = if is_hex {
+        parse_hex_colour(stripped)?
     } else {
-        let lower = text.to_lowercase();
-        let body = if let Some(rest) = lower.strip_prefix("rgba(") {
-            rest.strip_suffix(')')?
-        } else if let Some(rest) = lower.strip_prefix("rgb(") {
-            rest.strip_suffix(')')?
-        } else {
-            lower.as_str()
-        };
-        let normalized = body.replace([',', '/'], " ");
-        let parts: Vec<&str> = normalized.split_whitespace().collect();
-        if parts.len() != 3 && parts.len() != 4 {
-            return None;
+        parse_functional_colour(text)?
+    };
+    Some(colour_info(r, g, b, a))
+}
+
+fn parse_hex_colour(hex: &str) -> Option<(f64, f64, f64, f64)> {
+    let channel = |text: &str| u8::from_str_radix(text, 16).ok().map(f64::from);
+    let mut a = 1.0f64;
+    let (r, g, b) = if hex.len() == 3 || hex.len() == 4 {
+        let digits: Vec<char> = hex.chars().collect();
+        let pair = |ch: char| format!("{ch}{ch}");
+        if digits.len() == 4 {
+            a = channel(&pair(digits[3]))? / 255.0;
         }
-        if lower.starts_with("rgb") && !lower.contains('(') {
-            return None;
+        (
+            channel(&pair(digits[0]))?,
+            channel(&pair(digits[1]))?,
+            channel(&pair(digits[2]))?,
+        )
+    } else {
+        if hex.len() == 8 {
+            a = channel(&hex[6..8])? / 255.0;
         }
-        r = parts[0].parse::<f64>().ok()?;
-        g = parts[1].parse::<f64>().ok()?;
-        b = parts[2].parse::<f64>().ok()?;
-        if r > 255.0 || g > 255.0 || b > 255.0 || r < 0.0 || g < 0.0 || b < 0.0 {
-            return None;
-        }
-        if parts.len() == 4 {
-            a = parse_alpha(parts[3])?;
-        }
+        (
+            channel(&hex[0..2])?,
+            channel(&hex[2..4])?,
+            channel(&hex[4..6])?,
+        )
+    };
+    Some((r, g, b, a))
+}
+
+fn parse_functional_colour(text: &str) -> Option<(f64, f64, f64, f64)> {
+    let lower = text.to_lowercase();
+    let body = if let Some(rest) = lower.strip_prefix("rgba(") {
+        rest.strip_suffix(')')?
+    } else if let Some(rest) = lower.strip_prefix("rgb(") {
+        rest.strip_suffix(')')?
+    } else {
+        lower.as_str()
+    };
+    let normalized = body.replace([',', '/'], " ");
+    let parts: Vec<&str> = normalized.split_whitespace().collect();
+    if parts.len() != 3 && parts.len() != 4 {
+        return None;
     }
+    if lower.starts_with("rgb") && !lower.contains('(') {
+        return None;
+    }
+    let r = parts[0].parse::<f64>().ok()?;
+    let g = parts[1].parse::<f64>().ok()?;
+    let b = parts[2].parse::<f64>().ok()?;
+    if r > 255.0 || g > 255.0 || b > 255.0 || r < 0.0 || g < 0.0 || b < 0.0 {
+        return None;
+    }
+    let a = if parts.len() == 4 {
+        parse_alpha(parts[3])?
+    } else {
+        1.0
+    };
+    Some((r, g, b, a))
+}
+
+fn colour_info(r: f64, g: f64, b: f64, a: f64) -> ColourInfo {
     let (h, s, l) = hsl_of(r, g, b);
     let lum = luminance_of(r, g, b);
     let rounded = |value: f64| clamp_byte(value) as f64;
-    r = rounded(r);
-    g = rounded(g);
-    b = rounded(b);
+    let r = rounded(r);
+    let g = rounded(g);
+    let b = rounded(b);
     let hex = format!("#{}{}{}", hex_pair(r), hex_pair(g), hex_pair(b));
     let hex_alpha = format!("{hex}{}", hex_pair(a * 255.0));
     let alpha_short = (a * 1000.0).round() / 1000.0;
@@ -392,7 +409,7 @@ pub fn parse_colour(input: &str) -> Option<ColourInfo> {
     } else {
         format!("rgb({}, {}, {})", r as u8, g as u8, b as u8)
     };
-    Some(ColourInfo {
+    ColourInfo {
         hex,
         hex_alpha,
         r: r as u8,
@@ -409,7 +426,7 @@ pub fn parse_colour(input: &str) -> Option<ColourInfo> {
         luminance: lum,
         contrast_on_white: contrast(lum, 1.0),
         contrast_on_black: contrast(lum, 0.0),
-    })
+    }
 }
 
 /// Formatted instant in UTC and local time.

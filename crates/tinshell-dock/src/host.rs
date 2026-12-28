@@ -1,6 +1,7 @@
 //! Runtime event routing for the dock: input, focus, outputs and timers.
 
 use std::time::{SystemTime, UNIX_EPOCH};
+use tinshell_ui::PRIMARY_POINTER_BUTTON;
 
 use cairo::ImageSurface;
 use serde_json::Value;
@@ -20,17 +21,7 @@ use crate::input::{PanelOrigin, RouteEvent};
 use crate::live::PanelOpenOutcome;
 use crate::row::RowAction;
 
-const PRIMARY_POINTER_BUTTON: u32 = 0x110;
 const MOVE_DOUBLE_PRESS_MS: f64 = 400.0;
-
-fn map_axis_source(source: tinshell_app::AxisSource) -> tinshell_ui::scroll::ScrollSource {
-    match source {
-        tinshell_app::AxisSource::Wheel => tinshell_ui::scroll::ScrollSource::Wheel,
-        tinshell_app::AxisSource::Finger => tinshell_ui::scroll::ScrollSource::Finger,
-        tinshell_app::AxisSource::Continuous => tinshell_ui::scroll::ScrollSource::Continuous,
-        tinshell_app::AxisSource::Unknown => tinshell_ui::scroll::ScrollSource::Unknown,
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum MoveExitCause {
@@ -306,13 +297,15 @@ impl WindowApplication for DockApp {
                     });
                 return crate::menu::render_menu_surface_in(
                     &self.typed_config,
-                    &model.rows,
-                    panel,
-                    self.menus.scroll,
-                    scale,
-                    model.spinner_angle,
-                    &self.menus.scrollbar,
-                    opacity,
+                    &crate::menu::MenuSurface {
+                        rows: &model.rows,
+                        panel,
+                        scroll: self.menus.scroll,
+                        scale,
+                        spinner_angle: model.spinner_angle,
+                        scrollbar: &self.menus.scrollbar,
+                        opacity,
+                    },
                 )
                 .map_err(|error| error.to_string());
             }
@@ -329,6 +322,9 @@ impl DockApp {
     /// Attach hooks that drive clock, fade and input deadlines from the loop.
     pub fn host_hooks() -> ServiceHooks<Self> {
         ServiceHooks::new()
+            .with_poll(|app: &mut Self| {
+                app.poll_applets_socket();
+            })
             .with_deadline(|app: &Self| app.next_deadline_ms())
             .with_tick(|app, now_ms| app.host_tick(now_ms))
     }

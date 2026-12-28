@@ -1,12 +1,12 @@
 //! Note file storage: path resolution, reads, serialized writes and pruning.
 
-use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use tinshell_app::localtime::local_offset_seconds;
 use tinshell_config::ConfigStore;
 use tinshell_paths::Paths;
 
@@ -310,118 +310,6 @@ fn civil_from_epoch_ms(ts_ms: i64) -> (i64, u32, u32, u32, u32, u32) {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if month <= 2 { y + 1 } else { y };
     (year, month, day, hour, minute, second)
-}
-
-fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    let slice = bytes.get(offset..offset + 4)?;
-    Some(u32::from_be_bytes(slice.try_into().ok()?))
-}
-
-fn read_be_i32(bytes: &[u8], offset: usize) -> Option<i32> {
-    let slice = bytes.get(offset..offset + 4)?;
-    Some(i32::from_be_bytes(slice.try_into().ok()?))
-}
-
-fn read_be_i64(bytes: &[u8], offset: usize) -> Option<i64> {
-    let slice = bytes.get(offset..offset + 8)?;
-    Some(i64::from_be_bytes(slice.try_into().ok()?))
-}
-
-struct TzifBlock {
-    transitions: Vec<i64>,
-    indices: Vec<u8>,
-    offsets: Vec<i32>,
-    is_dst: Vec<u8>,
-}
-
-fn parse_tzif_block(bytes: &[u8], start: usize, wide: bool) -> Option<(TzifBlock, usize)> {
-    let header = bytes.get(start..start + 44)?;
-    if &header[0..4] != b"TZif" {
-        return None;
-    }
-    let isutcnt = read_be_u32(header, 20)? as usize;
-    let isstdcnt = read_be_u32(header, 24)? as usize;
-    let leapcnt = read_be_u32(header, 28)? as usize;
-    let timecnt = read_be_u32(header, 32)? as usize;
-    let typecnt = read_be_u32(header, 36)? as usize;
-    let charcnt = read_be_u32(header, 40)? as usize;
-    let mut cursor = start + 44;
-    let mut transitions = Vec::with_capacity(timecnt);
-    for _ in 0..timecnt {
-        let value = if wide {
-            read_be_i64(bytes, cursor)?
-        } else {
-            i64::from(read_be_i32(bytes, cursor)?)
-        };
-        transitions.push(value);
-        cursor += if wide { 8 } else { 4 };
-    }
-    let indices = bytes.get(cursor..cursor + timecnt)?.to_vec();
-    cursor += timecnt;
-    let mut offsets = Vec::with_capacity(typecnt);
-    let mut is_dst = Vec::with_capacity(typecnt);
-    for _ in 0..typecnt {
-        offsets.push(read_be_i32(bytes, cursor)?);
-        is_dst.push(*bytes.get(cursor + 4)?);
-        cursor += 6;
-    }
-    cursor += charcnt;
-    cursor += leapcnt * if wide { 12 } else { 8 };
-    cursor += isstdcnt + isutcnt;
-    Some((
-        TzifBlock {
-            transitions,
-            indices,
-            offsets,
-            is_dst,
-        },
-        cursor,
-    ))
-}
-
-fn tzif_offset(bytes: &[u8], epoch_secs: i64) -> Option<i32> {
-    if bytes.len() < 44 || &bytes[0..4] != b"TZif" {
-        return None;
-    }
-    let block = if matches!(bytes[4], b'2' | b'3') {
-        let (_, after_v1) = parse_tzif_block(bytes, 0, false)?;
-        parse_tzif_block(bytes, after_v1, true)?.0
-    } else {
-        parse_tzif_block(bytes, 0, false)?.0
-    };
-    if block.offsets.is_empty() {
-        return None;
-    }
-    let mut chosen = block.is_dst.iter().position(|flag| *flag == 0).unwrap_or(0);
-    for (index, transition) in block.transitions.iter().enumerate() {
-        if *transition <= epoch_secs {
-            if let Some(kind) = block.indices.get(index) {
-                chosen = usize::from(*kind);
-            }
-        } else {
-            break;
-        }
-    }
-    block.offsets.get(chosen).copied()
-}
-
-/// Local timezone offset in seconds at `epoch_secs`.
-pub fn local_offset_seconds(epoch_secs: i64) -> i32 {
-    let path = match env::var("TZ") {
-        Ok(value) if value.starts_with(':') => value[1..].to_string(),
-        Ok(value) if value.starts_with('/') => value,
-        Ok(value) if !value.is_empty() => {
-            if value == "UTC" || value == "GMT" {
-                return 0;
-            }
-            format!("/usr/share/zoneinfo/{value}")
-        }
-        _ => "/etc/localtime".to_string(),
-    };
-    fs::read(&path)
-        .ok()
-        .and_then(|bytes| tzif_offset(&bytes, epoch_secs))
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

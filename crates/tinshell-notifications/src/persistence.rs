@@ -542,6 +542,42 @@ fn parse_signed(token: &str) -> Result<i64, ()> {
     }
 }
 
+fn parse_typed_literal(kind: Option<&str>, literal: &str) -> Result<GValue, ()> {
+    match kind {
+        Some("byte") => {
+            let value: u8 =
+                parse_unsigned(literal).and_then(|value| value.try_into().map_err(|_| ()))?;
+            Ok(GValue::Byte(value))
+        }
+        Some("uint16" | "uint32" | "uint64" | "size") => {
+            let value: u64 = parse_unsigned(literal)?;
+            Ok(GValue::UInt(value))
+        }
+        Some("int16" | "int32" | "int64") => {
+            let value: i64 = parse_signed(literal)?;
+            Ok(GValue::Int(value))
+        }
+        Some("double") => {
+            let value: f64 = literal.parse().map_err(|_| ())?;
+            Ok(GValue::Double(value))
+        }
+        Some("s" | "string") => Ok(GValue::String(literal.to_string())),
+        Some(_) => Err(()),
+        None if literal.contains('.') || literal.contains('e') || literal.contains('E') => {
+            let value: f64 = literal.parse().map_err(|_| ())?;
+            Ok(GValue::Double(value))
+        }
+        None => {
+            if let Ok(value) = parse_signed(literal) {
+                Ok(GValue::Int(value))
+            } else {
+                let value: u64 = parse_unsigned(literal)?;
+                Ok(GValue::UInt(value))
+            }
+        }
+    }
+}
+
 struct Parser<'a> {
     input: &'a str,
     pos: usize,
@@ -568,43 +604,60 @@ impl<'a> Parser<'a> {
 
     fn parse_value(&mut self) -> Result<GValue, ()> {
         self.skip_ws();
-        let rest = self.rest();
-        if rest.is_empty() {
+        if self.rest().is_empty() {
             return Err(());
         }
+        if let Some(result) = self.parse_envelope() {
+            return result;
+        }
+        self.parse_scalar_token()
+    }
+
+    fn parse_envelope(&mut self) -> Option<Result<GValue, ()>> {
+        let rest = self.rest();
         if rest.starts_with('@') {
             self.pos += 1;
             self.consume_type();
             self.skip_ws();
-            return self.parse_value();
+            return Some(self.parse_value());
         }
         if rest.starts_with('<') {
             self.pos += 1;
-            let inner = self.parse_value()?;
+            let inner = match self.parse_value() {
+                Ok(value) => value,
+                Err(()) => return Some(Err(())),
+            };
             self.skip_ws();
             if !self.rest().starts_with('>') {
-                return Err(());
+                return Some(Err(()));
             }
             self.pos += 1;
-            return Ok(GValue::Variant(Box::new(inner)));
+            return Some(Ok(GValue::Variant(Box::new(inner))));
         }
         if rest.starts_with('[') {
-            return self.parse_array();
+            return Some(self.parse_array());
         }
         if rest.starts_with('{') {
-            return self.parse_dict_or_tuple();
+            return Some(self.parse_dict_or_tuple());
         }
         if rest.starts_with('(') {
-            return self.parse_tuple();
+            return Some(self.parse_tuple());
         }
         if rest.starts_with('\'') || rest.starts_with('"') {
-            return Ok(GValue::String(self.parse_string()?));
+            return Some(self.parse_string().map(GValue::String));
         }
         if rest.starts_with("b'") {
             self.pos += 1;
-            let text = self.parse_string()?;
-            return Ok(GValue::Bytes(text.into_bytes()));
+            let text = match self.parse_string() {
+                Ok(text) => text,
+                Err(()) => return Some(Err(())),
+            };
+            return Some(Ok(GValue::Bytes(text.into_bytes())));
         }
+        None
+    }
+
+    fn parse_scalar_token(&mut self) -> Result<GValue, ()> {
         let mut cursor = self.pos;
         while let Some(ch) = self.input[cursor..].chars().next() {
             if matches!(ch, ',' | ']' | '}' | ')' | '>') {
@@ -629,39 +682,7 @@ impl<'a> Parser<'a> {
         if pieces.next().is_some() {
             return Err(());
         }
-        match kind {
-            Some("byte") => {
-                let value: u8 =
-                    parse_unsigned(literal).and_then(|value| value.try_into().map_err(|_| ()))?;
-                Ok(GValue::Byte(value))
-            }
-            Some("uint16" | "uint32" | "uint64" | "size") => {
-                let value: u64 = parse_unsigned(literal)?;
-                Ok(GValue::UInt(value))
-            }
-            Some("int16" | "int32" | "int64") => {
-                let value: i64 = parse_signed(literal)?;
-                Ok(GValue::Int(value))
-            }
-            Some("double") => {
-                let value: f64 = literal.parse().map_err(|_| ())?;
-                Ok(GValue::Double(value))
-            }
-            Some("s" | "string") => Ok(GValue::String(literal.to_string())),
-            Some(_) => Err(()),
-            None if literal.contains('.') || literal.contains('e') || literal.contains('E') => {
-                let value: f64 = literal.parse().map_err(|_| ())?;
-                Ok(GValue::Double(value))
-            }
-            None => {
-                if let Ok(value) = parse_signed(literal) {
-                    Ok(GValue::Int(value))
-                } else {
-                    let value: u64 = parse_unsigned(literal)?;
-                    Ok(GValue::UInt(value))
-                }
-            }
-        }
+        parse_typed_literal(kind, literal)
     }
 
     fn consume_type(&mut self) {

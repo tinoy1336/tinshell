@@ -88,6 +88,120 @@ pub struct Combiner {
     last_batch: Option<ResultBatch>,
 }
 
+struct QueryFlags {
+    is_bang: bool,
+    is_path: bool,
+    is_url: bool,
+    emoji_only: bool,
+    time_enabled: bool,
+    units_enabled: bool,
+}
+
+fn collect_sync_sources(
+    text: &str,
+    trimmed: &str,
+    ctx: &SourceContext<'_>,
+    flags: &QueryFlags,
+    emoji_mode: bool,
+    pending: &mut Pending,
+) -> Option<String> {
+    let mut bang_preview = None;
+    if !flags.emoji_only && (flags.is_path || flags.is_url) {
+        if flags.is_path {
+            pending.paths = path_rows(trimmed, ctx);
+        }
+        if flags.is_url {
+            pending.urls = url_rows(trimmed, ctx);
+        }
+    } else if !flags.emoji_only {
+        collect_application_sources(text, trimmed, ctx, flags, pending, &mut bang_preview);
+    }
+    if config::bool_value(ctx.config, "sources.emoji", true)
+        && (flags.emoji_only || (!flags.is_bang && !flags.is_path && !flags.is_url))
+        && let Some(row) =
+            crate::sources::emoji::emoji_row(trimmed, emoji_mode, ctx.emoji, ctx.config)
+    {
+        pending.emoji = vec![row];
+    }
+    bang_preview
+}
+
+fn collect_application_sources(
+    text: &str,
+    trimmed: &str,
+    ctx: &SourceContext<'_>,
+    flags: &QueryFlags,
+    pending: &mut Pending,
+    bang_preview: &mut Option<String>,
+) {
+    if config::bool_value(ctx.config, "sources.applications", true) {
+        pending.apps = ctx.apps.search(trimmed);
+    }
+    if !flags.is_bang {
+        let mut seen: std::collections::HashSet<String> =
+            pending.apps.iter().map(|row| row.id.clone()).collect();
+        pending.history = crate::sources::history::history_rows(trimmed, ctx.history, ctx.apps)
+            .into_iter()
+            .filter(|row| seen.insert(row.id.clone()))
+            .collect();
+    }
+    if config::bool_value(ctx.config, "sources.bangs", true) {
+        pending.bangs_sync = crate::sources::bangs::bang_rows(text, ctx);
+        let stripped = text.trim_start();
+        if stripped.starts_with('!') {
+            let (bang, arg) = split_bang(stripped);
+            let cmd = resolve_bang(bang).unwrap_or(bang);
+            if let Some(entry) = catalogue_entry(cmd)
+                && entry.enrich.is_some()
+                && !arg.trim().is_empty()
+            {
+                *bang_preview = Some(text.to_string());
+            }
+        }
+    }
+    if flags.time_enabled && !flags.is_bang {
+        pending.time = crate::time::time_convert_at(trimmed, ctx.now_ms as i64);
+    }
+    if flags.units_enabled && !flags.is_bang {
+        pending.units = crate::sources::units::unit_rows(trimmed);
+    }
+    if !flags.is_bang {
+        pending.shapes = shape_rows_for(trimmed, ctx.now_ms as i64);
+    }
+}
+
+fn schedule_async_work(
+    combiner: &mut Combiner,
+    ctx: &SourceContext<'_>,
+    text: &str,
+    trimmed: &str,
+    is_bang: bool,
+    bang_preview: Option<String>,
+) {
+    let want_implicit_calc = !is_bang
+        && config::bool_value(ctx.config, "sources.calc", true)
+        && crate::sources::calc::looks_like_math(trimmed)
+        && combiner.pending.time.is_empty()
+        && combiner.pending.units.is_empty()
+        && combiner.pending.shapes.is_empty();
+    let py_query = crate::sources::bangs::is_py_bang(text);
+    let q_query = crate::sources::bangs::is_q_bang(text);
+    let want_bang_async = py_query.is_some() || q_query.is_some() || bang_preview.is_some();
+    if !want_implicit_calc && !want_bang_async {
+        return;
+    }
+    let sequence = combiner.debounce_seq;
+    combiner.pending_work = Some(AsyncWork {
+        query: combiner.query.clone(),
+        debounce_ms: config::calc_debounce_ms(ctx.config),
+        sequence,
+        want_implicit_calc,
+        py_query,
+        q_query,
+        bang_preview,
+    });
+}
+
 impl Combiner {
     pub fn new() -> Self {
         Self {
@@ -164,109 +278,35 @@ impl Combiner {
     pub fn query_did_change(&mut self, text: &str, ctx: &SourceContext<'_>) -> ResultBatch {
         self.query = text.to_string();
         let trimmed = text.trim();
-        let mut pending = Pending::default();
 
         if trimmed.starts_with(':') && !self.emoji_mode {
             self.emoji_mode = true;
         }
-        let is_bang = trimmed.starts_with('!');
-        let is_path = is_path_shaped(trimmed);
-        let is_url = is_url_query(trimmed, ctx.apps);
-        let time_enabled = config::bool_value(ctx.config, "sources.time", true);
-        let units_enabled = config::bool_value(ctx.config, "sources.units", true);
-        let emoji_only = self.emoji_mode;
-        let mut bang_preview = None;
-
-        if !emoji_only && (is_path || is_url) {
-            if is_path {
-                pending.paths = path_rows(trimmed, ctx);
-            }
-            if is_url {
-                pending.urls = url_rows(trimmed, ctx);
-            }
-        } else if !emoji_only {
-            if config::bool_value(ctx.config, "sources.applications", true) {
-                pending.apps = ctx.apps.search(trimmed);
-            }
-            if !is_bang {
-                let mut seen: std::collections::HashSet<String> =
-                    pending.apps.iter().map(|row| row.id.clone()).collect();
-                pending.history =
-                    crate::sources::history::history_rows(trimmed, ctx.history, ctx.apps)
-                        .into_iter()
-                        .filter(|row| seen.insert(row.id.clone()))
-                        .collect();
-            }
-            if config::bool_value(ctx.config, "sources.bangs", true) {
-                pending.bangs_sync = crate::sources::bangs::bang_rows(text, ctx);
-                let stripped = text.trim_start();
-                if stripped.starts_with('!') {
-                    let (bang, arg) = split_bang(stripped);
-                    let cmd = resolve_bang(bang).unwrap_or(bang);
-                    if let Some(entry) = catalogue_entry(cmd)
-                        && entry.enrich.is_some()
-                        && !arg.trim().is_empty()
-                    {
-                        bang_preview = Some(text.to_string());
-                    }
-                }
-            }
-            if time_enabled && !is_bang {
-                pending.time = crate::time::time_convert_at(trimmed, ctx.now_ms as i64);
-            }
-            if units_enabled && !is_bang {
-                pending.units = crate::sources::units::unit_rows(trimmed);
-            }
-            if !is_bang {
-                pending.shapes = shape_rows_for(trimmed, ctx.now_ms as i64);
-            }
-        }
-
-        if config::bool_value(ctx.config, "sources.emoji", true)
-            && (emoji_only || (!is_bang && !is_path && !is_url))
-            && let Some(row) =
-                crate::sources::emoji::emoji_row(trimmed, self.emoji_mode, ctx.emoji, ctx.config)
-        {
-            pending.emoji = vec![row];
-        }
-
-        let ctx_emoji_mode = self.emoji_mode;
+        let flags = QueryFlags {
+            is_bang: trimmed.starts_with('!'),
+            is_path: is_path_shaped(trimmed),
+            is_url: is_url_query(trimmed, ctx.apps),
+            time_enabled: config::bool_value(ctx.config, "sources.time", true),
+            units_enabled: config::bool_value(ctx.config, "sources.units", true),
+            emoji_only: self.emoji_mode,
+        };
+        let mut pending = Pending::default();
+        let bang_preview =
+            collect_sync_sources(text, trimmed, ctx, &flags, self.emoji_mode, &mut pending);
         self.pending = pending;
         self.pending_work = None;
         self.debounce_seq += 1;
         let batch = ResultBatch {
             results: self.snapshot(),
             incremental: false,
-            emoji_mode: ctx_emoji_mode,
+            emoji_mode: self.emoji_mode,
         };
         self.last_batch = Some(batch.clone());
 
-        if emoji_only || is_path || is_url {
+        if flags.emoji_only || flags.is_path || flags.is_url {
             return batch;
         }
-
-        let want_implicit_calc = !is_bang
-            && config::bool_value(ctx.config, "sources.calc", true)
-            && crate::sources::calc::looks_like_math(trimmed)
-            && self.pending.time.is_empty()
-            && self.pending.units.is_empty()
-            && self.pending.shapes.is_empty();
-        let py_query = crate::sources::bangs::is_py_bang(text);
-        let q_query = crate::sources::bangs::is_q_bang(text);
-        let want_bang_async = py_query.is_some() || q_query.is_some() || bang_preview.is_some();
-        if !want_implicit_calc && !want_bang_async {
-            return batch;
-        }
-        let sequence = self.debounce_seq;
-        self.pending_work = Some(AsyncWork {
-            query: self.query.clone(),
-            debounce_ms: config::calc_debounce_ms(ctx.config),
-            sequence,
-            want_implicit_calc,
-            py_query,
-            q_query,
-            bang_preview,
-        });
+        schedule_async_work(self, ctx, text, trimmed, flags.is_bang, bang_preview);
         batch
     }
 

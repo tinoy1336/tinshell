@@ -15,7 +15,7 @@ fn state_with_viewer() -> MediaWindowState {
 }
 
 fn render(state: &MediaWindowState, hover: MediaHover) -> (MediaLayout, ImageSurface) {
-    let style = MediaStyle::default();
+    let style = CardStyle::default();
     let ui = UiStyle::builtin();
     let input = MediaRenderInput {
         state,
@@ -334,7 +334,7 @@ fn window_frame_paints_corner_shadow_and_outline_over_content() {
 #[test]
 fn sole_tiled_square_corners_fill_the_card_corner() {
     let state = state_with_viewer();
-    let style = MediaStyle::default();
+    let style = CardStyle::default();
     let ui = UiStyle::builtin();
     let input = MediaRenderInput {
         state: &state,
@@ -367,7 +367,7 @@ fn sole_tiled_square_corners_fill_the_card_corner() {
 #[test]
 fn render_media_png_entry_point_is_deterministic() {
     let state = state_with_viewer();
-    let style = MediaStyle::default();
+    let style = CardStyle::default();
     let ui = UiStyle::builtin();
     let input = MediaRenderInput {
         state: &state,
@@ -389,7 +389,7 @@ fn render_media_png_entry_point_is_deterministic() {
 #[test]
 fn renders_are_byte_identical_across_runs() {
     let state = state_with_viewer();
-    let style = MediaStyle::default();
+    let style = CardStyle::default();
     let ui = UiStyle::builtin();
     let input = MediaRenderInput {
         state: &state,
@@ -449,7 +449,7 @@ fn render_with_still(
     state: &MediaWindowState,
     still: Option<&ImageSurface>,
 ) -> (MediaLayout, ImageSurface) {
-    let style = MediaStyle::default();
+    let style = CardStyle::default();
     let ui = UiStyle::builtin();
     let input = MediaRenderInput {
         state,

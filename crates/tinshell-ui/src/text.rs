@@ -91,28 +91,40 @@ pub fn draw_aligned_with_glow(
 ) {
     draw_aligned_with_glow_colour(
         canvas,
+        &AlignedGlowLayout {
+            rect,
+            layout,
+            metrics,
+            xalign,
+            yalign,
+            glow,
+            glow_colour: HOVER_GLOW_COLOUR,
+        },
+    );
+}
+
+/// Placement and optional glow for an aligned layout.
+pub struct AlignedGlowLayout<'a> {
+    pub rect: Rect,
+    pub layout: &'a Layout,
+    pub metrics: &'a LayoutMetrics,
+    pub xalign: f64,
+    pub yalign: f64,
+    pub glow: Option<(&'a Layout, &'a LayoutMetrics)>,
+    pub glow_colour: Paint,
+}
+
+/// Draw an aligned layout with an optional glow in a chosen colour.
+pub fn draw_aligned_with_glow_colour(canvas: &Canvas, text: &AlignedGlowLayout<'_>) {
+    let AlignedGlowLayout {
         rect,
         layout,
         metrics,
         xalign,
         yalign,
         glow,
-        HOVER_GLOW_COLOUR,
-    );
-}
-
-/// Draw an aligned layout with an optional glow in a chosen colour.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_aligned_with_glow_colour(
-    canvas: &Canvas,
-    rect: Rect,
-    layout: &Layout,
-    metrics: &LayoutMetrics,
-    xalign: f64,
-    yalign: f64,
-    glow: Option<(&Layout, &LayoutMetrics)>,
-    glow_colour: Paint,
-) {
+        glow_colour,
+    } = *text;
     let (x, y) = aligned_text_xy(rect, metrics, xalign, yalign);
     if let Some((glow_layout, glow_metrics)) = glow {
         glow::draw_text_glow(

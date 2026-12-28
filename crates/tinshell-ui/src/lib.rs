@@ -16,6 +16,7 @@ pub mod headless;
 pub mod hit;
 pub mod icon;
 pub mod image;
+pub mod image_cache;
 pub mod input;
 pub mod layout;
 pub mod loading;
@@ -61,8 +62,8 @@ pub use image::{
     paint_image_with_matrix, try_paint_rgba_gpu,
 };
 pub use input::{
-    FocusCycle, InputEffect, InputEvent, InputSource, Key, KeyEvent, Modifiers, PointerButton,
-    UiInput,
+    DOUBLE_CLICK_MS, FocusCycle, InputEffect, InputEvent, InputSource, Key, KeyEvent, Modifiers,
+    PointerButton, UiInput,
 };
 pub use layout::{Column, Row};
 pub use loading::{LoadingDots, call_site_size};
@@ -112,13 +113,13 @@ pub use text_input::{
     ENTRY_CARET_WIDTH, TextCaretPulse, TextCaretSpec, TextFieldPaint, TextInput,
     delete_word_forward_boundary, draw_text_caret_and_selection,
     draw_text_caret_and_selection_with_opacity, draw_text_input, entry_scroll_offset,
-    layout_caret_x, layout_index_at_x, next_word_boundary, prev_word_boundary, text_input_cursor,
-    text_input_cursor_at, word_range_at,
+    input_text_style, layout_caret_x, layout_index_at_x, next_word_boundary, prev_word_boundary,
+    text_input_cursor, text_input_cursor_at, word_range_at,
 };
 pub use tinshell_draw::{
-    Canvas, CornerRadii, Frost, GlyphExtents, GradientStop, GskShadow, LayoutMetrics, LineCapStyle,
-    OverlapRing, Paint, Point, Rect, RingGroup, RingSpec, TextStyle, TextStyleWeight, blend_screen,
-    clamp01, overlap_ring_groups, ring_angles,
+    Canvas, CornerRadii, Frost, GlyphExtents, GlyphStyle, GradientStop, GskShadow, LayoutMetrics,
+    LineCapStyle, OverlapRing, Paint, Point, Rect, RingGroup, RingSpec, TextStyle, TextStyleWeight,
+    blend_screen, clamp01, overlap_ring_groups, ring_angles,
 };
 pub use tooltip::{
     TOOLTIP_BORDER, TOOLTIP_DELAY_MS, TOOLTIP_FILL, TOOLTIP_GAP, TOOLTIP_PAD_X, TOOLTIP_PAD_Y,

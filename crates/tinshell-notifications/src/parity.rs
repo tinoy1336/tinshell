@@ -17,7 +17,7 @@ struct BlurScratch {
     tmp: Vec<u8>,
 }
 
-use tinshell_ui::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight};
+use tinshell_ui::{Canvas, CornerRadii, GlyphStyle, Paint, Rect, TextStyle, TextStyleWeight};
 
 use crate::style::NotificationStyle;
 
@@ -83,10 +83,7 @@ pub(crate) fn draw_text_group_clipped(
     canvas.draw_layout_clipped(
         rect.x,
         y,
-        rect.x + metrics.ink_x,
-        -10000.0,
-        metrics.ink_width,
-        30000.0,
+        Rect::new(rect.x + metrics.ink_x, -10000.0, metrics.ink_width, 30000.0),
         &layout,
     );
 }
@@ -120,10 +117,7 @@ pub(crate) fn draw_wrapped(
     canvas.draw_layout_clipped(
         rect.x,
         y,
-        -10000.0,
-        -10000.0,
-        clip_right + 10000.0,
-        30000.0,
+        Rect::new(-10000.0, -10000.0, clip_right + 10000.0, 30000.0),
         &layout,
     );
 }
@@ -605,21 +599,37 @@ pub(crate) fn draw_centre_glyph(
     colour: Paint,
     size: f64,
 ) {
-    let _ = canvas.draw_glyph_boxed(rect, glyph, FAMILY, size, colour, TextStyleWeight::Normal);
+    let _ = canvas.draw_glyph_boxed(
+        rect,
+        glyph,
+        &GlyphStyle::new(FAMILY, size, colour, TextStyleWeight::Normal),
+    );
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn centre_group_header_at(
-    canvas: &Canvas,
-    style: &NotificationStyle,
-    y: f64,
-    name: &str,
-    count: &str,
-    app_icon: &str,
-    desktop_entry: &str,
-    chevron_down: bool,
-    clear_hovered: bool,
-) {
+pub(crate) struct GroupHeaderSpec<'a, 'b> {
+    pub(crate) canvas: &'a Canvas<'b>,
+    pub(crate) style: &'a NotificationStyle,
+    pub(crate) y: f64,
+    pub(crate) name: &'a str,
+    pub(crate) count: &'a str,
+    pub(crate) app_icon: &'a str,
+    pub(crate) desktop_entry: &'a str,
+    pub(crate) chevron_down: bool,
+    pub(crate) clear_hovered: bool,
+}
+
+pub(crate) fn centre_group_header_at(spec: GroupHeaderSpec<'_, '_>) {
+    let GroupHeaderSpec {
+        canvas,
+        style,
+        y,
+        name,
+        count,
+        app_icon,
+        desktop_entry,
+        chevron_down,
+        clear_hovered,
+    } = spec;
     let ink = paint(style, style.ink);
     let muted = paint(style, style.muted);
     let row_y = y + 6.0;
@@ -786,34 +796,51 @@ fn draw_text_group_fitted(
     canvas.draw_layout_clipped(
         rect.x,
         y,
-        rect.x,
-        -10000.0,
-        rect.width.max(1.0),
-        30000.0,
+        Rect::new(rect.x, -10000.0, rect.width.max(1.0), 30000.0),
         &layout,
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn centre_card_with_actions(
-    canvas: &Canvas,
-    style: &NotificationStyle,
-    y: f64,
-    height: f64,
-    critical: bool,
-    icon: &str,
-    desktop_entry: &str,
-    summary: &str,
-    body: &str,
-    app_name: &str,
-    time_label: &str,
-    image: Option<&Path>,
-    body_clip: BodyClip,
-    actions: &[CentreActionButton<'_>],
-    hovered_action: Option<usize>,
-    close_hovered: bool,
-    seam: bool,
-) {
+pub(crate) struct CentreCardSpec<'a, 'b> {
+    pub(crate) canvas: &'a Canvas<'b>,
+    pub(crate) style: &'a NotificationStyle,
+    pub(crate) y: f64,
+    pub(crate) height: f64,
+    pub(crate) critical: bool,
+    pub(crate) icon: &'a str,
+    pub(crate) desktop_entry: &'a str,
+    pub(crate) summary: &'a str,
+    pub(crate) body: &'a str,
+    pub(crate) app_name: &'a str,
+    pub(crate) time_label: &'a str,
+    pub(crate) image: Option<&'a Path>,
+    pub(crate) body_clip: BodyClip,
+    pub(crate) actions: &'a [CentreActionButton<'a>],
+    pub(crate) hovered_action: Option<usize>,
+    pub(crate) close_hovered: bool,
+    pub(crate) seam: bool,
+}
+
+pub(crate) fn centre_card_with_actions(spec: CentreCardSpec<'_, '_>) {
+    let CentreCardSpec {
+        canvas,
+        style,
+        y,
+        height,
+        critical,
+        icon,
+        desktop_entry,
+        summary,
+        body,
+        app_name,
+        time_label,
+        image,
+        body_clip,
+        actions,
+        hovered_action,
+        close_hovered,
+        seam,
+    } = spec;
     let fill = paint(style, style.card_fill(critical));
     let card = Rect::new(16.0, y, 468.0, height);
     painted_backdrop_blur(canvas, card, style.radius, seam);
@@ -829,11 +856,11 @@ pub(crate) fn centre_card_with_actions(
     let header = centre_header_rects(y, app_name, summary, time_label);
     let header_icon = centre_header_icon(icon, desktop_entry, image, 18);
     let app_ink = Paint::new(1.0, 1.0, 1.0, 1.0);
-    draw_centre_card_header(
+    draw_centre_card_header(CentreHeaderDraw {
         canvas,
         style,
-        &header,
-        &header_icon,
+        header: &header,
+        header_icon: &header_icon,
         app_name,
         summary,
         time_label,
@@ -841,7 +868,7 @@ pub(crate) fn centre_card_with_actions(
         muted,
         app_ink,
         close_hovered,
-    );
+    });
     let shift = if image.is_some() {
         crate::card::CENTRE_IMAGE_TEXT_SHIFT
     } else {
@@ -887,20 +914,34 @@ fn centre_header_icon(
     crate::svg_icon::resolve_header_icon(icon, desktop_entry, skip_path, size)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_centre_card_header(
-    canvas: &Canvas,
-    style: &NotificationStyle,
-    header: &CentreHeaderRects,
-    header_icon: &crate::svg_icon::HeaderIcon,
-    app_name: &str,
-    summary: &str,
-    time_label: &str,
+struct CentreHeaderDraw<'a, 'b> {
+    canvas: &'a Canvas<'b>,
+    style: &'a NotificationStyle,
+    header: &'a CentreHeaderRects,
+    header_icon: &'a crate::svg_icon::HeaderIcon,
+    app_name: &'a str,
+    summary: &'a str,
+    time_label: &'a str,
     ink: Paint,
     muted: Paint,
     app_ink: Paint,
     close_hovered: bool,
-) {
+}
+
+fn draw_centre_card_header(draw: CentreHeaderDraw<'_, '_>) {
+    let CentreHeaderDraw {
+        canvas,
+        style,
+        header,
+        header_icon,
+        app_name,
+        summary,
+        time_label,
+        ink,
+        muted,
+        app_ink,
+        close_hovered,
+    } = draw;
     crate::svg_icon::draw_header_icon(canvas, header.icon, header_icon);
     canvas.paint_group(0.75, |group| {
         if !app_name.trim().is_empty() {
@@ -1009,10 +1050,12 @@ fn draw_centre_body(
         group.draw_layout_clipped(
             body_rect.x,
             body_rect.y,
-            body_rect.x,
-            body_rect.y + metrics.ink_y,
-            body_rect.width,
-            metrics.ink_height,
+            Rect::new(
+                body_rect.x,
+                body_rect.y + metrics.ink_y,
+                body_rect.width,
+                metrics.ink_height,
+            ),
             &layout,
         );
     });

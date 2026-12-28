@@ -127,16 +127,16 @@ fn mount_restores_sleep_inhibit_and_toggles_persist_both_directions() {
     assert!(log.lock().unwrap().is_empty());
 
     let external = app.external.clone();
-    crate::applet_live::execute_step_action(
-        &mut app.backend,
-        &mut app.models,
-        &app.typed_config,
-        "lockSession",
-        0,
-        100,
-        &external,
-        &app.env.paths.home,
-    );
+    crate::applet_live::execute_step_action(&mut crate::applet_live::StepActionCtx {
+        backend: &mut app.backend,
+        models: &mut app.models,
+        config: &app.typed_config,
+        key: "lockSession",
+        step: 0,
+        now_ms: 100,
+        external: &external,
+        home: &app.env.paths.home,
+    });
     app.refresh_live_samples();
     assert!(app.models.lock_session.inhibit);
     assert_eq!(
@@ -180,16 +180,16 @@ fn mount_restores_sleep_inhibit_and_toggles_persist_both_directions() {
     assert_eq!(restored_log.lock().unwrap().as_slice(), &["acquire"]);
 
     let external = restored.external.clone();
-    crate::applet_live::execute_step_action(
-        &mut restored.backend,
-        &mut restored.models,
-        &restored.typed_config,
-        "lockSession",
-        0,
-        400,
-        &external,
-        &restored.env.paths.home,
-    );
+    crate::applet_live::execute_step_action(&mut crate::applet_live::StepActionCtx {
+        backend: &mut restored.backend,
+        models: &mut restored.models,
+        config: &restored.typed_config,
+        key: "lockSession",
+        step: 0,
+        now_ms: 400,
+        external: &external,
+        home: &restored.env.paths.home,
+    });
     restored.refresh_live_samples();
     assert!(!restored.models.lock_session.inhibit);
     assert_eq!(
@@ -237,16 +237,16 @@ fn lock_session_inhibit_pending_holds_intent_and_confirms_or_rolls_back() {
         .clone();
     let external = app.external.clone();
     let select_sleep = |app: &mut DockApp, now_ms: u64| {
-        crate::applet_live::execute_step_action(
-            &mut app.backend,
-            &mut app.models,
-            &app.typed_config,
-            "lockSession",
-            0,
+        crate::applet_live::execute_step_action(&mut crate::applet_live::StepActionCtx {
+            backend: &mut app.backend,
+            models: &mut app.models,
+            config: &app.typed_config,
+            key: "lockSession",
+            step: 0,
             now_ms,
-            &external,
-            &app.env.paths.home,
-        );
+            external: &external,
+            home: &app.env.paths.home,
+        });
         app.refresh_live_samples();
     };
 

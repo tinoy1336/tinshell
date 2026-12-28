@@ -35,6 +35,8 @@ struct PamResponse {
     resp_retcode: c_int,
 }
 
+/// # Safety
+/// Called by libpam with a valid message array and response pointer owned by the call.
 type ConversationFn = unsafe extern "C" fn(
     num_msg: c_int,
     msg: *const *const PamMessage,
@@ -49,6 +51,7 @@ struct PamConversation {
 }
 
 #[link(name = "pam")]
+// SAFETY: function signatures match the libpam ABI.
 unsafe extern "C" {
     fn pam_start(
         service_name: *const c_char,
@@ -160,10 +163,12 @@ impl PamOutcome {
 
 /// libpam error text for a return code.
 pub fn strerror(code: c_int) -> String {
+    // SAFETY: pam_strerror accepts a null handle and returns a static string or null.
     let pointer = unsafe { pam_strerror(ptr::null_mut(), code) };
     if pointer.is_null() {
         return format!("PAM error {code}");
     }
+    // SAFETY: non-null result is a NUL-terminated libpam static string.
     unsafe { CStr::from_ptr(pointer) }
         .to_string_lossy()
         .to_string()
@@ -213,6 +218,7 @@ pub fn authenticate_detailed_with(
         appdata_ptr: (&mut appdata as *mut ConversationData).cast::<c_void>(),
     };
     let mut handle: *mut c_void = ptr::null_mut();
+    // SAFETY: strings and conversation stay live across pam_start; handle is writable.
     let start_code = unsafe {
         pam_start(
             service_c.as_ptr(),
@@ -234,10 +240,13 @@ pub fn authenticate_detailed_with(
             message,
         };
     }
+    // SAFETY: handle is a live PAM handle returned by pam_start.
     let auth_code = unsafe { pam_authenticate(handle, 0) };
+    // SAFETY: handle stays live until pam_end below and flags are zero.
     let final_code = complete_authentication(auth_code, account_check, || unsafe {
         pam_acct_mgmt(handle, 0)
     });
+    // SAFETY: consumes the live handle exactly once with the final status.
     unsafe {
         pam_end(handle, final_code);
     }
@@ -287,6 +296,9 @@ fn prompt_text(style: PromptStyle) -> bool {
     matches!(style, PromptStyle::ErrorMsg | PromptStyle::TextInfo)
 }
 
+/// # Safety
+/// libpam passes a live message array, a writable response pointer and the
+/// `ConversationData` registered in the conversation.
 unsafe extern "C" fn conversation_callback(
     num_msg: c_int,
     msg: *const *const PamMessage,
@@ -296,23 +308,30 @@ unsafe extern "C" fn conversation_callback(
     if num_msg <= 0 || msg.is_null() || resp.is_null() || appdata_ptr.is_null() {
         return PAM_CONV_ERR;
     }
+    // SAFETY: appdata_ptr points to the ConversationData in authenticate_detailed_with.
     let data = unsafe { &mut *(appdata_ptr as *mut ConversationData) };
     let count = num_msg as usize;
+    // SAFETY: calloc zeroes count zeroed PamResponse slots or returns null.
     let array =
         unsafe { libc::calloc(count, std::mem::size_of::<PamResponse>()) } as *mut PamResponse;
     if array.is_null() {
         return PAM_CONV_ERR;
     }
     for index in 0..count {
+        // SAFETY: libpam supplied count message pointers.
         let message_ptr = unsafe { *msg.add(index) };
         if message_ptr.is_null() {
+            // SAFETY: only the first index responses were initialized.
             unsafe { free_responses(array, index) };
             return PAM_CONV_ERR;
         }
+        // SAFETY: message_ptr is non-null and owned by libpam for this call.
         let style = PromptStyle::from_code(unsafe { (*message_ptr).msg_style });
         if prompt_text(style) {
+            // SAFETY: message_ptr is a live libpam message.
             let raw = unsafe { (*message_ptr).msg };
             if !raw.is_null() {
+                // SAFETY: raw is a non-null NUL-terminated libpam message string.
                 let text = unsafe { CStr::from_ptr(raw) }.to_string_lossy();
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
@@ -325,10 +344,12 @@ unsafe extern "C" fn conversation_callback(
             PromptStyle::EchoOn => Some(data.username.as_str()),
             PromptStyle::ErrorMsg | PromptStyle::TextInfo => None,
             PromptStyle::Unknown(_) => {
+                // SAFETY: only the first index responses were initialized.
                 unsafe { free_responses(array, index) };
                 return PAM_CONV_ERR;
             }
         };
+        // SAFETY: index < count and array has count zeroed slots.
         let response = unsafe { &mut *array.add(index) };
         response.resp_retcode = 0;
         response.resp = match answer {
@@ -336,10 +357,12 @@ unsafe extern "C" fn conversation_callback(
             None => ptr::null_mut(),
         };
         if answer.is_some() && response.resp.is_null() {
-            unsafe { free_responses(array, index) };
+            // SAFETY: response at index was initialized above.
+            unsafe { free_responses(array, index + 1) };
             return PAM_CONV_ERR;
         }
     }
+    // SAFETY: resp is a writable out-pointer supplied by libpam.
     unsafe {
         *resp = array;
     }
@@ -348,10 +371,12 @@ unsafe extern "C" fn conversation_callback(
 
 fn dup_c_string(text: &str) -> *mut c_char {
     let bytes = text.as_bytes();
+    // SAFETY: malloc returns a writable block of bytes.len() + 1 or null.
     let pointer = unsafe { libc::malloc(bytes.len() + 1) } as *mut c_char;
     if pointer.is_null() {
         return ptr::null_mut();
     }
+    // SAFETY: pointer has room for bytes and the trailing NUL.
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.cast::<u8>(), bytes.len());
         *pointer.cast::<u8>().add(bytes.len()) = 0;
@@ -359,13 +384,19 @@ fn dup_c_string(text: &str) -> *mut c_char {
     pointer
 }
 
+/// # Safety
+/// `array` must be a non-null allocation from `libc::calloc` with `filled`
+/// initialized `PamResponse` slots.
 unsafe fn free_responses(array: *mut PamResponse, filled: usize) {
     for index in 0..filled {
+        // SAFETY: index < filled and array has filled initialized slots.
         let response = unsafe { &mut *array.add(index) };
         if !response.resp.is_null() {
+            // SAFETY: each non-null resp came from dup_c_string's malloc.
             unsafe { libc::free(response.resp.cast::<c_void>()) };
         }
     }
+    // SAFETY: array is the calloc allocation passed by the caller.
     unsafe { libc::free(array.cast::<c_void>()) };
 }
 
@@ -493,6 +524,7 @@ mod tests {
             messages: Vec::new(),
         };
         let mut responses: *mut PamResponse = ptr::null_mut();
+        // SAFETY: pointers, responses and data are live stack values for the call.
         let rc = unsafe {
             conversation_callback(
                 pointers.len() as c_int,
@@ -504,6 +536,7 @@ mod tests {
         assert_eq!(rc, PAM_SUCCESS);
         assert_eq!(data.messages, vec!["Account locked".to_string()]);
         assert!(!responses.is_null());
+        // SAFETY: responses is the calloc array with two filled slots.
         unsafe {
             let second = &*responses.add(1);
             assert!(!second.resp.is_null());

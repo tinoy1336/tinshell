@@ -4,13 +4,7 @@ use tinshell_draw::{Paint, RingSpec, TextStyleWeight};
 
 use crate::applet::{Applet, AppletIcon};
 
-const RING_THICKNESS: f64 = 2.5;
-const ICON_SIZE: f64 = 15.0;
-const LABEL_SIZE: f64 = 11.0;
-const SHADOW: Paint = Paint::new(0.0, 0.0, 0.0, 0.44);
-const PCT_TEXT: Paint = Paint::new(1.0, 1.0, 1.0, 1.0);
-const DISC_BASE: Paint = Paint::new(0.04, 0.05, 0.07, 0.45);
-const BACKDROP_ALPHA: f64 = 0.35;
+use super::{BACKDROP_ALPHA, DISC_BASE, ICON_SIZE, LABEL_SIZE, PCT_TEXT, RING_THICKNESS, SHADOW};
 const BRIGHTNESS_GLYPH: &str = "\u{f185}";
 
 /// Default brightness ring colour.
@@ -85,8 +79,7 @@ pub fn draw_brightness_icon(icon: &AppletIcon<'_>, state: &BrightnessAppletState
     let radius = (diameter - thickness) / 2.0;
     if state.screen > 0.0 {
         icon.canvas.draw_rings(
-            cx,
-            cy,
+            tinshell_draw::Point::new(cx, cy),
             radius,
             thickness,
             &[RingSpec {
@@ -105,11 +98,13 @@ pub fn draw_brightness_icon(icon: &AppletIcon<'_>, state: &BrightnessAppletState
             cx,
             cy,
             BRIGHTNESS_GLYPH,
-            &icon.style.font_family,
-            ICON_SIZE,
-            colour,
-            TextStyleWeight::Normal,
-            Some((shadow, 1.0)),
+            &tinshell_draw::GlyphStyle {
+                family: &icon.style.font_family,
+                size_px: ICON_SIZE,
+                colour,
+                weight: TextStyleWeight::Normal,
+                shadow: Some((shadow, 1.0)),
+            },
         );
     }
     if 1.0 - fill > 0.001 {
@@ -118,11 +113,13 @@ pub fn draw_brightness_icon(icon: &AppletIcon<'_>, state: &BrightnessAppletState
             cx,
             cy,
             &state.readout(),
-            &icon.style.font_family,
-            LABEL_SIZE,
-            colour,
-            TextStyleWeight::Normal,
-            None,
+            &tinshell_draw::GlyphStyle {
+                family: &icon.style.font_family,
+                size_px: LABEL_SIZE,
+                colour,
+                weight: TextStyleWeight::Normal,
+                shadow: None,
+            },
         );
     }
 }
