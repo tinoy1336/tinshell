@@ -1050,6 +1050,282 @@ fn media_progress_cadence_slows_quantized_when_closed_and_smooth_when_open() {
     assert_eq!(models.media.progress_next_ms, Some(2_400.0));
 }
 
+fn media_state_json(playing: bool, position_us: i64, length_us: i64) -> serde_json::Value {
+    serde_json::json!({"event": [{
+        "playing": playing,
+        "noPlayer": false,
+        "positionUs": position_us,
+        "lengthUs": length_us,
+        "player": "mpv",
+        "title": "Track",
+        "artist": "Artist",
+        "sampledAtUs": 1
+    }]})
+}
+
+fn media_absent_json() -> serde_json::Value {
+    serde_json::json!({"event": [{
+        "playing": false,
+        "noPlayer": true,
+        "positionUs": 0,
+        "lengthUs": 0,
+        "player": "",
+        "title": "",
+        "artist": "",
+        "sampledAtUs": 1
+    }]})
+}
+
+#[test]
+fn media_skip_gap_keeps_applet_visible_and_genuine_removal_hides_at_grace_deadline() {
+    use crate::applet_live::MEDIA_HIDE_GRACE_MS;
+    let mut models = crate::applet_live::LiveModels::new();
+    let config = crate::config::DockConfig::default();
+    let mut backend = Backend::empty();
+    models.apply_media_update(&media_state_json(true, 0, 100_000_000), &config, 1_000.0);
+    models.media.visible = true;
+    assert!(!models.media.hidden && !models.media.no_player);
+
+    // A skip gap reports no player briefly; the applet stays visible and
+    // schedules one hide deadline.
+    models.apply_media_update(&media_absent_json(), &config, 2_000.0);
+    assert!(!models.media.hidden);
+    assert!(!models.media.no_player);
+    assert!(models.media.playing);
+    assert_eq!(
+        models.media.hide_deadline_ms,
+        Some(2_000.0 + MEDIA_HIDE_GRACE_MS)
+    );
+    assert_eq!(
+        models.next_deadline_ms(2_000.0, &config),
+        Some(2_000.0 + MEDIA_HIDE_GRACE_MS)
+    );
+    models.apply_media_update(&media_absent_json(), &config, 2_300.0);
+    assert_eq!(
+        models.media.hide_deadline_ms,
+        Some(2_000.0 + MEDIA_HIDE_GRACE_MS),
+        "repeated no-player polls must not push the deadline later"
+    );
+    models.tick(&mut backend, &config, 2_999);
+    assert!(!models.media.hidden);
+
+    // The next track returns before the deadline and cancels the hide.
+    models.apply_media_update(&media_state_json(true, 0, 100_000_000), &config, 2_800.0);
+    assert!(models.media.hide_deadline_ms.is_none());
+    assert!(!models.media.hidden && !models.media.no_player);
+    models.tick(&mut backend, &config, 3_500);
+    assert!(!models.media.hidden);
+
+    // Genuine player removal hides once the grace expires.
+    models.apply_media_update(&media_absent_json(), &config, 4_000.0);
+    models.tick(&mut backend, &config, 4_999);
+    assert!(!models.media.hidden);
+    models.tick(&mut backend, &config, 5_000);
+    assert!(models.media.hidden);
+    assert!(models.media.no_player);
+    assert!(models.media.hide_deadline_ms.is_none());
+    assert_eq!(models.media.position_us, 0);
+    assert_eq!(models.media.length_us, 0);
+    assert!(models.media.seek_motion.is_none());
+}
+
+#[test]
+fn media_ring_sweeps_forward_and_backward_on_position_discontinuity_and_settles_idle() {
+    use crate::applet_live::{MEDIA_SEEK_SWEEP_MS, MediaSeekDirection};
+    let mut models = crate::applet_live::LiveModels::new();
+    let config = crate::config::DockConfig::default();
+    let mut backend = Backend::empty();
+    models.apply_media_update(&media_state_json(true, 0, 100_000_000), &config, 1_000.0);
+    models.media.visible = true;
+    assert!(!models.media.hidden);
+    models.tick(&mut backend, &config, 1_000);
+    assert_eq!(models.media.progress_next_ms, Some(2_000.0));
+
+    // Normal playback progress stays on the steady path.
+    models.apply_media_update(
+        &media_state_json(true, 1_000_000, 100_000_000),
+        &config,
+        2_000.0,
+    );
+    assert!(models.media.seek_motion.is_none());
+
+    // A forward seek jumps past expected playback and sweeps the ring forward.
+    models.apply_media_update(
+        &media_state_json(true, 30_000_000, 100_000_000),
+        &config,
+        3_000.0,
+    );
+    let forward = models.media.seek_motion.expect("forward seek motion");
+    assert_eq!(forward.direction, MediaSeekDirection::Forward);
+    assert!(forward.from < forward.to);
+    assert_eq!(forward.start_ms, 3_000.0);
+    assert_eq!(forward.dur_ms, MEDIA_SEEK_SWEEP_MS);
+    let expected_mid = forward.from + (forward.to - forward.from) * 0.875;
+    assert!(
+        (models.media.progress(3_000.0 + MEDIA_SEEK_SWEEP_MS / 2.0) - expected_mid).abs() < 1e-9
+    );
+    let deadline = models
+        .media
+        .seek_deadline_ms(3_000.0, config.timing.framerate);
+    assert!(deadline.is_some_and(|value| value > 3_000.0 && value < 3_000.0 + MEDIA_SEEK_SWEEP_MS));
+    models.tick(&mut backend, &config, 3_120);
+    assert!(models.media.progress(3_120.0) > forward.from);
+    models.tick(&mut backend, &config, 3_240);
+    assert!(models.media.seek_motion.is_none());
+    assert!(
+        models
+            .media
+            .seek_deadline_ms(3_240.0, config.timing.framerate)
+            .is_none()
+    );
+
+    // A backward seek shrinks the ring backward from the current progress.
+    let before_back = models.media.progress(4_000.0);
+    models.apply_media_update(
+        &media_state_json(true, 5_000_000, 100_000_000),
+        &config,
+        4_000.0,
+    );
+    let backward = models.media.seek_motion.expect("backward seek motion");
+    assert_eq!(backward.direction, MediaSeekDirection::Backward);
+    assert!(backward.to < backward.from);
+    assert!((backward.from - before_back).abs() < 1e-9);
+    let expected_mid = backward.from + (backward.to - backward.from) * 0.875;
+    assert!(
+        (models.media.progress(4_000.0 + MEDIA_SEEK_SWEEP_MS / 2.0) - expected_mid).abs() < 1e-9
+    );
+    models.tick(&mut backend, &config, 4_240);
+    assert!(models.media.seek_motion.is_none());
+    assert!(
+        models
+            .media
+            .seek_deadline_ms(4_240.0, config.timing.framerate)
+            .is_none()
+    );
+}
+
+#[test]
+fn media_ring_scrub_restarts_from_the_animated_value_and_clears_when_hidden() {
+    use crate::applet_live::MediaSeekDirection;
+    let mut models = crate::applet_live::LiveModels::new();
+    let config = crate::config::DockConfig::default();
+    let mut backend = Backend::empty();
+    models.apply_media_update(&media_state_json(true, 0, 100_000_000), &config, 1_000.0);
+    models.media.visible = true;
+
+    // First scrub jump forward, then a backward scrub while the sweep runs.
+    models.apply_media_update(
+        &media_state_json(true, 20_000_000, 100_000_000),
+        &config,
+        2_000.0,
+    );
+    assert_eq!(
+        models.media.seek_motion.map(|motion| motion.direction),
+        Some(MediaSeekDirection::Forward)
+    );
+    let animated = models.media.progress(2_100.0);
+    models.apply_media_update(
+        &media_state_json(true, 10_000_000, 100_000_000),
+        &config,
+        2_100.0,
+    );
+    let scrub = models.media.seek_motion.expect("backward scrub motion");
+    assert_eq!(scrub.direction, MediaSeekDirection::Backward);
+    assert!((scrub.from - animated).abs() < 1e-9);
+    assert!(scrub.to < scrub.from);
+    assert_eq!(scrub.start_ms, 2_100.0);
+
+    // Another forward scrub retargets from the current animated point.
+    let animated_mid = models.media.progress(2_160.0);
+    models.apply_media_update(
+        &media_state_json(true, 40_000_000, 100_000_000),
+        &config,
+        2_160.0,
+    );
+    let resumed = models.media.seek_motion.expect("resumed forward scrub");
+    assert_eq!(resumed.direction, MediaSeekDirection::Forward);
+    assert!((resumed.from - animated_mid).abs() < 1e-9);
+    assert_eq!(resumed.start_ms, 2_160.0);
+
+    // Hiding the applet clears the sweep and drops its animation deadline.
+    assert!(
+        models
+            .media
+            .seek_deadline_ms(2_160.0, config.timing.framerate)
+            .is_some()
+    );
+    models.media.visible = false;
+    models.tick(&mut backend, &config, 2_160);
+    assert!(models.media.seek_motion.is_none());
+    assert!(
+        models
+            .media
+            .seek_deadline_ms(2_160.0, config.timing.framerate)
+            .is_none()
+    );
+}
+
+#[test]
+fn media_pause_and_resume_do_not_start_ring_sweep_but_paused_seek_does() {
+    let mut models = crate::applet_live::LiveModels::new();
+    let config = crate::config::DockConfig::default();
+    let mut backend = Backend::empty();
+    models.apply_media_update(
+        &media_state_json(true, 10_000_000, 100_000_000),
+        &config,
+        1_000.0,
+    );
+    models.media.visible = true;
+    models.apply_media_update(
+        &media_state_json(false, 11_000_000, 100_000_000),
+        &config,
+        2_000.0,
+    );
+    assert!(!models.media.playing);
+    assert!(models.media.seek_motion.is_none());
+
+    models.apply_media_update(
+        &media_state_json(false, 11_000_000, 100_000_000),
+        &config,
+        3_000.0,
+    );
+    assert!(models.media.seek_motion.is_none());
+    models.apply_media_update(
+        &media_state_json(true, 11_000_000, 100_000_000),
+        &config,
+        4_000.0,
+    );
+    assert!(models.media.playing);
+    assert!(models.media.seek_motion.is_none());
+
+    // A seek while paused still sweeps and settles on frame deadlines.
+    models.apply_media_update(
+        &media_state_json(false, 30_000_000, 100_000_000),
+        &config,
+        5_000.0,
+    );
+    let motion = models.media.seek_motion.expect("paused seek motion");
+    assert_eq!(
+        motion.direction,
+        crate::applet_live::MediaSeekDirection::Forward
+    );
+    assert!(
+        models
+            .media
+            .seek_deadline_ms(5_000.0, config.timing.framerate)
+            .is_some()
+    );
+    models.tick(&mut backend, &config, 5_000);
+    models.tick(&mut backend, &config, 5_240);
+    assert!(models.media.seek_motion.is_none());
+    assert!(
+        models
+            .media
+            .seek_deadline_ms(5_240.0, config.timing.framerate)
+            .is_none()
+    );
+}
+
 #[test]
 fn noop_polls_do_not_start_easing_or_arm_deadlines() {
     use std::sync::{Arc, Mutex};

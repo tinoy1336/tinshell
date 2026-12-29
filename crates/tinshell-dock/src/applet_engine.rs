@@ -761,8 +761,16 @@ impl AppletEngine {
         let now = now_ms as f64;
         let mut changed = self.flush_due_live_commits(now_ms);
         changed |= self.poll(now_ms);
+        let live_active = self.live.applets.values().any(|applet| {
+            applet.readout_until_ms.is_some()
+                || applet.face_fade.is_animating()
+                || applet.ring_fade.is_animating()
+                || applet.glyph_fade.is_animating()
+                || applet.next_deadline_ms(now, &self.config).is_some()
+        });
+        let media_sweeping = self.models.media.seek_motion.is_some();
         let live_tick = self.live.tick(now, &self.config);
-        if !live_tick.close_finished.is_empty() {
+        if !live_tick.close_finished.is_empty() || live_active || media_sweeping {
             changed = true;
         }
         for name in live_tick.close_finished {

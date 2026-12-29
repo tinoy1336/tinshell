@@ -502,6 +502,288 @@ fn strip_renders_deterministic_cells_and_values_change_pixels() {
 }
 
 #[test]
+fn greeter_strip_crossfades_backend_volume_and_brightness_readouts_at_1x_and_2x() {
+    for scale in [1.0, 2.0] {
+        let (mut strip, _dir) = strip_host();
+        let baseline = render_strip_png(&strip.engine, scale).unwrap();
+        let volume_update = tinshell_applets::BackendUpdate::new(
+            "volume",
+            "volumeState",
+            serde_json::json!({"available": true, "volume": 25, "muted": false, "kind": "speaker"}),
+        );
+        assert!(strip.engine.apply_backend_update(&volume_update, 2_000));
+        strip.engine.refresh_live_samples(2_000);
+        strip.tick(2_090);
+        let sample = strip
+            .engine
+            .samples
+            .get("volume")
+            .unwrap()
+            .live
+            .as_ref()
+            .unwrap();
+        assert!(sample.readout_face_alpha > 0.0 && sample.readout_face_alpha < 1.0);
+        let mid = render_strip_png(&strip.engine, scale).unwrap();
+        assert_ne!(mid, baseline, "greeter volume mid crossfade at {scale}x");
+        strip.tick(2_180);
+        let sample = strip
+            .engine
+            .samples
+            .get("volume")
+            .unwrap()
+            .live
+            .as_ref()
+            .unwrap();
+        assert_eq!(sample.readout_face_alpha, 1.0);
+        assert_eq!(sample.glyph_face_alpha, 0.0);
+        let readout = render_strip_png(&strip.engine, scale).unwrap();
+        assert_ne!(readout, baseline, "greeter volume readout at {scale}x");
+        assert_ne!(
+            readout, mid,
+            "greeter volume readout differs from mid at {scale}x"
+        );
+        strip.tick(4_000);
+        strip.tick(4_180);
+        let sample = strip
+            .engine
+            .samples
+            .get("volume")
+            .unwrap()
+            .live
+            .as_ref()
+            .unwrap();
+        assert_eq!(sample.glyph_face_alpha, 1.0);
+        assert_eq!(sample.readout_face_alpha, 0.0);
+        assert!(
+            strip
+                .engine
+                .live
+                .applet("volume")
+                .unwrap()
+                .readout_until_ms
+                .is_none()
+        );
+        let returned = render_strip_png(&strip.engine, scale).unwrap();
+        assert_ne!(
+            returned, readout,
+            "greeter volume glyph returns at {scale}x"
+        );
+
+        let brightness_update = tinshell_applets::BackendUpdate::new(
+            "brightness",
+            "brightnessState",
+            serde_json::json!({"screen": 30}),
+        );
+        assert!(strip.engine.apply_backend_update(&brightness_update, 5_000));
+        strip.engine.refresh_live_samples(5_000);
+        let before_brightness = render_strip_png(&strip.engine, scale).unwrap();
+        strip.tick(5_090);
+        let sample = strip
+            .engine
+            .samples
+            .get("brightness")
+            .unwrap()
+            .live
+            .as_ref()
+            .unwrap();
+        assert!(
+            sample.readout_face_alpha > 0.0 && sample.readout_face_alpha < 1.0,
+            "greeter brightness mid crossfade at {scale}x"
+        );
+        let mid = render_strip_png(&strip.engine, scale).unwrap();
+        assert_ne!(
+            mid, before_brightness,
+            "greeter brightness pixels change at {scale}x"
+        );
+        strip.tick(5_180);
+        let sample = strip
+            .engine
+            .samples
+            .get("brightness")
+            .unwrap()
+            .live
+            .as_ref()
+            .unwrap();
+        assert_eq!(sample.readout_face_alpha, 1.0);
+        let readout = render_strip_png(&strip.engine, scale).unwrap();
+        assert_ne!(readout, mid, "greeter brightness readout at {scale}x");
+        strip.tick(7_000);
+        strip.tick(7_180);
+        let sample = strip
+            .engine
+            .samples
+            .get("brightness")
+            .unwrap()
+            .live
+            .as_ref()
+            .unwrap();
+        assert_eq!(sample.glyph_face_alpha, 1.0);
+        assert_eq!(sample.readout_face_alpha, 0.0);
+        assert!(
+            strip
+                .engine
+                .live
+                .applet("brightness")
+                .unwrap()
+                .readout_until_ms
+                .is_none()
+        );
+        let returned = render_strip_png(&strip.engine, scale).unwrap();
+        assert_ne!(
+            returned, readout,
+            "greeter brightness glyph returns at {scale}x"
+        );
+    }
+}
+
+#[test]
+fn shared_engine_media_ring_sweeps_on_skip_and_scrubs_and_settles_in_greeter() {
+    use serde_json::json;
+    use tinshell_applets::BackendUpdate;
+    use tinshell_dock::render::LiveVisual;
+
+    let media_progress = |strip: &crate::strip::StripHost| -> f64 {
+        let sample = strip
+            .engine
+            .samples
+            .get("media")
+            .and_then(|sample| sample.visual.as_ref())
+            .expect("media sample");
+        match sample {
+            LiveVisual::Step(sample) => match &sample.icon {
+                tinshell_dock::live::StepIcon::Media { progress, .. } => *progress,
+                _ => panic!("expected media step icon"),
+            },
+            _ => panic!("expected media step visual"),
+        }
+    };
+    let update = |position_us: i64, playing: bool| {
+        BackendUpdate::new(
+            "mpris",
+            "mprisState",
+            json!({"event": [{
+                "playing": playing,
+                "noPlayer": false,
+                "player": "mpv",
+                "title": "Track",
+                "artist": "Artist",
+                "positionUs": position_us,
+                "lengthUs": 120_000_000,
+                "sampledAtUs": 1
+            }]}),
+        )
+    };
+
+    let (mut strip, _dir) = strip_host();
+    strip.tick(1_000);
+    assert!((media_progress(&strip) - 0.25).abs() < 1e-9);
+    let before = render_strip_png(&strip.engine, 1.0).unwrap();
+
+    // Forward skip: ring sweeps from 25% to 75% on frame deadlines.
+    assert!(
+        strip
+            .engine
+            .apply_backend_update(&update(90_000_000, true), 1_000)
+    );
+    assert!((media_progress(&strip) - 0.25).abs() < 1e-9);
+    let motion = strip
+        .engine
+        .models
+        .media
+        .seek_motion
+        .expect("forward skip motion");
+    assert_eq!(
+        motion.direction,
+        tinshell_dock::applet_live::MediaSeekDirection::Forward
+    );
+    assert!(strip.engine.next_deadline_ms().is_some());
+    strip.tick(1_120);
+    let forward_mid = media_progress(&strip);
+    assert!(forward_mid > 0.25 && forward_mid < 0.75);
+    let mid = render_strip_png(&strip.engine, 1.0).unwrap();
+    assert_ne!(mid, before, "greeter strip repaints seek sweep frames");
+    strip.tick(1_240);
+    assert!(strip.engine.models.media.seek_motion.is_none());
+    assert!(
+        strip
+            .engine
+            .models
+            .media
+            .seek_deadline_ms(1_240.0, strip.engine.config.timing.framerate)
+            .is_none()
+    );
+    assert!((media_progress(&strip) - 0.75).abs() < 1e-9);
+
+    // Backward skip: ring sweeps down from 75% to 25%.
+    assert!(
+        strip
+            .engine
+            .apply_backend_update(&update(30_000_000, true), 1_240)
+    );
+    let motion = strip
+        .engine
+        .models
+        .media
+        .seek_motion
+        .expect("backward skip motion");
+    assert_eq!(
+        motion.direction,
+        tinshell_dock::applet_live::MediaSeekDirection::Backward
+    );
+    strip.tick(1_360);
+    let backward_mid = media_progress(&strip);
+    assert!(backward_mid > 0.25 && backward_mid < 0.75);
+    strip.tick(1_480);
+    assert!(strip.engine.models.media.seek_motion.is_none());
+    assert!((media_progress(&strip) - 0.25).abs() < 1e-9);
+
+    // A scrub retargets the running sweep from its animated value and direction.
+    assert!(
+        strip
+            .engine
+            .apply_backend_update(&update(100_000_000, true), 1_480)
+    );
+    strip.tick(1_600);
+    let sweep_value = media_progress(&strip);
+    assert!(sweep_value > 0.25 && sweep_value < 0.833);
+    assert!(
+        strip
+            .engine
+            .apply_backend_update(&update(40_000_000, true), 1_600)
+    );
+    let scrub = strip.engine.models.media.seek_motion.expect("scrub motion");
+    assert_eq!(
+        scrub.direction,
+        tinshell_dock::applet_live::MediaSeekDirection::Backward
+    );
+    assert!((scrub.from - sweep_value).abs() < 1e-9);
+    assert!(scrub.to < scrub.from);
+    strip.tick(1_720);
+    let scrub_mid = media_progress(&strip);
+    assert!(scrub_mid > 0.33 && scrub_mid < scrub.from);
+    strip.tick(1_840);
+    assert!(strip.engine.models.media.seek_motion.is_none());
+
+    // Pausing clears the steady progress cadence and leaves no animation deadline.
+    assert!(
+        strip
+            .engine
+            .apply_backend_update(&update(40_000_000, false), 1_840)
+    );
+    strip.tick(1_840);
+    assert!(strip.engine.models.media.seek_motion.is_none());
+    assert!(strip.engine.models.media.progress_next_ms.is_none());
+    assert!(
+        strip
+            .engine
+            .models
+            .media
+            .seek_deadline_ms(1_840.0, strip.engine.config.timing.framerate)
+            .is_none()
+    );
+}
+
+#[test]
 fn greeter_strip_uses_the_shared_dock_scene_painter() {
     let (mut strip, _dir) = strip_host();
     strip.tick(1_150);

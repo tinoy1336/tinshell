@@ -139,6 +139,44 @@ pub const MEDIA_PROGRESS_CLOSED_MS: f64 = 1_000.0;
 pub const MEDIA_PROGRESS_OPEN_MS: f64 = 50.0;
 /// Quantized steps for the closed media progress ring.
 pub const MEDIA_PROGRESS_CLOSED_STEPS: f64 = 200.0;
+/// Position error above normal playback drift that marks a skip or scrub.
+pub const MEDIA_SEEK_DISCONTINUITY_US: i64 = 1_500_000;
+/// Duration of the directional media ring sweep after a skip or scrub.
+pub const MEDIA_SEEK_SWEEP_MS: f64 = 240.0;
+/// Grace before a missing player hides the media applet. One second covers a
+/// skip gap across the greeter's 1 s MPRIS poll.
+pub const MEDIA_HIDE_GRACE_MS: f64 = 1_000.0;
+
+/// Playback direction of a detected skip or scrub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaSeekDirection {
+    Backward,
+    Forward,
+}
+
+/// Directional media progress ring motion between two sampled positions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MediaSeekMotion {
+    pub direction: MediaSeekDirection,
+    pub from: f64,
+    pub to: f64,
+    pub start_ms: f64,
+    pub dur_ms: f64,
+}
+
+impl MediaSeekMotion {
+    pub fn is_complete(&self, now_ms: f64) -> bool {
+        !now_ms.is_finite() || self.dur_ms <= 0.0 || now_ms >= self.start_ms + self.dur_ms
+    }
+
+    pub fn value(&self, now_ms: f64) -> f64 {
+        if self.is_complete(now_ms) {
+            return self.to;
+        }
+        let t = ((now_ms - self.start_ms) / self.dur_ms).clamp(0.0, 1.0);
+        (self.from + (self.to - self.from) * ease_out_cubic(t)).clamp(0.0, 1.0)
+    }
+}
 
 /// Media applet live state.
 #[derive(Debug, Clone)]
@@ -155,6 +193,8 @@ pub struct MediaLive {
     pub idle_overflowed: bool,
     pub despawned: bool,
     pub hidden: bool,
+    /// Deadline for a pending hide after a no-player reading.
+    pub hide_deadline_ms: Option<f64>,
     /// True when the media applet is painted in the dock row.
     pub visible: bool,
     /// True while the media panel is open or retiring.
@@ -163,6 +203,8 @@ pub struct MediaLive {
     pub step: StepLive,
     pub progress_next_ms: Option<f64>,
     pub(super) progress_panel_open: bool,
+    /// Directional ring sweep started by a detected skip or scrub.
+    pub seek_motion: Option<MediaSeekMotion>,
 }
 
 impl Default for MediaLive {
@@ -180,12 +222,14 @@ impl Default for MediaLive {
             idle_overflowed: false,
             despawned: true,
             hidden: true,
+            hide_deadline_ms: None,
             visible: true,
             panel_open: false,
             goto_origin: None,
             step: StepLive::new(0),
             progress_next_ms: None,
             progress_panel_open: false,
+            seek_motion: None,
         }
     }
 }
@@ -205,6 +249,11 @@ impl MediaLive {
     }
 
     pub fn progress(&self, now_ms: f64) -> f64 {
+        if let Some(motion) = self.seek_motion
+            && !motion.is_complete(now_ms)
+        {
+            return motion.value(now_ms);
+        }
         let raw = self.raw_progress(now_ms);
         if self.panel_open {
             return raw;
@@ -213,6 +262,15 @@ impl MediaLive {
             return 1.0;
         }
         (raw * MEDIA_PROGRESS_CLOSED_STEPS).floor() / MEDIA_PROGRESS_CLOSED_STEPS
+    }
+
+    /// Next frame deadline while the seek sweep runs, or None when settled.
+    pub fn seek_deadline_ms(&self, now_ms: f64, framerate: f64) -> Option<f64> {
+        let motion = self.seek_motion?;
+        if motion.is_complete(now_ms) {
+            return Some(motion.start_ms + motion.dur_ms);
+        }
+        frame_deadline_ms(motion.start_ms, motion.dur_ms, now_ms, framerate)
     }
 }
 

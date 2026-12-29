@@ -1071,7 +1071,7 @@ fn backend_values_gate_strip_cells_and_keep_power_visible() {
             player: Arc::new(std::sync::Mutex::new(None)),
         }));
     app.refresh_local_strip(3_000);
-    for step in 1..=60u64 {
+    for step in 1..=120u64 {
         app.advance_strip(3_000 + step * 16);
     }
     let visible = app.strip.visible_names();

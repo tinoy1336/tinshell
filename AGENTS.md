@@ -2077,8 +2077,21 @@ Dock and applets:
 - Media applet progress ticks only while playing and visible: closed applets
   quantize the progress ring to 0.5% steps on a 1 s cadence, open panels keep
   the 50 ms smooth cadence with exact progress, and applets hidden in overflow
-  arm no progress timer. Sample-only dock refreshes bump `bindings_revision`
-  only when layer-spec or input-region inputs change.
+  arm no progress timer. A position error of at least 1.5 s past expected
+  playback drift starts a directional ring sweep: backward for previous or
+  seek backward, forward for next or seek forward, and each scrub jump
+  retargets the sweep from the current animated value. The sweep eases with
+  the dock cubic-out curve over 240 ms on frame deadlines, shares the same
+  model and deadline in the greeter strip, and clears its motion and
+  deadline once complete or hidden while paused seeks still sweep. A no-player
+  reading schedules one hide deadline `MEDIA_HIDE_GRACE_MS` (1 s) later instead
+  of hiding immediately, so a skip gap keeps the applet visible; returning
+  player state cancels the pending hide, repeated no-player readings keep the
+  first deadline, and genuine player removal hides at that deadline. The dock
+  and greeter strip share the same deadline and timer. Steady
+  playback, play/pause states and sample-only dock refresh rules are unchanged. Sample-only dock
+  refreshes bump `bindings_revision` only when layer-spec or input-region
+  inputs change.
 - Closed applet ring and readout easing starts only when a polled raw value
   changes; identical polls do not start or keep easing, and status-hidden applets
   arm no easing deadlines (their safety polls clamp to 1 Hz after the first
@@ -2087,6 +2100,15 @@ Dock and applets:
 - A changed available volume device class arms the overflow clock transient
   with the new `volumeByType` colour so the notch ring cross-fades and clears
   with the hold alongside the readout glyph.
+- Backend-driven volume and brightness changes on the closed applets crossfade
+  the glyph to the value readout and back over `timing.fadeAnim` with
+  `timing.fadeEasing`, holding for `appearance.clock.transientHoldMs` through
+  the shared `ElementFade` and frame-deadline helpers. Polled or pushed reading
+  changes arm the transient; identical polls, pointer-drag display, drag writes
+  and open panels do not. A new backend change during the hold updates the
+  readout digits and extends the hold without restarting the fade. The shared
+  dock applet engine schedules fade and hold deadlines so the dock and greeter
+  strip paint the same transient and return idle after it settles.
 - Overflow panels route clicks and drags to applet steps; volume and brightness
   panels commit clicks and drags through their applet set commands. Pointer
   motion updates volume and brightness display and targets immediately while

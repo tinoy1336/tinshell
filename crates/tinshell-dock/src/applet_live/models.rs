@@ -553,7 +553,9 @@ impl LiveModels {
         self.tick_continuous_timers(config, now, vis);
         self.tick_battery_counter(now);
         self.tick_media_progress(now);
+        self.tick_media_seek(config, now, vis.media);
         self.tick_wifi_scan(now, vis.wifi);
+        self.tick_media_hide(now);
         self.tick_media_idle(config, now);
     }
     fn tick_continuous_timers(&mut self, config: &DockConfig, now: f64, vis: &TickVisibility) {
@@ -606,6 +608,23 @@ impl LiveModels {
             self.media.progress_next_ms = Some(now + interval);
         }
     }
+    fn tick_media_seek(&mut self, config: &DockConfig, now: f64, visible: bool) {
+        // A skip sweep advances on frame deadlines while the media ring is painted.
+        let Some(motion) = self.media.seek_motion else {
+            return;
+        };
+        let painted = visible
+            && !self.media.hidden
+            && (self.media.visible || self.media.panel_open)
+            && self.applet_visible(APPLET_MEDIA);
+        if !painted || motion.is_complete(now) {
+            self.media.seek_motion = None;
+            return;
+        }
+        if frame_interval_ms(config.timing.framerate).is_none() {
+            self.media.seek_motion = None;
+        }
+    }
     fn tick_wifi_scan(&mut self, now: f64, visible: bool) {
         // Wifi scan window and menu scan re-arm.
         if !visible {
@@ -646,6 +665,7 @@ impl LiveModels {
             }
         };
         let framerate = config.timing.framerate;
+        consider(self.media.hide_deadline_ms);
         if self.applet_visible(APPLET_BATTERY) {
             consider(self.battery.slider.next_deadline_ms(now, config));
             consider(self.battery.level_fade.next_frame_ms(now, framerate));
@@ -684,6 +704,9 @@ impl LiveModels {
         }
         if self.applet_visible(APPLET_MEDIA) {
             consider(self.media.progress_next_ms);
+            if !self.media.hidden && (self.media.visible || self.media.panel_open) {
+                consider(self.media.seek_deadline_ms(now, framerate));
+            }
             if !self.media.playing
                 && !self.media.no_player
                 && !self.media.idle_overflowed

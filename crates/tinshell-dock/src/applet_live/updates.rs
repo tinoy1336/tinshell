@@ -115,6 +115,36 @@ impl LiveModels {
             _ => None,
         }
     }
+    /// Schedule the media applet hide after a no-player reading. Repeated
+    /// no-player polls keep the first deadline; returning media cancels it.
+    pub(super) fn mark_media_absent(&mut self, now: f64) {
+        if self.media.no_player && self.media.hidden {
+            return;
+        }
+        if self.media.hide_deadline_ms.is_none() {
+            self.media.hide_deadline_ms = Some(now + MEDIA_HIDE_GRACE_MS);
+        }
+    }
+    fn commit_media_absent(&mut self) {
+        self.media.hide_deadline_ms = None;
+        self.media.no_player = true;
+        self.media.playing = false;
+        self.media.despawned = true;
+        self.media.hidden = true;
+        self.media.last_active_ms = None;
+        self.media.idle_overflowed = false;
+        self.media.position_us = 0;
+        self.media.length_us = 0;
+        self.media.progress_next_ms = None;
+        self.media.seek_motion = None;
+    }
+    pub(super) fn tick_media_hide(&mut self, now: f64) {
+        if let Some(deadline) = self.media.hide_deadline_ms
+            && now >= deadline
+        {
+            self.commit_media_absent();
+        }
+    }
     /// Apply one MPRIS state value from a poll or pushed event.
     pub fn apply_media_update(&mut self, value: &Value, _config: &DockConfig, now: f64) {
         let Some(state) = value
@@ -134,17 +164,17 @@ impl LiveModels {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if no_player {
-            self.media.no_player = true;
-            self.media.playing = false;
-            self.media.despawned = true;
-            self.media.hidden = true;
-            self.media.last_active_ms = None;
-            self.media.idle_overflowed = false;
-            self.media.position_us = 0;
-            self.media.length_us = 0;
-            self.media.progress_next_ms = None;
+            self.mark_media_absent(now);
             return;
         }
+        self.media.hide_deadline_ms = None;
+        let had_reading = !self.media.no_player
+            && self.media.length_us > 0
+            && self.media.sampled_at_ms.is_finite();
+        let previous_position_us = self.media.position_us;
+        let previous_sampled_at_ms = self.media.sampled_at_ms;
+        let previous_playing = self.media.playing;
+        let previous_progress = self.media.progress(now);
         let was_playing = self.media.playing;
         self.media.no_player = false;
         self.media.despawned = false;
@@ -167,6 +197,34 @@ impl LiveModels {
         self.media.position_us = state.get("positionUs").and_then(Value::as_i64).unwrap_or(0);
         self.media.length_us = state.get("lengthUs").and_then(Value::as_i64).unwrap_or(0);
         self.media.sampled_at_ms = now;
+        if self.media.length_us <= 0 {
+            self.media.seek_motion = None;
+        }
+        if had_reading && self.media.length_us > 0 {
+            let elapsed_us = if previous_playing {
+                ((now - previous_sampled_at_ms).max(0.0) * 1000.0) as i64
+            } else {
+                0
+            };
+            let expected_us = previous_position_us.saturating_add(elapsed_us);
+            let jump_us = self.media.position_us.saturating_sub(expected_us);
+            let target_progress = self.media.raw_progress(now);
+            if jump_us.abs() >= MEDIA_SEEK_DISCONTINUITY_US
+                && (target_progress - previous_progress).abs() > 1e-4
+            {
+                self.media.seek_motion = Some(MediaSeekMotion {
+                    direction: if jump_us > 0 {
+                        MediaSeekDirection::Forward
+                    } else {
+                        MediaSeekDirection::Backward
+                    },
+                    from: previous_progress,
+                    to: target_progress,
+                    start_ms: now,
+                    dur_ms: MEDIA_SEEK_SWEEP_MS,
+                });
+            }
+        }
         if playing {
             self.media.last_active_ms = Some(now);
             self.media.idle_overflowed = false;

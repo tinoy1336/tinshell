@@ -455,13 +455,73 @@ fn strip_visibility_gates_samples_and_follows_media_with_power_kept() {
         action_error: None,
     }));
     strip.poll(3_000);
-    for step in 1..=60u64 {
+    for step in 1..=120u64 {
         strip.tick(3_000 + step * 16);
     }
     let visible = strip.visible_names();
     assert!(!visible.contains(&"media".to_string()));
     assert!(!visible.contains(&"volume".to_string()));
     assert!(visible.contains(&"power".to_string()));
+}
+
+#[test]
+fn strip_media_stays_visible_across_skip_gap_and_hides_after_grace() {
+    let (env, _dir) = test_env();
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let actions = Arc::new(Mutex::new(Vec::new()));
+    let mut strip = fake_strip(&env, writes, actions);
+    let track = |title: &str| {
+        json!({
+            "noPlayer": false,
+            "playing": true,
+            "player": "mpv",
+            "title": title,
+            "artist": "Artist",
+            "positionUs": 10_000_000,
+            "lengthUs": 40_000_000,
+            "sampledAtUs": 1
+        })
+    };
+    strip.engine.backend.register_domain(Box::new(FakeMpris {
+        player: Arc::new(Mutex::new(Some(track("Track")))),
+        action_error: None,
+    }));
+    strip.poll(2_000);
+    strip.tick(2_500);
+    assert!(strip.visible_names().contains(&"media".to_string()));
+
+    strip.engine.backend.register_domain(Box::new(FakeMpris {
+        player: Arc::new(Mutex::new(None)),
+        action_error: None,
+    }));
+    strip.poll(3_000);
+    strip.tick(3_500);
+    assert!(strip.visible_names().contains(&"media".to_string()));
+
+    strip.engine.backend.register_domain(Box::new(FakeMpris {
+        player: Arc::new(Mutex::new(Some(track("Next")))),
+        action_error: None,
+    }));
+    strip.poll(4_000);
+    assert!(strip.engine.models.media.hide_deadline_ms.is_none());
+    assert!(strip.visible_names().contains(&"media".to_string()));
+
+    strip.engine.backend.register_domain(Box::new(FakeMpris {
+        player: Arc::new(Mutex::new(None)),
+        action_error: None,
+    }));
+    strip.poll(5_000);
+    strip.tick(5_999);
+    assert!(strip.visible_names().contains(&"media".to_string()));
+    strip.tick(6_000);
+    assert!(strip.engine.models.media.hidden);
+    assert!(strip.engine.models.media.no_player);
+    for step in 1..=40u64 {
+        strip.tick(6_000 + step * 16);
+    }
+    let visible = strip.visible_names();
+    assert!(!visible.contains(&"media".to_string()));
+    assert!(!visible.contains(&"volume".to_string()));
 }
 
 #[test]

@@ -2691,6 +2691,113 @@ fn element_fade_crossfades_ring_and_glyph_over_180ms_ease_out() {
 }
 
 #[test]
+fn backend_value_changes_crossfade_closed_applets_and_return_idle() {
+    fn drive_readout(app: &mut DockApp, name: &str, start: u64) -> u64 {
+        let mut t = start;
+        let mut saw_mid = false;
+        let mut saw_readout = false;
+        let mut returned = false;
+        let hold_end = start + app.typed_config.appearance.clock.transient_hold_ms as u64;
+        for _ in 0..400 {
+            let next = app.next_deadline_ms().expect("readout deadline");
+            t = next.max(t + 1);
+            app.tick(t);
+            let sample = app
+                .samples
+                .get(name)
+                .and_then(|sample| sample.live.as_ref())
+                .expect("live sample");
+            if sample.readout_face_alpha > 0.0 && sample.readout_face_alpha < 1.0 {
+                saw_mid = true;
+            }
+            if sample.readout_face_alpha >= 0.999 && sample.glyph_face_alpha <= 0.001 {
+                saw_readout = true;
+            }
+            if t >= hold_end
+                && sample.glyph_face_alpha >= 1.0 - 1e-12
+                && sample.readout_face_alpha <= 1e-12
+            {
+                assert!(saw_mid, "{name}: readout crossfade missed mid frame");
+                assert!(saw_readout, "{name}: readout never settled");
+                returned = true;
+                break;
+            }
+            assert!(t <= hold_end + 2_000, "{name}: readout did not settle");
+        }
+        assert!(returned, "{name}: glyph never returned");
+        let applet = app.live.applet(name).unwrap();
+        assert!(applet.readout_until_ms.is_none());
+        assert!(
+            applet
+                .next_deadline_ms(t as f64, &app.typed_config)
+                .is_none(),
+            "{name}: readout left an idle deadline"
+        );
+        t
+    }
+
+    let mut app = volume_app("keybind-readout");
+    set_volume(&mut app, 80.0, false, SpeakerKind::Speaker, 0.0);
+    app.apply_brightness_screen(80.0, 0.0);
+    app.tick(1_000);
+    assert!(
+        app.live
+            .applet("volume")
+            .unwrap()
+            .readout_until_ms
+            .is_none()
+    );
+    assert!(
+        app.live
+            .applet("brightness")
+            .unwrap()
+            .readout_until_ms
+            .is_none()
+    );
+
+    set_volume(&mut app, 40.0, false, SpeakerKind::Speaker, 2_000.0);
+    app.tick(2_000);
+    assert_eq!(
+        app.live.applet("volume").unwrap().readout_until_ms,
+        Some(4_000.0)
+    );
+    let next = drive_readout(&mut app, "volume", 2_000);
+
+    let brightness_at = next + 1_000;
+    app.apply_brightness_screen(30.0, brightness_at as f64);
+    app.tick(brightness_at);
+    assert_eq!(
+        app.live.applet("brightness").unwrap().readout_until_ms,
+        Some(brightness_at as f64 + app.typed_config.appearance.clock.transient_hold_ms)
+    );
+    drive_readout(&mut app, "brightness", brightness_at);
+}
+
+#[test]
+fn pointer_drag_display_does_not_arm_closed_readout() {
+    for name in ["volume", "brightness"] {
+        let (mut app, _calls) = open_control_panel(name, 50.0);
+        let (x, y) = continuous_point(&app, name, 70.0);
+        send_pointer(&mut app, PointerKind::Motion, x, y, 1_510);
+        assert!(app.live.applet(name).unwrap().dragging);
+        assert!(app.live.applet(name).unwrap().readout_until_ms.is_none());
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            1_520,
+        );
+        assert!(app.live.applet(name).unwrap().readout_until_ms.is_none());
+        pointer_leave(&mut app, 1_600);
+        app.tick(1_820);
+        app.tick(2_200);
+        assert!(!app.panel_hub.is_open(), "{name}: panel did not close");
+        assert!(app.live.applet(name).unwrap().readout_until_ms.is_none());
+    }
+}
+
+#[test]
 fn closed_value_change_steps_thirty_percent_per_frame_at_framerate() {
     let mut app = volume_app("eased");
     set_volume(&mut app, 100.0, false, SpeakerKind::Speaker, 0.0);
@@ -5320,6 +5427,92 @@ fn media_applet_stays_visible_while_external_player_plays_past_idle_and_hides_on
         401_000.0,
     );
     app.sync_model_visibility();
+    assert!(!app.models.media.hidden);
+    assert!(app.row.entry("media").is_some_and(|entry| !entry.hidden));
+    app.models
+        .tick(&mut app.backend, &app.typed_config, 401_999);
+    app.sync_model_visibility();
+    assert!(!app.models.media.hidden);
+    app.models
+        .tick(&mut app.backend, &app.typed_config, 402_000);
+    app.sync_model_visibility();
+    assert!(app.models.media.hidden);
+    assert!(app.row.entry("media").is_some_and(|entry| entry.hidden));
+}
+
+#[test]
+fn media_skip_gap_keeps_dock_entry_visible_without_hide_transition() {
+    let mut app = app("media-skip-gap");
+    app.backend = tinshell_applets::Backend::empty();
+    app.set_screen_size(1440.0, 900.0);
+    app.apply_overflow_mode(OverflowMode::Auto);
+    app.commit_position("top-right");
+    app.router.note_geometry_commit(-1000.0);
+    let playing = serde_json::json!({"event": [{
+        "playing": true,
+        "noPlayer": false,
+        "positionUs": 0,
+        "lengthUs": 180_000_000,
+        "player": "chromium",
+        "title": "Song",
+        "artist": "Artist",
+        "sampledAtUs": 1_000_000
+    }]});
+    let absent = serde_json::json!({"event": [{
+        "playing": false,
+        "noPlayer": true,
+        "positionUs": 0,
+        "lengthUs": 0,
+        "player": "",
+        "title": "",
+        "artist": "",
+        "sampledAtUs": 2_000_000
+    }]});
+    app.models
+        .apply_media_update(&playing, &app.typed_config, 1_000.0);
+    app.sync_model_visibility();
+    app.row.settle_animations();
+    assert!(app.row.entry("media").is_some_and(|entry| !entry.hidden));
+
+    app.models
+        .apply_media_update(&absent, &app.typed_config, 2_000.0);
+    app.host_now_ms = 2_000;
+    let settled = app.sync_model_visibility();
+    app.apply_route_events(settled, 2_000.0);
+    assert!(!app.models.media.hidden);
+    assert!(app.row.entry("media").is_some_and(|entry| !entry.hidden));
+    app.models.apply_media_update(
+        &serde_json::json!({"event": [{
+            "playing": true,
+            "noPlayer": false,
+            "positionUs": 0,
+            "lengthUs": 200_000_000,
+            "player": "chromium",
+            "title": "Next",
+            "artist": "Artist",
+            "sampledAtUs": 2_400_000
+        }]}),
+        &app.typed_config,
+        2_400.0,
+    );
+    app.host_now_ms = 2_400;
+    let settled = app.sync_model_visibility();
+    app.apply_route_events(settled, 2_400.0);
+    assert!(app.models.media.hide_deadline_ms.is_none());
+    assert!(!app.models.media.hidden);
+    assert!(app.row.entry("media").is_some_and(|entry| !entry.hidden));
+
+    app.models
+        .apply_media_update(&absent, &app.typed_config, 3_000.0);
+    app.models.tick(&mut app.backend, &app.typed_config, 3_999);
+    app.host_now_ms = 3_999;
+    app.sync_model_visibility();
+    assert!(!app.models.media.hidden);
+    assert!(app.row.entry("media").is_some_and(|entry| !entry.hidden));
+    app.models.tick(&mut app.backend, &app.typed_config, 4_000);
+    app.host_now_ms = 4_000;
+    let settled = app.sync_model_visibility();
+    app.apply_route_events(settled, 4_000.0);
     assert!(app.models.media.hidden);
     assert!(app.row.entry("media").is_some_and(|entry| entry.hidden));
 }
@@ -5375,6 +5568,86 @@ fn closed_media_progress_quantizes_pill_invalidations_and_hidden_skips_ticks() {
     app.tick_with_clock(2_100, Some(DialTime::fixed(8, 0, 0)));
     assert!(!app.models.media.visible);
     assert!(app.models.media.progress_next_ms.is_none());
+}
+
+#[test]
+fn media_skip_ring_repaints_forward_backward_frames_and_settles_idle() {
+    let mut app = app("media-seek-ring");
+    app.backend = tinshell_applets::Backend::empty();
+    app.set_screen_size(1440.0, 900.0);
+    app.apply_overflow_mode(OverflowMode::Auto);
+    app.commit_position("top-right");
+    app.router.note_geometry_commit(-1000.0);
+    let media = |position_us: i64, playing: bool| {
+        serde_json::json!({"event":[{
+            "playing": playing,
+            "noPlayer": false,
+            "positionUs": position_us,
+            "lengthUs": 100_000_000,
+            "player": "chromium",
+            "title": "",
+            "artist": "",
+            "sampledAtUs": 1_000_000
+        }]})
+    };
+    app.models
+        .apply_media_update(&media(0, true), &app.typed_config, 1_000.0);
+    app.sync_model_visibility();
+    app.row.settle_animations();
+    for deadline in app.backend_poll_deadlines.values_mut() {
+        *deadline = 100_000;
+    }
+    app.tick_with_clock(1_000, Some(DialTime::fixed(8, 0, 0)));
+    assert!(app.models.media.visible);
+    assert!(app.models.media.seek_motion.is_none());
+    let before = app.scene_window_fingerprints();
+
+    // Forward skip sweeps the pill ring and repaints its frames.
+    app.models
+        .apply_media_update(&media(30_000_000, true), &app.typed_config, 1_000.0);
+    app.refresh_live_samples();
+    app.tick_with_clock(1_000, Some(DialTime::fixed(8, 0, 0)));
+    let forward = app.models.media.seek_motion.expect("forward skip motion");
+    assert_eq!(
+        forward.direction,
+        crate::applet_live::MediaSeekDirection::Forward
+    );
+    app.tick_with_clock(1_017, Some(DialTime::fixed(8, 0, 0)));
+    assert!(app.models.media.seek_motion.is_some());
+    assert_ne!(app.scene_window_fingerprints()[0].1, before[0].1);
+    let mid = app.scene_window_fingerprints();
+    app.tick_with_clock(1_240, Some(DialTime::fixed(8, 0, 0)));
+    assert!(app.models.media.seek_motion.is_none());
+    assert_ne!(app.scene_window_fingerprints()[0].1, mid[0].1);
+
+    // Backward skip sweeps the ring back down.
+    app.models
+        .apply_media_update(&media(5_000_000, true), &app.typed_config, 1_240.0);
+    app.refresh_live_samples();
+    app.tick_with_clock(1_240, Some(DialTime::fixed(8, 0, 0)));
+    let backward = app.models.media.seek_motion.expect("backward skip motion");
+    assert_eq!(
+        backward.direction,
+        crate::applet_live::MediaSeekDirection::Backward
+    );
+    let before_back = app.scene_window_fingerprints();
+    app.tick_with_clock(1_257, Some(DialTime::fixed(8, 0, 0)));
+    assert_ne!(app.scene_window_fingerprints()[0].1, before_back[0].1);
+    app.tick_with_clock(1_480, Some(DialTime::fixed(8, 0, 0)));
+    assert!(app.models.media.seek_motion.is_none());
+
+    // Paused after the sweep settles with no seek or playback deadline.
+    app.models
+        .apply_media_update(&media(5_000_000, false), &app.typed_config, 1_480.0);
+    app.tick_with_clock(1_480, Some(DialTime::fixed(8, 0, 0)));
+    assert!(app.models.media.seek_motion.is_none());
+    assert!(app.models.media.progress_next_ms.is_none());
+    assert!(
+        app.models
+            .media
+            .seek_deadline_ms(1_480.0, app.typed_config.timing.framerate)
+            .is_none()
+    );
 }
 
 #[test]

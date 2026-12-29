@@ -436,9 +436,11 @@ fn draw_live_entry_local(
         }
     }
     let rf = live.ring_fill.clamp(0.0, 1.0);
+    let glyph_face = live.glyph_face_alpha.clamp(0.0, 1.0);
+    let readout_face = live.readout_face_alpha.clamp(0.0, 1.0);
     if rf > 0.001 {
         for (glyph, alpha) in &live.glyph_layers {
-            let weight = rf * alpha;
+            let weight = rf * alpha * glyph_face;
             if weight <= 0.001 {
                 continue;
             }
@@ -453,7 +455,8 @@ fn draw_live_entry_local(
             );
         }
     }
-    if 1.0 - rf > 0.001 {
+    let readout_alpha = ((1.0 - rf) + rf * readout_face).clamp(0.0, 1.0);
+    if readout_alpha > 0.001 {
         let text = if name == APPLET_VOLUME {
             format_volume_readout(live.value)
         } else {
@@ -466,7 +469,7 @@ fn draw_live_entry_local(
             Point::new(cx, cy),
             &text,
             config.fonts.label_size,
-            Paint::new(pt.rgb[0], pt.rgb[1], pt.rgb[2], pt.alpha * (1.0 - rf)),
+            Paint::new(pt.rgb[0], pt.rgb[1], pt.rgb[2], pt.alpha * readout_alpha),
             0.0,
         );
     }
@@ -1185,6 +1188,7 @@ mod tests {
     use crate::clock::DialTime;
     use crate::config::DockConfig;
     use crate::layout::dock_geometry;
+    use crate::live::ReadingUpdate;
     use crate::row::DockRow;
     use crate::state::OverflowMode;
     use std::io::Cursor;
@@ -1666,6 +1670,109 @@ mod tests {
         assert_ne!(resting, opening);
         assert_ne!(opening, settled);
         assert_eq!(settled, render(true, 1.0, 140.0));
+    }
+
+    #[test]
+    fn live_volume_and_brightness_transient_crossfade_glyph_to_readout_and_back() {
+        use tinshell_applets::domains::volume::{SpeakerKind, VolumeState};
+        let config = DockConfig::default();
+        let geometry = dock_geometry("bottom-middle", &config.layout);
+        let clock = ClockState::resting(DialTime::fixed(12, 0, 0));
+        let render = |name: &str, applet: &crate::live::LiveApplet, scale: f64| {
+            let sample = applet.sample(false, 0.0, 34.0, &config, &geometry);
+            let mut samples = BTreeMap::new();
+            samples.insert(name.into(), AppletSample::live(sample));
+            let scene = DockScene::manual(
+                &config,
+                &geometry,
+                vec![static_scene_entry(name, 0.0, false, 34.0)],
+                &clock,
+                &samples,
+            );
+            render_scene_png(&scene, scale).unwrap()
+        };
+
+        for scale in [1.0, 2.0] {
+            let state = VolumeState {
+                available: true,
+                volume: 72.0,
+                muted: false,
+                kind: SpeakerKind::Speaker,
+            };
+            let mut volume = crate::live::LiveApplet::from_volume(&state, 0.0, &config);
+            let resting = render("volume", &volume, scale);
+            volume.apply_reading(&ReadingUpdate {
+                reading: 40.0,
+                muted: false,
+                available: true,
+                kind: "speaker",
+                now_ms: 1_000.0,
+                config: &config,
+                panel_open: false,
+                panel_closing: false,
+            });
+            assert_eq!(render("volume", &volume, scale), resting);
+            volume.advance(1_090.0, &config, false, false, false);
+            let mid = render("volume", &volume, scale);
+            assert_ne!(mid, resting, "volume mid crossfade at {scale}x");
+            volume.advance(1_180.0, &config, false, false, false);
+            let readout = render("volume", &volume, scale);
+            assert_ne!(readout, resting, "volume readout at {scale}x");
+            assert_ne!(readout, mid, "volume readout differs from mid at {scale}x");
+            volume.advance(3_000.0, &config, false, false, false);
+            volume.advance(3_180.0, &config, false, false, false);
+            let returned = render("volume", &volume, scale);
+            let mut settled = crate::live::LiveApplet::from_volume(
+                &VolumeState {
+                    available: true,
+                    volume: 40.0,
+                    muted: false,
+                    kind: SpeakerKind::Speaker,
+                },
+                0.0,
+                &config,
+            );
+            settled.advance(3_180.0, &config, false, false, false);
+            assert_eq!(
+                returned,
+                render("volume", &settled, scale),
+                "volume glyph returns after hold at {scale}x"
+            );
+
+            let mut brightness = crate::live::LiveApplet::from_brightness(80.0, 0.0, &config);
+            let resting = render("brightness", &brightness, scale);
+            brightness.apply_reading(&ReadingUpdate {
+                reading: 30.0,
+                muted: false,
+                available: true,
+                kind: "",
+                now_ms: 1_000.0,
+                config: &config,
+                panel_open: false,
+                panel_closing: false,
+            });
+            assert_eq!(render("brightness", &brightness, scale), resting);
+            brightness.advance(1_090.0, &config, false, false, false);
+            let mid = render("brightness", &brightness, scale);
+            assert_ne!(mid, resting, "brightness mid crossfade at {scale}x");
+            brightness.advance(1_180.0, &config, false, false, false);
+            let readout = render("brightness", &brightness, scale);
+            assert_ne!(readout, resting, "brightness readout at {scale}x");
+            assert_ne!(
+                readout, mid,
+                "brightness readout differs from mid at {scale}x"
+            );
+            brightness.advance(3_000.0, &config, false, false, false);
+            brightness.advance(3_180.0, &config, false, false, false);
+            let returned = render("brightness", &brightness, scale);
+            let mut settled = crate::live::LiveApplet::from_brightness(30.0, 0.0, &config);
+            settled.advance(3_180.0, &config, false, false, false);
+            assert_eq!(
+                returned,
+                render("brightness", &settled, scale),
+                "brightness glyph returns after hold at {scale}x"
+            );
+        }
     }
 
     #[test]

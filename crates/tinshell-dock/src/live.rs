@@ -38,6 +38,8 @@ pub struct LiveApplet {
     pub settle: ReleaseSettle,
     pub ring_fade: ElementFade<Paint>,
     pub glyph_fade: ElementFade<String>,
+    pub face_fade: ElementFade<LiveFace>,
+    pub readout_until_ms: Option<f64>,
     pub visible: bool,
 }
 
@@ -97,6 +99,13 @@ pub enum StepIcon {
     None,
 }
 
+/// Closed applet face shown during a backend-driven value readout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveFace {
+    Glyph,
+    Readout,
+}
+
 /// Draw inputs for one live applet sample.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveSample {
@@ -108,6 +117,8 @@ pub struct LiveSample {
     pub muted: bool,
     pub ring_layers: Vec<(Paint, f64)>,
     pub glyph_layers: Vec<(String, f64)>,
+    pub glyph_face_alpha: f64,
+    pub readout_face_alpha: f64,
 }
 
 fn snap_value(key: &str, value: f64) -> f64 {
@@ -164,6 +175,8 @@ impl LiveApplet {
             settle: ReleaseSettle::new(),
             ring_fade: ElementFade::new(),
             glyph_fade: ElementFade::new(),
+            face_fade: ElementFade::new(),
+            readout_until_ms: None,
             visible: true,
         };
         applet.advance(now_ms, config, false, false, false);
@@ -285,6 +298,9 @@ impl LiveApplet {
             self.external = None;
             self.settle.cancel();
             self.eased_next_ms = None;
+            self.readout_until_ms = None;
+            self.face_fade
+                .set_state(LiveFace::Glyph, now_ms, 0.0, config.timing.fade_easing);
             return;
         }
         if panel_closing {
@@ -323,6 +339,25 @@ impl LiveApplet {
         );
         self.ring_fade.advance(now_ms);
         self.glyph_fade.advance(now_ms);
+        if panel_open
+            || panel_closing
+            || self.dragging
+            || self.readout_until_ms.is_some_and(|until| now_ms >= until)
+        {
+            self.readout_until_ms = None;
+        }
+        let face = if self.readout_until_ms.is_some() {
+            LiveFace::Readout
+        } else {
+            LiveFace::Glyph
+        };
+        self.face_fade.set_state(
+            face,
+            now_ms,
+            config.timing.fade_anim,
+            config.timing.fade_easing,
+        );
+        self.face_fade.advance(now_ms);
     }
 
     /// Apply a fresh reading from the backend.
@@ -342,12 +377,30 @@ impl LiveApplet {
         } else {
             clamp_brightness(reading)
         };
+        let previous_reading = self.reading;
+        let previous_kind = self.kind.clone();
+        let previous_available = self.available;
         self.advance_external(now_ms);
         let old_target = self.target;
         self.reading = reading;
         self.muted = muted;
         self.available = available;
         self.kind = kind.to_string();
+        let reading_changed = (reading - previous_reading).abs() >= 0.001;
+        let volume_device_changed =
+            self.key == APPLET_VOLUME && previous_available && available && previous_kind != kind;
+        let had_volume_reading = self.key != APPLET_VOLUME || previous_available;
+        if (reading_changed || volume_device_changed)
+            && had_volume_reading
+            && !panel_open
+            && !panel_closing
+            && !self.dragging
+            && self.visible
+            && (self.key != APPLET_VOLUME || available)
+        {
+            self.readout_until_ms =
+                Some(now_ms + config.appearance.clock.transient_hold_ms.max(0.0));
+        }
         if !self.dragging {
             let new_target = snap_value(&self.key, reading);
             self.target = new_target;
@@ -416,12 +469,16 @@ impl LiveApplet {
             .and_then(|glide| frame_deadline_ms(glide.start_ms, glide.dur_ms, now_ms, framerate));
         let fade_ring = self.ring_fade.next_frame_ms(now_ms, framerate);
         let fade_glyph = self.glyph_fade.next_frame_ms(now_ms, framerate);
+        let fade_face = self.face_fade.next_frame_ms(now_ms, framerate);
+        let readout_until = self.readout_until_ms.filter(|until| *until > now_ms);
         [
             external,
             self.eased_next_ms,
             self.settle.next_deadline_ms(),
             fade_ring,
             fade_glyph,
+            fade_face,
+            readout_until,
         ]
         .into_iter()
         .flatten()
@@ -443,6 +500,23 @@ impl LiveApplet {
         } else {
             1.0
         };
+        let (glyph_face_alpha, readout_face_alpha) = if panel_open {
+            (1.0, 0.0)
+        } else {
+            let mut glyph = 0.0;
+            let mut readout = 0.0;
+            for (face, alpha) in self.face_fade.layers() {
+                match face {
+                    LiveFace::Glyph => glyph += alpha,
+                    LiveFace::Readout => readout += alpha,
+                }
+            }
+            if glyph + readout <= 0.0 {
+                (1.0, 0.0)
+            } else {
+                (glyph, readout)
+            }
+        };
         LiveSample {
             value,
             ring_fill,
@@ -452,6 +526,8 @@ impl LiveApplet {
             muted: self.muted,
             ring_layers: self.ring_fade.layers(),
             glyph_layers: self.glyph_fade.layers(),
+            glyph_face_alpha,
+            readout_face_alpha,
         }
     }
 }
@@ -1174,6 +1250,179 @@ mod tests {
         fade.advance(1180.0);
         assert!(!fade.is_animating());
         assert_eq!(fade.layers(), vec![("b", 1.0)]);
+    }
+
+    #[test]
+    fn backend_volume_change_crossfades_glyph_to_readout_and_returns_after_hold() {
+        let config = DockConfig::default();
+        let geometry = crate::layout::dock_geometry("bottom-middle", &config.layout);
+        let state = VolumeState {
+            available: true,
+            volume: 72.0,
+            muted: false,
+            kind: SpeakerKind::Speaker,
+        };
+        let mut applet = LiveApplet::from_volume(&state, 0.0, &config);
+        let resting = applet.sample(false, 0.0, 34.0, &config, &geometry);
+        assert_eq!(resting.glyph_face_alpha, 1.0);
+        assert_eq!(resting.readout_face_alpha, 0.0);
+        assert!(applet.readout_until_ms.is_none());
+        assert!(applet.next_deadline_ms(0.0, &config).is_none());
+
+        applet.apply_reading(&ReadingUpdate {
+            reading: 40.0,
+            muted: false,
+            available: true,
+            kind: "speaker",
+            now_ms: 1_000.0,
+            config: &config,
+            panel_open: false,
+            panel_closing: false,
+        });
+        assert_eq!(
+            applet.readout_until_ms,
+            Some(1_000.0 + config.appearance.clock.transient_hold_ms)
+        );
+        let start = applet.sample(false, 0.0, 34.0, &config, &geometry);
+        assert_eq!(start.glyph_face_alpha, 1.0);
+        assert_eq!(start.readout_face_alpha, 0.0);
+        applet.advance(1_090.0, &config, false, false, false);
+        let mid = applet.sample(false, 0.0, 34.0, &config, &geometry);
+        assert!((mid.glyph_face_alpha - 0.125).abs() < 1e-9);
+        assert!((mid.readout_face_alpha - 0.875).abs() < 1e-9);
+        applet.advance(1_180.0, &config, false, false, false);
+        let readout = applet.sample(false, 0.0, 34.0, &config, &geometry);
+        assert_eq!(readout.glyph_face_alpha, 0.0);
+        assert_eq!(readout.readout_face_alpha, 1.0);
+
+        applet.apply_reading(&ReadingUpdate {
+            reading: 55.0,
+            muted: false,
+            available: true,
+            kind: "speaker",
+            now_ms: 2_500.0,
+            config: &config,
+            panel_open: false,
+            panel_closing: false,
+        });
+        assert_eq!(applet.readout_until_ms, Some(4_500.0));
+        applet.advance(3_000.0, &config, false, false, false);
+        let held = applet.sample(false, 0.0, 34.0, &config, &geometry);
+        assert_eq!(held.readout_face_alpha, 1.0);
+
+        applet.advance(4_500.0, &config, false, false, false);
+        assert!(applet.readout_until_ms.is_none());
+        let fading = applet.sample(false, 0.0, 34.0, &config, &geometry);
+        assert_eq!(fading.readout_face_alpha, 1.0);
+        assert_eq!(fading.glyph_face_alpha, 0.0);
+        applet.advance(4_680.0, &config, false, false, false);
+        let returned = applet.sample(false, 0.0, 34.0, &config, &geometry);
+        assert_eq!(returned.glyph_face_alpha, 1.0);
+        assert_eq!(returned.readout_face_alpha, 0.0);
+        assert!(applet.next_deadline_ms(4_680.0, &config).is_none());
+    }
+
+    #[test]
+    fn backend_brightness_change_crossfades_glyph_to_readout_and_returns_after_hold() {
+        let config = DockConfig::default();
+        let geometry = crate::layout::dock_geometry("bottom-middle", &config.layout);
+        let mut applet = LiveApplet::from_brightness(80.0, 0.0, &config);
+        applet.apply_reading(&ReadingUpdate {
+            reading: 30.0,
+            muted: false,
+            available: true,
+            kind: "",
+            now_ms: 1_000.0,
+            config: &config,
+            panel_open: false,
+            panel_closing: false,
+        });
+        assert_eq!(
+            applet.readout_until_ms,
+            Some(1_000.0 + config.appearance.clock.transient_hold_ms)
+        );
+        applet.advance(1_090.0, &config, false, false, false);
+        let mid = applet.sample(false, 0.0, 34.0, &config, &geometry);
+        assert!((mid.glyph_face_alpha - 0.125).abs() < 1e-9);
+        assert!((mid.readout_face_alpha - 0.875).abs() < 1e-9);
+        applet.advance(1_180.0, &config, false, false, false);
+        let readout = applet.sample(false, 0.0, 34.0, &config, &geometry);
+        assert_eq!(readout.readout_face_alpha, 1.0);
+
+        applet.advance(3_000.0, &config, false, false, false);
+        applet.advance(3_180.0, &config, false, false, false);
+        let returned = applet.sample(false, 0.0, 34.0, &config, &geometry);
+        assert_eq!(returned.glyph_face_alpha, 1.0);
+        assert_eq!(returned.readout_face_alpha, 0.0);
+        assert!(applet.readout_until_ms.is_none());
+        assert!(applet.next_deadline_ms(3_180.0, &config).is_none());
+    }
+
+    #[test]
+    fn readout_crossfade_ignores_identical_polls_drags_and_open_panels() {
+        let config = DockConfig::default();
+        let state = VolumeState {
+            available: true,
+            volume: 50.0,
+            muted: false,
+            kind: SpeakerKind::Speaker,
+        };
+        let mut applet = LiveApplet::from_volume(&state, 0.0, &config);
+        applet.apply_reading(&ReadingUpdate {
+            reading: 50.0,
+            muted: false,
+            available: true,
+            kind: "speaker",
+            now_ms: 1_000.0,
+            config: &config,
+            panel_open: false,
+            panel_closing: false,
+        });
+        assert!(applet.readout_until_ms.is_none());
+
+        applet.begin_drag();
+        applet.apply_reading(&ReadingUpdate {
+            reading: 35.0,
+            muted: false,
+            available: true,
+            kind: "speaker",
+            now_ms: 1_100.0,
+            config: &config,
+            panel_open: false,
+            panel_closing: false,
+        });
+        assert!(applet.readout_until_ms.is_none());
+        applet.end_drag();
+
+        applet.apply_reading(&ReadingUpdate {
+            reading: 35.0,
+            muted: false,
+            available: true,
+            kind: "speaker",
+            now_ms: 1_200.0,
+            config: &config,
+            panel_open: true,
+            panel_closing: false,
+        });
+        assert!(applet.readout_until_ms.is_none());
+
+        applet.apply_reading(&ReadingUpdate {
+            reading: 70.0,
+            muted: false,
+            available: true,
+            kind: "speaker",
+            now_ms: 1_300.0,
+            config: &config,
+            panel_open: false,
+            panel_closing: false,
+        });
+        assert!(applet.readout_until_ms.is_some());
+        applet.advance(1_390.0, &config, true, false, false);
+        assert!(applet.readout_until_ms.is_none());
+        let geometry = crate::layout::dock_geometry("bottom-middle", &config.layout);
+        let sample = applet.sample(true, 0.5, 87.0, &config, &geometry);
+        assert_eq!(sample.glyph_face_alpha, 1.0);
+        assert_eq!(sample.readout_face_alpha, 0.0);
     }
 
     #[test]

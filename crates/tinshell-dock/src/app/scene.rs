@@ -889,6 +889,8 @@ pub(super) fn hash_live_sample<H: Hasher>(hasher: &mut H, sample: &crate::live::
         glyph.hash(hasher);
         hash_f64(hasher, *alpha);
     }
+    hash_f64(hasher, sample.glyph_face_alpha);
+    hash_f64(hasher, sample.readout_face_alpha);
 }
 
 pub(super) fn hash_visual<H: Hasher>(hasher: &mut H, visual: &crate::render::LiveVisual) {

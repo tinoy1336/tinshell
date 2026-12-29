@@ -597,13 +597,7 @@ impl LiveModels {
     }
     pub(super) fn refresh_media(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
         let Some(value) = call_ok(backend, "mpris", "mprisState", &[]) else {
-            self.media.no_player = true;
-            self.media.playing = false;
-            self.media.hidden = true;
-            self.media.despawned = true;
-            self.media.last_active_ms = None;
-            self.media.idle_overflowed = false;
-            self.media.progress_next_ms = None;
+            self.mark_media_absent(now);
             return;
         };
         self.apply_media_update(&value, config, now);
