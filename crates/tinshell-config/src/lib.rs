@@ -227,18 +227,18 @@ impl ConfigStore {
 
     /// Remove a dotted path from the live tree.
     pub fn delete_live(&mut self, path: &str) -> bool {
-        let mut parts = path.split('.').peekable();
+        let mut parts = path.split('.');
         let Some(first) = parts.next() else {
             return false;
         };
         let mut current = &mut self.live;
         let mut part = first;
-        while parts.peek().is_some() {
-            let Some(next) = current.as_object_mut().and_then(|map| map.get_mut(part)) else {
+        for next in parts {
+            let Some(child) = current.as_object_mut().and_then(|map| map.get_mut(part)) else {
                 return false;
             };
-            current = next;
-            part = parts.next().expect("peeked segment");
+            current = child;
+            part = next;
         }
         current
             .as_object_mut()
@@ -432,24 +432,16 @@ pub fn dotted_get<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
 /// Dotted-path set creating intermediate objects. Returns false when an
 /// intermediate is a non-object value other than null.
 pub fn set_dotted_path(root: &mut Value, path: &str, value: Value) -> bool {
-    let mut parts = path.split('.').peekable();
+    let mut parts = path.split('.');
     let Some(first) = parts.next() else {
         return false;
     };
     let mut current = root;
     let mut part = first;
-    loop {
-        if parts.peek().is_none() {
-            let Some(map) = current.as_object_mut() else {
-                return false;
-            };
-            map.insert(part.to_string(), value);
-            return true;
-        }
-        if !current.is_object() {
+    for next in parts {
+        let Some(map) = current.as_object_mut() else {
             return false;
-        }
-        let map = current.as_object_mut().expect("object checked");
+        };
         let entry = map
             .entry(part.to_string())
             .or_insert_with(|| Value::Object(Map::new()));
@@ -459,8 +451,13 @@ pub fn set_dotted_path(root: &mut Value, path: &str, value: Value) -> bool {
             return false;
         }
         current = entry;
-        part = parts.next().expect("peeked segment");
+        part = next;
     }
+    let Some(map) = current.as_object_mut() else {
+        return false;
+    };
+    map.insert(part.to_string(), value);
+    true
 }
 
 fn type_matches(ty: ValueType, value: &Value) -> bool {
@@ -1014,6 +1011,45 @@ mod tests {
                 "missing: unknown config path".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn dotted_path_helpers_handle_edge_inputs_without_panicking() {
+        let mut root = json!({"a": {"b": 1}, "scalar": 2, "empty": null});
+        assert!(set_dotted_path(&mut root, "a.b", json!(3)));
+        assert_eq!(root["a"]["b"], json!(3));
+        assert!(set_dotted_path(&mut root, "empty.child", json!(true)));
+        assert_eq!(root["empty"]["child"], json!(true));
+        assert!(set_dotted_path(&mut root, "new.child", json!(4)));
+        assert_eq!(root["new"]["child"], json!(4));
+        assert!(!set_dotted_path(&mut root, "scalar.child", json!(1)));
+        assert!(!set_dotted_path(&mut root, "a.b.child", json!(1)));
+        assert_eq!(root["scalar"], json!(2));
+        assert_eq!(root["a"]["b"], json!(3));
+        let mut array_root = json!([1]);
+        assert!(!set_dotted_path(&mut array_root, "x", json!(1)));
+    }
+
+    #[test]
+    fn delete_live_handles_missing_and_non_object_segments() {
+        let path = temp_path("delete-edge/dock.json");
+        let mut store = ConfigStore::new(
+            &path,
+            dock_schema(),
+            json!({"appearance": {"alpha": 0.5}, "scalar": 2}),
+        );
+        assert!(store.delete_live("appearance.alpha"));
+        assert!(!store.delete_live("appearance.alpha"));
+        assert!(!store.delete_live("missing.path"));
+        assert!(!store.delete_live("scalar.child"));
+        assert!(!store.delete_live("appearance.alpha.deep"));
+        assert_eq!(store.get("scalar"), Some(&json!(2)));
+    }
+
+    #[test]
+    fn schema_from_json_rejects_malformed_schema() {
+        assert!(Schema::from_json("{not json").is_err());
+        assert!(Schema::from_value(&json!({"type": "not-a-type"})).is_err());
     }
 
     #[test]

@@ -320,7 +320,9 @@ pub(crate) fn caret_rect_model(
         .saturating_sub(line.start_char)
         .min(line.end_char - line.start_char);
     let display_char = raw_to_display_local(line, local_char);
-    let display = line.display.as_ref().expect("non-image line has display");
+    let Some(display) = line.display.as_ref() else {
+        return Rect::new(line.spec.indent, line.top, CARET_WIDTH, line_height);
+    };
     let local_byte = display_char_to_byte(&display.text, display_char);
     let layout = ctx.ensure_layout(model, index);
     let pos = layout.index_to_pos(local_byte as i32);
@@ -341,10 +343,11 @@ pub(crate) fn metrics_with_model(
     let has_selection = frame.selection.is_some_and(|(start, end)| start < end);
     let selection = if frame.restoring || !has_selection {
         Vec::new()
-    } else {
-        let selection = frame.selection.expect("checked has_selection");
+    } else if let Some(selection) = frame.selection {
         let visible = model.visible_range(frame.scroll_offset, viewport.height, 2.0);
         selection_rects_model(ctx, model, selection, visible)
+    } else {
+        Vec::new()
     };
     let caret = (frame.focused && !frame.restoring && !has_selection)
         .then(|| caret_rect_model(ctx, model, frame.cursor, caret_height));
@@ -624,7 +627,9 @@ fn current_visual_position(
         .saturating_sub(line.start_char)
         .min(line.end_char - line.start_char);
     let display_char = raw_to_display_local(line, local_char);
-    let display = line.display.as_ref().expect("non-image line has display");
+    let Some(display) = line.display.as_ref() else {
+        return (0, line.spec.indent * scale);
+    };
     let local_byte = display_char_to_byte(&display.text, display_char);
     let layout = ctx.ensure_layout(model, line_index);
     let mut visual = 0usize;
@@ -649,23 +654,20 @@ fn visual_target_char(
     if let Some(image) = &target_line.image {
         return Some(image_start_char(target_line, image));
     }
-    let target_display = target_line
-        .display
-        .as_ref()
-        .expect("non-image target has display");
+    let Some(target_display) = target_line.display.as_ref() else {
+        return Some(target_line.start_char);
+    };
     let target_layout = ctx.ensure_layout(model, target_line_index);
     let target_lines = target_layout.lines();
-    let (target_start, target_len) = if target_lines.is_empty() {
-        (0usize, 0usize)
-    } else {
-        let visual_line = target_lines
-            .get(target_visual)
-            .or_else(|| target_lines.iter().last())
-            .expect("non-empty lines");
-        (
+    let (target_start, target_len) = match target_lines
+        .get(target_visual)
+        .or_else(|| target_lines.iter().last())
+    {
+        Some(visual_line) => (
             visual_line.start_index().max(0) as usize,
             visual_line.length().max(0) as usize,
-        )
+        ),
+        None => (0usize, 0usize),
     };
     let target_pos = target_layout.index_to_pos(target_start as i32);
     let target_y = target_pos.y() + target_pos.height() / 2;
@@ -739,7 +741,9 @@ pub(crate) fn hit_test_with_cache(
                 end: line.end_char,
             });
         }
-        let display = line.display.as_ref().expect("non-image line has display");
+        let Some(display) = line.display.as_ref() else {
+            return Some(NoteHit::Caret(line.start_char));
+        };
         if let Some(info) = display.checkbox {
             let rect = checkbox_rect_for_line(line);
             if local_x >= rect.x
@@ -1139,4 +1143,136 @@ pub(crate) fn editor_hit_test(
             y,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn malformed_lines(count: usize) -> Vec<LineMetric> {
+        (0..count)
+            .map(|index| LineMetric {
+                start_byte: index * 4,
+                end_byte: (index + 1) * 4,
+                start_char: index * 4,
+                end_char: (index + 1) * 4,
+                top: index as f64 * 18.0,
+                height: 18.0,
+                first_line_height: 18.0,
+                render_raw_len: 4,
+                wrapped_lines: 1,
+                image: None,
+                parsed: None,
+                reveal: LineReveal::default(),
+                display: None,
+                spec: LineSpec::default(),
+                layout_hash: 0,
+                context_after: BlockContext::default(),
+            })
+            .collect()
+    }
+
+    fn malformed_model(count: usize) -> LayoutModel {
+        let lines = malformed_lines(count);
+        let content_height = lines
+            .last()
+            .map(|line| line.top + line.height)
+            .unwrap_or(18.0);
+        LayoutModel {
+            lines,
+            content_height,
+            line_count: count.max(1),
+            line_height: 18.0,
+            view_cursor: 0,
+            view_selection: None,
+        }
+    }
+
+    fn frame_for<'a>(text: &'a str) -> RenderFrame<'a> {
+        RenderFrame {
+            text,
+            cursor: 0,
+            selection: None,
+            focused: true,
+            restoring: false,
+            pad_opacity: 1.0,
+            scroll_offset: 0.0,
+            scrollbar: Scrollbar::new(ScrollbarSpec::notes()),
+            now_ms: 0,
+            blink_origin_ms: 0,
+            context_menu: None,
+            note_path: None,
+            revision: None,
+            edit: None,
+            editor: None,
+        }
+    }
+
+    fn malformed_cache(
+        frame: &RenderFrame<'_>,
+        style: &NotesStyle,
+        wrap_width: f64,
+        lines: usize,
+    ) -> NoteLayoutCache {
+        let mut model = malformed_model(lines);
+        model.view_cursor = frame.cursor;
+        model.view_selection = frame.selection;
+        NoteLayoutCache {
+            key: Some(LayoutKey {
+                revision: frame.revision,
+                content_len: frame.text.len(),
+                content_hash: fnv1a_str(frame.text),
+                wrap_bits: wrap_width.to_bits(),
+                style: style.clone(),
+                note_path: frame.note_path.map(Path::to_path_buf),
+            }),
+            model: Some(model),
+            ..NoteLayoutCache::default()
+        }
+    }
+
+    #[test]
+    fn malformed_line_model_renders_fallback_geometry_without_panicking() {
+        let style = NotesStyle::default();
+        let (_, viewport) = viewport_rects(250.0, 250.0, style.padding);
+        let mut frame = frame_for("line");
+        frame.selection = Some((0, 2));
+        let mut cache = malformed_cache(&frame, &style, viewport.width, 1);
+        let geometry = geometry_with_cache(&mut cache, &frame, &style, 250.0, 250.0);
+        assert!(geometry.selection.is_empty());
+        assert!(geometry.caret.is_none());
+        assert_eq!(geometry.content_height, 18.0);
+
+        frame.selection = None;
+        let mut cache = malformed_cache(&frame, &style, viewport.width, 1);
+        let geometry = geometry_with_cache(&mut cache, &frame, &style, 250.0, 250.0);
+        let caret = geometry.caret.expect("fallback caret");
+        assert_eq!(caret.width, CARET_WIDTH);
+        assert_eq!(caret.height, 18.0);
+        let scroll = reveal_caret_offset_with_cache(&mut cache, &frame, &style, 250.0, 250.0, 0.0);
+        assert_eq!(scroll, 0.0);
+    }
+
+    #[test]
+    fn malformed_line_model_hit_test_and_visual_move_use_fallbacks() {
+        let style = NotesStyle::default();
+        let (_, viewport) = viewport_rects(250.0, 250.0, style.padding);
+        let frame = frame_for("line\nline");
+        let mut cache = malformed_cache(&frame, &style, viewport.width, 2);
+        let hit = hit_test_with_cache(
+            &mut cache,
+            &frame,
+            &style,
+            HitTestQuery {
+                width: 250.0,
+                height: 250.0,
+                scroll_offset: 0.0,
+                x: 20.0,
+                y: 10.0,
+            },
+        );
+        assert_eq!(hit, Some(NoteHit::Caret(0)));
+        let moved = visual_move_with_cache(&mut cache, &frame, &style, 250.0, 250.0, false);
+        assert_eq!(moved, Some(4));
+    }
 }

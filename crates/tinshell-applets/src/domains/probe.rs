@@ -1,9 +1,15 @@
 //! Asynchronous cached probes for OS commands that can block the host loop.
 
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use super::events::WakeFlag;
+
+fn lock_state<T>(mutex: &Mutex<ProbeState<T>>) -> MutexGuard<'_, ProbeState<T>> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 struct ProbeState<T> {
     value: Option<T>,
@@ -40,9 +46,12 @@ impl<T: Clone + Send + 'static> AsyncProbe<T> {
             .name(name.to_string())
             .spawn(move || {
                 loop {
-                    let mut state = worker.0.lock().unwrap();
+                    let mut state = lock_state(&worker.0);
                     while !state.requested && !state.closed {
-                        state = worker.1.wait(state).unwrap();
+                        state = worker
+                            .1
+                            .wait(state)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
                     }
                     if state.closed {
                         break;
@@ -52,7 +61,7 @@ impl<T: Clone + Send + 'static> AsyncProbe<T> {
                     drop(state);
                     let value =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut fetch)).ok();
-                    let mut state = worker.0.lock().unwrap();
+                    let mut state = lock_state(&worker.0);
                     if state.generation == generation
                         && let Some(value) = value
                     {
@@ -69,7 +78,7 @@ impl<T: Clone + Send + 'static> AsyncProbe<T> {
 
     /// Return the cached value and request a refresh when it is older than `min_interval`.
     pub fn get(&self, min_interval: Duration) -> Option<T> {
-        let mut state = self.shared.0.lock().unwrap();
+        let mut state = lock_state(&self.shared.0);
         let now = Instant::now();
         let stale = state
             .last_request
@@ -87,7 +96,7 @@ impl<T: Clone + Send + 'static> AsyncProbe<T> {
     /// requests during one fetch coalesce into a follow-up fetch, so a burst of
     /// rapid changes keeps publishing values instead of starving the probe.
     pub fn request_refresh(&self) -> Option<T> {
-        let mut state = self.shared.0.lock().unwrap();
+        let mut state = lock_state(&self.shared.0);
         state.requested = true;
         state.last_request = Some(Instant::now());
         self.shared.1.notify_one();
@@ -98,7 +107,7 @@ impl<T: Clone + Send + 'static> AsyncProbe<T> {
     /// in flight is discarded when it completes, so the next completed value
     /// reflects state at or after this request.
     pub fn request_now(&self) -> Option<T> {
-        let mut state = self.shared.0.lock().unwrap();
+        let mut state = lock_state(&self.shared.0);
         state.requested = true;
         state.generation = state.generation.wrapping_add(1);
         state.last_request = Some(Instant::now());
@@ -109,22 +118,23 @@ impl<T: Clone + Send + 'static> AsyncProbe<T> {
 
     /// Return the cached value without scheduling a refresh.
     pub fn cached(&self) -> Option<T> {
-        self.shared.0.lock().unwrap().value.clone()
+        lock_state(&self.shared.0).value.clone()
     }
 
     /// Replace the cached value after a successful local write.
     pub fn set_cached(&self, value: T) {
-        self.shared.0.lock().unwrap().value = Some(value);
+        lock_state(&self.shared.0).value = Some(value);
     }
 
     /// Wake `flag` when a background fetch completes.
     pub fn set_wake(&self, flag: WakeFlag) {
-        self.shared.0.lock().unwrap().wake = Some(flag);
+        lock_state(&self.shared.0).wake = Some(flag);
     }
 
     /// True once after a background fetch completes with a value.
     pub fn take_completed(&self) -> bool {
-        std::mem::take(&mut self.shared.0.lock().unwrap().completed)
+        let mut state = lock_state(&self.shared.0);
+        std::mem::take(&mut state.completed)
     }
 }
 
@@ -247,6 +257,28 @@ mod tests {
         assert_eq!(probe.cached(), Some(2));
         assert!(probe.take_completed());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn poisoned_probe_lock_recovers_and_keeps_serving() {
+        let probe = AsyncProbe::new("probe-poison", || 7u32);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = probe.shared.0.lock().unwrap();
+            panic!("poison probe mutex");
+        }));
+        assert!(probe.shared.0.is_poisoned());
+        probe.set_cached(11);
+        assert_eq!(probe.cached(), Some(11));
+        assert_eq!(probe.request_refresh(), Some(11));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while probe.cached() != Some(7) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(probe.cached(), Some(7));
+        assert!(probe.take_completed());
+        assert!(!probe.take_completed());
+        assert_eq!(probe.request_now(), Some(7));
+        assert_eq!(probe.get(Duration::from_secs(60)), Some(7));
     }
 
     #[test]
