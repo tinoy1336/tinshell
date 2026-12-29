@@ -31,73 +31,9 @@ jobs:
           fetch-depth: 0
 
       - name: Install system dependencies
-        run: |
-          pacman -Syu --noconfirm --needed \
-            adwaita-icon-theme \
-            ca-certificates \
-            cairo \
-            curl \
-            cantarell-fonts \
-            cargo-deny \
-            cargo-machete \
-            dbus \
-            fontconfig \
-            gdk-pixbuf2 \
-            git \
-            github-cli \
-            glib2 \
-            gst-plugins-base \
-            gst-plugins-base-libs \
-            gst-plugins-good \
-            gstreamer \
-            gtk4 \
-            librsvg \
-            libxkbcommon \
-            noto-fonts-emoji \
-            pam \
-            pango \
-            pkgconf \
-            python \
-            shellcheck \
-            ttf-dejavu \
-            ttf-jetbrains-mono-nerd \
-            zstd
-
-      - name: Install notification GSettings schema
-        run: |
-          cat > /usr/share/glib-2.0/schemas/io.astal.notifd.gschema.xml <<'SCHEMA'
-          <?xml version="1.0"?>
-          <schemalist>
-            <schema id="io.astal.notifd" path="/io/astal/notifd/">
-              <key name="ignore-timeout" type="b">
-                <default>false</default>
-              </key>
-              <key name="dont-disturb" type="b">
-                <default>false</default>
-              </key>
-              <key name="notifications" type="av">
-                <default>[]</default>
-              </key>
-              <key name="default-timeout" type="i">
-                <default>-1</default>
-              </key>
-              <key name="server-capabilites" type="as">
-                <default>[
-                  'action-icons',
-                  'actions',
-                  'body',
-                  'body-hyperlinks',
-                  'body-images',
-                  'body-markup',
-                  'icon-static',
-                  'persistence',
-                  'sound'
-                ]</default>
-              </key>
-            </schema>
-          </schemalist>
-          SCHEMA
-          glib-compile-schemas /usr/share/glib-2.0/schemas
+        uses: ./.github/actions/install-deps
+        with:
+          extra-packages: cargo-deny cargo-machete github-cli shellcheck
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.95.0

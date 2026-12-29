@@ -25,71 +25,9 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install system dependencies
-        run: |
-          pacman -Syu --noconfirm --needed \
-            adwaita-icon-theme \
-            ca-certificates \
-            cairo \
-            curl \
-            cantarell-fonts \
-            dbus \
-            fontconfig \
-            gdk-pixbuf2 \
-            git \
-            glib2 \
-            gst-plugins-base \
-            gst-plugins-base-libs \
-            gst-plugins-good \
-            gstreamer \
-            gtk4 \
-            librsvg \
-            libxkbcommon \
-            noto-fonts-emoji \
-            pam \
-            pango \
-            pkgconf \
-            python \
-            ttf-dejavu \
-            ttf-jetbrains-mono-nerd \
-            zstd
-
-      - name: Install notification GSettings schema
-        # The notification persistence test round-trips through the real
-        # io.astal.notifd schema shipped by the AUR notifd library.
-        run: |
-          cat > /usr/share/glib-2.0/schemas/io.astal.notifd.gschema.xml <<'SCHEMA'
-          <?xml version="1.0"?>
-          <schemalist>
-            <schema id="io.astal.notifd" path="/io/astal/notifd/">
-              <key name="ignore-timeout" type="b">
-                <default>false</default>
-              </key>
-              <key name="dont-disturb" type="b">
-                <default>false</default>
-              </key>
-              <key name="notifications" type="av">
-                <default>[]</default>
-              </key>
-              <key name="default-timeout" type="i">
-                <default>-1</default>
-              </key>
-              <key name="server-capabilites" type="as">
-                <default>[
-                  'action-icons',
-                  'actions',
-                  'body',
-                  'body-hyperlinks',
-                  'body-images',
-                  'body-markup',
-                  'icon-static',
-                  'persistence',
-                  'sound'
-                ]</default>
-              </key>
-            </schema>
-          </schemalist>
-          SCHEMA
-          glib-compile-schemas /usr/share/glib-2.0/schemas
+        uses: ./.github/actions/install-deps
+        with:
+          extra-packages: cargo-deny cargo-machete
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.95.0
@@ -110,9 +48,6 @@ jobs:
 
       - name: Fetch locked dependencies
         run: cargo fetch --locked
-
-      - name: Install dependency gate tools
-        run: pacman -S --noconfirm --needed cargo-deny cargo-machete
 
       - name: Check dependency licenses, bans and sources
         run: cargo deny check
@@ -186,69 +121,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install system dependencies
-        run: |
-          pacman -Syu --noconfirm --needed \
-            adwaita-icon-theme \
-            ca-certificates \
-            cairo \
-            curl \
-            cantarell-fonts \
-            dbus \
-            fontconfig \
-            gdk-pixbuf2 \
-            git \
-            glib2 \
-            gst-plugins-base \
-            gst-plugins-base-libs \
-            gst-plugins-good \
-            gstreamer \
-            gtk4 \
-            librsvg \
-            libxkbcommon \
-            noto-fonts-emoji \
-            pam \
-            pango \
-            pkgconf \
-            python \
-            ttf-dejavu \
-            ttf-jetbrains-mono-nerd \
-            zstd
-
-      - name: Install notification GSettings schema
-        run: |
-          cat > /usr/share/glib-2.0/schemas/io.astal.notifd.gschema.xml <<'SCHEMA'
-          <?xml version="1.0"?>
-          <schemalist>
-            <schema id="io.astal.notifd" path="/io/astal/notifd/">
-              <key name="ignore-timeout" type="b">
-                <default>false</default>
-              </key>
-              <key name="dont-disturb" type="b">
-                <default>false</default>
-              </key>
-              <key name="notifications" type="av">
-                <default>[]</default>
-              </key>
-              <key name="default-timeout" type="i">
-                <default>-1</default>
-              </key>
-              <key name="server-capabilites" type="as">
-                <default>[
-                  'action-icons',
-                  'actions',
-                  'body',
-                  'body-hyperlinks',
-                  'body-images',
-                  'body-markup',
-                  'icon-static',
-                  'persistence',
-                  'sound'
-                ]</default>
-              </key>
-            </schema>
-          </schemalist>
-          SCHEMA
-          glib-compile-schemas /usr/share/glib-2.0/schemas
+        uses: ./.github/actions/install-deps
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.95.0
