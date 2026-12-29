@@ -1996,15 +1996,15 @@ Dock and applets:
   cubic ease-in close timeline. Deactivating a tablet-mode applet while overflow
   is revealed defers its removal so currently visible entries keep their
   existing slots and the pill extent stays stable until overflow collapses;
-  the existing collapse/fade/glide timeline then removes them with the rest of
-  the fan. In laptop-to-tablet restoration, overflow clock movement joins the
-  glide phase before newly appearing applets start, so painted slots never
-  overlap with duplicate glyphs. Deactivation changes grow the pill allocation
-  and layer spec first and stage the restore animation until the configured
-  pill extent matches the requested layer size; restore glide runs before
-  appear, pending-visible entries stay deferred while overflow stays revealed
-  or a pill resize is pending, and collapsed tablet toggles still hide and
-  show normally. Live step panels fade option glyphs in with
+  the shared per-applet overflow transition then removes them with the rest of
+  the fan. In laptop-to-tablet restoration, the overflow clock and restored
+  applets start on the same shared timeline: applets leaving overflow glide
+  from the overflow slot to their dock slot while fading in with the
+  overflow-reveal cubic-out slot and cubic-in opacity curve. Deactivation
+  changes grow the pill allocation and layer spec first and stage the restore
+  animation until the configured pill extent matches the requested layer size;
+  pending-visible entries stay deferred while overflow stays revealed or a pill
+  resize is pending, and collapsed tablet toggles still hide and show normally. Live step panels fade option glyphs in with
   panel growth under a clip shaped to the rounded leading pill cap, so the
   leading option crossfades with the applet's own fading glyph while the legacy
   reference path keeps the flat reveal edge. Live panel rings retract
@@ -2027,14 +2027,17 @@ Dock and applets:
   composite layer shadows and colours without an idle underlay on lit ticks.
   External openers, notifiers, route calls and hyprctl calls go through an
   injected runner, which tests replace with a recording fake. Status-driven
-  applet hides and unhides animate
-  through overflow with ordered fade-out, glide and fade-in phases and settle
-  the layer band back to the painted row. The pill layer anchors the row axis at
-  its start edge and places the band with the live start margin on every
-  placement. A band resize keeps the old buffer and margin for the resize commit
-  and applies the new margin with the configured-size buffer, so overflow reveal
-  keeps its content anchor without a stale-buffer frame. Reveal fan-out follows
-  the cubic-out slot glide and cubic-in appear timeline. Output rotation and
+  applet hides and unhides use the same shared per-applet overflow transition as
+  reveal and collapse: the applet glides between its dock slot and parked
+  overflow slot on `timing.pillAnim` with the cubic-out slot curve while its
+  opacity follows `timing.appearAnim` with the cubic-in curve, reversing opacity
+  for hides, and the layer band settles back to the painted row when the
+  timeline completes. The pill layer anchors the row axis at its start edge and
+  places the band with the live start margin on every placement. A band resize
+  keeps the old buffer and margin for the resize commit and applies the new
+  margin with the configured-size buffer, so overflow reveal keeps its content
+  anchor without a stale-buffer frame. Reveal fan-out and collapse use that same
+  timeline, with collapse reversing the slot direction and fading out. Output rotation and
   flipped transforms recompute logical row, menu and overlay geometry from the
   swapped output extents; live rotation finishes in-flight reveal/appear
   animations and reapplies offsets for the new screen, clears stale hover and

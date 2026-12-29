@@ -5,6 +5,21 @@ fn row(config: DockConfig, position: &str, mode: OverflowMode) -> DockRow {
     DockRow::new(config, position, mode, 1440.0, 900.0)
 }
 
+fn ease_out_cubic(t: f64) -> f64 {
+    1.0 - (1.0 - t).powi(3)
+}
+
+fn ease_cubic_in(t: f64) -> f64 {
+    t * t * t
+}
+
+fn assert_close(actual: f64, expected: f64, label: &str) {
+    assert!(
+        (actual - expected).abs() <= 1e-6,
+        "{label}: {actual} != {expected}"
+    );
+}
+
 fn fixture_row() -> DockRow {
     let config = DockConfig::default();
     let mut row = DockRow::with_applets(
@@ -30,6 +45,111 @@ fn fixture_row() -> DockRow {
     );
     row.initial_layout();
     row
+}
+
+#[test]
+fn reveal_and_collapse_share_single_applet_animation_timeline() {
+    let mut row = fixture_row();
+    row.tick(1_000.0);
+    let geometry = row.geometry().clone();
+    let revealed_offsets = row.compute_offsets_for(&geometry, true);
+    let parked_offsets = row.compute_offsets_for(&geometry, false);
+    let start_slot = row.entry("volume").unwrap().slot;
+    let target = revealed_offsets["volume"];
+    assert!((target - start_slot).abs() >= 0.5);
+    assert!(row.begin_reveal(1_000.0));
+    assert_eq!(row.entry("volume").unwrap().appear, 0.0);
+    row.tick(1_150.0);
+    let entry = row.entry("volume").unwrap();
+    assert_close(
+        entry.slot,
+        start_slot + (target - start_slot) * ease_out_cubic(0.5),
+        "reveal slot",
+    );
+    assert_close(entry.appear, ease_cubic_in(0.5), "reveal appear");
+    row.tick(1_300.0);
+    row.complete_session(1_300.0);
+    assert!(row.entry("volume").unwrap().appear >= 0.999);
+    row.collapse(2_000.0);
+    assert!(row.is_revealing());
+    let fan_slot = row.entry("volume").unwrap().slot;
+    let park = parked_offsets["volume"];
+    assert!((fan_slot - park).abs() >= 0.5);
+    row.tick(2_150.0);
+    let entry = row.entry("volume").unwrap();
+    assert_close(
+        entry.slot,
+        fan_slot + (park - fan_slot) * ease_out_cubic(0.5),
+        "collapse slot",
+    );
+    assert_close(entry.appear, 1.0 - ease_cubic_in(0.5), "collapse appear");
+    assert_eq!(row.tick(2_300.0), RowAction::Collapse);
+    let entry = row.entry("volume").unwrap();
+    assert!(entry.hidden);
+    assert!(!entry.suppressed);
+    assert_eq!(entry.appear, 0.0);
+    assert_eq!(entry.slot, park);
+    assert!(!row.is_revealing());
+    assert!(row.next_deadline_ms(2_300.0).is_none());
+}
+
+#[test]
+fn auto_status_visibility_uses_overflow_applet_animation_both_directions() {
+    let mut row = fixture_row();
+    let config = row.config().timing.clone();
+    row.tick(1_000.0);
+    let geometry = row.geometry().clone();
+    let wifi_start = row.entry("wifi").unwrap().slot;
+    row.set_applet_hidden("wifi", true);
+    let park = row.compute_offsets_for(&geometry, false)["wifi"];
+    assert!(row.is_animating());
+    assert!((wifi_start - park).abs() >= 0.5);
+    let entry = row.entry("wifi").unwrap();
+    assert!(!entry.hidden);
+    assert!(entry.suppressed);
+    row.tick(1_000.0 + config.pill_anim / 2.0);
+    let entry = row.entry("wifi").unwrap();
+    assert_close(
+        entry.slot,
+        wifi_start + (park - wifi_start) * ease_out_cubic(0.5),
+        "hide slot",
+    );
+    assert_close(entry.appear, 1.0 - ease_cubic_in(0.5), "hide appear");
+    row.tick(1_000.0 + config.pill_anim);
+    let entry = row.entry("wifi").unwrap();
+    assert!(entry.hidden);
+    assert!(!entry.suppressed);
+    assert_eq!(entry.appear, 0.0);
+    assert_eq!(entry.slot, park);
+    assert!(!row.is_animating());
+    assert!(row.next_deadline_ms(1_000.0 + config.pill_anim).is_none());
+
+    row.tick(2_000.0);
+    row.set_applet_hidden("wifi", false);
+    let target = row.compute_offsets_for(&geometry, false)["wifi"];
+    assert!(row.is_animating());
+    let entry = row.entry("wifi").unwrap();
+    assert!(!entry.hidden);
+    assert!(!entry.suppressed);
+    assert_eq!(entry.appear, 0.0);
+    assert_eq!(entry.slot, park);
+    row.tick(2_000.0 + config.pill_anim / 2.0);
+    let entry = row.entry("wifi").unwrap();
+    assert_close(
+        entry.slot,
+        park + (target - park) * ease_out_cubic(0.5),
+        "unhide slot",
+    );
+    assert_close(entry.appear, ease_cubic_in(0.5), "unhide appear");
+    row.tick(2_000.0 + config.pill_anim);
+    let entry = row.entry("wifi").unwrap();
+    assert!(!entry.hidden);
+    assert!(!entry.suppressed);
+    assert_eq!(entry.appear, 1.0);
+    assert_eq!(entry.slot, target);
+    assert!(!row.is_animating());
+    assert!(!row.has_collapse_deadline());
+    assert!(row.next_deadline_ms(2_000.0 + config.pill_anim).is_none());
 }
 
 #[test]
@@ -382,13 +502,14 @@ fn mode_change_animates_hidden_and_added_applets_to_final_layout() {
     assert!(row.next_deadline_ms(100.0).is_some());
     let volume = row.entry("volume").unwrap();
     assert!(!volume.hidden);
-    assert!(volume.suppressed);
+    assert!(!volume.suppressed);
     assert_eq!(volume.appear, 0.0);
     assert_eq!(volume.slot, show_targets["volume"]);
 
     row.tick(250.0);
     let volume = row.entry("volume").unwrap();
     assert_eq!(volume.appear, 0.0);
+    assert_eq!(volume.slot, show_targets["volume"]);
     let wifi = row.entry("wifi").unwrap();
     let wifi_target = show_targets["wifi"];
     assert!(
@@ -458,8 +579,10 @@ fn mode_change_animates_hidden_and_added_applets_to_final_layout() {
     assert!(row.is_animating());
     assert!(row.entry("volume").unwrap().hidden);
     assert!(!row.entry("wifi").unwrap().hidden);
-    assert!(row.entry("wifi").unwrap().suppressed);
+    assert!(!row.entry("wifi").unwrap().suppressed);
     assert_eq!(row.entry("wifi").unwrap().appear, 0.0);
+    let auto_target = row.compute_offsets_for(&row.geometry.clone(), false)["wifi"];
+    assert_eq!(row.entry("wifi").unwrap().slot, auto_target);
     row.tick(2_350.0);
     assert!(row.is_animating());
     assert!(row.entry("wifi").unwrap().appear == 0.0);

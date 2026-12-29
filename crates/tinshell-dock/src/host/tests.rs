@@ -6848,30 +6848,8 @@ fn mark_presenter_fingerprint_dirty(
     }
 }
 
-fn assert_painted_entries_disjoint(app: &DockApp, label: &str) {
-    let icon = app.typed_config.layout.icon_size;
-    let mut painted: Vec<(String, f64)> = app
-        .row
-        .entries()
-        .iter()
-        .filter(|entry| !entry.hidden && entry.appear > 0.001)
-        .map(|entry| (entry.name.clone(), entry.slot))
-        .collect();
-    painted.sort_by(|a, b| a.1.total_cmp(&b.1));
-    for pair in painted.windows(2) {
-        assert!(
-            pair[1].1 >= pair[0].1 + icon - 0.5,
-            "{label}: {} at {} overlaps {} at {}",
-            pair[0].0,
-            pair[0].1,
-            pair[1].0,
-            pair[1].1
-        );
-    }
-}
-
 #[test]
-fn laptop_to_tablet_waits_for_pill_extent_then_animates_disjoint_frames() {
+fn laptop_to_tablet_waits_for_pill_extent_then_animates_with_shared_leave_animation() {
     for position in ["top-left", "bottom-middle", "top-right", "left-top"] {
         let label = position;
         let mut app = laptop_tablet_frame_app("laptop-tablet-extent", position);
@@ -6883,7 +6861,6 @@ fn laptop_to_tablet_waits_for_pill_extent_then_animates_disjoint_frames() {
             .iter()
             .map(|entry| (entry.name.clone(), entry.slot, entry.hidden))
             .collect();
-        let overflow_start = app.row.entry("overflow").unwrap().slot;
         app.models.tablet = true;
         t += 16;
         app.tick(t);
@@ -6949,9 +6926,21 @@ fn laptop_to_tablet_waits_for_pill_extent_then_animates_disjoint_frames() {
         );
         for name in ["workspaces", "keyboard"] {
             let entry = app.row.entry(name).expect(name);
-            assert!(!entry.hidden && entry.suppressed && entry.appear == 0.0);
+            assert!(!entry.hidden && !entry.suppressed && entry.appear == 0.0);
         }
-        let mut saw_glide = false;
+        let restore_starts: Vec<(String, f64)> = ["workspaces", "keyboard"]
+            .iter()
+            .map(|name| ((*name).to_string(), app.row.entry(name).unwrap().slot))
+            .collect();
+        let restore_offsets = app.row.compute_offsets_for(app.row.geometry(), false);
+        let (slide_name, slide_start, slide_target) = restore_starts
+            .iter()
+            .find_map(|(name, start)| {
+                let target = restore_offsets[name];
+                ((target - *start).abs() > 0.5).then(|| (name.clone(), *start, target))
+            })
+            .expect("one restored applet must glide from the overflow slot");
+        let mut saw_slide = false;
         let mut mid_appear = 0usize;
         let mut presented = 0usize;
         let mut last_fingerprints: BTreeMap<&'static str, u64> = BTreeMap::new();
@@ -6967,15 +6956,13 @@ fn laptop_to_tablet_waits_for_pill_extent_then_animates_disjoint_frames() {
                     "{label}: frame presented at wrong extent"
                 );
             }
-            assert_painted_entries_disjoint(&app, &format!("{label} frame {frame}"));
             let workspaces_appear = app.row.entry("workspaces").unwrap().appear;
+            let slide_slot = app.row.entry(&slide_name).unwrap().slot;
             if workspaces_appear > 0.001 && workspaces_appear < 0.999 {
                 mid_appear += 1;
             }
-            if (app.row.entry("overflow").unwrap().slot - overflow_start).abs() > 0.5
-                && workspaces_appear <= 0.001
-            {
-                saw_glide = true;
+            if (slide_slot - slide_start).abs() > 0.5 && (slide_slot - slide_target).abs() > 0.5 {
+                saw_slide = true;
             }
             if !app.row.is_animating() && !app.row.is_revealing() {
                 break;
@@ -6987,7 +6974,7 @@ fn laptop_to_tablet_waits_for_pill_extent_then_animates_disjoint_frames() {
         }
         assert!(presented >= 2, "{label}: restore frames {presented}");
         assert!(mid_appear >= 2, "{label}: appear frames {mid_appear}");
-        assert!(saw_glide, "{label}: new applets appeared before glide");
+        assert!(saw_slide, "{label}: restored applets did not glide");
         for name in ["workspaces", "keyboard"] {
             let entry = app.row.entry(name).expect(name);
             assert!(!entry.hidden && !entry.suppressed, "{label}: {name} hidden");
@@ -7160,7 +7147,6 @@ fn laptop_to_tablet_expanded_waits_for_extent_and_restores_cleanly() {
                     let (_, fw, fh, _, _) = presenter.frames.last().cloned().unwrap();
                     assert_eq!((fw, fh), (w1, h1), "{label}: restore frame at wrong extent");
                 }
-                assert_painted_entries_disjoint(&app, &format!("{label} restore frame {frame}"));
                 let workspaces_appear = app.row.entry("workspaces").unwrap().appear;
                 if workspaces_appear > 0.001 && workspaces_appear < 0.999 {
                     mid_appear += 1;
@@ -11751,10 +11737,12 @@ fn status_visibility_changes_animate_through_overflow_under_layer_extent() {
     );
 
     app.tick(t + 1_000);
+    let wifi_park = app.row.entry("wifi").unwrap().slot;
     app.models.wifi.hidden = false;
     app.sync_model_visibility();
     assert!(app.row.is_animating(), "status unhide must animate");
-    let mut saw_glide = false;
+    let wifi_target = app.row.compute_offsets_for(app.row.geometry(), false)["wifi"];
+    let mut saw_slide = false;
     let mut saw_appear = false;
     t += 1_000;
     while app.row.is_animating() {
@@ -11765,8 +11753,8 @@ fn status_visibility_changes_animate_through_overflow_under_layer_extent() {
         app.tick(t);
         assert_overflow_frame_bounds(&mut app, &format!("status unhiding t={t}"));
         if let Some(wifi) = app.row.entry("wifi") {
-            if wifi.suppressed && wifi.appear < 0.001 {
-                saw_glide = true;
+            if (wifi.slot - wifi_park).abs() > 0.5 && (wifi.slot - wifi_target).abs() > 0.5 {
+                saw_slide = true;
             }
             if wifi.appear > 0.001 && wifi.appear < 0.999 {
                 saw_appear = true;
@@ -11775,12 +11763,65 @@ fn status_visibility_changes_animate_through_overflow_under_layer_extent() {
         assert!(t < 12_000, "status unhide stuck at {t}");
     }
     assert!(
-        saw_glide && saw_appear,
-        "unhide frames need glide and fade-in: {saw_glide} {saw_appear}"
+        saw_slide && saw_appear,
+        "unhide frames need glide and fade-in: {saw_slide} {saw_appear}"
     );
     let wifi = app.row.entry("wifi").unwrap();
     assert!(!wifi.hidden && !wifi.suppressed && wifi.appear >= 0.999);
+    assert!(app.row.next_deadline_ms(t as f64).is_none());
     assert_overflow_frame_bounds(&mut app, "status visible");
+}
+
+#[test]
+fn auto_mode_status_leave_matches_overflow_reveal_timeline() {
+    let mut app = app("auto-shared-leave");
+    app.backend = tinshell_applets::Backend::empty();
+    app.set_screen_size(1440.0, 900.0);
+    app.apply_overflow_mode(OverflowMode::Auto);
+    app.commit_position("top-right");
+    app.models.wifi.hidden = false;
+    app.sync_model_visibility();
+    app.register_window(WindowId(1), DockWindowRole::Pill);
+    app.router.note_geometry_commit(-1000.0);
+    app.tick(1_000);
+    app.row.settle_animations();
+    let geometry = app.row.geometry().clone();
+    let easing_out = 1.0 - (1.0 - 0.5f64).powi(3);
+    let easing_in = 0.5f64.powi(3);
+
+    let hide_start = app.row.entry("wifi").unwrap().slot;
+    app.models.wifi.hidden = true;
+    app.sync_model_visibility();
+    let park = app.row.compute_offsets_for(&geometry, false)["wifi"];
+    assert!((park - hide_start).abs() >= 0.5);
+    app.tick(1_150);
+    let entry = app.row.entry("wifi").unwrap();
+    assert!((entry.slot - (hide_start + (park - hide_start) * easing_out)).abs() <= 1e-6);
+    assert!((entry.appear - (1.0 - easing_in)).abs() <= 1e-6);
+    app.tick(1_300);
+    let entry = app.row.entry("wifi").unwrap();
+    assert!(entry.hidden);
+    assert_eq!(entry.slot, park);
+    assert!(app.row.next_deadline_ms(1_300.0).is_none());
+    assert!(!app.row.has_collapse_deadline());
+
+    app.tick(2_000);
+    app.models.wifi.hidden = false;
+    app.sync_model_visibility();
+    let target = app.row.compute_offsets_for(&geometry, false)["wifi"];
+    assert!((target - park).abs() >= 0.5);
+    app.tick(2_150);
+    let entry = app.row.entry("wifi").unwrap();
+    assert!((entry.slot - (park + (target - park) * easing_out)).abs() <= 1e-6);
+    assert!((entry.appear - easing_in).abs() <= 1e-6);
+    app.tick(2_300);
+    let entry = app.row.entry("wifi").unwrap();
+    assert!(!entry.hidden && !entry.suppressed);
+    assert_eq!(entry.appear, 1.0);
+    assert_eq!(entry.slot, target);
+    assert!(!app.row.is_animating());
+    assert!(app.row.next_deadline_ms(2_300.0).is_none());
+    assert!(!app.row.has_collapse_deadline());
 }
 
 #[test]

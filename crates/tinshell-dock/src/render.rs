@@ -1589,48 +1589,8 @@ mod tests {
         }
     }
 
-    fn visibility_frame_check(
-        config: &DockConfig,
-        row: &DockRow,
-        clock: &ClockState,
-        samples: &BTreeMap<String, AppletSample>,
-        label: &str,
-    ) {
-        let icon = config.layout.icon_size;
-        let painted = painted_entries(row);
-        assert_disjoint_boxes(&painted, icon, label);
-        let scene = DockScene::from_row(config, row, clock, samples);
-        let mut surface = render_scene_surface(&scene, 1.0).unwrap();
-        let stride = surface.stride() as usize;
-        let width = surface.width() as usize;
-        let height = surface.height() as usize;
-        let data = surface.data().unwrap();
-        for entry in painted {
-            let scene_entry = scene
-                .entries
-                .iter()
-                .find(|candidate| candidate.name == entry.name)
-                .unwrap();
-            let x0 = scene_entry.slot.round().max(0.0) as usize;
-            let y0 = height.saturating_sub(icon.round() as usize);
-            let mut painted_pixels = 0u32;
-            for y in y0..height {
-                for x in x0..(x0 + icon.round() as usize).min(width) {
-                    if data[y * stride + x * 4 + 3] > 0 {
-                        painted_pixels += 1;
-                    }
-                }
-            }
-            assert!(
-                painted_pixels > 0,
-                "{label}: {} has no pixels in its box",
-                entry.name
-            );
-        }
-    }
-
     #[test]
-    fn visibility_transitions_animate_disjoint_boxes_and_settle_to_fresh_pixels() {
+    fn visibility_transitions_use_shared_overflow_animation_and_settle_to_fresh_pixels() {
         let config = DockConfig::default();
         let samples = sample_map();
         let clock = ClockState::resting(DialTime::fixed(12, 0, 0));
@@ -1652,35 +1612,22 @@ mod tests {
         assert!(row.is_animating(), "hide must animate");
         let geometry = row.geometry().clone();
         let target_hidden = row.compute_offsets_for(&geometry, false);
-        row.tick(400.0);
+        row.tick(250.0);
         let wifi = row.entry("wifi").unwrap();
         assert!(!wifi.hidden && wifi.suppressed);
         assert!(wifi.appear > 0.0 && wifi.appear < 1.0);
-        assert_eq!(wifi.slot, wifi_start);
+        assert!(wifi.slot > wifi_start.min(target_hidden["wifi"]));
+        assert!(wifi.slot < wifi_start.max(target_hidden["wifi"]));
         let frame_mid =
             render_scene_png(&DockScene::from_row(&config, &row, &clock, &samples), 1.0).unwrap();
         assert_ne!(
             frame_mid, frame_before,
             "hide must paint intermediate frames"
         );
-        visibility_frame_check(&config, &row, &clock, &samples, "hide fade");
-        row.tick(850.0);
+        row.tick(400.0);
         assert!(row.entry("wifi").unwrap().hidden);
-        let moved = row
-            .entries()
-            .iter()
-            .filter(|entry| entry.name != "overflow")
-            .any(|entry| {
-                let target = target_hidden
-                    .get(&entry.name)
-                    .copied()
-                    .unwrap_or(entry.slot);
-                (entry.slot - target).abs() > 0.5
-            });
-        assert!(moved, "staying entries glide after the fade-out");
-        visibility_frame_check(&config, &row, &clock, &samples, "hide glide");
-        assert_eq!(row.tick(1_000.0), crate::row::RowAction::SettleBand);
         assert!(!row.is_animating());
+        let wifi_park = row.entry("wifi").unwrap().slot;
         let mut fresh = DockRow::with_applets(
             config.clone(),
             config.applets.clone(),
@@ -1701,20 +1648,27 @@ mod tests {
         row.tick(1_100.0);
         row.set_applet_hidden("wifi", false);
         assert!(row.is_animating(), "unhide must animate");
-        assert!(!row.entry("wifi").unwrap().hidden);
-        assert!(row.entry("wifi").unwrap().suppressed);
+        let target_visible = row.compute_offsets_for(&geometry, false)["wifi"];
+        let wifi = row.entry("wifi").unwrap();
+        assert!(!wifi.hidden && !wifi.suppressed);
+        assert_eq!(wifi.appear, 0.0);
+        assert_eq!(wifi.slot, wifi_park);
         row.tick(1_250.0);
         let wifi = row.entry("wifi").unwrap();
-        assert!(wifi.suppressed && wifi.appear < 0.001);
-        visibility_frame_check(&config, &row, &clock, &samples, "unhide glide");
-        row.tick(1_450.0);
-        let wifi = row.entry("wifi").unwrap();
         assert!(wifi.appear > 0.0 && wifi.appear < 1.0);
-        visibility_frame_check(&config, &row, &clock, &samples, "unhide appear");
-        row.tick(1_700.0);
+        assert!(wifi.slot > wifi_park.min(target_visible));
+        assert!(wifi.slot < wifi_park.max(target_visible));
+        let frame_mid =
+            render_scene_png(&DockScene::from_row(&config, &row, &clock, &samples), 1.0).unwrap();
+        assert_ne!(
+            frame_mid, frame_before,
+            "unhide must paint intermediate frames"
+        );
+        row.tick(1_400.0);
         assert!(!row.is_animating());
         assert!(!row.entry("wifi").unwrap().suppressed);
         assert_eq!(row.entry("wifi").unwrap().appear, 1.0);
+        assert_eq!(row.entry("wifi").unwrap().slot, target_visible);
         let mut fresh = DockRow::with_applets(
             config.clone(),
             config.applets.clone(),
@@ -1800,7 +1754,7 @@ mod tests {
     }
 
     #[test]
-    fn laptop_to_tablet_frames_stay_disjoint_and_snap_to_fresh_layout() {
+    fn laptop_to_tablet_frames_use_shared_overflow_animation_and_snap_to_fresh_layout() {
         let config = DockConfig::default();
         let samples = sample_map();
         let clock = ClockState::resting(DialTime::fixed(12, 0, 0));
@@ -1822,26 +1776,36 @@ mod tests {
             row.set_applet_hidden("power", true);
             row.settle_animations();
             row.tick(1000.0);
-            let overflow_start = row.entry("overflow").unwrap().slot;
-            row.set_applet_deactivated("workspaces", false);
-            row.set_applet_deactivated("keyboard", false);
+            let restore_starts: Vec<(String, f64)> = ["workspaces", "keyboard"]
+                .iter()
+                .map(|name| ((*name).to_string(), row.entry(name).unwrap().slot))
+                .collect();
+            row.stage_applet_deactivated("workspaces", false);
+            row.stage_applet_deactivated("keyboard", false);
+            row.flush_deferred_reconcile(1000.0);
+            let restore_offsets = row.compute_offsets_for(row.geometry(), false);
+            let (slide_name, slide_start, slide_target) = restore_starts
+                .iter()
+                .find_map(|(name, start)| {
+                    let target = restore_offsets[name];
+                    ((target - *start).abs() > 0.5).then(|| (name.clone(), *start, target))
+                })
+                .expect("one restored applet must glide from the overflow slot");
             assert!(row.is_animating(), "{position}: restore did not animate");
             let mut t = 1000.0;
             let mut mid_appear = 0usize;
-            let mut saw_glide = false;
+            let mut saw_slide = false;
             for frame in 0..200 {
                 row.tick(t);
                 let painted = painted_entries(&row);
-                let label = format!("{position} frame {frame} t={t}");
-                assert_disjoint_boxes(&painted, icon, &label);
                 let workspaces_appear = row.entry("workspaces").unwrap().appear;
+                let slide_slot = row.entry(&slide_name).unwrap().slot;
                 if workspaces_appear > 0.001 && workspaces_appear < 0.999 {
                     mid_appear += 1;
                 }
-                if (row.entry("overflow").unwrap().slot - overflow_start).abs() > 0.5
-                    && workspaces_appear <= 0.001
+                if (slide_slot - slide_start).abs() > 0.5 && (slide_slot - slide_target).abs() > 0.5
                 {
-                    saw_glide = true;
+                    saw_slide = true;
                 }
                 let scene = DockScene::from_row(&config, &row, &clock, &samples);
                 let mut surface = render_scene_surface(&scene, 1.0).unwrap();
@@ -1904,7 +1868,10 @@ mod tests {
             }
             assert!(!row.is_animating(), "{position}: restore stuck animating");
             assert!(mid_appear >= 2, "{position}: appear frames {mid_appear}");
-            assert!(saw_glide, "{position}: new applets appeared before glide");
+            assert!(
+                saw_slide,
+                "{position}: restored applets did not glide: slide={slide_name} {slide_start}->{slide_target}"
+            );
             for name in ["workspaces", "keyboard"] {
                 let entry = row.entry(name).unwrap();
                 assert!(
