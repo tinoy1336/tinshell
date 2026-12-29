@@ -67,9 +67,12 @@ fn set_capture_config(dir: &std::path::Path, capture: bool) {
     .unwrap();
 }
 
-fn write_fake_clipboard_tools(dir: &std::path::Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
+// Serializes fake tool writes with child spawns: a concurrent fork inherits a
+// writable script descriptor and makes exec return Text file busy.
+static FAKE_TOOL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+fn write_fake_clipboard_tools(dir: &std::path::Path) -> std::path::PathBuf {
+    let _guard = FAKE_TOOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bin = dir.join("fake-bin");
     std::fs::create_dir_all(&bin).unwrap();
     let paste = r#"#!/bin/sh
@@ -95,13 +98,18 @@ cat >/dev/null
 "#;
     let timeout = "#!/bin/sh\nshift\nexec \"$@\"\n";
     for (name, body) in [("wl-paste", paste), ("wl-copy", copy), ("timeout", timeout)] {
-        let path = bin.join(name);
-        std::fs::write(&path, body).unwrap();
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&path, permissions).unwrap();
+        write_fake_script(&bin.join(name), body);
     }
     bin
+}
+
+fn write_fake_script(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::write(path, body).unwrap();
+    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(path, permissions).unwrap();
 }
 
 fn spawn_child_test(
@@ -110,6 +118,7 @@ fn spawn_child_test(
     dir: &std::path::Path,
     marker: &std::path::Path,
 ) -> (bool, String, String) {
+    let _guard = FAKE_TOOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bin = dir.join("fake-bin");
     let path = format!(
         "{}:{}",
@@ -1266,7 +1275,7 @@ case "$1" in
     ;;
 esac
 "#;
-    std::fs::write(dir.join("fake-bin/wl-paste"), delayed).unwrap();
+    write_fake_script(&dir.join("fake-bin/wl-paste"), delayed);
     set_capture_config(&dir, true);
     let mut app = production_app_at(&dir);
     let registry = app.register_commands();
