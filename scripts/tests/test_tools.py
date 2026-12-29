@@ -200,6 +200,19 @@ class BuildStampTests(unittest.TestCase):
             self.assertIn("changed: crates/demo/assets/image.png", check.stderr)
 
 class SnapshotTests(unittest.TestCase):
+    def restore_snapshot(self, backup, targets, extra=()):
+        command = [
+            sys.executable,
+            str(SCRIPTS / "snapshot.py"),
+            "restore",
+            "--backup-dir",
+            str(backup),
+        ]
+        for target in targets:
+            command.extend(["--path", str(target)])
+        command.extend(extra)
+        return run(command)
+
     def test_create_and_restore_files_symlinks_and_absent_paths(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             tmp = Path(tmp_name)
@@ -239,15 +252,12 @@ class SnapshotTests(unittest.TestCase):
             os.symlink("/new/target", link)
             absent.write_text("created\n", encoding="utf-8")
 
-            dry = run(
-                [sys.executable, str(SCRIPTS / "snapshot.py"), "restore", "--backup-dir", str(backup), "--dry-run"]
-            )
+            targets = [regular, link, absent]
+            dry = self.restore_snapshot(backup, targets, ["--link-root", "/old", "--dry-run"])
             self.assertEqual(dry.returncode, 0, dry.stderr)
             self.assertEqual(regular.read_text(encoding="utf-8"), "v2\n")
 
-            restore = run(
-                [sys.executable, str(SCRIPTS / "snapshot.py"), "restore", "--backup-dir", str(backup)]
-            )
+            restore = self.restore_snapshot(backup, targets, ["--link-root", "/old"])
             self.assertEqual(restore.returncode, 0, restore.stderr)
             self.assertEqual(regular.read_text(encoding="utf-8"), "v1\n")
             self.assertEqual(regular.stat().st_mode & 0o777, 0o750)
@@ -306,8 +316,8 @@ class SnapshotTests(unittest.TestCase):
                 target.write_text("created\n", encoding="utf-8")
             (root / "nonempty" / "other.txt").write_text("unrelated\n", encoding="utf-8")
 
-            restore = run(
-                [sys.executable, str(SCRIPTS / "snapshot.py"), "restore", "--backup-dir", str(backup)]
+            restore = self.restore_snapshot(
+                backup, [existing, chain_target, pre_new_target, nonempty_target]
             )
             self.assertEqual(restore.returncode, 0, restore.stderr)
             self.assertEqual(existing.read_text(encoding="utf-8"), "old\n")
@@ -339,39 +349,29 @@ class SnapshotTests(unittest.TestCase):
                 entry.pop("mtime_ns", None)
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             target.write_text("changed\n", encoding="utf-8")
-            restore = run(
-                [sys.executable, str(SCRIPTS / "snapshot.py"), "restore", "--backup-dir", str(backup)]
-            )
+            restore = self.restore_snapshot(backup, [target])
             self.assertEqual(restore.returncode, 0, restore.stderr)
             self.assertEqual(target.read_text(encoding="utf-8"), "original\n")
             self.assertEqual(target.stat().st_mode & 0o777, 0o640)
 
             manifest["version"] = 3
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-            unsupported = run(
-                [sys.executable, str(SCRIPTS / "snapshot.py"), "restore", "--backup-dir", str(backup)]
-            )
+            unsupported = self.restore_snapshot(backup, [target])
             self.assertEqual(unsupported.returncode, 1)
             self.assertIn("unsupported shape", unsupported.stderr)
 
             manifest_path.write_text(json.dumps({"version": 2, "entries": [{"kind": "file"}]}), encoding="utf-8")
-            malformed_entry = run(
-                [sys.executable, str(SCRIPTS / "snapshot.py"), "restore", "--backup-dir", str(backup)]
-            )
+            malformed_entry = self.restore_snapshot(backup, [target])
             self.assertEqual(malformed_entry.returncode, 1)
             self.assertIn("unsupported shape", malformed_entry.stderr)
 
             manifest_path.write_text("{bad", encoding="utf-8")
-            unreadable = run(
-                [sys.executable, str(SCRIPTS / "snapshot.py"), "restore", "--backup-dir", str(backup)]
-            )
+            unreadable = self.restore_snapshot(backup, [target])
             self.assertEqual(unreadable.returncode, 1)
             self.assertIn("manifest unreadable", unreadable.stderr)
 
             manifest_path.unlink()
-            missing = run(
-                [sys.executable, str(SCRIPTS / "snapshot.py"), "restore", "--backup-dir", str(backup)]
-            )
+            missing = self.restore_snapshot(backup, [target])
             self.assertEqual(missing.returncode, 1)
             self.assertIn("manifest missing", missing.stderr)
 
@@ -395,11 +395,254 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(create.returncode, 0)
             for blob in backup.glob("*.blob"):
                 blob.write_text("tampered\n", encoding="utf-8")
-            restore = run(
-                [sys.executable, str(SCRIPTS / "snapshot.py"), "restore", "--backup-dir", str(backup)]
-            )
+            restore = self.restore_snapshot(backup, [target])
             self.assertEqual(restore.returncode, 1)
             self.assertIn("digest mismatch", restore.stderr)
+
+    def test_hostile_manifest_is_rejected_before_writes(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            allowed = tmp / "allowed"
+            allowed.write_text("original\n", encoding="utf-8")
+            outside = tmp / "outside"
+            outside.write_text("outside\n", encoding="utf-8")
+            link_root = tmp / "repo"
+            link_root.mkdir()
+            backup = tmp / "backup"
+            create = run(
+                [sys.executable, str(SCRIPTS / "snapshot.py"), "create", "--backup-dir", str(backup), "--path", str(allowed)]
+            )
+            self.assertEqual(create.returncode, 0, create.stderr)
+            manifest_path = backup / "manifest.json"
+            base = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+            def fresh():
+                return json.loads(json.dumps(base))
+
+            def assert_rejected(manifest, needle):
+                allowed.write_text("changed\n", encoding="utf-8")
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                result = self.restore_snapshot(backup, [allowed], ["--link-root", str(link_root)])
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(needle, result.stderr)
+                self.assertEqual(allowed.read_text(encoding="utf-8"), "changed\n")
+                self.assertEqual(outside.read_text(encoding="utf-8"), "outside\n")
+
+            manifest = fresh()
+            manifest["entries"][0]["path"] = str(outside)
+            assert_rejected(manifest, "outside allowed targets")
+
+            manifest = fresh()
+            manifest["entries"][0]["path"] = "../outside"
+            assert_rejected(manifest, "not absolute")
+
+            manifest = fresh()
+            manifest["entries"][0]["backup"] = "/etc/passwd"
+            assert_rejected(manifest, "invalid backup name")
+
+            manifest = fresh()
+            manifest["entries"][0]["backup"] = "../0000.blob"
+            assert_rejected(manifest, "invalid backup name")
+
+            manifest = fresh()
+            entry = manifest["entries"][0]
+            entry["kind"] = "symlink"
+            entry["target"] = "/etc/passwd"
+            entry.pop("backup", None)
+            entry.pop("sha256", None)
+            assert_rejected(manifest, "outside allowed link roots")
+
+            manifest = fresh()
+            entry = manifest["entries"][0]
+            entry["kind"] = "symlink"
+            entry["target"] = "../../etc/passwd"
+            entry.pop("backup", None)
+            entry.pop("sha256", None)
+            assert_rejected(manifest, "escapes its directory")
+
+            manifest = fresh()
+            manifest["entries"][0]["mode"] = 0o4755
+            assert_rejected(manifest, "special permission bits")
+
+            manifest = fresh()
+            manifest["created_dirs"] = [str(outside)]
+            assert_rejected(manifest, "created directory is outside allowed targets")
+
+            manifest = fresh()
+            manifest["created_dirs"] = ["/"]
+            assert_rejected(manifest, "created directory is invalid")
+
+            manifest = fresh()
+            manifest["created_dirs"] = [str(allowed)]
+            assert_rejected(manifest, "matches an allowed target")
+
+            manifest = fresh()
+            manifest["entries"][0]["mode"] = 0o666
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            allowed.write_text("changed\n", encoding="utf-8")
+            clamped = self.restore_snapshot(backup, [allowed], ["--link-root", str(link_root)])
+            self.assertEqual(clamped.returncode, 0, clamped.stderr)
+            self.assertEqual(allowed.stat().st_mode & 0o777, 0o644)
+
+            manifest_path.write_text(json.dumps(base), encoding="utf-8")
+            os.chmod(manifest_path, 0o666)
+            allowed.write_text("changed\n", encoding="utf-8")
+            writable_manifest = self.restore_snapshot(backup, [allowed], ["--link-root", str(link_root)])
+            self.assertEqual(writable_manifest.returncode, 1)
+            self.assertIn("manifest is group or world writable", writable_manifest.stderr)
+            self.assertEqual(allowed.read_text(encoding="utf-8"), "changed\n")
+            os.chmod(manifest_path, 0o600)
+
+            os.chmod(backup, 0o777)
+            writable_dir = self.restore_snapshot(backup, [allowed], ["--link-root", str(link_root)])
+            self.assertEqual(writable_dir.returncode, 1)
+            self.assertIn("backup directory is group or world writable", writable_dir.stderr)
+            os.chmod(backup, 0o700)
+
+            blob = backup / "0000.blob"
+            real_blob = tmp / "victim-blob"
+            real_blob.write_bytes(blob.read_bytes())
+            blob.unlink()
+            blob.symlink_to(real_blob)
+            symlink_blob = self.restore_snapshot(backup, [allowed], ["--link-root", str(link_root)])
+            self.assertEqual(symlink_blob.returncode, 1)
+            self.assertIn("backup file unreadable", symlink_blob.stderr)
+            self.assertEqual(allowed.read_text(encoding="utf-8"), "changed\n")
+            blob.unlink()
+            blob.write_bytes(real_blob.read_bytes())
+            os.chmod(blob, 0o600)
+
+            victim_manifest = tmp / "victim-manifest.json"
+            victim_manifest.write_text(json.dumps(base), encoding="utf-8")
+            manifest_path.unlink()
+            manifest_path.symlink_to(victim_manifest)
+            symlink_manifest = self.restore_snapshot(backup, [allowed], ["--link-root", str(link_root)])
+            self.assertEqual(symlink_manifest.returncode, 1)
+            self.assertEqual(allowed.read_text(encoding="utf-8"), "changed\n")
+            manifest_path.unlink()
+            manifest_path.write_text(json.dumps(base), encoding="utf-8")
+            os.chmod(manifest_path, 0o600)
+
+            backup_link = tmp / "backup-link"
+            backup_link.symlink_to(backup)
+            link_result = run(
+                [
+                    sys.executable,
+                    str(SCRIPTS / "snapshot.py"),
+                    "restore",
+                    "--backup-dir",
+                    str(backup_link),
+                    "--path",
+                    str(allowed),
+                    "--link-root",
+                    str(link_root),
+                ]
+            )
+            self.assertEqual(link_result.returncode, 1)
+            self.assertIn("contains a symlink", link_result.stderr)
+            self.assertEqual(allowed.read_text(encoding="utf-8"), "changed\n")
+
+    def test_create_refuses_preexisting_symlinks_and_uses_owner_only_files(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            target = tmp / "target"
+            target.write_text("original\n", encoding="utf-8")
+            victim = tmp / "victim"
+            victim.write_text("secret\n", encoding="utf-8")
+
+            backup = tmp / "backup"
+            backup.mkdir()
+            (backup / "0000.blob").symlink_to(victim)
+            create = run(
+                [sys.executable, str(SCRIPTS / "snapshot.py"), "create", "--backup-dir", str(backup), "--path", str(target)]
+            )
+            self.assertEqual(create.returncode, 1)
+            self.assertIn("could not create", create.stderr)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "secret\n")
+            self.assertFalse((backup / "manifest.json").exists())
+
+            backup_manifest = tmp / "backup-manifest"
+            backup_manifest.mkdir()
+            (backup_manifest / "manifest.json").symlink_to(victim)
+            create_manifest = run(
+                [
+                    sys.executable,
+                    str(SCRIPTS / "snapshot.py"),
+                    "create",
+                    "--backup-dir",
+                    str(backup_manifest),
+                    "--path",
+                    str(target),
+                ]
+            )
+            self.assertEqual(create_manifest.returncode, 1)
+            self.assertIn("could not create", create_manifest.stderr)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "secret\n")
+
+            fresh = tmp / "fresh"
+            create_fresh = run(
+                [sys.executable, str(SCRIPTS / "snapshot.py"), "create", "--backup-dir", str(fresh), "--path", str(target)]
+            )
+            self.assertEqual(create_fresh.returncode, 0, create_fresh.stderr)
+            self.assertEqual(fresh.stat().st_mode & 0o777, 0o700)
+            self.assertEqual((fresh / "0000.blob").stat().st_mode & 0o777, 0o600)
+            self.assertEqual((fresh / "manifest.json").stat().st_mode & 0o777, 0o600)
+
+            writable = tmp / "writable"
+            writable.mkdir()
+            os.chmod(writable, 0o777)
+            create_writable = run(
+                [
+                    sys.executable,
+                    str(SCRIPTS / "snapshot.py"),
+                    "create",
+                    "--backup-dir",
+                    str(writable),
+                    "--path",
+                    str(target),
+                ]
+            )
+            self.assertEqual(create_writable.returncode, 1)
+            self.assertIn("backup directory is group or world writable", create_writable.stderr)
+            self.assertFalse((writable / "manifest.json").exists())
+
+            link_target = tmp / "real-backup"
+            link_target.mkdir()
+            backup_link = tmp / "backup-link"
+            backup_link.symlink_to(link_target)
+            create_link = run(
+                [
+                    sys.executable,
+                    str(SCRIPTS / "snapshot.py"),
+                    "create",
+                    "--backup-dir",
+                    str(backup_link),
+                    "--path",
+                    str(target),
+                ]
+            )
+            self.assertEqual(create_link.returncode, 1)
+            self.assertIn("contains a symlink", create_link.stderr)
+            self.assertFalse((link_target / "manifest.json").exists())
+
+    def test_restore_never_removes_symlinked_created_dir(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            target = tmp / "created" / "file"
+            backup = tmp / "backup"
+            create = run(
+                [sys.executable, str(SCRIPTS / "snapshot.py"), "create", "--backup-dir", str(backup), "--path", str(target)]
+            )
+            self.assertEqual(create.returncode, 0, create.stderr)
+            outside = tmp / "outside-dir"
+            outside.mkdir()
+            keep = outside / "keep.txt"
+            keep.write_text("keep\n", encoding="utf-8")
+            (tmp / "created").symlink_to(outside)
+            restore = self.restore_snapshot(backup, [target])
+            self.assertEqual(restore.returncode, 0, restore.stderr)
+            self.assertTrue((tmp / "created").is_symlink())
+            self.assertEqual(keep.read_text(encoding="utf-8"), "keep\n")
 
 
 class PalettePinTests(unittest.TestCase):

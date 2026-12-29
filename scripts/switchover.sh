@@ -145,15 +145,15 @@ target_paths() {
 run_snapshot() {
   local mode="$1" dir="$2"
   local -a snapshot_args=(--backup-dir "$dir")
+  local path
   shift 2
+  while IFS= read -r path; do
+    [ -n "$path" ] && snapshot_args+=(--path "$path")
+  done < <(target_paths)
   if [ "$mode" = create ]; then
-    local path
-    while IFS= read -r path; do
-      [ -n "$path" ] && snapshot_args+=(--path "$path")
-    done < <(target_paths)
     python3 "$script_dir/snapshot.py" create "${snapshot_args[@]}"
   else
-    python3 "$script_dir/snapshot.py" restore "${snapshot_args[@]}" "$@"
+    python3 "$script_dir/snapshot.py" restore "${snapshot_args[@]}" --link-root "$root" "$@"
   fi
 }
 
