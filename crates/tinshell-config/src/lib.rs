@@ -748,15 +748,12 @@ pub fn coerce_array_aware_value(existing: Option<&Value>, raw: &str) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use tinshell_test_support::TempDir;
 
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-    fn temp_path(name: &str) -> PathBuf {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir()
-            .join(format!("tinshell-config-test-{}-{n}", std::process::id()))
-            .join(name)
+    fn temp_path(name: &str) -> (TempDir, PathBuf) {
+        let dir = TempDir::new("config-test");
+        let path = dir.join(name);
+        (dir, path)
     }
 
     fn dock_schema() -> Schema {
@@ -789,7 +786,7 @@ mod tests {
 
     #[test]
     fn lenient_initial_load_merges_defaults_and_ignores_nulls() {
-        let path = temp_path("initial/dock.json");
+        let (_dir, path) = temp_path("initial/dock.json");
         write_atomic(
             &path,
             br#"{"appearance":{"alpha":0.25,"colour":null},"extra":1}"#,
@@ -802,12 +799,11 @@ mod tests {
         assert_eq!(store.get("appearance.colour"), Some(&json!("#fff")));
         assert_eq!(store.get("extra"), Some(&json!(1)));
         assert_eq!(store.get("timing.clockTickMs"), Some(&json!(250)));
-        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
     #[test]
     fn reload_rejects_unknown_root_key_and_leaves_live_untouched() {
-        let path = temp_path("closed/dock.json");
+        let (_dir, path) = temp_path("closed/dock.json");
         let defaults = json!({"appearance":{"alpha":0.5}});
         let mut store = ConfigStore::new(&path, dock_schema(), defaults);
         store.set("appearance.alpha", json!(0.75)).unwrap();
@@ -816,12 +812,11 @@ mod tests {
         assert_eq!(error.message, "1 validation error(s)");
         assert_eq!(error.warnings, vec!["bogus: unknown property"]);
         assert_eq!(store.get("appearance.alpha"), Some(&json!(0.75)));
-        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
     #[test]
     fn open_root_accepts_unknown_keys_on_reload() {
-        let path = temp_path("open/notes.json");
+        let (_dir, path) = temp_path("open/notes.json");
         write_atomic(&path, br#"{"appearance":{"fontSize":14},"custom":{"x":1}}"#).unwrap();
         let schema = Schema::from_value(&json!({
             "type": "object",
@@ -832,12 +827,11 @@ mod tests {
         store.reload().unwrap();
         assert_eq!(store.get("custom.x"), Some(&json!(1)));
         assert_eq!(store.get("appearance.fontSize"), Some(&json!(14)));
-        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
     #[test]
     fn closed_set_rejects_unknown_path_and_invalid_value() {
-        let path = temp_path("validate/dock.json");
+        let (_dir, path) = temp_path("validate/dock.json");
         let mut store = ConfigStore::new(&path, dock_schema(), json!({"appearance":{"alpha":0.5}}));
         assert_eq!(
             store.set("dnd.enabled", json!(true)),
@@ -870,7 +864,7 @@ mod tests {
 
     #[test]
     fn save_writes_only_documented_and_session_set_keys() {
-        let path = temp_path("reconcile/dock.json");
+        let (_dir, path) = temp_path("reconcile/dock.json");
         write_atomic(&path, br#"{"appearance":{"alpha":0.5}}"#).unwrap();
         let defaults = json!({
             "appearance": {"alpha": 0.5, "colour": "#fff"},
@@ -887,12 +881,11 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             "{\n  \"appearance\": {\n    \"alpha\": 0.75\n  },\n  \"timing\": {\n    \"clockTickMs\": 100\n  }\n}\n"
         );
-        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
     #[test]
     fn touched_object_writes_whole_subtree() {
-        let path = temp_path("touched/dock.json");
+        let (_dir, path) = temp_path("touched/dock.json");
         let defaults = json!({"appearance": {"alpha": 0.5, "colour": "#fff"}});
         let mut store = ConfigStore::new(&path, dock_schema(), defaults);
         store
@@ -902,12 +895,11 @@ mod tests {
             serde_json::from_str::<Value>(&fs::read_to_string(&path).unwrap()).unwrap(),
             json!({"appearance": {"alpha": 0.4, "colour": "#000"}})
         );
-        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
     #[test]
     fn absent_file_stays_absent_until_a_write_touches_a_path() {
-        let path = temp_path("absent/dock.json");
+        let (_dir, path) = temp_path("absent/dock.json");
         let mut store =
             ConfigStore::new(&path, dock_schema(), json!({"appearance": {"alpha": 0.5}}));
         let source = store.config().clone();
@@ -919,24 +911,22 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             "{\n  \"appearance\": {\n    \"alpha\": 0.25\n  }\n}\n"
         );
-        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
     #[test]
     fn unparseable_file_is_replaced_by_live_tree() {
-        let path = temp_path("corrupt/dock.json");
+        let (_dir, path) = temp_path("corrupt/dock.json");
         write_atomic(&path, b"{not json").unwrap();
         let mut store =
             ConfigStore::new(&path, dock_schema(), json!({"appearance": {"alpha": 0.5}}));
         store.set("appearance.alpha", json!(0.6)).unwrap();
         let written: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(written, json!({"appearance": {"alpha": 0.6}}));
-        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
     #[test]
     fn delete_live_and_queue_write_prunes_legacy_key() {
-        let path = temp_path("prune/dock.json");
+        let (_dir, path) = temp_path("prune/dock.json");
         write_atomic(
             &path,
             br#"{"layout":{"position":"left-top","x":1},"appearance":{"alpha":0.5}}"#,
@@ -968,12 +958,11 @@ mod tests {
             json!({"layout": {"x": 2}, "appearance": {"alpha": 0.5}})
         );
         assert!(store.reload().is_ok());
-        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
     #[test]
     fn tier_falls_back_to_nearest_ancestor_and_root() {
-        let path = temp_path("tier/dock.json");
+        let (_dir, path) = temp_path("tier/dock.json");
         let store = ConfigStore::new(&path, dock_schema(), json!({}));
         assert_eq!(store.tier_of("timing.clockTickMs"), Tier::Live);
         assert_eq!(store.tier_of("timing.other"), Tier::Restart);
@@ -987,7 +976,7 @@ mod tests {
 
     #[test]
     fn batch_validation_reports_every_error() {
-        let path = temp_path("batch/dock.json");
+        let (_dir, path) = temp_path("batch/dock.json");
         let store = ConfigStore::new(&path, dock_schema(), json!({}));
         let report = store.validate_batch(&[
             ConfigPair {
@@ -1032,7 +1021,7 @@ mod tests {
 
     #[test]
     fn delete_live_handles_missing_and_non_object_segments() {
-        let path = temp_path("delete-edge/dock.json");
+        let (_dir, path) = temp_path("delete-edge/dock.json");
         let mut store = ConfigStore::new(
             &path,
             dock_schema(),

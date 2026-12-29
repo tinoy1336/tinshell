@@ -153,15 +153,12 @@ impl Serialize for StatePayload<'_> {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use tinshell_test_support::TempDir;
 
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-    fn temp_path(name: &str) -> PathBuf {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir()
-            .join(format!("tinshell-state-test-{}-{n}", std::process::id()))
-            .join(name)
+    fn temp_path(name: &str) -> (TempDir, PathBuf) {
+        let dir = TempDir::new("state-test");
+        let path = dir.join(name);
+        (dir, path)
     }
 
     fn files_keys() -> Vec<StateKey> {
@@ -173,19 +170,18 @@ mod tests {
 
     #[test]
     fn missing_and_unparseable_files_load_empty() {
-        let path = temp_path("missing/state.json");
+        let (_dir, path) = temp_path("missing/state.json");
         let store = StateStore::new(&path, 1, files_keys());
         assert_eq!(store.get("showHidden"), None);
 
         write_atomic(&path, b"{broken").unwrap();
         let store = StateStore::new(&path, 1, files_keys());
         assert_eq!(store.get("showHidden"), None);
-        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
     #[test]
     fn invalid_values_are_dropped_on_load_and_unknown_keys_ignored() {
-        let path = temp_path("drop/state.json");
+        let (_dir, path) = temp_path("drop/state.json");
         write_atomic(
             &path,
             br#"{"version":1,"showHidden":"yes","count":3,"extra":true}"#,
@@ -195,12 +191,11 @@ mod tests {
         assert_eq!(store.get("showHidden"), None);
         assert_eq!(store.get("count"), Some(&json!(3)));
         assert_eq!(store.get("extra"), None);
-        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
     #[test]
     fn set_rejects_unknown_key_and_invalid_value() {
-        let path = temp_path("reject/state.json");
+        let (_dir, path) = temp_path("reject/state.json");
         let mut store = StateStore::new(&path, 1, files_keys());
         assert!(!store.set("missing", json!(true)));
         assert!(!store.set("showHidden", json!("yes")));
@@ -210,7 +205,7 @@ mod tests {
 
     #[test]
     fn set_writes_version_and_only_mirrored_keys() {
-        let path = temp_path("write/state.json");
+        let (_dir, path) = temp_path("write/state.json");
         let mut store = StateStore::new(&path, 1, files_keys());
         assert!(store.set("showHidden", json!(true)));
         assert!(store.set("count", json!(2)));
@@ -218,12 +213,11 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             "{\n  \"version\": 1,\n  \"showHidden\": true,\n  \"count\": 2\n}\n"
         );
-        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
     #[test]
     fn reload_adopts_external_changes_and_drops_invalid() {
-        let path = temp_path("reload/state.json");
+        let (_dir, path) = temp_path("reload/state.json");
         let mut store = StateStore::new(&path, 1, files_keys());
         assert!(store.set("showHidden", json!(false)));
         write_atomic(&path, br#"{"version":1,"showHidden":true,"count":"bad"}"#).unwrap();
@@ -234,7 +228,6 @@ mod tests {
             store.dump(),
             "{\n  \"version\": 1,\n  \"showHidden\": true\n}\n"
         );
-        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
     #[test]

@@ -176,11 +176,11 @@ mod tests {
     use super::*;
     use crate::frame::read_frame;
     use crate::protocol::Reply;
-    use crate::test_support::ShortTempDir;
     use std::os::unix::net::UnixListener;
     use std::sync::mpsc;
     use std::thread;
     use std::time::Instant;
+    use tinshell_test_support::ShortTempDir;
 
     #[test]
     fn exchange_round_trips_request_and_reply() {

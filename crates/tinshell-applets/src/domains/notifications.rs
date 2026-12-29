@@ -256,12 +256,12 @@ impl Domain for NotificationsDomain {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::ShortTempDir;
     use serde_json::json;
     use std::os::unix::net::UnixListener;
     use std::sync::mpsc;
     use tinshell_ipc::{MAX_FRAME_BYTES, Response, read_frame, write_frame};
     use tinshell_paths::MapEnv;
+    use tinshell_test_support::ShortTempDir;
 
     fn test_paths(name: &str) -> (Paths, ShortTempDir) {
         let dir = ShortTempDir::new(name);

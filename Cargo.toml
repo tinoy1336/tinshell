@@ -29,6 +29,7 @@ members = [
   "crates/tinshell-media",
   "crates/tinshell-greeter",
   "crates/tinshell-cli",
+  "crates/tinshell-test-support",
 ]
 
 [workspace.package]

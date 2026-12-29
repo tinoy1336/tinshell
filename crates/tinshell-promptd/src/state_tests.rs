@@ -3,18 +3,11 @@ use crate::system::{PasswordValidator, SudoProbe};
 use serde_json::json;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use tinshell_app::base64;
+use tinshell_test_support::TempDir;
 
-static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-fn scratch() -> PathBuf {
-    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir =
-        std::env::temp_dir().join(format!("tinshell-promptd-state-{}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn scratch() -> TempDir {
+    TempDir::new("promptd-state")
 }
 
 fn ask(mode: InputMode, placeholder: Option<&str>) -> PromptRequest {
@@ -126,7 +119,7 @@ fn controller(
     home: PathBuf,
     probe: FakeProbe,
     validator: FakeValidator,
-) -> (DialogController, PathBuf) {
+) -> (DialogController, TempDir) {
     let dir = scratch();
     (
         DialogController::new(
@@ -136,7 +129,7 @@ fn controller(
                 validator: Box::new(validator),
                 results: Vec::new(),
             }),
-            dir.clone(),
+            dir.path().to_path_buf(),
         ),
         dir,
     )
@@ -144,7 +137,7 @@ fn controller(
 
 #[test]
 fn ask_modes_validate_submit_and_mask() {
-    let (mut ctrl, dir) = controller(
+    let (mut ctrl, _dir) = controller(
         PathBuf::from("/tmp"),
         FakeProbe::new(false),
         FakeValidator::ok(),
@@ -178,13 +171,16 @@ fn ask_modes_validate_submit_and_mask() {
         ctrl.take_outcome(),
         Some(PromptOutcome::Text(String::new()))
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn path_placeholder_seeds_text_mode_only() {
     let root = scratch();
-    let (mut ctrl, dir) = controller(root.clone(), FakeProbe::new(false), FakeValidator::ok());
+    let (mut ctrl, _dir) = controller(
+        root.path().to_path_buf(),
+        FakeProbe::new(false),
+        FakeValidator::ok(),
+    );
     ctrl.open_ask(ask(InputMode::Text, Some("/tmp/demo")), 0)
         .unwrap();
     assert_eq!(ctrl.state().entry.text(), "/tmp/demo");
@@ -198,8 +194,6 @@ fn path_placeholder_seeds_text_mode_only() {
         .unwrap();
     assert_eq!(ctrl.state().entry.text(), "");
     ctrl.cancel(0).unwrap();
-    let _ = std::fs::remove_dir_all(root);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -230,7 +224,7 @@ fn approve_payload_error_is_kept_and_cleared_between_dialogs() {
 
 #[test]
 fn confirm_choice_and_form_return_expected_outcomes() {
-    let (mut ctrl, dir) = controller(
+    let (mut ctrl, _dir) = controller(
         PathBuf::from("/tmp"),
         FakeProbe::new(false),
         FakeValidator::ok(),
@@ -296,12 +290,11 @@ fn confirm_choice_and_form_return_expected_outcomes() {
             ("secret".into(), "fixture-pass".into())
         ]))
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn busy_rejects_a_second_prompt_and_cancel_is_deny_for_approve() {
-    let (mut ctrl, dir) = controller(
+    let (mut ctrl, _dir) = controller(
         PathBuf::from("/tmp"),
         FakeProbe::new(false),
         FakeValidator::ok(),
@@ -329,12 +322,11 @@ fn busy_rejects_a_second_prompt_and_cancel_is_deny_for_approve() {
         ctrl.take_outcome(),
         Some(PromptOutcome::Approve(ApproveResult::Deny))
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn cache_valid_trusted_approval_commits_without_password() {
-    let (mut ctrl, dir) = controller(
+    let (mut ctrl, _dir) = controller(
         PathBuf::from("/tmp"),
         FakeProbe::new(false),
         FakeValidator::ok(),
@@ -354,12 +346,11 @@ fn cache_valid_trusted_approval_commits_without_password() {
             password_file: None
         }))
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn cache_invalid_uses_password_and_writes_private_file() {
-    let (mut ctrl, dir) = controller(
+    let (mut ctrl, _dir) = controller(
         PathBuf::from("/tmp"),
         FakeProbe::new(false),
         FakeValidator::ok(),
@@ -384,7 +375,6 @@ fn cache_invalid_uses_password_and_writes_private_file() {
     );
     assert_eq!(std::fs::read(&path).unwrap(), b"fixture-pass\n");
     let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 use std::os::unix::fs::PermissionsExt;
@@ -396,7 +386,7 @@ fn wrong_password_retries_red_then_fails_on_third_attempt() {
         ValidationResult::failure("Authentication failure"),
         ValidationResult::failure("Authentication failure"),
     ]);
-    let (mut ctrl, dir) = controller(PathBuf::from("/tmp"), FakeProbe::new(false), validator);
+    let (mut ctrl, _dir) = controller(PathBuf::from("/tmp"), FakeProbe::new(false), validator);
     ctrl.open_approve(approve(Some(false)), 0).unwrap();
     ctrl.state_mut().type_text("fixture-pass");
     ctrl.submit(10).unwrap();
@@ -416,7 +406,6 @@ fn wrong_password_retries_red_then_fails_on_third_attempt() {
             attempts: 3
         }))
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -484,7 +473,7 @@ fn validation_spinner_rotates_on_frame_deadline_and_eases_to_stop() {
 #[test]
 fn absent_cache_valid_uses_local_probe_and_watch() {
     let probe = FakeProbe::new(false);
-    let (mut ctrl, dir) = controller(PathBuf::from("/tmp"), probe.clone(), FakeValidator::ok());
+    let (mut ctrl, _dir) = controller(PathBuf::from("/tmp"), probe.clone(), FakeValidator::ok());
     ctrl.open_approve(approve(None), 0).unwrap();
     assert_eq!(*probe.calls.borrow(), 1);
     assert!(!ctrl.state().cache_mode);
@@ -509,13 +498,12 @@ fn absent_cache_valid_uses_local_probe_and_watch() {
     let note = ctrl.state().note.clone().unwrap();
     assert_eq!(note.text, CACHE_EXPIRED_NOTE);
     assert!(note.warn);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn cache_watch_reprobes_before_approval_and_expires_to_password() {
     let probe = FakeProbe::new(true);
-    let (mut ctrl, dir) = controller(PathBuf::from("/tmp"), probe.clone(), FakeValidator::ok());
+    let (mut ctrl, _dir) = controller(PathBuf::from("/tmp"), probe.clone(), FakeValidator::ok());
     ctrl.open_approve(approve(None), 0).unwrap();
     assert!(ctrl.state().cache_mode);
     *probe.result.borrow_mut() = false;
@@ -526,7 +514,6 @@ fn cache_watch_reprobes_before_approval_and_expires_to_password() {
     assert!(ctrl.state().note.as_ref().unwrap().warn);
     assert_eq!(ctrl.state().note.as_ref().unwrap().text, CACHE_EXPIRED_NOTE);
     assert_eq!(*probe.calls.borrow(), 2);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -582,7 +569,7 @@ fn initial_probe_timeout_opens_password_mode() {
 
 #[test]
 fn validation_success_locks_window_until_file_and_resets_next_placement() {
-    let (mut ctrl, dir) = controller(
+    let (mut ctrl, _dir) = controller(
         PathBuf::from("/tmp"),
         FakeProbe::new(false),
         FakeValidator::ok(),
@@ -607,12 +594,11 @@ fn validation_success_locks_window_until_file_and_resets_next_placement() {
     assert!(!ctrl.state().locked);
     assert!(ctrl.state().note.is_none());
     assert_eq!(ctrl.state().title, "Next");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn key_routing_handles_escape_enter_eye_and_choice_clicks() {
-    let (mut ctrl, dir) = controller(
+    let (mut ctrl, _dir) = controller(
         PathBuf::from("/tmp"),
         FakeProbe::new(false),
         FakeValidator::ok(),
@@ -634,7 +620,6 @@ fn key_routing_handles_escape_enter_eye_and_choice_clicks() {
     ctrl.state_mut().select_choice(1);
     ctrl.key(Key::Enter, Modifiers::default(), 0).unwrap();
     assert_eq!(ctrl.take_outcome(), Some(PromptOutcome::Choice("b".into())));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -642,7 +627,11 @@ fn form_fields_move_focus_and_keep_independent_autofill() {
     let root = scratch();
     std::fs::create_dir_all(root.join("Alpha")).unwrap();
     std::fs::create_dir_all(root.join("Beta")).unwrap();
-    let (mut ctrl, dir) = controller(root.clone(), FakeProbe::new(false), FakeValidator::ok());
+    let (mut ctrl, _dir) = controller(
+        root.path().to_path_buf(),
+        FakeProbe::new(false),
+        FakeValidator::ok(),
+    );
     ctrl.open_form(
         FormPayload {
             title: "Paths".into(),
@@ -674,8 +663,6 @@ fn form_fields_move_focus_and_keep_independent_autofill() {
     ctrl.key(Key::Tab, Modifiers::default(), 0).unwrap();
     assert!(ctrl.state().form_fields[1].text().ends_with("Alpha/"));
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
-    let _ = std::fs::remove_dir_all(root);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

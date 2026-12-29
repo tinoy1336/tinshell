@@ -9,9 +9,6 @@ pub mod remote;
 pub mod ring_spinner;
 pub mod socket;
 
-#[cfg(test)]
-mod test_support;
-
 pub use applet::{Applet, AppletContext, AppletIcon};
 pub use applets::{DEFAULT_APPLETS, from_key};
 pub use backend::{Backend, BackendUpdate};

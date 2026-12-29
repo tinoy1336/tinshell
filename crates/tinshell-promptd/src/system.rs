@@ -293,20 +293,11 @@ pub fn write_password_file(dir: &Path, password: &str) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU32;
     use tinshell_services::pam::PamOutcome;
+    use tinshell_test_support::TempDir;
 
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-    fn scratch() -> PathBuf {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "tinshell-promptd-password-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch() -> TempDir {
+        TempDir::new("promptd-password")
     }
 
     #[test]
@@ -333,7 +324,6 @@ mod tests {
             std::fs::metadata(&second).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -356,7 +346,6 @@ mod tests {
         std::fs::create_dir_all(&target).unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(prepare_password_dir(&link).is_err());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -372,7 +361,6 @@ mod tests {
         assert!(!stale.exists());
         assert!(unrelated.exists());
         assert!(nested.exists());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -390,7 +378,6 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(output.stdout, b"fixture-pass\n");
         assert!(!path.exists());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

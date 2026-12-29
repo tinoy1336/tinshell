@@ -1,6 +1,6 @@
 use super::*;
-use crate::test_support::ShortTempDir;
 use std::sync::Mutex as StdMutex;
+use tinshell_test_support::ShortTempDir;
 
 struct FakeAuthority {
     failures: StdMutex<usize>,

@@ -20,5 +20,8 @@ tinshell-services = { path = "../tinshell-services" }
 tinshell-ui = { path = "../tinshell-ui" }
 tinshell-window = { path = "../tinshell-window" }
 
+[dev-dependencies]
+tinshell-test-support = { path = "../tinshell-test-support" }
+
 [lints]
 workspace = true

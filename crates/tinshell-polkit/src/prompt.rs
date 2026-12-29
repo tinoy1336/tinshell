@@ -332,9 +332,9 @@ fn send_close(socket: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::ShortTempDir;
     use std::os::unix::net::UnixListener;
     use std::thread;
+    use tinshell_test_support::ShortTempDir;
 
     fn serve_ping(stream: &mut UnixStream) {
         let probe: Request = read_frame(stream, MAX_FRAME_BYTES).unwrap();

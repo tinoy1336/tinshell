@@ -203,16 +203,10 @@ fn sync_parent_dir(parent: Option<&Path>) {
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    use std::sync::atomic::AtomicU32;
+    use tinshell_test_support::TempDir;
 
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-    fn scratch_dir(name: &str) -> PathBuf {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir().join(format!(
-            "tinshell-fs-test-{}-{n}-{name}",
-            std::process::id()
-        ))
+    fn scratch_dir(name: &str) -> TempDir {
+        TempDir::new(&format!("fs-{name}"))
     }
 
     #[test]
@@ -228,14 +222,12 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["config.json".to_string()]);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn preserves_existing_mode_and_applies_explicit_mode() {
         let dir = scratch_dir("mode");
-        fs::create_dir_all(&dir).unwrap();
         let path = dir.join("state.json");
         write_atomic(&path, b"one").unwrap();
         assert_eq!(
@@ -255,14 +247,12 @@ mod tests {
             0o640
         );
         assert_eq!(fs::read(&path).unwrap(), b"three");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn regular_file_only_refuses_symlinks_without_touching_target() {
         let dir = scratch_dir("symlink");
-        fs::create_dir_all(&dir).unwrap();
         let target = dir.join("outside.txt");
         fs::write(&target, b"keep").unwrap();
         let link = dir.join("link.txt");
@@ -295,14 +285,12 @@ mod tests {
             io::ErrorKind::InvalidInput
         );
         assert!(!dir.join("missing.txt").exists());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn default_replace_rewrites_symlink_entry_without_following_it() {
         let dir = scratch_dir("replace-link");
-        fs::create_dir_all(&dir).unwrap();
         let target = dir.join("target.txt");
         fs::write(&target, b"keep").unwrap();
         let link = dir.join("link.txt");
@@ -316,13 +304,11 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn failed_writer_removes_temp_and_keeps_existing_file() {
         let dir = scratch_dir("writer-fail");
-        fs::create_dir_all(&dir).unwrap();
         let path = dir.join("state.json");
         write_atomic(&path, b"old").unwrap();
         let error = write_atomic_with(&path, AtomicWriteOptions::default(), |file| {
@@ -337,7 +323,6 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["state.json".to_string()]);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,11 +1,12 @@
 use super::*;
 use crate::pipeline::SimulatedBackend;
+use crate::test_support::NoopHyprland;
 use crate::test_support::scratch;
-use crate::test_support::{NoopHyprland, ShortTempDir};
 use std::path::Path;
 use std::sync::mpsc;
 use tinshell_app::AppIdentity;
 use tinshell_paths::{MapEnv, Paths};
+use tinshell_test_support::ShortTempDir;
 use tinshell_ui::{Key, Modifiers};
 
 fn env(dir: &Path) -> AppEnv {

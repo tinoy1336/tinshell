@@ -11,5 +11,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 tinshell-paths = { path = "../tinshell-paths" }
 
+[dev-dependencies]
+tinshell-test-support = { path = "../tinshell-test-support" }
+
 [lints]
 workspace = true

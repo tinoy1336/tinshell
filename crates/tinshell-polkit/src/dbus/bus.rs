@@ -671,9 +671,9 @@ fn encode_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::ShortTempDir;
     use std::os::unix::net::UnixListener;
     use tinshell_services::dbus::HEADER_MEMBER;
+    use tinshell_test_support::ShortTempDir;
 
     #[test]
     fn bus_address_parsing_handles_paths_and_percent_escapes() {

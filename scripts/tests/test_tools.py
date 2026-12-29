@@ -645,6 +645,59 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(keep.read_text(encoding="utf-8"), "keep\n")
 
 
+class TestIsolationGateTests(unittest.TestCase):
+    def run_gate(self, root: Path):
+        return run([sys.executable, str(SCRIPTS / "tests" / "check_test_isolation.py"), "--root", str(root)])
+
+    def test_clean_tests_and_production_code_pass(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            src = root / "crates" / "demo" / "src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text(
+                "pub fn live() { let _ = std::process::Command::new(\"wl-copy\"); }\n"
+                "#[cfg(test)]\nmod tests {\n"
+                "    #[test]\n    fn uses_injected_runner() { let _ = std::process::Command::new(\"timeout\"); }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            scripts_tests = root / "scripts" / "tests"
+            scripts_tests.mkdir(parents=True)
+            (scripts_tests / "sample.sh").write_text(
+                "#!/usr/bin/env bash\ncat >\"$tmp/bin/notify-send\" <<'EOF'\n#!/bin/sh\nexit 0\nEOF\n",
+                encoding="utf-8",
+            )
+            result = self.run_gate(root)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("0 hit(s)", result.stdout)
+
+    def test_direct_live_tool_and_socket_hits_fail(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            src = root / "crates" / "demo" / "src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text(
+                "#[cfg(test)]\nmod tests {\n"
+                "    #[test]\n    fn bad() { let _ = std::process::Command::new(\"notify-send\"); }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (src / "flow_tests.rs").write_text(
+                "#[test]\nfn bad() { let _ = tinshell_ipc::send_call(\"/run/tinshell/applets.sock\", 1, call); }\n"
+                "#[test]\nfn bad_prompt() { let _ = send_call(\"promptd.sock\", 1, call); }\n",
+                encoding="utf-8",
+            )
+            scripts_tests = root / "scripts" / "tests"
+            scripts_tests.mkdir(parents=True)
+            (scripts_tests / "sample.sh").write_text("systemctl --user restart tinshell-shell\n", encoding="utf-8")
+            result = self.run_gate(root)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("lib.rs:4: live-tool: direct notify-send spawn in test", result.stderr)
+            self.assertIn("flow_tests.rs:2: live-socket: live runtime socket in test", result.stderr)
+            self.assertIn("flow_tests.rs:4: live-socket: live runtime socket in test", result.stderr)
+            self.assertIn("sample.sh:1: live-tool: direct systemctl invocation in test", result.stderr)
+
+
 class PalettePinTests(unittest.TestCase):
     def test_pin_check_accepts_repo_pin_and_rejects_bad_shapes(self):
         pin = SCRIPTS / "palette" / "pin.json"

@@ -10,5 +10,8 @@ serde_json.workspace = true
 tinshell-fs = { path = "../tinshell-fs" }
 tinshell-paths = { path = "../tinshell-paths" }
 
+[dev-dependencies]
+tinshell-test-support = { path = "../tinshell-test-support" }
+
 [lints]
 workspace = true

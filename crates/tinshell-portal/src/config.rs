@@ -105,8 +105,8 @@ impl PortalSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::paths_at;
     use serde_json::json;
+    use tinshell_test_support::paths_at;
 
     #[test]
     fn shipped_defaults_and_settings_match_the_config_contract() {

@@ -296,9 +296,9 @@ fn transport_error(card: &mut LoginCardState, message: &str) -> AuthOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::ShortTempDir;
     use tinshell_services::greetd::{GreetdError, Request};
     use tinshell_services::pam::PamOutcome;
+    use tinshell_test_support::ShortTempDir;
 
     use crate::sessions::{SessionEntry, SessionType};
 

@@ -13,9 +13,6 @@ pub mod portal;
 pub mod settings;
 pub mod systemd;
 
-#[cfg(test)]
-mod test_support;
-
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};

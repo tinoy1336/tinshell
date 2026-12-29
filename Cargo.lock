@@ -1186,6 +1186,7 @@ dependencies = [
  "tinshell-paths",
  "tinshell-services",
  "tinshell-state",
+ "tinshell-test-support",
  "tinshell-ui",
  "tinshell-window",
 ]
@@ -1206,6 +1207,7 @@ dependencies = [
  "tinshell-paths",
  "tinshell-services",
  "tinshell-state",
+ "tinshell-test-support",
  "tinshell-window",
  "wayland-client",
  "wayland-protocols",
@@ -1229,6 +1231,7 @@ dependencies = [
  "tinshell-paths",
  "tinshell-services",
  "tinshell-state",
+ "tinshell-test-support",
  "tinshell-ui",
 ]
 
@@ -1259,6 +1262,7 @@ dependencies = [
  "tinshell-portal",
  "tinshell-promptd",
  "tinshell-services",
+ "tinshell-test-support",
  "tinshell-theme",
  "tinshell-ui",
  "tinshell-window",
@@ -1291,6 +1295,7 @@ dependencies = [
  "thiserror",
  "tinshell-fs",
  "tinshell-paths",
+ "tinshell-test-support",
 ]
 
 [[package]]
@@ -1345,6 +1350,7 @@ name = "tinshell-fs"
 version = "2.0.0"
 dependencies = [
  "libc",
+ "tinshell-test-support",
 ]
 
 [[package]]
@@ -1363,6 +1369,7 @@ dependencies = [
  "tinshell-ipc",
  "tinshell-paths",
  "tinshell-services",
+ "tinshell-test-support",
  "tinshell-ui",
  "tinshell-window",
 ]
@@ -1374,6 +1381,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "tinshell-test-support",
 ]
 
 [[package]]
@@ -1433,6 +1441,7 @@ dependencies = [
  "tinshell-paths",
  "tinshell-services",
  "tinshell-state",
+ "tinshell-test-support",
  "tinshell-ui",
  "tinshell-window",
 ]
@@ -1469,6 +1478,7 @@ dependencies = [
  "tinshell-paths",
  "tinshell-services",
  "tinshell-state",
+ "tinshell-test-support",
  "tinshell-ui",
  "tinshell-window",
 ]
@@ -1492,6 +1502,7 @@ dependencies = [
  "tinshell-ipc",
  "tinshell-paths",
  "tinshell-services",
+ "tinshell-test-support",
 ]
 
 [[package]]
@@ -1509,6 +1520,7 @@ dependencies = [
  "tinshell-paths",
  "tinshell-services",
  "tinshell-state",
+ "tinshell-test-support",
  "tinshell-theme",
  "tinshell-ui",
  "tinshell-window",
@@ -1528,6 +1540,7 @@ dependencies = [
  "tinshell-ipc",
  "tinshell-paths",
  "tinshell-services",
+ "tinshell-test-support",
  "tinshell-ui",
  "tinshell-window",
 ]
@@ -1541,6 +1554,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tinshell-paths",
+ "tinshell-test-support",
 ]
 
 [[package]]
@@ -1567,6 +1581,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tinshell-fs",
+ "tinshell-paths",
+ "tinshell-test-support",
+]
+
+[[package]]
+name = "tinshell-test-support"
+version = "2.0.0"
+dependencies = [
  "tinshell-paths",
 ]
 

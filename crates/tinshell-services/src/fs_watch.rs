@@ -144,8 +144,8 @@ impl PathWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::ShortTempDir;
     use std::fs;
+    use tinshell_test_support::ShortTempDir;
 
     #[test]
     fn wait_times_out_when_untouched_and_ignores_sibling_entries() {

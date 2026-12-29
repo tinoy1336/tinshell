@@ -148,10 +148,10 @@ pub fn parse_workspace_id(raw: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::ShortTempDir;
     use std::os::unix::net::UnixListener;
     use std::thread;
     use tinshell_paths::MapEnv;
+    use tinshell_test_support::ShortTempDir;
 
     #[test]
     fn resolves_socket_paths_from_environment() {

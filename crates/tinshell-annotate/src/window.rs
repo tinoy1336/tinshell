@@ -104,8 +104,8 @@ pub fn resolve_target(target: &str, home: &Path, cwd: &Path) -> Result<PathBuf, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::ShortTempDir;
     use crate::test_support::scratch;
+    use tinshell_test_support::ShortTempDir;
     use tinshell_window::WindowKind;
 
     #[test]

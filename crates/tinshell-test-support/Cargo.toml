@@ -1,0 +1,12 @@
+[package]
+name = "tinshell-test-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+tinshell-paths = { path = "../tinshell-paths" }
+
+[lints]
+workspace = true

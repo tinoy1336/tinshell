@@ -592,19 +592,10 @@ fn user_dirs(paths: &Paths, home: &str) -> HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+    use tinshell_test_support::TempDir;
 
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let n = COUNTER.fetch_add(1, AtomicOrdering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "tinshell-portal-fs-{}-{name}-{n}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(name: &str) -> TempDir {
+        TempDir::new(&format!("portal-fs-{name}"))
     }
 
     #[test]
@@ -639,7 +630,6 @@ mod tests {
         );
         assert_eq!(entries[0].name, "zeta");
         assert_eq!(entries[1].name, "beta.bin");
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -721,7 +711,6 @@ mod tests {
                 .iter()
                 .any(|label| *label == "Home" || *label == "Documents")
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -749,7 +738,6 @@ mod tests {
         assert_eq!(guess_mime(&join(&root, "sniffed.dat")), "text/plain");
         assert_eq!(guess_mime(&join(&root, "unknown")), "text/plain");
         assert_eq!(guess_mime(&join(&root, "folder")), "inode/directory");
-        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn places_use_actual_directory_names_and_omit_home() {
@@ -793,6 +781,5 @@ mod tests {
         assert_eq!(labels, vec!["home", "desktop", "documents"]);
         assert_eq!(places[0].path, paths.home.to_string_lossy());
         assert_eq!(places[0].glyph, PLACE_GLYPH_HOME);
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

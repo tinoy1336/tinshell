@@ -215,9 +215,9 @@ impl<T: GreeterTransport> GreetdSession<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::ShortTempDir;
     use std::os::unix::net::UnixListener;
     use std::thread;
+    use tinshell_test_support::ShortTempDir;
 
     #[test]
     fn json_shapes_match_the_greetd_wire_tags() {

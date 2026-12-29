@@ -210,10 +210,10 @@ fn time_left(deadline: Instant) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::ShortTempDir;
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixListener;
     use std::thread;
+    use tinshell_test_support::ShortTempDir;
 
     fn spawn_helper(
         path: &std::path::Path,

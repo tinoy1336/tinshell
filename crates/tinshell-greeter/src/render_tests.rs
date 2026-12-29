@@ -132,8 +132,8 @@ fn max_channel(surface: &ImageSurface, rect: Rect) -> u8 {
     max
 }
 
-fn test_env() -> (tinshell_app::AppEnv, crate::test_support::ShortTempDir) {
-    let dir = crate::test_support::ShortTempDir::new("grender");
+fn test_env() -> (tinshell_app::AppEnv, tinshell_test_support::ShortTempDir) {
+    let dir = tinshell_test_support::ShortTempDir::new("grender");
     let map = tinshell_paths::MapEnv::new()
         .with("HOME", dir.join("home").to_string_lossy())
         .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
@@ -167,7 +167,7 @@ fn test_env() -> (tinshell_app::AppEnv, crate::test_support::ShortTempDir) {
     )
 }
 
-fn strip_host() -> (crate::strip::StripHost, crate::test_support::ShortTempDir) {
+fn strip_host() -> (crate::strip::StripHost, tinshell_test_support::ShortTempDir) {
     use serde_json::{Value, json};
     use tinshell_applets::domains::Domain;
     use tinshell_ipc::applets::AppletError;

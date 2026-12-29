@@ -23,5 +23,8 @@ wayland-protocols = { workspace = true, features = ["unstable"] }
 wayland-protocols-wlr.workspace = true
 xkbcommon.workspace = true
 
+[dev-dependencies]
+tinshell-test-support = { path = "../tinshell-test-support" }
+
 [lints]
 workspace = true

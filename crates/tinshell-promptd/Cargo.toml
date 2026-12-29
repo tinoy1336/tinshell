@@ -18,5 +18,8 @@ tinshell-ui = { path = "../tinshell-ui" }
 cairo-rs = { workspace = true }
 tinshell-window = { path = "../tinshell-window" }
 
+[dev-dependencies]
+tinshell-test-support = { path = "../tinshell-test-support" }
+
 [lints]
 workspace = true

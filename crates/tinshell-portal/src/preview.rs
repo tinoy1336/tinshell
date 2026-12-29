@@ -259,14 +259,8 @@ pub fn preview_glyph(path: &str) -> &'static str {
 mod tests {
     use super::*;
 
-    fn fixture(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "tinshell-portal-preview-{}-{name}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn fixture(name: &str) -> tinshell_test_support::TempDir {
+        tinshell_test_support::TempDir::new(&format!("portal-preview-{name}"))
     }
 
     #[test]
@@ -371,7 +365,6 @@ mod tests {
         assert!(preview.current_path.is_none());
         preview.follow(true, None);
         assert!(matches!(preview.content, PreviewContent::Empty));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -393,7 +386,6 @@ mod tests {
             rows.iter()
                 .any(|row| row.label == "note" && row.value == "animated — first frame shown")
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -458,6 +450,5 @@ mod tests {
         };
         preview.clear();
         assert!(second_weak.upgrade().is_none());
-        let _ = fs::remove_dir_all(dir);
     }
 }

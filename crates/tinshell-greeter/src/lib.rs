@@ -23,9 +23,6 @@ pub mod theme;
 pub mod wallpaper;
 pub mod window;
 
-#[cfg(test)]
-mod test_support;
-
 pub use app::GreeterApp;
 pub use auth::{
     AuthOutcome, LoginFlow, LoginStep, authenticate_lock, interpret_response, submit_lock_card,

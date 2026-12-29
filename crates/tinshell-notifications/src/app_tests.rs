@@ -1,12 +1,12 @@
 use super::*;
 use crate::notifd::{ClosedReason, DaemonSignal};
 use crate::persistence::MemoryPersistence;
-use crate::test_support::ShortTempDir;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tinshell_app::AppIdentity;
 use tinshell_app::localtime::now_ms;
 use tinshell_paths::{MapEnv, Paths};
+use tinshell_test_support::ShortTempDir;
 use tinshell_ui::{Key, Modifiers};
 
 fn test_env(name: &str) -> (AppEnv, PathBuf) {

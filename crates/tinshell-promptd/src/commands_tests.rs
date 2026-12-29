@@ -5,14 +5,12 @@ use crate::backend::{
 use crate::dialog::{ApprovePayload, ApproveResult, ChoicePayload, ConfirmPayload, FormPayload};
 use crate::state::{CacheProbePurpose, DialogState};
 use crate::system::ValidationResult;
-use crate::test_support::ShortTempDir;
 use crate::worker::{SystemDispatcher, WorkerResult};
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::os::unix::fs::PermissionsExt;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,10 +19,8 @@ use tinshell_app::{
     AppEnv, AppIdentity, KeyModifiers, Service, WindowApplication, WindowEvent, WindowId,
 };
 use tinshell_ipc::{Call, Reply};
-use tinshell_paths::{MapEnv, Paths};
+use tinshell_test_support::{ShortTempDir, TempDir};
 use tinshell_window::{SurfaceDimension, WindowKind};
-
-static COUNTER: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Debug, Default)]
 struct Calls {
@@ -150,47 +146,22 @@ impl SystemDispatcher for ManualDispatcher {
     }
 }
 
-fn promptd_home() -> (std::path::PathBuf, AppEnv) {
-    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!(
-        "tinshell-promptd-commands-{}-{n}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let env = MapEnv::new()
-        .with("HOME", dir.join("home").to_string_lossy())
-        .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
-        .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
-        .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
-        .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
-        .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
-        .with("TINSHELL_DEV", "1")
-        .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
-        .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
-        .with(
-            "TINSHELL_GREETER_DIR",
-            dir.join("greeter").to_string_lossy(),
-        )
-        .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
-        .with(
-            "TINSHELL_CRASH_LOG",
-            dir.join("crash.log").to_string_lossy(),
-        );
-    let paths = Paths::resolve(&env).unwrap();
+fn promptd_home() -> (TempDir, AppEnv) {
+    let dir = TempDir::new("promptd-commands");
+    let env = tinshell_test_support::paths_at(dir.path());
     let app_env = AppEnv {
         identity: AppIdentity::development("promptd", "promptd"),
-        paths,
+        paths: env,
     };
     (dir, app_env)
 }
 
-fn app_with(backend: FakeBackend) -> (Service<PromptdApp>, Rc<RefCell<Calls>>) {
+fn app_with(backend: FakeBackend) -> (Service<PromptdApp>, Rc<RefCell<Calls>>, TempDir) {
     let calls = backend.calls.clone();
-    let (_dir, env) = promptd_home();
+    let (dir, env) = promptd_home();
     let mut app = PromptdApp::mount(env, &[]).unwrap();
     app.set_backend(backend);
-    (app.service().unwrap(), calls)
+    (app.service().unwrap(), calls, dir)
 }
 
 fn call(service: &mut Service<PromptdApp>, argv: &[&str]) -> Reply {
@@ -278,7 +249,7 @@ fn registry_routes_and_closed_schema_reject_every_write() {
 
 #[test]
 fn askpass_defaults_prompt_and_returns_password() {
-    let (mut service, calls) = app_with(FakeBackend::default());
+    let (mut service, calls, _dir) = app_with(FakeBackend::default());
     assert_eq!(
         call(&mut service, &["promptd", "askpass"]),
         Reply::text("answer")
@@ -303,7 +274,7 @@ fn askpass_defaults_prompt_and_returns_password() {
 
 #[test]
 fn input_confirm_choice_form_reject_bad_payloads_and_map_cancel() {
-    let (mut service, calls) = app_with(FakeBackend::default());
+    let (mut service, calls, _dir) = app_with(FakeBackend::default());
     assert_eq!(
         call(&mut service, &["promptd", "input"]),
         Reply::error(ErrorKind::Usage, "usage: input <payload-b64>")
@@ -425,7 +396,7 @@ fn input_confirm_choice_form_reject_bad_payloads_and_map_cancel() {
 
 #[test]
 fn approve_decodes_payload_returns_envelope_and_validates_commands() {
-    let (mut service, calls) = app_with(FakeBackend {
+    let (mut service, calls, _dir) = app_with(FakeBackend {
         approve_result: Ok(ApproveResult::Approve {
             password_file: Some("/tmp/fixture".into()),
         }),
@@ -459,7 +430,7 @@ fn approve_decodes_payload_returns_envelope_and_validates_commands() {
 
 #[test]
 fn backend_failures_map_to_error_kinds_and_close_cancels() {
-    let (mut service, _) = app_with(FakeBackend {
+    let (mut service, _, _dir) = app_with(FakeBackend {
         ask_result: Err(PromptFailure::Cancelled),
         ..FakeBackend::default()
     });
@@ -467,7 +438,7 @@ fn backend_failures_map_to_error_kinds_and_close_cancels() {
         call(&mut service, &["promptd", "askpass", &b64("Password:")]),
         Reply::error(ErrorKind::Cancelled, "cancelled")
     );
-    let (mut service, _) = app_with(FakeBackend {
+    let (mut service, _, _dir) = app_with(FakeBackend {
         approve_result: Err(PromptFailure::Busy),
         ..FakeBackend::default()
     });
@@ -482,7 +453,7 @@ fn backend_failures_map_to_error_kinds_and_close_cancels() {
         ),
         Reply::error(ErrorKind::Busy, "busy: another prompt is open")
     );
-    let (mut service, _) = app_with(FakeBackend {
+    let (mut service, _, _dir) = app_with(FakeBackend {
         confirm_result: Err(PromptFailure::Unavailable("not ready".into())),
         ..FakeBackend::default()
     });
@@ -497,7 +468,7 @@ fn backend_failures_map_to_error_kinds_and_close_cancels() {
         call(&mut service, &["promptd", "close"]),
         Reply::text("closed")
     );
-    let (mut service, calls) = app_with(FakeBackend::default());
+    let (mut service, calls, _dir) = app_with(FakeBackend::default());
     assert_eq!(
         call(&mut service, &["promptd", "close"]),
         Reply::text("closed")
@@ -667,7 +638,6 @@ fn render_window_reuses_cached_frame_until_visual_state_changes() {
         .pointer_move(confirm);
     let _ = app.render_window("dialog", 0, 0, 1.0).unwrap();
     assert_eq!(app.render_builds(), 2);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -713,7 +683,6 @@ fn window_bindings_and_rendered_surface_match_logical_extent_at_2x() {
     assert_eq!(two_x.height(), (height * 2.0).round() as i32);
     assert_eq!(two_x.width(), one_x.width() * 2);
     assert_eq!(two_x.height(), one_x.height() * 2);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

@@ -3,13 +3,10 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use tinshell_ipc::protocol::{Call, Reply};
 use tinshell_ipc::{Request, send_call, send_request};
-
-static COUNTER: AtomicU32 = AtomicU32::new(0);
 
 const HOST: &str = env!("CARGO_BIN_EXE_tinshell-host");
 const MODE: &str = env!("CARGO_BIN_EXE_tinshell-mode");
@@ -21,16 +18,12 @@ const PALETTE: &str = env!("CARGO_BIN_EXE_tinshell-palette");
 const EMOJI: &str = env!("CARGO_BIN_EXE_tinshell-emoji");
 
 struct Scratch {
-    dir: PathBuf,
+    dir: tinshell_test_support::TempDir,
 }
 
 impl Scratch {
     fn new(name: &str) -> Self {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = PathBuf::from("/tmp/clare-scratch")
-            .join(format!("it-{name}-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = tinshell_test_support::TempDir::new(&format!("cli-{name}"));
         fs::create_dir_all(dir.join("run")).unwrap();
         fs::create_dir_all(dir.join("runroot")).unwrap();
         Self { dir }
@@ -94,12 +87,6 @@ impl Scratch {
             .stdin(Stdio::null())
             .output()
             .unwrap()
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 

@@ -22,9 +22,6 @@ pub mod service;
 pub mod session;
 pub mod timers;
 
-#[cfg(test)]
-mod test_support;
-
 pub use bridge::{
     BridgeError, DragStartRequest, WindowApplication, WindowBinding, WindowBridge, WindowPresenter,
     event_window,

@@ -52,14 +52,8 @@ impl SystemDispatcher for ManualDispatcher {
     }
 }
 
-fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "tinshell-promptd-backend-{name}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir(name: &str) -> tinshell_test_support::TempDir {
+    tinshell_test_support::TempDir::new(&format!("promptd-backend-{name}"))
 }
 
 fn key(keysym: Option<u32>, utf8: Option<&str>) -> WindowEvent {
@@ -93,9 +87,9 @@ fn modifier_key_events_do_not_insert_text_in_input_form_and_approve() {
     let modifiers = [0xffe1, 0xffe3, 0xffe5, 0xffe9, 0xffeb, 0xfe03];
     let dir = temp_dir("modifier-input");
     let mut backend = LivePromptBackend::with_dispatcher(
-        DialogState::with_home(dir.clone()),
+        DialogState::with_home(dir.path().to_path_buf()),
         Box::new(BackgroundDispatcher::new()),
-        dir.clone(),
+        dir.path().to_path_buf(),
     );
     assert_eq!(
         backend
@@ -125,13 +119,12 @@ fn modifier_key_events_do_not_insert_text_in_input_form_and_approve() {
     };
     assert!(!backend.handle_window_event(&release, 14));
     assert_eq!(backend.window_state().unwrap().entry.text(), "a");
-    let _ = std::fs::remove_dir_all(dir);
 
     let dir = temp_dir("modifier-form");
     let mut backend = LivePromptBackend::with_dispatcher(
-        DialogState::with_home(dir.clone()),
+        DialogState::with_home(dir.path().to_path_buf()),
         Box::new(BackgroundDispatcher::new()),
-        dir.clone(),
+        dir.path().to_path_buf(),
     );
     assert_eq!(
         backend
@@ -164,23 +157,21 @@ fn modifier_key_events_do_not_insert_text_in_input_form_and_approve() {
     let state = backend.window_state().unwrap();
     assert_eq!(state.form_fields[0].text(), "x");
     assert_eq!(state.form_fields[1].text(), "y");
-    let _ = std::fs::remove_dir_all(dir);
 
-    let (mut backend, dir, _jobs) = begin_approval("modifier-approve");
+    let (mut backend, _dir, _jobs) = begin_approval("modifier-approve");
     for keysym in modifiers {
         assert!(!backend.handle_window_event(&key(Some(keysym), None), 30));
     }
     assert_eq!(backend.window_state().unwrap().entry.text(), "fixture-pass");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn live_backend_applies_utf8_and_edit_keys_until_answer() {
     let dir = temp_dir("keys");
     let mut backend = LivePromptBackend::with_dispatcher(
-        DialogState::with_home(dir.clone()),
+        DialogState::with_home(dir.path().to_path_buf()),
         Box::new(BackgroundDispatcher::new()),
-        dir.clone(),
+        dir.path().to_path_buf(),
     );
     let step = backend
         .ask(PromptRequest {
@@ -201,16 +192,15 @@ fn live_backend_applies_utf8_and_edit_keys_until_answer() {
         backend.take_answer(),
         Some(Ok(PromptAnswer::Text("é".to_string())))
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn live_backend_routes_pointer_click_to_confirm_dialog() {
     let dir = temp_dir("pointer");
     let mut backend = LivePromptBackend::with_dispatcher(
-        DialogState::with_home(dir.clone()),
+        DialogState::with_home(dir.path().to_path_buf()),
         Box::new(BackgroundDispatcher::new()),
-        dir.clone(),
+        dir.path().to_path_buf(),
     );
     assert_eq!(
         backend
@@ -237,7 +227,6 @@ fn live_backend_routes_pointer_click_to_confirm_dialog() {
         20,
     ));
     assert_eq!(backend.take_answer(), Some(Ok(PromptAnswer::Confirmed)));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -245,9 +234,9 @@ fn live_backend_cache_watch_advances_through_tick_deadline() {
     let dir = temp_dir("watch");
     let (dispatcher, jobs) = ManualDispatcher::new();
     let mut backend = LivePromptBackend::with_dispatcher(
-        DialogState::with_home(dir.clone()),
+        DialogState::with_home(dir.path().to_path_buf()),
         Box::new(dispatcher),
-        dir.clone(),
+        dir.path().to_path_buf(),
     );
     let payload = ApprovePayload {
         title: None,
@@ -289,7 +278,6 @@ fn live_backend_cache_watch_advances_through_tick_deadline() {
         crate::system::CACHE_EXPIRED_NOTE
     );
     assert!(backend.window_state().unwrap().approve_error.is_some());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn approve_payload_without_cache() -> ApprovePayload {
@@ -305,13 +293,19 @@ fn approve_payload_without_cache() -> ApprovePayload {
     }
 }
 
-fn begin_approval(name: &str) -> (LivePromptBackend, PathBuf, Rc<RefCell<ManualJobs>>) {
+fn begin_approval(
+    name: &str,
+) -> (
+    LivePromptBackend,
+    tinshell_test_support::TempDir,
+    Rc<RefCell<ManualJobs>>,
+) {
     let dir = temp_dir(name);
     let (dispatcher, jobs) = ManualDispatcher::new();
     let mut backend = LivePromptBackend::with_dispatcher(
-        DialogState::with_home(dir.clone()),
+        DialogState::with_home(dir.path().to_path_buf()),
         Box::new(dispatcher),
-        dir.clone(),
+        dir.path().to_path_buf(),
     );
     assert_eq!(
         backend.approve(approve_payload_without_cache()).unwrap(),
@@ -325,7 +319,7 @@ fn begin_approval(name: &str) -> (LivePromptBackend, PathBuf, Rc<RefCell<ManualJ
 
 #[test]
 fn auth_only_pam_success_approves_and_wrong_password_counts_attempts() {
-    let (mut backend, dir, jobs) = begin_approval("auth-only-success");
+    let (mut backend, _dir, jobs) = begin_approval("auth-only-success");
     let enter = key(Some(0xff0d), Some("\r"));
     assert!(backend.handle_window_event(&enter, 100));
     let job = jobs.borrow().validations[0];
@@ -348,9 +342,8 @@ fn auth_only_pam_success_approves_and_wrong_password_counts_attempts() {
         panic!("auth-only success must approve");
     };
     let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_dir_all(&dir);
 
-    let (mut backend, dir, jobs) = begin_approval("auth-only-wrong");
+    let (mut backend, _dir, jobs) = begin_approval("auth-only-wrong");
     for attempt in 1..=3u32 {
         let submit_time = 100 * u64::from(attempt);
         backend.handle_window_event(&enter, submit_time);
@@ -385,12 +378,11 @@ fn auth_only_pam_success_approves_and_wrong_password_counts_attempts() {
             attempts: 3,
         })))
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn validation_result_arriving_at_the_deadline_is_accepted() {
-    let (mut backend, dir, jobs) = begin_approval("deadline-boundary");
+    let (mut backend, _dir, jobs) = begin_approval("deadline-boundary");
     let enter = key(Some(0xff0d), Some("\r"));
     let started = 100;
     assert!(backend.handle_window_event(&enter, started));
@@ -416,12 +408,11 @@ fn validation_result_arriving_at_the_deadline_is_accepted() {
         panic!("result queued at the deadline must approve");
     };
     let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn stale_validation_result_from_timed_out_attempt_is_ignored_after_retry() {
-    let (mut backend, dir, jobs) = begin_approval("stale-retry");
+    let (mut backend, _dir, jobs) = begin_approval("stale-retry");
     let enter = key(Some(0xff0d), Some("\r"));
     assert!(backend.handle_window_event(&enter, 100));
     let first = jobs.borrow().validations[0];
@@ -459,12 +450,11 @@ fn stale_validation_result_from_timed_out_attempt_is_ignored_after_retry() {
     backend.tick(8_220).unwrap();
     assert_eq!(backend.window_state().unwrap().attempts, 2);
     assert_eq!(backend.take_answer(), None);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn rapid_keys_and_pointer_actions_are_ignored_while_validating() {
-    let (mut backend, dir, jobs) = begin_approval("locked-input");
+    let (mut backend, _dir, jobs) = begin_approval("locked-input");
     let enter = key(Some(0xff0d), Some("\r"));
     assert!(backend.handle_window_event(&enter, 100));
     let job = jobs.borrow().validations[0];
@@ -513,12 +503,11 @@ fn rapid_keys_and_pointer_actions_are_ignored_while_validating() {
     assert!(state.backspace());
     assert!(state.insert_char('x'));
     assert!(!state.entry_red_error);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn deadline_requests_redraw_only_for_visual_changes_and_timeout() {
-    let (mut backend, dir, _jobs) = begin_approval("deadline-redraw");
+    let (mut backend, _dir, _jobs) = begin_approval("deadline-redraw");
     backend.note_rendered();
     assert_eq!(backend.next_deadline_ms(), None);
     let enter = key(Some(0xff0d), Some("\r"));
@@ -530,7 +519,6 @@ fn deadline_requests_redraw_only_for_visual_changes_and_timeout() {
     assert_eq!(backend.next_deadline_ms(), Some(0));
     backend.note_rendered();
     assert_eq!(backend.next_deadline_ms(), Some(132));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -538,9 +526,9 @@ fn live_backend_validation_runs_off_loop_and_ignores_late_results() {
     let dir = temp_dir("async-validate");
     let (dispatcher, jobs) = ManualDispatcher::new();
     let mut backend = LivePromptBackend::with_dispatcher(
-        DialogState::with_home(dir.clone()),
+        DialogState::with_home(dir.path().to_path_buf()),
         Box::new(dispatcher),
-        dir.clone(),
+        dir.path().to_path_buf(),
     );
     let payload = ApprovePayload {
         title: None,
@@ -618,7 +606,6 @@ fn live_backend_validation_runs_off_loop_and_ignores_late_results() {
         0o600
     );
     let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn approve_with_success(
@@ -669,7 +656,7 @@ fn password_files_in(dir: &std::path::Path) -> Vec<PathBuf> {
 fn approved_password_file_is_owner_only_and_wrapper_unlinks_it() {
     let (mut backend, dir, jobs) = begin_approval("approval-unlink");
     let path = approve_with_success(&mut backend, &jobs);
-    assert_eq!(path.parent(), Some(dir.as_path()));
+    assert_eq!(path.parent(), Some(dir.path()));
     assert_eq!(
         std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
         0o700
@@ -688,7 +675,6 @@ fn approved_password_file_is_owner_only_and_wrapper_unlinks_it() {
     assert!(output.status.success());
     assert_eq!(output.stdout, b"fixture-pass\n");
     assert!(!path.exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -699,7 +685,6 @@ fn cancel_and_close_remove_outstanding_password_file() {
     backend.cancel();
     assert!(!path.exists());
     assert!(password_files_in(&dir).is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -715,7 +700,6 @@ fn validation_timeout_and_cancel_leave_no_password_files() {
     assert!(password_files_in(&dir).is_empty());
     backend.cancel();
     assert!(password_files_in(&dir).is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn open_scrolling_choice(backend: &mut LivePromptBackend) -> (Point, f64) {
@@ -755,9 +739,9 @@ fn scroll_choice_event(point: Point, kind: PointerKind) -> WindowEvent {
 fn touchpad_flick_glides_choice_scroll_and_wheel_stays_discrete() {
     let dir = temp_dir("choice-flick");
     let mut backend = LivePromptBackend::with_dispatcher(
-        DialogState::with_home(dir.clone()),
+        DialogState::with_home(dir.path().to_path_buf()),
         Box::new(BackgroundDispatcher::new()),
-        dir.clone(),
+        dir.path().to_path_buf(),
     );
     let (point, max_scroll) = open_scrolling_choice(&mut backend);
     let touchpad = |dy: f64, stop: bool, timestamp_ms: u64| {
@@ -801,16 +785,15 @@ fn touchpad_flick_glides_choice_scroll_and_wheel_stays_discrete() {
     assert!((stepped - before - 15.0).abs() < 1e-6);
     backend.tick(now + 116).unwrap();
     assert_eq!(backend.window_state().unwrap().choice_scroll, stepped);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn press_and_key_cancel_choice_flick_and_clamped_list_stops() {
     let dir = temp_dir("choice-flick-cancel");
     let mut backend = LivePromptBackend::with_dispatcher(
-        DialogState::with_home(dir.clone()),
+        DialogState::with_home(dir.path().to_path_buf()),
         Box::new(BackgroundDispatcher::new()),
-        dir.clone(),
+        dir.path().to_path_buf(),
     );
     let (point, _) = open_scrolling_choice(&mut backend);
     let start_glide = |backend: &mut LivePromptBackend, base: u64| {
@@ -865,5 +848,4 @@ fn press_and_key_cancel_choice_flick_and_clamped_list_stops() {
     assert!(clamped <= max + 1e-6);
     backend.note_rendered();
     assert_eq!(backend.next_deadline_ms(), None);
-    let _ = std::fs::remove_dir_all(dir);
 }

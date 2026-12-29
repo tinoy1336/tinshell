@@ -176,7 +176,7 @@ mod tests {
 
     use serde_json::json;
 
-    use crate::test_support::ShortTempDir;
+    use tinshell_test_support::ShortTempDir;
 
     #[test]
     fn client_exchanges_hello_request_and_reply() {

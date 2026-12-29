@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::bridge::{WindowApplication, WindowBinding, WindowBridge};
 use crate::event::{DragAction, OutputChange, OutputId, ServiceEvent, WindowEvent, WindowId};
-use crate::test_support::ShortTempDir;
 use serde_json::json;
+use tinshell_test_support::ShortTempDir;
 use tinshell_window::{SessionLockSpec, WindowSpec};
 
 #[test]

@@ -11,8 +11,5 @@ pub mod protocol;
 pub mod service;
 pub mod session;
 
-#[cfg(test)]
-mod test_support;
-
 pub use agent::{AgentError, AgentState, AuthOutcome, AuthorityClient};
 pub use app::{LAZY_START, PolkitApp, attach_service};

@@ -179,9 +179,9 @@ impl<S> Service<S> {
 mod tests {
     use super::*;
     use crate::commands::{CommandRegistry, ping};
-    use crate::test_support::ShortTempDir;
     use serde_json::json;
     use std::time::Duration;
+    use tinshell_test_support::ShortTempDir;
 
     struct State {
         value: i32,

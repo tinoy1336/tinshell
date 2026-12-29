@@ -1019,8 +1019,8 @@ mod tests {
     #![allow(clippy::field_reassign_with_default)]
     use super::*;
     use crate::chooser::{Filter, FilterRule, FilterRuleKind};
-    use crate::test_support::paths_at;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use tinshell_test_support::paths_at;
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 

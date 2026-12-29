@@ -694,10 +694,10 @@ impl PortalDbus {
 mod tests {
     use super::*;
     use crate::request::PortalBackend;
-    use crate::test_support::ShortTempDir;
     use std::process::{Child, Command, Stdio};
     use std::sync::mpsc;
     use tinshell_services::ServiceNames;
+    use tinshell_test_support::ShortTempDir;
 
     struct BusGuard {
         child: Child,

@@ -8,9 +8,6 @@ pub mod frame;
 pub mod protocol;
 pub mod router;
 
-#[cfg(test)]
-mod test_support;
-
 pub use client::{
     ClientError, DEBUG_FRAMES_MAX_SECONDS, DEBUG_FRAMES_TIMEOUT, PROMPTD_INTERACTIVE_COMMANDS,
     REQUEST_TIMEOUT, RequestTimeouts, SOCKET_TIMEOUT, exchange, is_debug_frames_request,

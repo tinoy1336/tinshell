@@ -68,6 +68,13 @@ paths, names or machine state.
   `/etc/greetd`, `/etc/pam.d/greetd`, `/usr/local/src/tinshell-splash`,
   `/usr/local/sbin/tinshell-boot-refresh` or shared `/tmp/tinshell-*` files.
   Fixtures use temporary directories and test overrides.
+- Rust tests use `tinshell-test-support` for isolated temporary directories and
+  environment mappings. Tests that would run `xdg-open`, `notify-send`,
+  `systemctl`, `wl-copy`, `wl-paste` or `hyprctl` stub the command on `PATH`,
+  inject a runner, or isolate `HOME`, `XDG_*` and runtime paths; tests never
+  connect to live runtime sockets under `/run/tinshell`, `/run/polkit` or
+  `/run/user`. `scripts/tests/check_test_isolation.py` flags literal direct
+  spawns and live socket connections in test code and script tests.
 - Internal runtime files (lazy loaded sets, restore claims, build stamps, caches
   and IPC runtime files) use `v2-` development names while developing.
 - Development deployments disable clipboard live capture and selection writes.
@@ -108,6 +115,7 @@ paths, names or machine state.
 | `tinshell-promptd` | Closed empty config schema, prompt payload models, dialog window for all prompt kinds, owner-only runtime approval-password files, PAM password validation for the process uid and command routes. |
 | `tinshell-polkit` | Polkit agent registration and helper socket conversation, checked bus framing, `unix-session` subject replies, command routes and service names. |
 | `tinshell-portal` | Portal FileChooser implementation, option model, save-name validation, deferred D-Bus replies, chooser window and command routes. |
+| `tinshell-test-support` | Dev-only test helper crate: `TempDir` creates a unique per-test directory under the process temporary root and removes it on drop; `ShortTempDir` uses a short `/tmp` root so Unix socket paths fit the `SUN_LEN` limit and removes it on drop; `isolated_env` and `paths_at` map `HOME`, `XDG_*`, `TMPDIR`, `TINSHELL_DEV=1` and `TINSHELL_*` directories under one test root. |
 
 ### Shared app runtime
 
@@ -832,7 +840,7 @@ whole reload and leaves the live config untouched.
 | `scripts/palette/pin.json`, `check-palette.sh`, `check-emoji.sh`, `check-boot-splash.sh` | Pinned palette inputs and external-data gates. |
 | `scripts/boot-splash/` | C boot splash source and `tinshell-boot-refresh` build step. |
 | `scripts/greeter/templates/` | Greetd config, greeter compositor config, handoff script, PAM stack and lock launcher. |
-| `scripts/tests/run.sh`, `test_scripts.sh`, `test_rules.py`, `test_tools.py`, `test_perf.py` | Static, dry-run and unit checks, including hostile snapshot manifest coverage in `test_tools.py`. |
+| `scripts/tests/run.sh`, `test_scripts.sh`, `check_test_isolation.py`, `test_rules.py`, `test_tools.py`, `test_perf.py` | Static, dry-run and unit checks, including the test isolation guard run first by `run.sh`, hostile snapshot manifest coverage and `TestIsolationGateTests` in `test_tools.py`. `check_test_isolation.py` scans Rust test files and inline `#[cfg(test)]` regions for direct spawns of `xdg-open`, `notify-send`, `systemctl`, `wl-copy`, `wl-paste` and `hyprctl` and literal live runtime socket connections, and scans shell and Python files under `scripts/tests/` for direct tool invocations; production code and stubbed command lines pass. The check is static and does not follow indirectly built command lines or production paths invoked with a real runner. |
 
 ### Hyprland fragments
 
@@ -2427,6 +2435,7 @@ cargo machete --with-metadata
 cargo llvm-cov --offline --workspace --lcov --output-path coverage/lcov.info
 cargo llvm-cov report --summary-only
 bash scripts/check-scripts.sh
+python3 -B scripts/tests/check_test_isolation.py
 bash scripts/tests/run.sh
 python3 scripts/check-paths.py
 bash scripts/check-hypr-rules.sh --target /tmp/tinshell-rules-check
@@ -2455,6 +2464,14 @@ stale allowlist entries. Development builds use `[profile.dev] debug =
 shellcheck in bounded parallel batches of eight with deterministic script-order
 reporting; and `scripts/build_stamp.py` also stamps `.cargo/config.toml` and the
 invoking user's cargo config as `user-cargo-config.toml` when present.
+
+`scripts/tests/run.sh` runs `scripts/tests/check_test_isolation.py` before the
+shell script checks and Python unit tests. The same isolation guard can be
+invoked directly as `python3 -B scripts/tests/check_test_isolation.py` and exits
+non-zero on a finding. `tinshell-test-support` is a dev-only workspace member
+used through `dev-dependencies`; crates reuse its `TempDir`, `ShortTempDir`,
+`isolated_env` and `paths_at` helpers for test directories and environment
+mappings.
 
 `scripts/check-palette.sh` runs `tinshell-palette` from `TINSHELL_BIN_DIR`,
 target/release or target/debug; it exits 2 when no binary exists.

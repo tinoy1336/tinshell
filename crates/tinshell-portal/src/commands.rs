@@ -29,7 +29,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tinshell-portal-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let paths = crate::test_support::paths_at(&dir);
+        let paths = tinshell_test_support::paths_at(&dir);
         PortalApp::mount(
             tinshell_app::AppEnv {
                 identity: tinshell_app::AppIdentity::development("portal", "portal"),

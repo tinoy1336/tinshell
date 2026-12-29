@@ -7,15 +7,10 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use tinshell_test_support::TempDir;
 
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-    fn fixture() -> PathBuf {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let root =
-            std::env::temp_dir().join(format!("tinshell-promptd-path-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+    fn fixture() -> TempDir {
+        let root = TempDir::new("promptd-path");
         fs::create_dir_all(root.join("Alpha")).unwrap();
         fs::create_dir_all(root.join("beta")).unwrap();
         fs::write(root.join("apple.txt"), b"a").unwrap();
@@ -46,7 +41,6 @@ mod tests {
         assert_eq!(lower[0].name, "Alpha");
         let all = complete_path(&format!("{}/", root.display()), &root, 12);
         assert!(all.iter().all(|entry| !entry.name.starts_with('.')));
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -61,13 +55,12 @@ mod tests {
                 .iter()
                 .all(|entry| entry.name.starts_with('a'))
         );
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn tab_cycles_and_accept_descends_into_directory() {
         let root = fixture();
-        let mut autofill = PathAutofill::new(root.clone());
+        let mut autofill = PathAutofill::new(root.path().to_path_buf());
         autofill.set_enabled(true);
         let input = format!("{}/", root.display());
         let first = autofill.on_tab(&input, false).unwrap();
@@ -86,13 +79,12 @@ mod tests {
         assert!(autofill.on_tab(&accepted.text, false).is_none());
         autofill.on_input("ordinary word");
         assert!(autofill.on_tab("ordinary word", false).is_none());
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn pattern_preview_treats_match_as_ghost() {
         let root = fixture();
-        let mut autofill = PathAutofill::new(root.clone());
+        let mut autofill = PathAutofill::new(root.path().to_path_buf());
         autofill.set_enabled(true);
         let input = format!("{}/a*", root.display());
         let preview = autofill.on_tab(&input, false).unwrap();
@@ -101,7 +93,6 @@ mod tests {
         assert!(preview.text.ends_with("apple.txt") || preview.text.ends_with("avocado.md"));
         let accepted = autofill.on_accept(&preview.text).unwrap();
         assert_eq!(accepted.text, preview.text);
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use tinshell_applets::{Backend, BackendUpdate};
 use tinshell_ipc::applets::{AppletError, AppletErrorKind};
 
 use super::*;
-use crate::test_support::ShortTempDir;
+use tinshell_test_support::ShortTempDir;
 
 fn test_env() -> (AppEnv, ShortTempDir) {
     let dir = ShortTempDir::new("gstrip");

@@ -699,7 +699,7 @@ mod tests {
 
     use super::*;
     use crate::domains::{Domain, unknown};
-    use crate::test_support::ShortTempDir;
+    use tinshell_test_support::ShortTempDir;
 
     struct EchoDomain;
 

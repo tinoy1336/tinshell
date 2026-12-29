@@ -22,7 +22,7 @@ fn fixture(name: &str) -> (Paths, std::path::PathBuf, std::path::PathBuf) {
     std::fs::create_dir_all(home.join("Documents")).unwrap();
     std::fs::write(home.join("alpha.txt"), b"hello").unwrap();
     std::fs::write(home.join("photo.png"), b"pngdata").unwrap();
-    let paths = crate::test_support::paths_at(&dir);
+    let paths = tinshell_test_support::paths_at(&dir);
     (paths, dir, home)
 }
 
