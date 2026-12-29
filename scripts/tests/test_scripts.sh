@@ -461,6 +461,7 @@ fi
 cat >"$client_tmp/fake-palette" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$FAKE_LOG"
+printf 'palette:%s\n' "${COLOURWAY_PALETTE:-$HOME/.config/colourway/palette.json}" >>"$FAKE_LOG"
 exit "${FAKE_RC:-0}"
 EOF
 cat >"$client_tmp/fake-emoji" <<'EOF'
@@ -484,6 +485,20 @@ TINSHELL_PALETTE_BIN="$client_tmp/missing-palette" "$scripts/check-palette.sh" >
 rc=$?
 set -e
 assert_eq "2" "$rc" "palette missing binary exit"
+: >"$client_tmp/gate.log"
+env -u COLOURWAY_PALETTE HOME="$client_tmp/empty-home" \
+  TINSHELL_PALETTE_BIN="$client_tmp/fake-palette" FAKE_LOG="$client_tmp/gate.log" \
+  "$scripts/check-palette.sh" >/dev/null
+assert_contains "$(cat "$client_tmp/gate.log")" "palette:$scripts/palette/palette.json" \
+  "palette committed fallback"
+: >"$client_tmp/gate.log"
+mkdir -p "$client_tmp/user-home/.config/colourway"
+printf '{}\n' >"$client_tmp/user-home/.config/colourway/palette.json"
+env -u COLOURWAY_PALETTE HOME="$client_tmp/user-home" \
+  TINSHELL_PALETTE_BIN="$client_tmp/fake-palette" FAKE_LOG="$client_tmp/gate.log" \
+  "$scripts/check-palette.sh" >/dev/null
+assert_contains "$(cat "$client_tmp/gate.log")" \
+  "palette:$client_tmp/user-home/.config/colourway/palette.json" "palette home preference"
 printf 'emoji\n' >"$client_tmp/emoji.txt"
 : >"$client_tmp/gate.log"
 TINSHELL_EMOJI_BIN="$client_tmp/fake-emoji" FAKE_LOG="$client_tmp/gate.log" \

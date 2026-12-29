@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import subprocess
@@ -699,6 +700,11 @@ class TestIsolationGateTests(unittest.TestCase):
 
 
 class PalettePinTests(unittest.TestCase):
+    def test_committed_palette_matches_pin_digest(self):
+        pin = json.loads((SCRIPTS / "palette" / "pin.json").read_text(encoding="utf-8"))
+        palette = (SCRIPTS / "palette" / "palette.json").read_bytes()
+        self.assertEqual(hashlib.sha256(palette).hexdigest(), pin["palette"]["sha256"])
+
     def test_pin_check_accepts_repo_pin_and_rejects_bad_shapes(self):
         pin = SCRIPTS / "palette" / "pin.json"
         good = run([sys.executable, str(SCRIPTS / "lib" / "palette_pin_check.py"), str(pin)])

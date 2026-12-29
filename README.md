@@ -68,7 +68,9 @@ bash scripts/check-builds.sh --dry-run
 bash scripts/check-palette.sh
 ```
 
-`scripts/check-palette.sh` needs a built `tinshell-palette` binary.
+`scripts/check-palette.sh` needs a built `tinshell-palette` binary. It reads
+`COLOURWAY_PALETTE` or the user's palette config, and falls back to the committed
+`scripts/palette/palette.json` copy when neither exists.
 `scripts/check-emoji.sh` and `scripts/check-boot-splash.sh` are optional gates
 that need external inputs; `scripts/check-boot-splash.sh --installed` also
 checks installed boot files.

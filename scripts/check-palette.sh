@@ -22,6 +22,14 @@ if ! python3 "$dir/lib/palette_pin_check.py" "$pin"; then
   exit 2
 fi
 
+# Fall back to the committed pinned palette copy when the invoking home has
+# none, so clean runners can verify carriers without a user palette config.
+if [ -z "${COLOURWAY_PALETTE:-}" ]; then
+  if [ -z "${HOME:-}" ] || [ ! -e "$HOME/.config/colourway/palette.json" ]; then
+    export COLOURWAY_PALETTE="$dir/palette/palette.json"
+  fi
+fi
+
 binary="${TINSHELL_PALETTE_BIN:-}"
 if [ -z "$binary" ]; then
   root="$(cd -- "$dir/.." && pwd)"

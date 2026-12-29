@@ -837,7 +837,7 @@ whole reload and leaves the live config untouched.
 | `scripts/switchover.sh`, `snapshot.py` | Reversible installed-file switchover. `plan` lists targets, `apply` preflights root install then snapshots and installs, `rollback` restores files, symlinks, modes, mtimes and created-directory state from the manifest. `snapshot.py restore` requires the trusted `--path` target allowlist and `--link-root` roots for absolute symlinks; it validates backup-directory, manifest and blob ownership, permissions, regular-file and no-symlink status, entry, blob and created-directory containment, symlink targets and file modes before any write or delete. Snapshot creation writes owner-only blobs and manifest with `O_EXCL\|O_NOFOLLOW` and refuses symlinked backup paths. |
 | `scripts/dev-env.sh` | Runs a command with `TINSHELL_DEV=1`, isolated XDG directories, distinct instance name, isolated crash and debug logs, and the tree route map. |
 | `scripts/build-all.sh`, `build_stamp.py`, `check-builds.sh`, `check-scripts.sh`, `check-paths.py` | Build, source stamp, binary and path gates. |
-| `scripts/palette/pin.json`, `check-palette.sh`, `check-emoji.sh`, `check-boot-splash.sh` | Pinned palette inputs and external-data gates. |
+| `scripts/palette/pin.json`, `scripts/palette/palette.json`, `check-palette.sh`, `check-emoji.sh`, `check-boot-splash.sh` | Pinned palette inputs and external-data gates. |
 | `scripts/boot-splash/` | C boot splash source and `tinshell-boot-refresh` build step. |
 | `scripts/greeter/templates/` | Greetd config, greeter compositor config, handoff script, PAM stack and lock launcher. |
 | `scripts/tests/run.sh`, `test_scripts.sh`, `check_test_isolation.py`, `test_rules.py`, `test_tools.py`, `test_perf.py` | Static, dry-run and unit checks, including the test isolation guard run first by `run.sh`, hostile snapshot manifest coverage and `TestIsolationGateTests` in `test_tools.py`. `check_test_isolation.py` scans Rust test files and inline `#[cfg(test)]` regions for direct spawns of `xdg-open`, `notify-send`, `systemctl`, `wl-copy`, `wl-paste` and `hyprctl` and literal live runtime socket connections, and scans shell and Python files under `scripts/tests/` for direct tool invocations; production code and stubbed command lines pass. The check is static and does not follow indirectly built command lines or production paths invoked with a real runner. |
@@ -877,10 +877,14 @@ exists.
 ### Palette, emoji and boot splash
 
 - `scripts/palette/pin.json` pins the renderer package, palette repository,
-  revision and digest. `scripts/check-palette.sh` validates the pin, runs
-  `tinshell-palette` and preserves exit codes 0, 1 and 2. `tinshell-palette
-  write` writes `theme.css`, `tokens.rs` and both carrier records under
-  `crates/tinshell-cli/assets/palette/` or `TINSHELL_PALETTE_CARRIER_DIR`.
+  revision and digest, and `scripts/palette/palette.json` is the committed
+  palette document matching that digest. `scripts/check-palette.sh` validates the
+  pin, runs `tinshell-palette` and preserves exit codes 0, 1 and 2. Without
+  `COLOURWAY_PALETTE` and with no user palette config in `HOME`, the gate passes
+  the committed copy through `COLOURWAY_PALETTE`, so clean runners work offline.
+  `tinshell-palette write` writes `theme.css`, `tokens.rs` and both carrier
+  records under `crates/tinshell-cli/assets/palette/` or
+  `TINSHELL_PALETTE_CARRIER_DIR`.
 - `scripts/check-emoji.sh` validates inputs, runs `tinshell-emoji` and preserves
   exit codes 0, 1 and 2; it exits 2 when its external Unicode emoji source
   inputs are absent.
