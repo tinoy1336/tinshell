@@ -325,7 +325,7 @@ pub struct DockApp {
     pub output_origin: (i32, i32),
     pub pending_capture: Option<PendingCapture>,
     pub capture_active: bool,
-    pub pending_hide_show: Option<u64>,
+    pub pending_overflow_transition: Option<crate::state::OverflowMode>,
     pub notify_command: PathBuf,
     pub route_command: PathBuf,
     pub(crate) wl_copy_command: PathBuf,
@@ -433,7 +433,7 @@ impl DockApp {
             output_origin: (0, 0),
             pending_capture: None,
             capture_active: false,
-            pending_hide_show: None,
+            pending_overflow_transition: None,
             notify_command: PathBuf::from("notify-send"),
             route_command: PathBuf::from("tinshell-route"),
             wl_copy_command: PathBuf::from("wl-copy"),
@@ -519,32 +519,39 @@ impl DockApp {
     pub fn opacity(&self, now_ms: f64) -> f64 {
         self.fade.sample(now_ms)
     }
-    /// Queue the hide -> show transition. Persist show immediately; while the
-    /// overflow panel or reveal fan is still open, leave the dock interactive so
-    /// the user's normal close path can settle it before motion starts.
-    pub(super) fn begin_hide_show_request(&mut self, now_ms: u64) {
-        self.state
-            .set_overflow_mode_value(crate::state::OverflowMode::Show);
-        if self.row.is_hide_show_transitioning() || self.pending_hide_show.is_some() {
+    /// Queue an overflow mode transition. Persist the target
+    /// immediately; while the overflow panel or reveal fan is still open, leave
+    /// the dock interactive so the normal close path can settle before motion.
+    pub(super) fn begin_overflow_transition_request(
+        &mut self,
+        mode: crate::state::OverflowMode,
+        now_ms: u64,
+    ) {
+        self.state.set_overflow_mode_value(mode);
+        if self.row.is_overflow_transitioning() || self.pending_overflow_transition.is_some() {
             return;
         }
         if self.overflow_panel_busy() || self.row.is_revealed() || self.row.is_revealing() {
-            self.pending_hide_show = Some(now_ms);
+            self.pending_overflow_transition = Some(mode);
             self.scene_dirty = true;
             self.deadline_cache = Some(0);
             return;
         }
-        self.start_hide_show_motion(now_ms);
+        self.start_overflow_transition_motion(mode, now_ms);
     }
-    /// Start the hide -> show motion and interaction block once the overflow
+    /// Start the transition motion and interaction block once the overflow
     /// applet is closed and settled.
-    pub(super) fn start_hide_show_motion(&mut self, now_ms: u64) {
+    pub(super) fn start_overflow_transition_motion(
+        &mut self,
+        mode: crate::state::OverflowMode,
+        now_ms: u64,
+    ) {
         let now = now_ms as f64;
-        self.pending_hide_show = None;
-        let started = self.row.begin_hide_show_transition(now);
-        if started || self.row.is_hide_show_transitioning() {
+        self.pending_overflow_transition = None;
+        let started = self.row.begin_overflow_transition(mode, now);
+        if started || self.row.is_overflow_transitioning() {
             self.row.set_interaction_blocked(true);
-            self.clear_input_for_hide_show(now);
+            self.clear_input_for_transition(now);
             if self.menus.open.is_some() {
                 self.close_menu(now_ms);
             }
@@ -562,6 +569,7 @@ impl DockApp {
         }
         self.scene_dirty = true;
         self.deadline_cache = Some(0);
+        self.sync_applet_visibility();
         self.refresh_live_samples();
     }
     pub(super) fn overflow_panel_busy(&self) -> bool {
@@ -569,7 +577,7 @@ impl DockApp {
             || self.live.is_closing(APPLET_OVERFLOW)
             || self.row.is_overflow_panel_open()
     }
-    fn clear_input_for_hide_show(&mut self, now: f64) {
+    pub(super) fn clear_input_for_transition(&mut self, now: f64) {
         self.clear_hover_state(now);
         self.router.cancel_enter_open();
         self.router.forget_pointer();
@@ -585,8 +593,27 @@ impl DockApp {
         self.clock.panel_toggled = false;
         self.clock.cursor_in_overflow = false;
     }
-    pub(super) fn interrupt_hide_show(&mut self, now: f64) {
-        self.pending_hide_show = None;
+    /// Clear input state and close any open menu when a visibility
+    /// transition starts blocking the dock.
+    pub(super) fn lock_input_for_visibility_transition(
+        &mut self,
+        was_transitioning: bool,
+        now: f64,
+    ) {
+        if was_transitioning || !self.row.is_overflow_transitioning() {
+            return;
+        }
+        self.clear_input_for_transition(now);
+        if self.menus.open.is_some() {
+            self.close_menu(self.host_now_ms);
+        }
+    }
+    pub(super) fn interrupt_overflow_transition(&mut self, now: f64) {
+        let target = self
+            .pending_overflow_transition
+            .or_else(|| self.row.overflow_transition_target())
+            .unwrap_or(self.row.mode());
+        self.pending_overflow_transition = None;
         if self.live.panel_open(APPLET_OVERFLOW) || self.row.is_overflow_panel_open() {
             if self.panel_hub.current() == Some(APPLET_OVERFLOW) {
                 self.panel_hub.close_open_panel();
@@ -595,29 +622,27 @@ impl DockApp {
             self.live.clear_panel(APPLET_OVERFLOW, now, &config);
             self.finalize_overflow_close(now);
         }
-        self.row.settle_to_show_settled();
+        self.row.settle_to_mode_settled(target);
         self.scene_dirty = true;
         self.deadline_cache = Some(0);
+        self.sync_applet_visibility();
         self.refresh_live_samples();
     }
-    pub(super) fn advance_pending_hide_show(&mut self, now: f64) {
-        if self.pending_hide_show.is_none() {
+    pub(super) fn advance_pending_overflow_transition(&mut self, now: f64) {
+        let Some(target) = self.pending_overflow_transition else {
             return;
-        }
-        if self.row.is_hide_show_transitioning()
-            || self.state.overflow_mode_value() != crate::state::OverflowMode::Show
+        };
+        if self.row.is_overflow_transitioning()
+            || self.state.overflow_mode_value() != target
+            || self.row.mode() == target
         {
-            self.pending_hide_show = None;
-            return;
-        }
-        if self.row.mode() == crate::state::OverflowMode::Show {
-            self.pending_hide_show = None;
+            self.pending_overflow_transition = None;
             return;
         }
         if self.overflow_panel_busy() || self.row.is_revealed() || self.row.is_revealing() {
             return;
         }
-        self.start_hide_show_motion(now.max(0.0).round() as u64);
+        self.start_overflow_transition_motion(target, now.max(0.0).round() as u64);
     }
     /// Restart the map fade-in from the current opacity.
     pub fn fade_in(&mut self, now_ms: f64) {
@@ -638,8 +663,8 @@ impl DockApp {
     /// Re-read the typed config view after a live mutation and keep the row in
     /// step with it.
     pub fn sync_config(&mut self) {
-        if self.pending_hide_show.is_some() || self.row.is_hide_show_transitioning() {
-            self.interrupt_hide_show(self.host_now_ms as f64);
+        if self.pending_overflow_transition.is_some() || self.row.is_overflow_transitioning() {
+            self.interrupt_overflow_transition(self.host_now_ms as f64);
         }
         self.deadline_cache = Some(0);
         self.bindings_revision = self.bindings_revision.wrapping_add(1);
@@ -885,7 +910,7 @@ impl DockApp {
     }
     /// Rebuild the row model at the persisted placement and overflow mode.
     pub fn rebuild_row(&mut self) {
-        self.pending_hide_show = None;
+        self.pending_overflow_transition = None;
         let position = self.state.position();
         let mode = self.state.overflow_mode_value();
         let typed_config = DockConfig::from_store(&self.config);
@@ -909,8 +934,8 @@ impl DockApp {
     }
     /// Update the monitor size used by row offsets and snap geometry.
     pub fn set_screen_size(&mut self, width: f64, height: f64) {
-        if self.pending_hide_show.is_some() || self.row.is_hide_show_transitioning() {
-            self.interrupt_hide_show(self.host_now_ms as f64);
+        if self.pending_overflow_transition.is_some() || self.row.is_overflow_transitioning() {
+            self.interrupt_overflow_transition(self.host_now_ms as f64);
         }
         self.screen_size = (width, height);
         self.row.set_screen_size(width, height);
@@ -948,8 +973,8 @@ impl DockApp {
     /// Apply the row's overflow mode and persist it, settling immediately.
     pub fn apply_overflow_mode(&mut self, mode: crate::state::OverflowMode) {
         let now = self.host_now_ms as f64;
-        if self.pending_hide_show.is_some() || self.row.is_hide_show_transitioning() {
-            self.interrupt_hide_show(now);
+        if self.pending_overflow_transition.is_some() || self.row.is_overflow_transitioning() {
+            self.interrupt_overflow_transition(now);
         }
         let exited_move = self.row.is_move_mode();
         if exited_move {
@@ -958,6 +983,7 @@ impl DockApp {
         self.row.set_mode(mode, now);
         self.row.settle_animations();
         self.state.set_overflow_mode_value(mode);
+        self.sync_applet_visibility();
         let _ = self.router.settle_band(&self.row, &self.typed_config, now);
         if exited_move || matches!(mode, crate::state::OverflowMode::Show) {
             self.scene_dirty = true;
@@ -968,23 +994,27 @@ impl DockApp {
     /// Apply an overflow mode change with the animated transition.
     pub fn apply_overflow_mode_at(&mut self, mode: crate::state::OverflowMode, now_ms: u64) {
         let now = now_ms as f64;
-        if self.row.is_hide_show_transitioning() {
-            if mode == crate::state::OverflowMode::Show {
+        if self.row.is_overflow_transitioning() {
+            let target = self
+                .row
+                .overflow_transition_target()
+                .unwrap_or(self.row.mode());
+            if mode == target {
                 self.state.set_overflow_mode_value(mode);
                 return;
             }
-            self.interrupt_hide_show(now);
+            self.interrupt_overflow_transition(now);
             if self.row.mode() == mode {
                 self.state.set_overflow_mode_value(mode);
                 let _ = self.router.settle_band(&self.row, &self.typed_config, now);
                 return;
             }
-        } else if self.pending_hide_show.is_some() {
-            if mode == crate::state::OverflowMode::Show {
+        } else if let Some(pending) = self.pending_overflow_transition {
+            if mode == pending {
                 self.state.set_overflow_mode_value(mode);
                 return;
             }
-            self.pending_hide_show = None;
+            self.pending_overflow_transition = None;
             self.scene_dirty = true;
             self.deadline_cache = Some(0);
         }
@@ -992,11 +1022,10 @@ impl DockApp {
         if exited_move {
             self.cancel_move_mode(now_ms);
         }
-        if self.row.mode() == crate::state::OverflowMode::Hide
-            && mode == crate::state::OverflowMode::Show
-            && !self.row.is_move_mode()
+        if !self.row.is_move_mode()
+            && crate::row::is_overflow_transition_pair(self.row.mode(), mode)
         {
-            self.begin_hide_show_request(now_ms);
+            self.begin_overflow_transition_request(mode, now_ms);
             return;
         }
         self.row.set_mode(mode, now);

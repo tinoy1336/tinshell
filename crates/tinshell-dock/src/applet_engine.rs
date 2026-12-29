@@ -590,6 +590,7 @@ impl AppletEngine {
     /// Hide applets the session scope cannot show and mirror the dock's live
     /// visibility rules for supported applets.
     pub fn sync_visibility(&mut self) {
+        let was_blocked = self.row.blocks_interaction();
         let media_shown = !self.models.media.hidden && !self.models.media.no_player;
         let visible: Vec<(String, bool)> = self
             .row
@@ -616,6 +617,10 @@ impl AppletEngine {
         for (key, shown) in visible {
             self.row.set_applet_hidden(&key, !shown);
         }
+        let now = self.now_ms as f64;
+        self.row.flush_deferred_visibility_movement(now);
+        self.lock_input_for_transition(was_blocked, now);
+        self.sync_activity_visibility();
         self.sync_panel_growths();
         self.router
             .recompute_band(&self.row, &self.config, self.now_ms as f64);
@@ -628,13 +633,32 @@ impl AppletEngine {
         }
     }
 
+    fn lock_input_for_transition(&mut self, was_blocked: bool, now: f64) {
+        if was_blocked || !self.row.blocks_interaction() {
+            return;
+        }
+        self.router.clear_hover_target();
+        self.router.cancel_enter_open();
+        self.router.forget_pointer();
+        self.router.clear_touch_press();
+        self.touch_holds.clear();
+        self.panel_auto_close.set_touch_held(false, now);
+        self.panel_auto_close
+            .set_panel_state(false, PanelOrigin::Pointer, now);
+        self.models.pointer_drag = None;
+        self.press_handled = false;
+    }
+
+    fn sync_activity_visibility(&mut self) {
+        self.live.sync_activity_visibility(&self.row);
+        self.models.sync_activity_visibility(&self.row);
+    }
+
     fn active_panel_visible(&self) -> bool {
         let Some(name) = self.panel_hub.current() else {
             return true;
         };
-        self.row
-            .entry(name)
-            .is_some_and(|entry| !entry.hidden && (!entry.suppressed || entry.appear > 0.001))
+        self.row.entry(name).is_some_and(|entry| !entry.hidden)
     }
 
     pub fn sync_panel_growths(&mut self) {
@@ -759,8 +783,10 @@ impl AppletEngine {
         self.ensure_initialized(now_ms);
         self.set_clock(now_ms);
         let now = now_ms as f64;
+        self.row.advance_visibility_timers(now);
         let mut changed = self.flush_due_live_commits(now_ms);
         changed |= self.poll(now_ms);
+        self.sync_visibility();
         let live_active = self.live.applets.values().any(|applet| {
             applet.readout_until_ms.is_some()
                 || applet.face_fade.is_animating()
@@ -796,19 +822,7 @@ impl AppletEngine {
                 .slider
                 .release_settle_hold(now, &self.config);
         }
-        self.models.performance.visible = self
-            .row
-            .entry(APPLET_PERFORMANCE)
-            .is_none_or(|entry| !entry.hidden);
-        self.models.battery.visible = self
-            .row
-            .entry(APPLET_BATTERY)
-            .is_none_or(|entry| !entry.hidden);
-        let media_visible = self
-            .row
-            .entry(APPLET_MEDIA)
-            .is_some_and(|entry| !entry.hidden && (!entry.suppressed || entry.appear > 0.001));
-        self.models.media.visible = media_visible;
+        self.sync_activity_visibility();
         self.models.media.panel_open = self.live.panel_open(APPLET_MEDIA);
         self.models.open_panel = self.live.active_panel_name();
         let animation_due = self
@@ -969,6 +983,9 @@ impl AppletEngine {
     /// Pointer entered the strip surface. Returns whether the pointer is over
     /// a strip target or an open strip panel.
     pub fn pointer_enter(&mut self, x: f64, y: f64, now_ms: u64) -> bool {
+        if self.row.blocks_interaction() {
+            return false;
+        }
         let (lx, ly) = self.local_point(x, y);
         let name = self.router.hit(&self.row, &self.config, lx, ly);
         self.router.last_pointer = Some((lx, ly));
@@ -1001,6 +1018,9 @@ impl AppletEngine {
     /// Pointer moved over the strip surface. Returns whether the strip handled
     /// the move (over an applet, an open panel or an active drag).
     pub fn pointer_move(&mut self, x: f64, y: f64, now_ms: u64) -> bool {
+        if self.row.blocks_interaction() {
+            return false;
+        }
         let (lx, ly) = self.local_point(x, y);
         if self.models.pointer_drag.is_some() {
             self.update_panel_drag(x, y, now_ms as f64);
@@ -1032,6 +1052,9 @@ impl AppletEngine {
 
     /// Pointer left the strip surface.
     pub fn pointer_leave(&mut self, now_ms: u64) {
+        if self.row.blocks_interaction() {
+            return;
+        }
         self.router.last_pointer = None;
         self.router.cancel_enter_open();
         if self.models.pointer_drag.is_some() {
@@ -1047,6 +1070,10 @@ impl AppletEngine {
 
     /// Pointer press over the strip. Returns whether the strip handled it.
     pub fn pointer_press(&mut self, x: f64, y: f64, from_touch: bool, now_ms: u64) -> bool {
+        if self.row.blocks_interaction() {
+            self.press_handled = false;
+            return false;
+        }
         let (lx, ly) = self.local_point(x, y);
         let hit = self.router.hit(&self.row, &self.config, lx, ly);
         let origin = if from_touch {
@@ -1078,6 +1105,10 @@ impl AppletEngine {
 
     /// Pointer release over the strip. Returns whether the strip handled it.
     pub fn pointer_release(&mut self, x: f64, y: f64, now_ms: u64) -> bool {
+        if self.row.blocks_interaction() {
+            self.press_handled = false;
+            return false;
+        }
         let handled = self.press_handled || self.models.pointer_drag.is_some();
         self.press_handled = false;
         if self.models.pointer_drag.is_some() {
@@ -1309,9 +1340,7 @@ impl AppletEngine {
     }
 
     pub fn applet_visible(&self, name: &str) -> bool {
-        self.row
-            .entry(name)
-            .is_some_and(|entry| !entry.hidden && (!entry.suppressed || entry.appear > 0.001))
+        self.row.entry(name).is_some_and(|entry| !entry.hidden)
     }
 
     pub fn visible_names(&self) -> Vec<String> {
@@ -1319,7 +1348,7 @@ impl AppletEngine {
             .row
             .entries()
             .iter()
-            .filter(|entry| !entry.hidden && (!entry.suppressed || entry.appear > 0.001))
+            .filter(|entry| !entry.hidden)
             .map(|entry| (entry.name.clone(), entry.slot))
             .collect();
         names.sort_by(|a, b| a.1.total_cmp(&b.1));

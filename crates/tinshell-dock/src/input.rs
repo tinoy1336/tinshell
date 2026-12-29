@@ -427,7 +427,7 @@ impl SurfaceRouter {
     }
 
     fn entry_visible(entry: &crate::row::RowEntry) -> bool {
-        !entry.hidden && !entry.suppressed && entry.appear > 0.001
+        !entry.hidden && !entry.suppressed
     }
 
     fn entry_capture_shape(
@@ -479,7 +479,7 @@ impl SurfaceRouter {
     /// backdrop renderer so the input band follows the visible capsule.
     fn strip_span(&self, row: &DockRow, config: &DockConfig) -> (f64, f64) {
         let icon_size = config.layout.icon_size;
-        if let Some((start, end)) = row.hide_show_pill_span() {
+        if let Some((start, end)) = row.transition_pill_span() {
             let a = (start - self.band_start).clamp(0.0, self.band_len);
             let b = (end - self.band_start).clamp(a, self.band_len);
             return (a, b - a);
@@ -487,7 +487,7 @@ impl SurfaceRouter {
         let mut start = f64::INFINITY;
         let mut end = f64::NEG_INFINITY;
         for entry in row.entries() {
-            if entry.hidden || (entry.suppressed && entry.appear <= 0.001) {
+            if entry.hidden {
                 continue;
             }
             let local = entry.slot - self.band_start;
@@ -1241,7 +1241,7 @@ mod tests {
         let mut slots: Vec<(String, f64)> = row
             .entries()
             .iter()
-            .filter(|entry| !entry.hidden && !entry.suppressed && entry.appear > 0.001)
+            .filter(|entry| !entry.hidden && !entry.suppressed)
             .map(|entry| (entry.name.clone(), entry.slot - router.band_start))
             .collect();
         slots.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -1955,7 +1955,6 @@ mod tests {
         let slots = visible_slots(&row, &router);
         let wifi_slot = slots.iter().find(|(name, _)| name == "wifi").unwrap().1;
         row.entry_mut("wifi").unwrap().suppressed = true;
-        row.entry_mut("wifi").unwrap().appear = 0.5;
         let input = router.input_region(&row, &config);
         for (dr, dg) in [
             (radius, radius),
@@ -1990,7 +1989,6 @@ mod tests {
             .unwrap()
             .1;
         row.entry_mut("workspaces").unwrap().hidden = true;
-        row.entry_mut("workspaces").unwrap().appear = 0.0;
         let input = router.input_region(&row, &config);
         let (x, y) = row_grow_point(&row, workspaces_slot + radius, flush + radius);
         assert!(input.contains(x as i32, y as i32));
@@ -2074,7 +2072,7 @@ mod tests {
         row.detach_panel("wifi");
 
         let cy = config.layout.pill_height - icon_size / 2.0;
-        row.entry_mut("wifi").unwrap().appear = 0.0;
+        row.entry_mut("wifi").unwrap().hidden = true;
         assert_eq!(router.hit(&row, &config, cx, cy), None);
         let (captured_hidden, hit_hidden) = router.capture_at(&row, &config, cx, cy);
         assert!(!captured_hidden);

@@ -343,7 +343,8 @@ impl DockApp {
         self.refresh_output();
     }
     pub fn handle_output_event(&mut self, event: OutputEvent) {
-        let interrupted = self.pending_hide_show.is_some() || self.row.is_hide_show_transitioning();
+        let interrupted =
+            self.pending_overflow_transition.is_some() || self.row.is_overflow_transitioning();
         match event.change {
             tinshell_app::event::OutputChange::Removed => {
                 self.outputs.remove(&event.output.id);
@@ -355,9 +356,9 @@ impl DockApp {
         self.select_output_if_needed();
         self.refresh_output();
         if interrupted
-            && (self.pending_hide_show.is_some() || self.row.is_hide_show_transitioning())
+            && (self.pending_overflow_transition.is_some() || self.row.is_overflow_transitioning())
         {
-            self.interrupt_hide_show(self.host_now_ms as f64);
+            self.interrupt_overflow_transition(self.host_now_ms as f64);
         }
     }
     fn select_output_if_needed(&mut self) {
@@ -445,9 +446,12 @@ impl DockApp {
             } => {
                 self.configured_windows.insert(*window);
                 if self.window_role(*window) == Some(DockWindowRole::Pill) {
-                    self.configured_pill_size = Some((*width, *height));
-                    let events = self.flush_deferred_pill_layout(now);
-                    self.apply_route_events(events, now);
+                    let expected = self.layer_specs()[0].wire_size();
+                    if (*width, *height) == expected {
+                        self.configured_pill_size = Some((*width, *height));
+                        let events = self.flush_deferred_pill_layout(now);
+                        self.apply_route_events(events, now);
+                    }
                 }
                 Vec::new()
             }

@@ -1,7 +1,5 @@
 use super::*;
-use crate::config::{
-    APPLET_BATTERY, APPLET_MEDIA, APPLET_OVERFLOW, APPLET_PERFORMANCE, APPLET_WORKSPACES,
-};
+use crate::config::{APPLET_BATTERY, APPLET_MEDIA, APPLET_OVERFLOW, APPLET_WORKSPACES};
 
 fn push_deadline(earliest: &mut Option<u64>, deadline: u64) {
     *earliest = Some(earliest.map_or(deadline, |current| current.min(deadline)));
@@ -122,6 +120,7 @@ impl DockApp {
     pub(super) fn clock_is_active(&self) -> bool {
         self.row.is_move_mode()
             || self.row.is_revealed()
+            || self.row.is_revealing()
             || self.clock.panel_toggled
             || self.clock.cursor_in_overflow
     }
@@ -156,6 +155,8 @@ impl DockApp {
         self.host_now_ms = now_ms;
         self.host_anchor = std::time::Instant::now();
         self.host_anchor_ms = now_ms;
+        self.row.advance_visibility_timers(now);
+        self.sync_applet_visibility();
         let capture_changed = self.tick_pending_capture(now_ms);
         let live_commits_changed = self.flush_due_live_commits(now_ms);
         self.tick_clock_state(now, now_ms, wall);
@@ -177,7 +178,7 @@ impl DockApp {
         let action = self.row.tick(now);
         let row_changed = !matches!(action, RowAction::None);
         self.apply_row_action(action, now);
-        self.advance_pending_hide_show(now);
+        self.advance_pending_overflow_transition(now);
         self.update_clock_readouts(now_ms);
         let settled = self.sync_model_visibility();
         self.apply_route_events(settled, now);
@@ -267,19 +268,7 @@ impl DockApp {
         live_closed
     }
     fn tick_models_and_actions(&mut self, now: f64, now_ms: u64, recording_before: bool) -> bool {
-        self.models.performance.visible = self
-            .row
-            .entry(APPLET_PERFORMANCE)
-            .is_none_or(|entry| !entry.hidden);
-        self.models.battery.visible = self
-            .row
-            .entry(APPLET_BATTERY)
-            .is_none_or(|entry| !entry.hidden);
-        let media_visible = self
-            .row
-            .entry(APPLET_MEDIA)
-            .is_some_and(|entry| !entry.hidden && (!entry.suppressed || entry.appear > 0.001));
-        self.models.media.visible = media_visible;
+        self.sync_applet_visibility();
         self.models.media.panel_open = self.live.panel_open(APPLET_MEDIA);
         self.models.open_panel = self.live.active_panel_name();
         let actions = self

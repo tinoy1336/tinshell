@@ -500,6 +500,7 @@ impl DockApp {
         match action {
             RowAction::None => {}
             RowAction::Collapse => {
+                let was_transitioning = self.row.is_overflow_transitioning();
                 let layout_pending = self.configured_pill_size.is_some()
                     && self.configured_pill_size != Some(self.layer_specs()[0].wire_size());
                 if layout_pending && self.row.has_pending_visible() {
@@ -507,6 +508,7 @@ impl DockApp {
                 } else {
                     self.row.complete_session(now_ms);
                 }
+                self.lock_input_for_visibility_transition(was_transitioning, now_ms);
                 self.refresh_allocation_band(now_ms, true);
                 let events = self
                     .router

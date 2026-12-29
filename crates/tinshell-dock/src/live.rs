@@ -743,6 +743,12 @@ impl LiveState {
     pub fn has_applet(&self, key: &str) -> bool {
         self.applets.contains_key(key)
     }
+    /// Gate live fades and readouts on the rendered row entry for each applet.
+    pub fn sync_activity_visibility(&mut self, row: &crate::row::DockRow) {
+        for (key, applet) in &mut self.applets {
+            applet.visible = row.applet_activity_visible(key);
+        }
+    }
 
     pub fn applet(&self, key: &str) -> Option<&LiveApplet> {
         self.applets.get(key)

@@ -751,6 +751,19 @@ impl WindowBridge {
         };
         match event {
             WindowEvent::Configure { width, height, .. } => {
+                let target = self
+                    .windows
+                    .get(&id)
+                    .and_then(|window| layer_dimensions(&window.spec));
+                let stale = target.is_some_and(|dimensions| {
+                    *width > 0 && *height > 0 && dimensions != (*width, *height)
+                });
+                if stale {
+                    if let Some(window) = self.windows.get_mut(&id) {
+                        window.awaiting_resize = true;
+                    }
+                    return Ok(true);
+                }
                 if let Some(window) = self.windows.get_mut(&id) {
                     if *width > 0 {
                         window.width = *width;

@@ -25,6 +25,8 @@ pub struct LiveModels {
     pub now_ms: f64,
     pub pointer_drag: Option<PanelPointer>,
     pub external: Option<Arc<dyn ExternalRunner>>,
+    /// Rendered row visibility per applet; drives visual animation and deadlines.
+    pub activity_visible: BTreeMap<String, bool>,
 }
 
 /// Active pointer or touch interaction on an open applet panel.
@@ -84,9 +86,26 @@ impl LiveModels {
             ..Self::default()
         }
     }
+    pub fn sync_activity_visibility(&mut self, row: &crate::row::DockRow) {
+        self.activity_visible.clear();
+        for name in row.applets() {
+            self.activity_visible
+                .insert(name.clone(), row.applet_activity_visible(name));
+        }
+        self.activity_visible.insert(
+            APPLET_OVERFLOW.to_string(),
+            row.applet_activity_visible(APPLET_OVERFLOW),
+        );
+        self.performance.visible = row.applet_activity_visible(APPLET_PERFORMANCE);
+        self.battery.visible = row.applet_activity_visible(APPLET_BATTERY);
+        self.media.visible = row.applet_activity_visible(APPLET_MEDIA);
+    }
     pub fn applet_visible(&self, key: &str) -> bool {
         if self.open_panel.as_deref() == Some(key) {
             return true;
+        }
+        if let Some(visible) = self.activity_visible.get(key) {
+            return *visible;
         }
         match key {
             APPLET_WIFI => !self.wifi.hidden,
@@ -553,7 +572,7 @@ impl LiveModels {
         self.tick_continuous_timers(config, now, vis);
         self.tick_battery_counter(now);
         self.tick_media_progress(now);
-        self.tick_media_seek(config, now, vis.media);
+        self.tick_media_seek(config, now);
         self.tick_wifi_scan(now, vis.wifi);
         self.tick_media_hide(now);
         self.tick_media_idle(config, now);
@@ -582,11 +601,8 @@ impl LiveModels {
     fn tick_media_progress(&mut self, now: f64) {
         // Media progress tick while playing. A closed ring updates on a
         // quantized slow cadence; an open panel animates smoothly.
-        let active = self.media.playing
-            && self.media.length_us > 0
-            && !self.media.hidden
-            && (self.media.visible || self.media.panel_open)
-            && self.applet_visible(APPLET_MEDIA);
+        let active =
+            self.media.playing && self.media.length_us > 0 && self.applet_visible(APPLET_MEDIA);
         let panel_changed = self.media.progress_panel_open != self.media.panel_open;
         self.media.progress_panel_open = self.media.panel_open;
         if !active {
@@ -608,15 +624,12 @@ impl LiveModels {
             self.media.progress_next_ms = Some(now + interval);
         }
     }
-    fn tick_media_seek(&mut self, config: &DockConfig, now: f64, visible: bool) {
+    fn tick_media_seek(&mut self, config: &DockConfig, now: f64) {
         // A skip sweep advances on frame deadlines while the media ring is painted.
         let Some(motion) = self.media.seek_motion else {
             return;
         };
-        let painted = visible
-            && !self.media.hidden
-            && (self.media.visible || self.media.panel_open)
-            && self.applet_visible(APPLET_MEDIA);
+        let painted = self.applet_visible(APPLET_MEDIA);
         if !painted || motion.is_complete(now) {
             self.media.seek_motion = None;
             return;
@@ -704,9 +717,7 @@ impl LiveModels {
         }
         if self.applet_visible(APPLET_MEDIA) {
             consider(self.media.progress_next_ms);
-            if !self.media.hidden && (self.media.visible || self.media.panel_open) {
-                consider(self.media.seek_deadline_ms(now, framerate));
-            }
+            consider(self.media.seek_deadline_ms(now, framerate));
             if !self.media.playing
                 && !self.media.no_player
                 && !self.media.idle_overflowed
@@ -744,8 +755,7 @@ impl LiveModels {
         config: &DockConfig,
         now: f64,
     ) {
-        let visible = self.applet_visible(APPLET_BLUETOOTH);
-        if !visible {
+        if self.bluetooth.hidden {
             self.bluetooth.net_visible = false;
             self.bluetooth.down_smoother.stop();
             self.bluetooth.up_smoother.stop();

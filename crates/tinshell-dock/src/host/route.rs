@@ -323,9 +323,9 @@ impl DockApp {
     }
     /// Apply live hide/deactivate/attention rules from the applet models.
     pub fn sync_model_visibility(&mut self) -> Vec<RouteEvent> {
-        if self.pending_hide_show.is_some() || self.row.blocks_interaction() {
+        if self.pending_overflow_transition.is_some() || self.row.defers_model_visibility() {
             if self.tablet_deactivation_changed() {
-                self.interrupt_hide_show(self.host_now_ms as f64);
+                self.interrupt_overflow_transition(self.host_now_ms as f64);
             } else {
                 self.sync_applet_visibility();
                 let now = self.host_now_ms as f64;
@@ -339,6 +339,7 @@ impl DockApp {
                 return Vec::new();
             }
         }
+        let was_transitioning = self.row.is_overflow_transitioning();
         let models = &self.models;
         if models.tablet_seeded {
             let deactivated = !models.tablet;
@@ -366,6 +367,8 @@ impl DockApp {
         self.row
             .set_applet_attention(APPLET_SCREENGRAB, models.screengrab.attention);
         let now = self.host_now_ms as f64;
+        self.row.flush_deferred_visibility_movement(now);
+        self.lock_input_for_visibility_transition(was_transitioning, now);
         self.sync_applet_visibility();
         let allow_shrink = !self.row.is_revealed()
             && !self.row.is_revealing()
@@ -391,7 +394,9 @@ impl DockApp {
         if self.configured_pill_size != Some(self.layer_specs()[0].wire_size()) {
             return Vec::new();
         }
+        let was_transitioning = self.row.is_overflow_transitioning();
         self.row.flush_deferred_reconcile(now);
+        self.lock_input_for_visibility_transition(was_transitioning, now);
         self.scene_dirty = true;
         self.deadline_cache = Some(0);
         self.router

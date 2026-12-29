@@ -1044,9 +1044,10 @@ fn backend_values_gate_strip_cells_and_keep_power_visible() {
             player: Arc::new(std::sync::Mutex::new(Some(player))),
         }));
     app.refresh_local_strip(2_000);
-    for step in 1..=60u64 {
+    for step in 1..=700u64 {
         app.advance_strip(2_000 + step * 16);
     }
+    let after_player = 2_000 + 700 * 16;
     let visible = app.strip.visible_names();
     assert!(visible.contains(&"media".to_string()));
     assert!(visible.contains(&"volume".to_string()));
@@ -1070,14 +1071,251 @@ fn backend_values_gate_strip_cells_and_keep_power_visible() {
         .register_domain(Box::new(GateMpris {
             player: Arc::new(std::sync::Mutex::new(None)),
         }));
-    app.refresh_local_strip(3_000);
-    for step in 1..=120u64 {
-        app.advance_strip(3_000 + step * 16);
+    app.refresh_local_strip(after_player + 100);
+    for step in 1..=700u64 {
+        app.advance_strip(after_player + 100 + step * 16);
     }
     let visible = app.strip.visible_names();
     assert!(!visible.contains(&"media".to_string()));
     assert!(!visible.contains(&"volume".to_string()));
     assert!(visible.contains(&"power".to_string()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn strip_activity_pauses_only_when_applets_finish_hiding_and_resumes_when_visible() {
+    let environment = env();
+    let dir = environment
+        .paths
+        .greeter_dir
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let mut app =
+        GreeterApp::mount_with_sessions(environment, RunMode::Login, &[], vec![session()]).unwrap();
+    install_engine_fakes(&mut app, None, None, None);
+    app.advance_strip(1_000);
+    let track = json!({
+        "noPlayer": false,
+        "playing": true,
+        "player": "mpv",
+        "title": "Track",
+        "artist": "Artist",
+        "positionUs": 10_000_000,
+        "lengthUs": 40_000_000,
+        "sampledAtUs": 1
+    });
+    app.strip
+        .engine
+        .backend
+        .register_domain(Box::new(GateMpris {
+            player: Arc::new(std::sync::Mutex::new(Some(track))),
+        }));
+    app.refresh_local_strip(2_000);
+    for step in 1..=80u64 {
+        app.advance_strip(2_000 + step * 16);
+    }
+    assert!(app.strip.visible_names().contains(&"media".to_string()));
+    assert!(app.strip.visible_names().contains(&"volume".to_string()));
+    assert!(
+        app.strip
+            .engine
+            .live
+            .applet("volume")
+            .is_some_and(|applet| applet.visible)
+    );
+    assert!(app.strip.engine.models.media.progress_next_ms.is_some());
+    app.strip.engine.backend_poll_deadlines.clear();
+
+    app.strip.engine.models.media.hidden = true;
+    let mut t = 2_000 + 80 * 16;
+    let mut saw_active_while_hiding = false;
+    let mut saw_hidden = false;
+    for _ in 1..=700u64 {
+        t += 16;
+        app.advance_strip(t);
+        if app.strip.engine.row.applet_activity_visible("media") {
+            saw_active_while_hiding = true;
+            assert!(
+                app.strip
+                    .engine
+                    .live
+                    .applet("volume")
+                    .is_some_and(|applet| applet.visible),
+                "volume stays active while hiding at {t}"
+            );
+            assert!(
+                app.strip.engine.models.applet_visible("media"),
+                "media stays active while hiding at {t}"
+            );
+            assert!(
+                app.strip.engine.models.media.progress_next_ms.is_some(),
+                "hiding media keeps progress armed at {t}"
+            );
+        } else {
+            saw_hidden = true;
+            assert!(
+                app.strip
+                    .engine
+                    .live
+                    .applet("volume")
+                    .is_some_and(|applet| !applet.visible),
+                "hidden volume pauses at {t}"
+            );
+            assert!(!app.strip.engine.models.applet_visible("media"));
+            assert!(app.strip.engine.models.media.progress_next_ms.is_none());
+            if !app.strip.engine.row.is_animating() {
+                break;
+            }
+        }
+    }
+    assert!(saw_active_while_hiding);
+    assert!(saw_hidden);
+    assert!(!app.strip.visible_names().contains(&"media".to_string()));
+    assert!(
+        app.strip
+            .engine
+            .live
+            .applet("volume")
+            .is_some_and(|applet| !applet.visible)
+    );
+    assert!(app.strip.engine.models.media.progress_next_ms.is_none());
+    assert!(
+        app.strip
+            .engine
+            .models
+            .next_deadline_ms(t as f64, &app.strip.engine.config)
+            .is_none(),
+        "fully hidden strip arms no model deadlines"
+    );
+
+    app.strip.engine.models.media.hidden = false;
+    assert!(!app.strip.engine.row.applet_activity_visible("media"));
+    assert!(app.strip.engine.models.media.progress_next_ms.is_none());
+    let mut resumed = false;
+    for _ in 1..=700u64 {
+        t += 16;
+        app.advance_strip(t);
+        if app.strip.engine.row.applet_activity_visible("media") {
+            resumed = true;
+            assert!(
+                app.strip
+                    .engine
+                    .live
+                    .applet("volume")
+                    .is_some_and(|applet| applet.visible),
+                "returning volume resumes when visible at {t}"
+            );
+            assert!(app.strip.engine.models.applet_visible("media"));
+            assert!(
+                app.strip.engine.models.media.progress_next_ms.is_some(),
+                "returning media arms progress immediately at {t}"
+            );
+            assert!(
+                app.strip
+                    .engine
+                    .models
+                    .next_deadline_ms(t as f64, &app.strip.engine.config)
+                    .is_some(),
+                "returning media arms deadlines at {t}"
+            );
+            break;
+        } else {
+            assert!(!app.strip.engine.models.applet_visible("media"));
+            assert!(app.strip.engine.models.media.progress_next_ms.is_none());
+        }
+    }
+    assert!(resumed);
+    assert!(app.strip.visible_names().contains(&"media".to_string()));
+    assert!(app.strip.visible_names().contains(&"volume".to_string()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn strip_visibility_movement_blocks_pointer_and_touch_until_settle() {
+    let environment = env();
+    let dir = environment
+        .paths
+        .greeter_dir
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let mut app =
+        GreeterApp::mount_with_sessions(environment, RunMode::Login, &[], vec![session()]).unwrap();
+    install_engine_fakes(&mut app, None, None, None);
+    app.advance_strip(1_000);
+    let config = DockConfig::default();
+    let icon = config.layout.icon_size;
+    let pill = config.layout.pill_height;
+    let power_point = |app: &GreeterApp| {
+        let (ox, oy) = app.strip.engine.origin();
+        let entry = app.strip.engine.row.entry("power").unwrap();
+        let slot = entry.slot - app.strip.engine.router.band_start;
+        (ox + slot + icon / 2.0, oy + pill - icon + icon / 2.0)
+    };
+    let (x, y) = power_point(&app);
+    assert!(app.strip.pointer_enter(x, y, 1_000));
+    assert_eq!(
+        app.strip.engine.router.hover_target.as_deref(),
+        Some("power")
+    );
+    app.strip.engine.set_touch_hold(9, true, 1_000.0);
+
+    // Media appears; the strip applets move and input is locked until settle.
+    app.strip.engine.backend_poll_deadlines.clear();
+    app.strip.engine.models.media.hidden = false;
+    app.strip.engine.models.media.no_player = false;
+    app.strip.engine.models.media.despawned = false;
+    app.advance_strip(1_016);
+    assert!(app.strip.engine.row.blocks_interaction());
+    assert!(app.strip.engine.row.is_animating());
+    assert!(app.strip.engine.router.hover_target.is_none());
+    assert!(app.strip.engine.touch_holds.is_empty());
+    assert!(!app.strip.pointer_press(x, y, false, 1_016));
+    assert!(!app.strip.pointer_press(x, y, true, 1_016));
+    assert!(!app.strip.pointer_enter(x, y, 1_016));
+    assert!(!app.strip.pointer_move(x, y, 1_016));
+    assert!(app.strip.panel_name().is_none());
+    let mut t = 1_016u64;
+    let max_frames = 900;
+    for _ in 0..max_frames {
+        t += 16;
+        app.advance_strip(t);
+        if !app.strip.engine.row.blocks_interaction() && !app.strip.engine.row.is_animating() {
+            break;
+        }
+    }
+    assert!(!app.strip.engine.row.blocks_interaction());
+    assert!(app.strip.visible_names().contains(&"media".to_string()));
+    let (x, y) = power_point(&app);
+    assert!(app.strip.pointer_press(x, y, false, t));
+    assert_eq!(app.strip.panel_name(), Some("power"));
+    assert!(app.strip.pointer_release(x, y, t + 1));
+    app.strip.engine.close_open_panel(t as f64 + 2.0);
+    app.strip.engine.refresh_live_samples(t + 2);
+
+    // Media leaving moves the applets back and blocks input again.
+    app.strip.engine.models.media.hidden = true;
+    app.advance_strip(t + 16);
+    let t = t + 16;
+    assert!(app.strip.engine.row.blocks_interaction());
+    let (x, y) = power_point(&app);
+    assert!(!app.strip.pointer_press(x, y, false, t));
+    assert!(!app.strip.pointer_press(x, y, true, t));
+    assert!(app.strip.panel_name().is_none());
+    let mut t = t;
+    for _ in 0..max_frames {
+        t += 16;
+        app.advance_strip(t);
+        if !app.strip.engine.row.blocks_interaction() && !app.strip.engine.row.is_animating() {
+            break;
+        }
+    }
+    assert!(!app.strip.engine.row.blocks_interaction());
+    assert!(!app.strip.visible_names().contains(&"media".to_string()));
+    let (x, y) = power_point(&app);
+    assert!(app.strip.pointer_press(x, y, false, t));
+    assert_eq!(app.strip.panel_name(), Some("power"));
     let _ = std::fs::remove_dir_all(dir);
 }
 

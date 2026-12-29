@@ -4,97 +4,46 @@ use crate::config::APPLET_OVERFLOW;
 struct ReconcilePlan {
     offsets: BTreeMap<String, f64>,
     slot_dur: f64,
-    appear_dur: f64,
     hide_targets: BTreeSet<String>,
     unhide_targets: BTreeSet<String>,
     now_ms: f64,
-    snapshot: Vec<(String, f64, f64, bool, bool)>,
+    snapshot: Vec<(String, f64, bool, bool)>,
 }
 
 struct ModeSwitchPlan {
     offsets: BTreeMap<String, f64>,
     slot_dur: f64,
-    appear_dur: f64,
-    out_dur: f64,
     hide_targets: BTreeSet<String>,
     to_unhide_set: BTreeSet<String>,
     already_hidden: BTreeSet<String>,
-    reappear_targets: BTreeSet<String>,
     was_revealed: bool,
-    now_ms: f64,
     glide_start: f64,
-    appear_start: f64,
-    snapshot: Vec<(String, f64, f64, bool)>,
-}
-
-fn mode_out_fade_ms(
-    snapshot: &[(String, f64, f64, bool)],
-    hide_targets: &BTreeSet<String>,
-    out_dur: f64,
-) -> f64 {
-    let fading = snapshot.iter().any(|(name, _, appear, hidden)| {
-        !*hidden && hide_targets.contains(name) && *appear > 0.001
-    });
-    if out_dur > 0.0 && fading {
-        out_dur
-    } else {
-        0.0
-    }
+    snapshot: Vec<(String, f64, bool)>,
 }
 
 fn overflow_applet_anim(
     from_slot: f64,
     to_slot: f64,
-    from_appear: f64,
-    to_appear: f64,
     start_ms: f64,
     config: &crate::config::DockConfig,
+    hide_at_end: bool,
 ) -> EntryAnim {
     EntryAnim {
         from_slot,
         to_slot,
-        from_appear,
-        to_appear,
         start_ms,
-        slot_dur_ms: config.timing.pill_anim.max(0.0),
-        appear_dur_ms: config.timing.appear_anim.max(0.0),
+        slot_dur_ms: overflow_eval_duration_ms(config.timing.pill_anim),
         slot_ease: EASE_OUT_CUBIC,
-        appear_ease: EASE_CUBIC_IN,
-        unhide_at_start: false,
+        hide_at_end,
     }
-}
-
-fn mode_switch_stay_glides(
-    snapshot: &[(String, f64, f64, bool)],
-    offsets: &BTreeMap<String, f64>,
-    hide_targets: &BTreeSet<String>,
-    to_unhide_set: &BTreeSet<String>,
-    already_hidden: &BTreeSet<String>,
-) -> bool {
-    snapshot.iter().any(|(name, slot, _, hidden)| {
-        if *hidden {
-            return false;
-        }
-        let target = offsets.get(name).copied().unwrap_or(*slot);
-        if name == APPLET_OVERFLOW {
-            return (target - *slot).abs() >= 0.5;
-        }
-        if hide_targets.contains(name)
-            || to_unhide_set.contains(name)
-            || already_hidden.contains(name)
-        {
-            return false;
-        }
-        (target - *slot).abs() >= 0.5
-    })
 }
 
 impl DockRow {
     /// Stage status-driven visibility changes on the shared per-applet overflow
     /// transition: departing and arriving applets glide between dock slots and
-    /// the parked overflow slot while fading, and staying entries glide to slots.
+    /// the parked overflow slot, and staying entries glide to slots.
     pub(super) fn reconcile_visibility(&mut self) {
-        if !self.laid_out || self.move_mode || self.blocks_interaction() {
+        if !self.laid_out || self.move_mode || self.external_interaction_blocked() {
             return;
         }
         if !self.dock_visible {
@@ -117,7 +66,6 @@ impl DockRow {
         }
         let plan = self.reconcile_plan(now_ms);
         self.entry_anims.clear();
-        self.pending_appear.clear();
         let mut scheduled = false;
         for item in plan.snapshot.clone() {
             scheduled |= self.apply_reconcile_entry(item, &plan);
@@ -134,21 +82,18 @@ impl DockRow {
             let hidden = entry.name != APPLET_OVERFLOW && hidden_names.contains(&entry.name);
             entry.hidden = hidden;
             entry.suppressed = false;
-            entry.appear = if hidden { 0.0 } else { 1.0 };
         }
     }
     fn reconcile_plan(&self, now_ms: f64) -> ReconcilePlan {
         let offsets = self.compute_offsets_for(&self.geometry, false);
-        let slot_dur = self.config.timing.pill_anim.max(0.0);
-        let appear_dur = self.config.timing.appear_anim.max(0.0);
-        let snapshot: Vec<(String, f64, f64, bool, bool)> = self
+        let slot_dur = overflow_eval_duration_ms(self.config.timing.pill_anim);
+        let snapshot: Vec<(String, f64, bool, bool)> = self
             .entries
             .iter()
             .map(|entry| {
                 (
                     entry.name.clone(),
                     entry.slot,
-                    entry.appear,
                     entry.hidden,
                     entry.suppressed,
                 )
@@ -156,24 +101,21 @@ impl DockRow {
             .collect();
         let hide_targets: BTreeSet<String> = snapshot
             .iter()
-            .filter(|(name, _, _, hidden, _)| {
+            .filter(|(name, _, hidden, _)| {
                 name != APPLET_OVERFLOW && !*hidden && self.effective_hidden(name)
             })
-            .map(|(name, _, _, _, _)| name.clone())
+            .map(|(name, _, _, _)| name.clone())
             .collect();
         let unhide_targets: BTreeSet<String> = snapshot
             .iter()
-            .filter(|(name, _, appear, hidden, _)| {
-                name != APPLET_OVERFLOW
-                    && !self.effective_hidden(name)
-                    && (*hidden || *appear < 0.999)
+            .filter(|(name, _, hidden, _)| {
+                name != APPLET_OVERFLOW && !self.effective_hidden(name) && *hidden
             })
-            .map(|(name, _, _, _, _)| name.clone())
+            .map(|(name, _, _, _)| name.clone())
             .collect();
         ReconcilePlan {
             offsets,
             slot_dur,
-            appear_dur,
             hide_targets,
             unhide_targets,
             now_ms,
@@ -182,25 +124,24 @@ impl DockRow {
     }
     fn apply_reconcile_entry(
         &mut self,
-        item: (String, f64, f64, bool, bool),
+        item: (String, f64, bool, bool),
         plan: &ReconcilePlan,
     ) -> bool {
-        let (name, slot, appear, hidden, suppressed) = item;
+        let (name, slot, hidden, suppressed) = item;
         let target = plan.offsets.get(&name).copied().unwrap_or(slot);
         if plan.hide_targets.contains(&name) {
-            return self.apply_reconcile_hide(&name, slot, appear, plan);
+            return self.apply_reconcile_hide(&name, slot, plan);
         }
         if plan.unhide_targets.contains(&name) {
-            return self.apply_reconcile_unhide(&name, slot, appear, target, plan);
+            return self.apply_reconcile_unhide(&name, slot, target, plan);
         }
         if name != APPLET_OVERFLOW && self.effective_hidden(&name) {
-            self.set_entry_state(&name, true, false, 0.0, target);
+            self.set_entry_state(&name, true, false, target);
             return false;
         }
         if hidden && let Some(entry) = self.entry_mut(&name) {
             entry.hidden = false;
             entry.suppressed = false;
-            entry.appear = if name == APPLET_OVERFLOW { 1.0 } else { appear };
             entry.slot = slot;
         }
         if suppressed && name != APPLET_OVERFLOW {
@@ -212,14 +153,10 @@ impl DockRow {
                 EntryAnim {
                     from_slot: slot,
                     to_slot: target,
-                    from_appear: appear,
-                    to_appear: appear,
                     start_ms: plan.now_ms,
                     slot_dur_ms: plan.slot_dur,
-                    appear_dur_ms: 0.0,
                     slot_ease: 0,
-                    appear_ease: 0,
-                    unhide_at_start: false,
+                    hide_at_end: false,
                 },
             );
             true
@@ -230,37 +167,23 @@ impl DockRow {
             false
         }
     }
-    fn set_entry_state(
-        &mut self,
-        name: &str,
-        hidden: bool,
-        suppressed: bool,
-        appear: f64,
-        slot: f64,
-    ) {
+    fn set_entry_state(&mut self, name: &str, hidden: bool, suppressed: bool, slot: f64) {
         if let Some(entry) = self.entry_mut(name) {
             entry.hidden = hidden;
             entry.suppressed = suppressed;
-            entry.appear = appear;
             entry.slot = slot;
         }
     }
-    fn apply_reconcile_hide(
-        &mut self,
-        name: &str,
-        slot: f64,
-        appear: f64,
-        plan: &ReconcilePlan,
-    ) -> bool {
+    fn apply_reconcile_hide(&mut self, name: &str, slot: f64, plan: &ReconcilePlan) -> bool {
         let target = plan.offsets.get(name).copied().unwrap_or(slot);
-        if appear <= 0.001 || (plan.slot_dur <= 0.0 && plan.appear_dur <= 0.0) {
-            self.set_entry_state(name, true, false, 0.0, target);
+        if plan.slot_dur <= 0.0 {
+            self.set_entry_state(name, true, false, target);
             return false;
         }
-        self.set_entry_state(name, false, true, appear, slot);
+        self.set_entry_state(name, false, true, slot);
         self.entry_anims.insert(
             name.to_string(),
-            overflow_applet_anim(slot, target, appear, 0.0, plan.now_ms, &self.config),
+            overflow_applet_anim(slot, target, plan.now_ms, &self.config, true),
         );
         true
     }
@@ -268,35 +191,41 @@ impl DockRow {
         &mut self,
         name: &str,
         from_slot: f64,
-        from_appear: f64,
         target: f64,
         plan: &ReconcilePlan,
     ) -> bool {
-        if plan.slot_dur <= 0.0 && plan.appear_dur <= 0.0 {
-            self.set_entry_state(name, false, false, 1.0, target);
+        if plan.slot_dur <= 0.0 {
+            self.set_entry_state(name, false, false, target);
             return false;
         }
-        self.set_entry_state(name, false, false, from_appear, from_slot);
+        self.set_entry_state(name, false, false, from_slot);
         self.entry_anims.insert(
             name.to_string(),
-            overflow_applet_anim(
-                from_slot,
-                target,
-                from_appear,
-                1.0,
-                plan.now_ms,
-                &self.config,
-            ),
+            overflow_applet_anim(from_slot, target, plan.now_ms, &self.config, false),
         );
         true
     }
-    pub(super) fn apply_visibility_change(&mut self, name: &str, now_hidden: bool) {
-        if self.move_mode || self.blocks_interaction() {
+    pub(super) fn apply_visibility_change(
+        &mut self,
+        name: &str,
+        now_hidden: bool,
+        previous_hidden: bool,
+    ) {
+        if self.move_mode {
+            return;
+        }
+        if !self.strip && self.include_overflow && self.laid_out {
+            if self.external_interaction_blocked() || self.free_movement_busy(self.last_now_ms) {
+                self.defer_visibility_movement(name, now_hidden, previous_hidden);
+                return;
+            }
+        } else if self.external_interaction_blocked() {
             return;
         }
         if now_hidden {
             if self.panel_open.contains(name) {
                 self.pending_hide.insert(name.to_string());
+                self.deferred_movement = !self.strip && self.include_overflow;
                 return;
             }
             self.reconcile_visibility();
@@ -309,13 +238,30 @@ impl DockRow {
         }
     }
     pub(super) fn do_hide(&mut self, _name: &str) {
-        self.reconcile_visibility();
+        if !self.begin_current_visibility_transition(self.last_now_ms) {
+            self.reconcile_visibility();
+        }
     }
     pub(super) fn do_unhide(&mut self, _name: &str) {
-        self.reconcile_visibility();
+        if !self.begin_current_visibility_transition(self.last_now_ms) {
+            self.reconcile_visibility();
+        }
     }
     pub(super) fn apply_pending_visible(&mut self) {
-        if self.move_mode || self.blocks_interaction() || self.pending_visible.is_empty() {
+        if self.move_mode || self.blocks_interaction() {
+            return;
+        }
+        if !self.strip && self.include_overflow {
+            if self.deferred_movement
+                || !self.pending_visible.is_empty()
+                || !self.pending_hide.is_empty()
+            {
+                self.deferred_movement = true;
+                self.flush_deferred_visibility_movement(self.last_now_ms);
+            }
+            return;
+        }
+        if self.pending_visible.is_empty() {
             return;
         }
         let names: Vec<String> = self.pending_visible.iter().cloned().collect();
@@ -364,12 +310,11 @@ impl DockRow {
             if let Some(entry) = self.entry_mut(name) {
                 entry.hidden = false;
                 entry.suppressed = false;
-                entry.appear = 0.0;
                 entry.slot = current.slot;
             }
             self.entry_anims.insert(
                 name.clone(),
-                overflow_applet_anim(current.slot, target, 0.0, 1.0, now_ms, &self.config),
+                overflow_applet_anim(current.slot, target, now_ms, &self.config, false),
             );
         }
         self.start_caret_anim(self.caret_angles.1, now_ms, false);
@@ -382,12 +327,14 @@ impl DockRow {
     /// Finish any running layout animation immediately and park entries hidden
     /// by the current mode at their final offsets.
     pub fn settle_animations(&mut self) {
-        if self.hide_show.is_some() || self.interaction_blocked {
-            self.finish_hide_show_layout();
+        if self.overflow_transition.is_some() || self.interaction_blocked {
+            let mode = self.overflow_transition_target().unwrap_or(self.mode);
+            self.finish_transition_layout(mode);
         }
+        self.deferred_movement = false;
+        self.deferred_hidden_base.clear();
         self.finish_animations();
         self.entry_anims.clear();
-        self.pending_appear.clear();
         self.caret_anim = None;
         self.settle_after_anim = false;
         self.revealing = false;
@@ -403,10 +350,8 @@ impl DockRow {
             if entry.name != APPLET_OVERFLOW && hidden.contains(&entry.name) {
                 entry.hidden = true;
                 entry.suppressed = false;
-                entry.appear = 0.0;
             } else if entry.name != APPLET_OVERFLOW && !entry.hidden {
                 entry.suppressed = false;
-                entry.appear = 1.0;
             }
         }
         self.overflow_rot = if self.revealed {
@@ -421,26 +366,10 @@ impl DockRow {
         for (name, anim) in anims {
             if let Some(entry) = self.entry_mut(&name) {
                 entry.slot = anim.to_slot;
-                entry.appear = anim.to_appear;
-                if anim.to_appear <= 0.001 {
+                if anim.hide_at_end {
                     entry.hidden = true;
                     entry.suppressed = false;
-                    entry.appear = 0.0;
-                } else if anim.unhide_at_start {
-                    entry.hidden = false;
-                    entry.suppressed = false;
                 }
-            }
-        }
-        let pending: Vec<(String, PendingAppear)> = std::mem::take(&mut self.pending_appear)
-            .into_iter()
-            .collect();
-        for (name, appear) in pending {
-            if let Some(entry) = self.entry_mut(&name) {
-                entry.slot = appear.slot;
-                entry.hidden = false;
-                entry.suppressed = false;
-                entry.appear = 1.0;
             }
         }
         if let Some(anim) = self.caret_anim.take() {
@@ -477,7 +406,6 @@ impl DockRow {
             if let Some(entry) = self.entry_mut(&name) {
                 entry.hidden = true;
                 entry.suppressed = false;
-                entry.appear = 0.0;
             }
         }
         self.overflow_rot = self.caret_angles.0;
@@ -511,18 +439,10 @@ impl DockRow {
             if let Some(entry) = self.entry_mut(&name) {
                 entry.suppressed = true;
                 entry.slot = current.slot;
-                entry.appear = current.appear;
             }
             self.entry_anims.insert(
                 name,
-                overflow_applet_anim(
-                    current.slot,
-                    target,
-                    current.appear,
-                    0.0,
-                    now_ms,
-                    &self.config,
-                ),
+                overflow_applet_anim(current.slot, target, now_ms, &self.config, true),
             );
         }
         self.start_caret_anim(self.caret_angles.0, now_ms, true);
@@ -533,7 +453,7 @@ impl DockRow {
         true
     }
     pub(super) fn start_caret_anim(&mut self, to: f64, now_ms: f64, reverse: bool) {
-        let dur = self.config.timing.appear_anim.max(0.0);
+        let dur = overflow_eval_duration_ms(self.config.timing.appear_anim);
         if (to - self.overflow_rot).abs() < 0.001 || dur <= 0.0 {
             self.overflow_rot = to;
             self.caret_anim = None;
@@ -548,46 +468,8 @@ impl DockRow {
         });
     }
     pub(super) fn advance_animations(&mut self, now_ms: f64) {
-        self.advance_pending_appears(now_ms);
         self.advance_entry_anims(now_ms);
         self.advance_caret_anim(now_ms);
-    }
-    fn advance_pending_appears(&mut self, now_ms: f64) {
-        let ready: Vec<(String, PendingAppear)> = self
-            .pending_appear
-            .iter()
-            .filter(|(_, appear)| now_ms >= appear.start_ms)
-            .map(|(name, appear)| (name.clone(), *appear))
-            .collect();
-        for (name, appear) in ready {
-            self.pending_appear.remove(&name);
-            if appear.dur_ms <= 0.0 {
-                if let Some(entry) = self.entry_mut(&name) {
-                    entry.slot = appear.slot;
-                    entry.hidden = false;
-                    entry.suppressed = false;
-                    entry.appear = 1.0;
-                }
-                continue;
-            }
-            if let Some(entry) = self.entry_mut(&name) {
-                entry.slot = appear.slot;
-                entry.hidden = false;
-                entry.suppressed = false;
-                entry.appear = 0.0;
-            }
-            self.entry_anims.insert(
-                name,
-                overflow_applet_anim(
-                    appear.slot,
-                    appear.slot,
-                    0.0,
-                    1.0,
-                    appear.start_ms,
-                    &self.config,
-                ),
-            );
-        }
     }
     fn advance_entry_anims(&mut self, now_ms: f64) {
         let mut done = Vec::new();
@@ -602,42 +484,25 @@ impl DockRow {
             } else {
                 ((now_ms - anim.start_ms) / anim.slot_dur_ms).clamp(0.0, 1.0)
             };
-            let appear_t = if anim.appear_dur_ms <= 0.0 {
-                1.0
-            } else {
-                ((now_ms - anim.start_ms) / anim.appear_dur_ms).clamp(0.0, 1.0)
-            };
             let slot =
                 anim.from_slot + (anim.to_slot - anim.from_slot) * ease_by(anim.slot_ease, slot_t);
-            let appear = anim.from_appear
-                + (anim.to_appear - anim.from_appear) * ease_by(anim.appear_ease, appear_t);
             if let Some(entry) = self.entry_mut(name) {
-                if anim.unhide_at_start && now_ms >= anim.start_ms {
-                    entry.hidden = false;
-                    entry.suppressed = false;
-                }
                 entry.slot = slot;
-                entry.appear = appear.clamp(0.0, 1.0);
             }
-            if slot_t >= 1.0 && appear_t >= 1.0 {
+            if slot_t >= 1.0 {
                 done.push(name.clone());
             }
         }
-        let hidden_now = self.hidden_names();
         let mut parked = false;
         for name in done {
-            if let Some(anim) = self.entry_anims.remove(&name) {
-                let reappears = self.pending_appear.contains_key(&name);
-                let hides = anim.to_appear <= 0.001 && (hidden_now.contains(&name) || reappears);
-                if let Some(entry) = self.entry_mut(&name) {
-                    entry.slot = anim.to_slot;
-                    entry.appear = anim.to_appear;
-                    if hides {
-                        entry.hidden = true;
-                        entry.suppressed = false;
-                        entry.appear = 0.0;
-                        parked = true;
-                    }
+            if let Some(anim) = self.entry_anims.remove(&name)
+                && let Some(entry) = self.entry_mut(&name)
+            {
+                entry.slot = anim.to_slot;
+                if anim.hide_at_end {
+                    entry.hidden = true;
+                    entry.suppressed = false;
+                    parked = true;
                 }
             }
         }
@@ -675,79 +540,6 @@ impl DockRow {
             }
         }
     }
-    fn apply_mode_hide_target(
-        &mut self,
-        name: String,
-        slot: f64,
-        target: f64,
-        appear: f64,
-        plan: &ModeSwitchPlan,
-    ) {
-        let reappears = plan.reappear_targets.contains(&name);
-        if appear <= 0.001 || plan.out_dur <= 0.0 {
-            if let Some(entry) = self.entry_mut(&name) {
-                entry.hidden = !reappears;
-                entry.suppressed = reappears;
-                entry.appear = 0.0;
-                entry.slot = target;
-            }
-        } else {
-            if let Some(entry) = self.entry_mut(&name) {
-                entry.suppressed = true;
-                entry.slot = slot;
-                entry.appear = appear;
-            }
-            self.entry_anims.insert(
-                name.clone(),
-                EntryAnim {
-                    from_slot: slot,
-                    to_slot: slot,
-                    from_appear: appear,
-                    to_appear: 0.0,
-                    start_ms: plan.now_ms,
-                    slot_dur_ms: 0.0,
-                    appear_dur_ms: plan.out_dur,
-                    slot_ease: 0,
-                    appear_ease: EASE_CUBIC_IN,
-                    unhide_at_start: false,
-                },
-            );
-        }
-        if reappears {
-            self.pending_appear.insert(
-                name,
-                PendingAppear {
-                    slot: target,
-                    start_ms: plan.appear_start,
-                    dur_ms: plan.appear_dur,
-                },
-            );
-        }
-    }
-    fn apply_mode_unhide_target(&mut self, name: String, target: f64, plan: &ModeSwitchPlan) {
-        if !self.dock_visible {
-            return;
-        }
-        if plan.slot_dur <= 0.0 && plan.appear_dur <= 0.0 {
-            if let Some(entry) = self.entry_mut(&name) {
-                entry.hidden = false;
-                entry.suppressed = false;
-                entry.slot = target;
-                entry.appear = 1.0;
-            }
-            return;
-        }
-        if let Some(entry) = self.entry_mut(&name) {
-            entry.hidden = false;
-            entry.suppressed = false;
-            entry.slot = target;
-            entry.appear = 0.0;
-        }
-        self.entry_anims.insert(
-            name,
-            overflow_applet_anim(target, target, 0.0, 1.0, plan.appear_start, &self.config),
-        );
-    }
     pub(super) fn advance_fly(&mut self, now_ms: f64) {
         let (Some(from), Some(to)) = (self.fly_from, self.fly_to) else {
             return;
@@ -772,21 +564,20 @@ impl DockRow {
         }
     }
     pub fn set_mode(&mut self, mode: OverflowMode, now_ms: f64) {
-        if self.hide_show.is_some() || self.interaction_blocked {
-            self.settle_to_show_settled();
+        if self.overflow_transition.is_some() || self.interaction_blocked {
+            self.settle_transition_end();
         }
         if self.mode == mode {
             return;
         }
         let previous_mode = self.mode;
-        if previous_mode == OverflowMode::Hide
-            && mode == OverflowMode::Show
+        if is_overflow_transition_pair(previous_mode, mode)
             && !self.strip
             && self.include_overflow
             && self.laid_out
             && !self.move_mode
         {
-            self.begin_hide_show_transition(now_ms);
+            self.begin_overflow_transition(mode, now_ms);
             return;
         }
         let previous: BTreeMap<String, bool> = self
@@ -801,20 +592,19 @@ impl DockRow {
         self.finish_animations();
         let plan = self.mode_switch_plan(previous_mode, &previous, now_ms);
         self.entry_anims.clear();
-        self.pending_appear.clear();
         for item in plan.snapshot.clone() {
             self.apply_mode_switch_entry(item, &plan);
         }
         if plan.was_revealed {
             self.apply_pending_visible();
         }
-        if !self.entry_anims.is_empty() || !self.pending_appear.is_empty() {
+        if !self.entry_anims.is_empty() {
             self.settle_after_anim = true;
         }
     }
     fn mode_switch_plan(
         &mut self,
-        previous_mode: OverflowMode,
+        _previous_mode: OverflowMode,
         previous: &BTreeMap<String, bool>,
         now_ms: f64,
     ) -> ModeSwitchPlan {
@@ -830,59 +620,21 @@ impl DockRow {
         };
         let offsets = self.compute_offsets_for(&self.geometry, self.revealed);
         let slot_dur = self.config.timing.pill_anim.max(0.0);
-        let appear_dur = self.config.timing.appear_anim.max(0.0);
-        let out_dur = self.config.timing.appear_out_anim.max(0.0);
-        // End-aligned docks put overflow before visible applets outside Show
-        // mode; crossing Show therefore rehomes visible applets behind a
-        // fade/glide/appear sequence so painted boxes never cross the clock.
-        let show_crosses = self.geometry.row_align == RowAlign::End
-            && (previous_mode == OverflowMode::Show || self.mode == OverflowMode::Show);
-        let snapshot: Vec<(String, f64, f64, bool)> = self
+        let snapshot: Vec<(String, f64, bool)> = self
             .entries
             .iter()
-            .map(|entry| (entry.name.clone(), entry.slot, entry.appear, entry.hidden))
+            .map(|entry| (entry.name.clone(), entry.slot, entry.hidden))
             .collect();
-        // A mode switch ends any reveal session: fan-out entries fade out at
-        // slots that belong to other applets in the new layout, the row glides,
-        // then they fade back in at their new slots so painted boxes stay disjoint.
-        let hide_targets = self.mode_switch_hide_targets(
-            &snapshot,
-            &hide_now,
-            was_revealed,
-            &fanned,
-            previous,
-            show_crosses,
-        );
-        let fade_ms = mode_out_fade_ms(&snapshot, &hide_targets, out_dur);
-        let stay_glides = mode_switch_stay_glides(
-            &snapshot,
-            &offsets,
-            &hide_targets,
-            &to_unhide_set,
-            &already_hidden,
-        );
-        let glide_ms = if stay_glides { slot_dur } else { 0.0 };
-        let glide_start = now_ms + fade_ms;
-        let reappear_targets = self.mode_switch_reappear_targets(
-            &snapshot,
-            show_crosses,
-            was_revealed,
-            &fanned,
-            previous,
-        );
+        let hide_targets =
+            self.mode_switch_hide_targets(&snapshot, &hide_now, was_revealed, &fanned, previous);
         ModeSwitchPlan {
             offsets,
             slot_dur,
-            appear_dur,
-            out_dur,
             hide_targets,
             to_unhide_set,
             already_hidden,
-            reappear_targets,
             was_revealed,
-            now_ms,
-            glide_start,
-            appear_start: glide_start + glide_ms,
+            glide_start: now_ms,
             snapshot,
         }
     }
@@ -896,47 +648,23 @@ impl DockRow {
     }
     fn mode_switch_hide_targets(
         &self,
-        snapshot: &[(String, f64, f64, bool)],
+        snapshot: &[(String, f64, bool)],
         hide_now: &[String],
         was_revealed: bool,
         fanned: &BTreeSet<String>,
         previous: &BTreeMap<String, bool>,
-        show_crosses: bool,
     ) -> BTreeSet<String> {
         snapshot
             .iter()
-            .filter(|(name, _, _, hidden)| {
+            .filter(|(name, _, hidden)| {
                 !*hidden
                     && (hide_now.contains(name)
                         || (self.deactivated.contains(name) && self.effective_hidden(name))
                         || (was_revealed
                             && (fanned.contains(name)
-                                || previous.get(name).copied().unwrap_or(false)))
-                        || (show_crosses && name != APPLET_OVERFLOW))
+                                || previous.get(name).copied().unwrap_or(false))))
             })
-            .map(|(name, _, _, _)| name.clone())
-            .collect()
-    }
-    fn mode_switch_reappear_targets(
-        &self,
-        snapshot: &[(String, f64, f64, bool)],
-        show_crosses: bool,
-        was_revealed: bool,
-        fanned: &BTreeSet<String>,
-        previous: &BTreeMap<String, bool>,
-    ) -> BTreeSet<String> {
-        snapshot
-            .iter()
-            .map(|(name, _, _, _)| name)
-            .filter(|name| {
-                self.dock_visible
-                    && !self.effective_hidden(name)
-                    && (show_crosses
-                        || (was_revealed
-                            && (fanned.contains(*name)
-                                || previous.get(*name).copied().unwrap_or(false))))
-            })
-            .cloned()
+            .map(|(name, _, _)| name.clone())
             .collect()
     }
     fn mode_visibility_changes(
@@ -974,8 +702,8 @@ impl DockRow {
         let to_unhide_set: BTreeSet<String> = to_unhide.into_iter().collect();
         (hide_now, to_unhide_set, already_hidden)
     }
-    fn apply_mode_switch_entry(&mut self, item: (String, f64, f64, bool), plan: &ModeSwitchPlan) {
-        let (name, slot, appear, hidden) = item;
+    fn apply_mode_switch_entry(&mut self, item: (String, f64, bool), plan: &ModeSwitchPlan) {
+        let (name, slot, hidden) = item;
         let target = plan.offsets.get(&name).copied().unwrap_or(slot);
         if name == APPLET_OVERFLOW {
             if !hidden && (target - slot).abs() >= 0.5 {
@@ -984,14 +712,10 @@ impl DockRow {
                     EntryAnim {
                         from_slot: slot,
                         to_slot: target,
-                        from_appear: appear,
-                        to_appear: appear,
                         start_ms: plan.glide_start,
                         slot_dur_ms: plan.slot_dur,
-                        appear_dur_ms: 0.0,
                         slot_ease: 0,
-                        appear_ease: 0,
-                        unhide_at_start: false,
+                        hide_at_end: false,
                     },
                 );
             } else if let Some(entry) = self.entry_mut(&name) {
@@ -1000,11 +724,22 @@ impl DockRow {
             return;
         }
         if plan.hide_targets.contains(&name) && !hidden {
-            self.apply_mode_hide_target(name, slot, target, appear, plan);
+            if let Some(entry) = self.entry_mut(&name) {
+                entry.hidden = true;
+                entry.suppressed = false;
+                entry.slot = target;
+            }
             return;
         }
         if plan.to_unhide_set.contains(&name) {
-            self.apply_mode_unhide_target(name, target, plan);
+            if !self.dock_visible {
+                return;
+            }
+            if let Some(entry) = self.entry_mut(&name) {
+                entry.hidden = false;
+                entry.suppressed = false;
+                entry.slot = target;
+            }
             return;
         }
         if plan.already_hidden.contains(&name) {
@@ -1014,7 +749,6 @@ impl DockRow {
             if let Some(entry) = self.entry_mut(&name) {
                 entry.hidden = true;
                 entry.suppressed = false;
-                entry.appear = 0.0;
                 entry.slot = target;
             }
             return;
@@ -1022,21 +756,16 @@ impl DockRow {
         if !hidden && (target - slot).abs() >= 0.5 {
             if let Some(entry) = self.entry_mut(&name) {
                 entry.slot = slot;
-                entry.appear = appear;
             }
             self.entry_anims.insert(
                 name,
                 EntryAnim {
                     from_slot: slot,
                     to_slot: target,
-                    from_appear: appear,
-                    to_appear: appear,
                     start_ms: plan.glide_start,
                     slot_dur_ms: plan.slot_dur,
-                    appear_dur_ms: 0.0,
                     slot_ease: 0,
-                    appear_ease: 0,
-                    unhide_at_start: false,
+                    hide_at_end: false,
                 },
             );
         } else if !hidden && let Some(entry) = self.entry_mut(&name) {

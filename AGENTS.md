@@ -2009,9 +2009,10 @@ Dock and applets:
   switch the menu mode without closing it, reselecting the active mode closes
   through `close_menu`, and settings step 3 closes through `close_menu`;
   overflow mode steps stay open while move mode animates the panel closed;
-  selecting Show from Hide queues the hide->show transition without force-closing
-  the overflow panel or revealing fan; it waits for the user's normal close path
-  to settle the overflow applet before movement and input blocking begin.
+  selecting Show or Auto from Hide, or Hide from Show or Auto, queues the
+  overflow transition without force-closing the overflow panel or revealing
+  fan; it waits for the user's normal close path to settle the overflow applet
+  before movement and input blocking begin.
   Escape or corner cancel,
   touch or tablet auto-close, leave grace and applet switching run the same
   cubic ease-in close timeline. Deactivating a tablet-mode applet while overflow
@@ -2019,9 +2020,9 @@ Dock and applets:
   existing slots and the pill extent stays stable until overflow collapses;
   the shared per-applet overflow transition then removes them with the rest of
   the fan. In laptop-to-tablet restoration, the overflow clock and restored
-  applets start on the same shared timeline: applets leaving overflow glide
-  from the overflow slot to their dock slot while fading in with the
-  overflow-reveal cubic-out slot and cubic-in opacity curve. Deactivation
+  applets start on the same shared timeline: the pill grows and the overflow
+  disc sweeps so restored applets reveal under the eclipse mask at full
+  opacity with no fade. Deactivation
   changes grow the pill allocation and layer spec first and stage the restore
   animation until the configured pill extent matches the requested layer size;
   pending-visible entries stay deferred while overflow stays revealed or a pill
@@ -2049,19 +2050,27 @@ Dock and applets:
   External openers, notifiers, route calls and hyprctl calls go through an
   injected runner, which tests replace with a recording fake. Status-driven
   applet hides and unhides use the same shared per-applet overflow transition as
-  reveal and collapse: the applet glides between its dock slot and parked
-  overflow slot on `timing.pillAnim` with the cubic-out slot curve while its
-  opacity follows `timing.appearAnim` with the cubic-in curve, reversing opacity
-  for hides, and the layer band settles back to the painted row when the
-  timeline completes. The pill layer anchors the row axis at its start edge and
+  reveal and collapse: the applet moves between its dock slot and parked
+  overflow slot through the shared grow and eclipse sweep on
+  `timing.pillAnim` scaled by `OVERFLOW_TRANSITION_EVAL_SPEED_FACTOR`, and the
+  layer band settles back to the painted row when the timeline completes. The
+  pill layer anchors the row axis at its start edge and
   places the band with the live start margin on every placement. A band resize
   keeps the old buffer and margin for the resize commit and applies the new
   margin with the configured-size buffer, so overflow reveal keeps its content
   anchor without a stale-buffer frame. Reveal fan-out and collapse use that same
-  timeline, with collapse reversing the slot direction and fading out. Output rotation and
+  slowed timeline, with collapse reversing the slot direction at full opacity;
+  while the fan expands or contracts the overflow disc masks applet paint with
+  the shared even-odd complement occluder so overlapping applets paint
+  underneath and the overflow applet paints on top. Applets never fade opacity
+  during overflow expansion or contraction: row entries carry no opacity fade
+  state or fade deadlines, stay fully opaque while visible, and appear or
+  disappear only through the eclipse disc mask; this applies to the reveal and
+  collapse fan, visibility transitions, mode transitions and the shared
+  dock/greeter `DockScene` painter. Output rotation and
   flipped transforms recompute logical row, menu and overlay geometry from the
-  swapped output extents; live rotation finishes in-flight reveal/appear
-  animations and reapplies offsets for the new screen, clears stale hover and
+  swapped output extents; live rotation finishes in-flight reveal and
+  transition animations and reapplies offsets for the new screen, clears stale hover and
   touch-press state, and persists the dock position unchanged. Every move-mode
   exit path (touch or pointer drag-drop commit, touch double-press or pointer
   double-click cancel, timeout, corner or Escape cancel, and overflow mode
@@ -2167,64 +2176,168 @@ Dock and applets:
   same way. The greeter shared engine paints the same models and ring layers;
   media progress rings and clock notch layers keep their direct and cross-fade
   drawing where values stay present.
-- Overflow mode changes other than Hide -> Show end an active reveal session.
-  Fan-out entries fade out in place and queue their appear at the new layout
-  slot after staying entries and the overflow icon glide, so those mode
-  switches never cross painted applets or wait on the overflow idle collapse
-  timer. Hide -> Show has a dedicated transition instead: the request persists
-  `overflowMode: show` immediately. If the overflow panel or hide reveal fan is
-  open or animating, the request waits while the dock stays interactive so the
+- Overflow mode changes end an active reveal session without opacity fading:
+  fan-out entries stay fully opaque and the mode transition waits for the
+  normal close and collapse path before its shared movement starts.
+  Every overflow transition shares one parametrized implementation in
+  `crates/tinshell-dock/src/row/transition.rs` (`OverflowTransition`): the six
+  mode changes between Hide, Auto and Show, single or multiple applets
+  leaving or returning overflow in Auto, and tablet applet activation and
+  deactivation in Auto and Show. Mode transitions choose the revealed applet
+  subset (all Show-visible applets for Show; only Auto-visible applets for
+  Auto, leaving dial, auto-hidden and tablet-deactivated applets hidden),
+  applet visibility transitions run the same grow, migration and eclipse sweep
+  for the changed applet subset; after the deferred wait tablet activation
+  reveals changed applets under the disc while deactivation hides them at
+  their slots before parking them in overflow.
+  Reverse transitions evaluate the same geometry and curves backward in time.
+  The request persists the target
+  `overflowMode` immediately. If the overflow panel or hide reveal fan is open
+  or animating, the request queues while the dock stays interactive so the
   user's normal close path (Escape, corner cancel, outside press, panel toggle
   or close, auto-close) closes and settles the overflow applet; no forced
-  panel close or fan collapse runs. If the overflow applet is already closed
-  and settled, motion starts immediately. When motion starts, input is blocked
+  panel close or fan collapse runs. Once closed and settled, input is blocked
   on the pill, menu and corner layers, hover, touch, panel and overflow
-  deadlines clear, and the pill a-edge and overflow grow toward the settled
-  show a-edge with an ease-out cubic curve over the hide->show phase duration
-  (skipped when the distance is zero), with the b-edge fixed at the hide pill
-  b-edge and the grown empty area painted as the pill backdrop. Overflow then
-  sweeps toward its trailing show slot with an ease-out quartic curve; applets
-  in settled show order (configured order excluding disabled and
-  tablet-deactivated entries) become visible at their final slot at
-  `appear = 1.0` with no fade on the first frame where the overflow disc's
-  a-side edge passes each slot. The overflow applet paints on top as an
-  occluding moon: each applet renders unclipped into an isolated group and the
-  group's paint is masked to the complement of the overflow disc circle
-  (`icon_size / 2` centred on the overflow box). No applet pixels or slot
-  lift-hole paint inside the disc; the backdrop subtracts each slot hole as a
-  union so overlapping eclipse slots cannot toggle an even-odd fill back on.
-  Glyph antialias and placement stay those of the unmasked applet, and the
-  uncovered crescent grows as the disc sweeps on. The dock and the greeter's
-  shared strip painter both draw through this `DockScene` path. The pill b-edge stays
-  fixed until overflow reaches it, then expands flush with overflow to the show
-  b-edge; overflow takes the trailing slot and the dock becomes interactive on
-  the final flush frame with no synthetic activation. Phase durations are
-  `timing.pillAnim` per phase through the `HIDE_SHOW_EVAL_SPEED_FACTOR`
-  constant in `crates/tinshell-dock/src/row.rs`, currently 1.0.
-  Direction `a` is the row start side and `b` the row end side derived from
-  live `DockGeometry`, so horizontal and vertical placements and screen
-  rotation need no hardcoded axes. Selecting another mode while a Show request
-  is queued cancels the queued request and applies that mode. An interruption
-  (config reload, output rotation or resize, dock hide, tablet deactivation
-  change, capture change, debug or IPC request) settles immediately to the
-  show layout and clears the request and block.
+  deadlines clear, and motion starts immediately. Forward reveal phase 1
+  grows the pill toward the target layout with a quartic ease-out curve
+  (`timing.pillAnim`, skipped at zero distance): Hide transitions move the
+  a-edge from the hide slot toward the target a-edge with the b-edge fixed,
+  while Auto<->Show and applet visibility transitions grow both pill edges to
+  the target layout without moving existing applets faster than the expanded
+  edges, and migrate staying applets until the pill stops growing. For
+  Auto->Show and applet reveals overflow first reaches the a-most empty slot
+  while hidden applets wait there, so an edge can expand empty before its slot
+  is revealed. The grown empty area paints as the pill backdrop. Phase 2 sweeps overflow with a cubic ease-out curve; when
+  the target puts overflow trailing it starts at the target a-edge and moves
+  toward its trailing slot, and when the target is end-aligned Auto with
+  overflow leading at the a-edge phase 1 holds overflow at the hide b-side
+  while the a-edge grows, then phase 2 sweeps back toward the leading overflow
+  slot. Applets taking a dock slot or leaving one stay stationary at their
+  final slot while the overflow applet moves across the sweep: expansion
+  reveals each stationary applet under the eclipse mask as the disc passes its
+  slot, and contraction hides each one under the disc as the disc sweeps back,
+  at full opacity with no opacity fade state while painted. Changed applets stay hidden
+  through phase 1 and appear on the first sweep frame after the disc passes
+  their slot; contraction hides them as the disc passes them, so visual
+  activity follows the painted entry: a contracting applet stays active until
+  the disc hides it at its slot, and an expanding applet stays paused while
+  hidden then resumes on the first painted sweep frame. The pill b-edge stays fixed until overflow reaches it, then tracks
+  flush to the target b-edge, and the dock becomes interactive on the final
+  flush frame with no synthetic activation. The overflow applet paints on top
+  as an occluding moon: each non-overflow applet renders unclipped into an
+  isolated group and the group's paint is masked to the complement of the
+  overflow disc circle (`icon_size / 2` centred on the overflow box), so the
+  portion of any applet underneath the overflow applet is not drawn while the
+  overflow applet stays fully painted. No applet pixels or slot lift-hole paint
+  inside the disc; the backdrop subtracts each slot hole as a union so
+  overlapping eclipse slots cannot toggle an even-odd fill back on. Glyph
+  antialias and placement stay those of the unmasked applet. Reverse
+  transitions (Show -> Hide, Auto -> Hide) start on the settled target frame
+  without an eclipse mask, then move the overflow applet and grow the pill
+  edges backward with the same curves and eclipse mask as the reveal, so every
+  interior reverse frame matches its mirrored forward frame at 1x and 2x, and
+  they settle to Hide. Free applet visibility changes (Auto overflow
+  leave/return, tablet activation and deactivation) wait until the overflow
+  applet is closed and the reveal fan is fully contracted: while overflow is
+  open, expanding or contracting, or another transition is active, the new
+  visibility state queues with its pre-change layout baseline, repeated or
+  reverted triggers merge, and the shared transition starts after contraction
+  settles or from the settling tick flush; interruptions settle immediately
+  and clear the queue. Input locks when the deferred movement starts and
+  unlocks on settle. The dock and the greeter's
+  shared strip painter both draw through this `DockScene` path. Phase durations
+  are `timing.pillAnim` per phase through the
+  `OVERFLOW_TRANSITION_EVAL_SPEED_FACTOR` constant in
+  `crates/tinshell-dock/src/row.rs`, currently 2.0 for half speed; reveal
+  expansion and contraction phases, free applet movement and overflow caret
+  rotation scale by the same factor, and every transition still advances on
+  host frame deadlines at the configured output refresh rate. During reveal
+  expansion and contraction the live pill scene arms the overflow disc
+  occluder, so applets overlap under the shared even-odd complement mask while
+  the overflow applet paints on top; every visible applet paints at full opacity
+  through both phases. Direction `a` is the row
+  start side and `b` the row end side derived from live `DockGeometry`, so
+  horizontal and vertical placements and screen rotation need no hardcoded
+  axes. Selecting another mode while a transition request is queued cancels
+  the request and applies that mode. Interruptions (config reload, output
+  rotation or resize, dock hide, tablet deactivation change, capture change,
+  debug or IPC request) settle immediately to the pending or active target
+  mode and clear the request and block. Every active overflow transition
+  blocks dock input: mode transitions and applet visibility transitions
+  (single and multiple overflow moves, and tablet activation or deactivation
+  in Auto and Show) block the pill, menu and corner layers, clear hover,
+  touch-hold, panel auto-close and pointer-drag state, and close open menus
+  when motion starts; input resumes on the settling frame with no synthetic
+  activation. Visibility transitions keep syncing live model updates while
+  mode transitions keep them deferred. The greeter's shared strip engine also
+  blocks pointer and touch-origin input while its entry movement animations
+  run, clears the same hover and touch state, and resumes when the strip
+  entries settle.
   Regression tests:
   `tinshell-dock/src/row/tests.rs::hide_to_show_grows_pill_a_then_sweeps_overflow_b_with_crescent_occlusion`,
   `tinshell-dock/src/row/tests.rs::hide_to_show_zero_distance_phase_skip_and_start_end_alignment`,
-  `tinshell-dock/src/row/tests.rs::hide_to_show_reveals_in_order_under_occluding_disc_and_catches_up_b_edge`,
+  `tinshell-dock/src/row/tests.rs::hide_to_show_reveals_stationary_applets_under_occluding_disc_and_catches_up_b_edge`,
+  `tinshell-dock/src/row/tests.rs::overflow_contraction_hides_stationary_applets_as_the_disc_passes`,
+  `tinshell-dock/src/row/tests.rs::overflow_expansion_matches_reverse_frames_with_stationary_applets`,
+  `tinshell-dock/src/row/tests.rs::free_applet_movement_waits_for_overflow_panel_close_and_contraction`,
+  `tinshell-dock/src/row/tests.rs::visibility_trigger_during_active_movement_defers_and_interruption_clears_it`,
+  `tinshell-dock/src/host/tests.rs::free_applet_movement_waits_for_overflow_close_and_unlocks_on_settle`,
+  `tinshell-dock/src/row/tests.rs::overflow_transition_activity_stays_active_until_contracted_and_resumes_on_expansion`,
+  `tinshell-dock/src/row/tests.rs::overflow_transitions_settle_idle_across_positions`,
   `tinshell-dock/src/row/tests.rs::hide_to_show_blocks_hits_and_handles_orientation_and_interruptions`,
   `tinshell-dock/src/row/tests.rs::hide_to_show_waits_for_reveal_fan_settle_without_force_close`,
+  `tinshell-dock/src/row/tests.rs::hide_to_auto_reveals_only_auto_subset_with_swapped_curves`,
+  `tinshell-dock/src/row/tests.rs::reverse_transitions_match_forward_frames_with_swapped_curves`,
   `tinshell-dock/src/host/tests.rs::hide_to_show_waiting_queues_until_user_close_then_blocks_input`,
   `tinshell-dock/src/host/tests.rs::hide_to_show_pending_request_cancels_when_hide_reselected`,
   `tinshell-dock/src/host/tests.rs::hide_to_show_resize_interrupt_settles_show_and_clears_block`,
+  `tinshell-dock/src/host/tests.rs::auto_and_reverse_transitions_wait_for_overflow_close_and_interrupt_to_target`,
+  `tinshell-dock/src/host/tests.rs::auto_to_show_waits_for_overflow_close_then_blocks_and_settles`,
+  `tinshell-dock/src/host/tests.rs::applet_visibility_movement_blocks_pointer_touch_wheel_and_click_until_settle`,
+  `tinshell-dock/src/host/tests.rs::tablet_applet_visibility_movement_blocks_input_in_auto_and_show`,
+  `tinshell-greeter/src/app_tests.rs::strip_visibility_movement_blocks_pointer_and_touch_until_settle`,
+  `tinshell-dock/src/host/tests.rs::overflow_transitions_advance_at_output_refresh_rate_at_2x_evaluation_speed`,
+  `tinshell-dock/src/row/tests.rs::auto_to_show_grows_both_edges_symmetrically_and_eases_cubic_sweep`,
+  `tinshell-dock/src/row/tests.rs::auto_to_show_expands_empty_edges_away_from_staying_applet`,
+  `tinshell-dock/src/row/tests.rs::auto_show_reverse_frames_match_forward_across_positions_and_rotation`,
+  `tinshell-dock/src/row/tests.rs::multiple_auto_applet_leaves_and_returns_stay_still_under_eclipse`,
+  `tinshell-dock/src/row/tests.rs::tablet_applet_activation_and_deactivation_use_shared_transition_in_auto_and_show`,
   `tinshell-dock/src/host/tests.rs::hide_to_show_live_paints_only_uncovered_crescent_at_first_reveal_and_halfway`,
+  `tinshell-dock/src/host/tests.rs::overflow_expansion_and_contraction_live_scenes_mask_applets_under_overflow_disc`,
+  `tinshell-dock/src/row/tests.rs::reveal_and_collapse_share_single_applet_animation_timeline`,
+  `tinshell-dock/src/render.rs::overflow_expansion_and_contraction_paint_full_opacity_outside_eclipse_mask`,
   `tinshell-dock/src/render.rs::hide_to_show_frames_paint_growing_pill_and_crescent_reveal`,
   `tinshell-dock/src/render.rs::crescent_occluder_masks_applet_progression_at_1x_and_2x`,
-  `tinshell-dock/src/render.rs::hide_to_show_eclipse_mask_draws_only_uncovered_crescent_at_1x_and_2x`
+  `tinshell-dock/src/render.rs::hide_to_show_eclipse_mask_draws_only_uncovered_crescent_at_1x_and_2x`,
+  `tinshell-dock/src/render.rs::hide_to_show_crescent_occluder_tracks_disc_at_1x_and_2x`
   and
-  `tinshell-dock/src/render.rs::hide_to_show_crescent_occluder_tracks_disc_at_1x_and_2x`.
+  `tinshell-dock/src/render.rs::four_overflow_transitions_match_reversed_frames_and_eclipse_at_1x_and_2x`,
+  `tinshell-dock/src/render.rs::overflowed_applets_eclipse_under_disc_with_overflow_on_top_at_1x_and_2x`,
+  `tinshell-dock/src/render.rs::auto_show_transitions_match_reversed_frames_and_expand_applets_at_1x_and_2x`.
+- Applet visual activity follows rendered row visibility (`DockRow::applet_activity_visible`,
+  `LiveModels::sync_activity_visibility` and `LiveState::sync_activity_visibility`).
+  An applet moving into hiding keeps its visual animation, easing and frame or
+  progress deadlines until its row entry is hidden, then pauses with no model
+  or live deadlines; an applet leaving overflow stays paused while hidden and
+  resumes activity and deadlines on the frame it becomes painted. Mode
+  transitions, single and multiple overflow moves, and tablet activation and
+  deactivation share this gating in the dock host and the shared greeter
+  engine, while background backend polling and state updates stay active.
+  Regression tests:
+  `tinshell-dock/src/row/tests.rs::transition_activity_follows_visibility_for_mode_paths`,
+  `tinshell-dock/src/row/tests.rs::transition_activity_follows_visibility_for_applet_moves_and_tablet`,
+  `tinshell-dock/src/host/tests.rs::mode_transition_gates_visual_activity_by_entry_visibility`
+  and
+  `tinshell-greeter/src/app_tests.rs::strip_activity_pauses_only_when_applets_finish_hiding_and_resumes_when_visible`.
 - Move mode uses absolute pointer reconstruction for drag and incremental touch
-  motion; position and overflow mode persist in the state store. Pointer and
+  motion; position and overflow mode persist in the state store. Exiting move
+  mode clears any overflow panel growth, restores the overflow entry slot and
+  requests the restored pill extent through the layer bridge. A layer
+  `Configure` only clears `awaiting_resize` and updates the dock's configured
+  pill extent when its size matches the current binding, so a stale collapsed
+  configure cannot clear the wait or present the expanded band early.
+  Regression test:
+  `tinshell-dock/src/host/tests.rs::move_exit_waits_for_configured_pill_extent_before_presenting_larger_band`. Pointer and
   touch double presses inside 400 ms cancel move mode; a motion past the drag
   dead zone clears the press for both inputs. Cancelling in place re-arms the
   router so the applet under the stationary cursor opens immediately instead

@@ -17,9 +17,28 @@ const EASE_OUT_CUBIC: u8 = 1;
 const EASE_CUBIC_IN: u8 = 2;
 const EASE_OUT_QUARTIC: u8 = 3;
 
-/// Multiplier applied to hide -> show phase durations. 1.0 uses
-/// `timing.pillAnim` per phase.
-pub(crate) const HIDE_SHOW_EVAL_SPEED_FACTOR: f64 = 1.0;
+/// Multiplier applied to overflow transition and expansion/contraction phase
+/// durations. 1.0 uses the configured timing; 2.0 slows every overflow
+/// transition and fan movement to half speed.
+pub(crate) const OVERFLOW_TRANSITION_EVAL_SPEED_FACTOR: f64 = 2.0;
+
+/// Scale a timing duration into the slowed overflow evaluation pace.
+pub(super) fn overflow_eval_duration_ms(base_ms: f64) -> f64 {
+    base_ms.max(0.0) * OVERFLOW_TRANSITION_EVAL_SPEED_FACTOR
+}
+
+/// True for every mode change handled by the eclipse transition.
+pub(crate) fn is_overflow_transition_pair(from: OverflowMode, to: OverflowMode) -> bool {
+    matches!(
+        (from, to),
+        (OverflowMode::Hide, OverflowMode::Show)
+            | (OverflowMode::Hide, OverflowMode::Auto)
+            | (OverflowMode::Show, OverflowMode::Hide)
+            | (OverflowMode::Auto, OverflowMode::Hide)
+            | (OverflowMode::Auto, OverflowMode::Show)
+            | (OverflowMode::Show, OverflowMode::Auto)
+    )
+}
 
 fn ease_by(kind: u8, t: f64) -> f64 {
     let t = t.clamp(0.0, 1.0);
@@ -47,7 +66,6 @@ pub struct RowEntry {
     pub panel_open: bool,
     pub panel_oh: f64,
     pub region_oh: f64,
-    pub appear: f64,
 }
 
 /// Result requested by a row timer expiry.
@@ -64,21 +82,10 @@ pub enum RowAction {
 struct EntryAnim {
     from_slot: f64,
     to_slot: f64,
-    from_appear: f64,
-    to_appear: f64,
     start_ms: f64,
     slot_dur_ms: f64,
-    appear_dur_ms: f64,
     slot_ease: u8,
-    appear_ease: u8,
-    unhide_at_start: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct PendingAppear {
-    slot: f64,
-    start_ms: f64,
-    dur_ms: f64,
+    hide_at_end: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -113,9 +120,10 @@ pub struct DockRow {
     strip: bool,
     pending_hide: BTreeSet<String>,
     pending_visible: BTreeSet<String>,
-    pending_appear: BTreeMap<String, PendingAppear>,
     revealed_entries: BTreeSet<String>,
     deferred_reconcile: bool,
+    deferred_movement: bool,
+    deferred_hidden_base: BTreeMap<String, bool>,
     mode: OverflowMode,
     revealed: bool,
     revealing: bool,
@@ -146,8 +154,9 @@ pub struct DockRow {
     attention: BTreeMap<String, bool>,
     entry_anims: BTreeMap<String, EntryAnim>,
     caret_anim: Option<CaretAnim>,
-    hide_show: Option<hide_show::HideShowTransition>,
+    overflow_transition: Option<transition::OverflowTransition>,
     interaction_blocked: bool,
+    visibility_advanced_ms: Option<f64>,
 }
 
 /// Whether a row carries the dock overflow control or is a plain strip.
@@ -237,7 +246,6 @@ impl DockRow {
                 panel_open: false,
                 panel_oh: icon_size,
                 region_oh: icon_size,
-                appear: 1.0,
             })
             .collect();
         if include_overflow {
@@ -249,7 +257,6 @@ impl DockRow {
                 panel_open: false,
                 panel_oh: icon_size,
                 region_oh: icon_size,
-                appear: 1.0,
             });
         }
         Self {
@@ -267,9 +274,10 @@ impl DockRow {
             strip,
             pending_hide: BTreeSet::new(),
             pending_visible: BTreeSet::new(),
-            pending_appear: BTreeMap::new(),
             revealed_entries: BTreeSet::new(),
             deferred_reconcile: false,
+            deferred_movement: false,
+            deferred_hidden_base: BTreeMap::new(),
             mode,
             revealed: false,
             revealing: false,
@@ -300,8 +308,9 @@ impl DockRow {
             attention: BTreeMap::new(),
             entry_anims: BTreeMap::new(),
             caret_anim: None,
-            hide_show: None,
+            overflow_transition: None,
             interaction_blocked: false,
+            visibility_advanced_ms: None,
         }
     }
     pub fn config(&self) -> &DockConfig {
@@ -328,6 +337,12 @@ impl DockRow {
     pub fn mode(&self) -> OverflowMode {
         self.mode
     }
+    /// True while the applet is painted in the row. Drives visual activity
+    /// and animation deadlines through every transition path.
+    pub fn applet_activity_visible(&self, name: &str) -> bool {
+        self.entry(name)
+            .is_none_or(|entry| entry.panel_open || !entry.hidden)
+    }
     pub fn is_revealed(&self) -> bool {
         self.revealed
     }
@@ -337,10 +352,9 @@ impl DockRow {
     pub fn is_animating(&self) -> bool {
         self.revealing
             || !self.entry_anims.is_empty()
-            || !self.pending_appear.is_empty()
             || self.caret_anim.is_some()
             || self.fly_to.is_some()
-            || self.hide_show.is_some()
+            || self.overflow_transition.is_some()
     }
     /// Row span of the final layout for the current mode.
     pub fn target_band(&self, icon_size: f64) -> Option<(f64, f64)> {
@@ -379,7 +393,7 @@ impl DockRow {
         let mut start = f64::INFINITY;
         let mut end = f64::NEG_INFINITY;
         for mode in [OverflowMode::Auto, OverflowMode::Show, OverflowMode::Hide] {
-            let offsets = self.compute_offsets_for_with(&self.geometry, true, mode, false);
+            let offsets = self.compute_offsets_for_allocation(&self.geometry, true, mode);
             for entry in &self.entries {
                 if self.deactivated.contains(&entry.name) {
                     continue;
@@ -442,13 +456,13 @@ impl DockRow {
         let layout_changed = config.layout != self.config.layout;
         self.config = config;
         if layout_changed {
-            let interrupted = self.hide_show.is_some() || self.interaction_blocked;
+            let interrupted = self.overflow_transition.is_some() || self.interaction_blocked;
             let position = self.geometry.position.clone();
             self.geometry = dock_geometry(&position, &self.config.layout);
             self.caret_angles = overflow_caret_angles(&self.geometry);
             if self.laid_out {
                 if interrupted {
-                    self.settle_to_show_settled();
+                    self.settle_transition_end();
                 } else {
                     self.initial_layout();
                 }
@@ -462,15 +476,14 @@ impl DockRow {
             if self.move_mode {
                 self.reset_move_for_screen();
             } else {
-                let interrupted = self.hide_show.is_some() || self.interaction_blocked;
+                let interrupted = self.overflow_transition.is_some() || self.interaction_blocked;
                 if interrupted {
-                    self.settle_to_show_settled();
+                    self.settle_transition_end();
                     return;
                 }
                 if self.is_animating() || self.revealing {
                     self.finish_animations();
                     self.entry_anims.clear();
-                    self.pending_appear.clear();
                     self.caret_anim = None;
                     self.settle_after_anim = false;
                     self.revealing = false;
@@ -479,28 +492,11 @@ impl DockRow {
             }
         }
     }
-    /// Visibility policy for one applet.
+    /// Visibility policy for one applet, including pending deferred changes.
     pub fn effective_hidden(&self, name: &str) -> bool {
-        if self.deactivated.contains(name) {
-            return true;
-        }
-        if self.strip {
-            return self.auto_hidden.get(name).copied().unwrap_or(false);
-        }
-        match self.mode {
-            OverflowMode::Show => false,
-            OverflowMode::Hide => true,
-            OverflowMode::Auto => {
-                DIAL_APPLETS.contains(&name) || self.auto_hidden.get(name).copied().unwrap_or(false)
-            }
-        }
+        self.effective_hidden_for(name, self.mode, false)
     }
-    fn effective_hidden_for(
-        &self,
-        name: &str,
-        mode: OverflowMode,
-        ignore_deactivated: bool,
-    ) -> bool {
+    fn desired_hidden_for(&self, name: &str, mode: OverflowMode, ignore_deactivated: bool) -> bool {
         if !ignore_deactivated && self.deactivated.contains(name) {
             return true;
         }
@@ -514,6 +510,22 @@ impl DockRow {
                 DIAL_APPLETS.contains(&name) || self.auto_hidden.get(name).copied().unwrap_or(false)
             }
         }
+    }
+    fn effective_hidden_for(
+        &self,
+        name: &str,
+        mode: OverflowMode,
+        ignore_deactivated: bool,
+    ) -> bool {
+        if !ignore_deactivated
+            && self.deferred_movement
+            && self.include_overflow
+            && !self.strip
+            && let Some(hidden) = self.deferred_hidden_base.get(name)
+        {
+            return *hidden;
+        }
+        self.desired_hidden_for(name, mode, ignore_deactivated)
     }
     fn hidden_names_for(&self, mode: OverflowMode, ignore_deactivated: bool) -> Vec<String> {
         self.applets
@@ -543,6 +555,46 @@ impl DockRow {
     ) -> BTreeMap<String, f64> {
         self.compute_offsets_for_with(geometry, revealed, self.mode, false)
     }
+    fn compute_offsets_for_visible_mode(
+        &self,
+        geometry: &DockGeometry,
+        mode: OverflowMode,
+        visible: &[String],
+    ) -> BTreeMap<String, f64> {
+        let visible_set: BTreeSet<&str> = visible.iter().map(String::as_str).collect();
+        let hidden: Vec<String> = self
+            .applets
+            .iter()
+            .filter(|name| !visible_set.contains(name.as_str()))
+            .cloned()
+            .collect();
+        let mut offsets = BTreeMap::new();
+        if !self.include_overflow {
+            self.place_offsets_without_overflow(&mut offsets, geometry, false, visible, &hidden);
+            return offsets;
+        }
+        let overflow_first = geometry.row_align == RowAlign::End && mode != OverflowMode::Show;
+        if overflow_first {
+            self.place_offsets_overflow_first(
+                &mut offsets,
+                geometry,
+                false,
+                false,
+                visible,
+                &hidden,
+            );
+        } else {
+            self.place_offsets_overflow_last(
+                &mut offsets,
+                geometry,
+                false,
+                false,
+                visible,
+                &hidden,
+            );
+        }
+        offsets
+    }
     fn compute_offsets_for_with(
         &self,
         geometry: &DockGeometry,
@@ -550,9 +602,44 @@ impl DockRow {
         mode: OverflowMode,
         ignore_deactivated: bool,
     ) -> BTreeMap<String, f64> {
+        self.compute_offsets_for_with_deferred(geometry, revealed, mode, ignore_deactivated, true)
+    }
+    fn compute_offsets_for_allocation(
+        &self,
+        geometry: &DockGeometry,
+        revealed: bool,
+        mode: OverflowMode,
+    ) -> BTreeMap<String, f64> {
+        self.compute_offsets_for_with_deferred(geometry, revealed, mode, false, false)
+    }
+    fn compute_offsets_for_with_deferred(
+        &self,
+        geometry: &DockGeometry,
+        revealed: bool,
+        mode: OverflowMode,
+        ignore_deactivated: bool,
+        use_deferred_baseline: bool,
+    ) -> BTreeMap<String, f64> {
         let mut offsets = BTreeMap::new();
-        let hidden = self.hidden_names_for(mode, ignore_deactivated);
-        let visible = self.visible_names_for(mode, ignore_deactivated);
+        let hidden_fn = |name: &String| {
+            if use_deferred_baseline {
+                self.effective_hidden_for(name, mode, ignore_deactivated)
+            } else {
+                self.desired_hidden_for(name, mode, ignore_deactivated)
+            }
+        };
+        let hidden: Vec<String> = self
+            .applets
+            .iter()
+            .filter(|name| hidden_fn(name))
+            .cloned()
+            .collect();
+        let visible: Vec<String> = self
+            .applets
+            .iter()
+            .filter(|name| !hidden_fn(name))
+            .cloned()
+            .collect();
         if !self.include_overflow {
             self.place_offsets_without_overflow(
                 &mut offsets,
@@ -743,14 +830,11 @@ impl DockRow {
         for entry in &mut self.entries {
             if entry.name == APPLET_OVERFLOW {
                 entry.hidden = false;
-                entry.appear = 1.0;
             } else if hidden.contains(&entry.name) {
                 entry.hidden = true;
                 entry.suppressed = false;
-                entry.appear = 0.0;
             } else {
                 entry.hidden = false;
-                entry.appear = 1.0;
             }
         }
         self.overflow_rot = self.caret_angles.0;
@@ -769,13 +853,19 @@ impl DockRow {
         if previous == hidden {
             return;
         }
-        let prev_effective = self.effective_hidden(name);
+        let start_frame = self.laid_out.then(|| self.transition_frame_from_entries());
+        let prev_effective = self.desired_hidden_for(name, self.mode, false);
         self.auto_hidden.insert(name.to_string(), hidden);
-        let new_effective = self.effective_hidden(name);
+        let new_effective = self.desired_hidden_for(name, self.mode, false);
         if prev_effective == new_effective || !self.laid_out {
             return;
         }
-        self.apply_visibility_change(name, new_effective);
+        if let Some(frame) = start_frame
+            && self.apply_visibility_transition_change(name, new_effective, prev_effective, frame)
+        {
+            return;
+        }
+        self.apply_visibility_change(name, new_effective, prev_effective);
     }
     pub fn set_applet_deactivated(&mut self, name: &str, deactivated: bool) {
         if !self.applets.iter().any(|candidate| candidate == name) {
@@ -785,16 +875,15 @@ impl DockRow {
         if previous == deactivated {
             return;
         }
-        if self.hide_show.is_some() || self.interaction_blocked {
-            self.settle_to_show_settled();
-        }
-        let prev_effective = self.effective_hidden(name);
+        self.interrupt_mode_transition_for_visibility_change();
+        let start_frame = self.laid_out.then(|| self.transition_frame_from_entries());
+        let prev_effective = self.desired_hidden_for(name, self.mode, false);
         if deactivated {
             self.deactivated.insert(name.to_string());
         } else {
             self.deactivated.remove(name);
         }
-        let new_effective = self.effective_hidden(name);
+        let new_effective = self.desired_hidden_for(name, self.mode, false);
         if !self.laid_out {
             return;
         }
@@ -803,15 +892,20 @@ impl DockRow {
                 && !self.move_mode
                 && self.entry(name).is_some_and(|entry| !entry.hidden)
             {
-                if self.panel_open.contains(name) {
-                    self.pending_hide.insert(name.to_string());
+                if self.panel_open.contains(name) || self.free_movement_busy(self.last_now_ms) {
+                    self.defer_visibility_movement(name, true, true);
                     return;
                 }
                 self.do_hide(name);
             }
             return;
         }
-        self.apply_visibility_change(name, new_effective);
+        if let Some(frame) = start_frame
+            && self.apply_visibility_transition_change(name, new_effective, prev_effective, frame)
+        {
+            return;
+        }
+        self.apply_visibility_change(name, new_effective, prev_effective);
     }
     /// Update a deactivation flag without starting its visibility animation so
     /// the layer allocation can settle first.
@@ -831,20 +925,141 @@ impl DockRow {
     pub fn has_deferred_reconcile(&self) -> bool {
         self.deferred_reconcile
     }
+    pub fn has_deferred_movement(&self) -> bool {
+        self.deferred_movement
+    }
     pub fn has_pending_visible(&self) -> bool {
         !self.pending_visible.is_empty()
     }
     pub fn clear_deferred_reconcile(&mut self) {
         self.deferred_reconcile = false;
     }
+    fn record_pending_visibility(&mut self) {
+        for name in self.applets.clone() {
+            let hidden = self.desired_hidden_for(&name, self.mode, false);
+            let Some(entry) = self.entry(&name) else {
+                continue;
+            };
+            let committed = self
+                .deferred_hidden_base
+                .get(&name)
+                .copied()
+                .unwrap_or(entry.hidden || self.hidden_names().contains(&name));
+            if committed == hidden {
+                self.pending_hide.remove(&name);
+                self.pending_visible.remove(&name);
+                continue;
+            }
+            self.deferred_hidden_base
+                .entry(name.clone())
+                .or_insert(committed);
+            if hidden {
+                self.pending_visible.remove(&name);
+                self.pending_hide.insert(name);
+            } else {
+                self.pending_hide.remove(&name);
+                self.pending_visible.insert(name);
+            }
+        }
+        if self.deferred_hidden_base.is_empty() && !self.deferred_reconcile {
+            self.deferred_movement = false;
+        }
+    }
+    fn free_movement_busy(&self, now_ms: f64) -> bool {
+        if self.strip || !self.include_overflow || !self.laid_out {
+            return false;
+        }
+        let retarget = self
+            .overflow_transition
+            .as_ref()
+            .is_some_and(|transition| transition.can_retarget_visibility_at(now_ms));
+        self.overflow_panel_open
+            || self.panel_open.contains(APPLET_OVERFLOW)
+            || self.revealed
+            || self.revealing
+            || !self.entry_anims.is_empty()
+            || self.caret_anim.is_some()
+            || (self.overflow_transition.is_some() && !retarget)
+            || self
+                .pending_hide
+                .iter()
+                .any(|name| self.panel_open.contains(name))
+    }
+    fn defer_visibility_movement(&mut self, name: &str, now_hidden: bool, previous_hidden: bool) {
+        let base = *self
+            .deferred_hidden_base
+            .entry(name.to_string())
+            .or_insert(previous_hidden);
+        if base == now_hidden {
+            self.deferred_hidden_base.remove(name);
+            self.pending_hide.remove(name);
+            self.pending_visible.remove(name);
+            self.record_pending_visibility();
+            if self.deferred_hidden_base.is_empty() && !self.deferred_reconcile {
+                self.deferred_movement = false;
+            }
+            return;
+        }
+        if now_hidden {
+            self.pending_hide.insert(name.to_string());
+            self.pending_visible.remove(name);
+        } else {
+            self.pending_visible.insert(name.to_string());
+            self.pending_hide.remove(name);
+        }
+        self.deferred_movement = true;
+    }
+    /// Start the deferred free applet movement once the overflow applet is
+    /// closed, the overflow is fully contracted and no movement is active.
+    pub fn flush_deferred_visibility_movement(&mut self, now_ms: f64) -> bool {
+        if !self.deferred_movement {
+            return false;
+        }
+        if self.strip || !self.include_overflow || !self.laid_out || self.move_mode {
+            return false;
+        }
+        if self.overflow_panel_open
+            || self.panel_open.contains(APPLET_OVERFLOW)
+            || self.revealed
+            || self.revealing
+            || !self.entry_anims.is_empty()
+            || self.caret_anim.is_some()
+            || self.overflow_transition.is_some()
+            || self.deferred_reconcile
+            || self
+                .pending_hide
+                .iter()
+                .any(|name| self.panel_open.contains(name))
+        {
+            return false;
+        }
+        self.last_now_ms = now_ms;
+        let start = self.transition_frame_from_entries();
+        self.deferred_movement = false;
+        self.deferred_hidden_base.clear();
+        let started = self.start_visibility_transition(start, now_ms);
+        if started && self.overflow_transition.is_some() {
+            return true;
+        }
+        self.deferred_movement = false;
+        self.pending_visible.clear();
+        self.pending_hide.clear();
+        started
+    }
     pub fn flush_deferred_reconcile(&mut self, now_ms: f64) {
         if !self.deferred_reconcile {
             return;
         }
         self.deferred_reconcile = false;
-        self.pending_visible.clear();
         self.last_now_ms = now_ms;
-        self.reconcile_visibility();
+        self.record_pending_visibility();
+        if self.free_movement_busy(now_ms) {
+            self.deferred_movement = true;
+            return;
+        }
+        if !self.begin_current_visibility_transition(now_ms) {
+            self.reconcile_visibility();
+        }
     }
     pub fn set_panel_open(&mut self, name: &str, open: bool) {
         if open {
@@ -861,8 +1076,16 @@ impl DockRow {
             if let Some(entry) = self.entry_mut(name) {
                 entry.panel_open = false;
             }
-            if self.pending_hide.remove(name) && self.effective_hidden(name) && !self.move_mode {
-                self.reconcile_visibility();
+            if self.pending_hide.remove(name)
+                && self.desired_hidden_for(name, self.mode, false)
+                && !self.move_mode
+            {
+                if self.free_movement_busy(self.last_now_ms) {
+                    self.pending_hide.insert(name.to_string());
+                    self.deferred_movement = true;
+                } else if !self.begin_current_visibility_transition(self.last_now_ms) {
+                    self.reconcile_visibility();
+                }
             }
         }
     }
@@ -918,11 +1141,22 @@ impl DockRow {
         self.collapse_deadline_ms.is_some()
     }
     /// Advance timed row behaviour for one timestamp.
+    pub(super) fn advance_visibility_timers(&mut self, now_ms: f64) {
+        if self.visibility_advanced_ms == Some(now_ms) {
+            return;
+        }
+        self.visibility_advanced_ms = Some(now_ms);
+        self.last_now_ms = now_ms;
+        self.advance_animations(now_ms);
+        self.advance_overflow_transition(now_ms);
+    }
     pub fn tick(&mut self, now_ms: f64) -> RowAction {
         self.last_now_ms = now_ms;
         self.advance_fly(now_ms);
-        self.advance_animations(now_ms);
-        self.advance_hide_show_transition(now_ms);
+        if self.visibility_advanced_ms.take() != Some(now_ms) {
+            self.advance_animations(now_ms);
+            self.advance_overflow_transition(now_ms);
+        }
         if let Some(deadline) = self.move_exit_deadline_ms
             && now_ms >= deadline
             && self.move_mode
@@ -962,7 +1196,6 @@ impl DockRow {
         if self.settle_after_anim
             && !self.revealing
             && self.entry_anims.is_empty()
-            && self.pending_appear.is_empty()
             && self.caret_anim.is_none()
         {
             self.settle_after_anim = false;
@@ -974,8 +1207,8 @@ impl DockRow {
         self.attention.insert(name.to_string(), active);
     }
     pub fn set_dock_visible(&mut self, visible: bool, now_ms: f64) {
-        if self.hide_show.is_some() || self.interaction_blocked {
-            self.settle_to_show_settled();
+        if self.overflow_transition.is_some() || self.interaction_blocked {
+            self.settle_transition_end();
         }
         if self.dock_visible == visible {
             return;
@@ -990,7 +1223,6 @@ impl DockRow {
                 let hidden = entry.name != APPLET_OVERFLOW && hidden_names.contains(&entry.name);
                 entry.hidden = hidden;
                 entry.suppressed = false;
-                entry.appear = if hidden { 0.0 } else { 1.0 };
             }
             self.refresh_session(now_ms);
         } else {
@@ -998,15 +1230,15 @@ impl DockRow {
             self.revealing = false;
             self.pending_visible.clear();
             self.pending_hide.clear();
+            self.deferred_movement = false;
+            self.deferred_hidden_base.clear();
             self.entry_anims.clear();
-            self.pending_appear.clear();
             self.revealed_entries.clear();
             self.collapse_deadline_ms = None;
             self.overflow_rot = self.caret_angles.0;
             for entry in &mut self.entries {
                 entry.hidden = true;
                 entry.suppressed = true;
-                entry.appear = 0.0;
             }
         }
     }
@@ -1024,12 +1256,7 @@ impl DockRow {
         let anim_end = self
             .entry_anims
             .values()
-            .map(|anim| anim.start_ms + anim.slot_dur_ms.max(anim.appear_dur_ms))
-            .min_by(|a, b| a.total_cmp(b));
-        let pending_start = self
-            .pending_appear
-            .values()
-            .map(|appear| appear.start_ms)
+            .map(|anim| anim.start_ms + anim.slot_dur_ms)
             .min_by(|a, b| a.total_cmp(b));
         let caret_end = self.caret_anim.map(|anim| anim.start_ms + anim.dur_ms);
         let fly_frame = self.fly_to.and_then(|_| {
@@ -1039,32 +1266,26 @@ impl DockRow {
             .entry_anims
             .values()
             .filter_map(|anim| {
-                crate::live::frame_deadline_ms(
-                    anim.start_ms,
-                    anim.slot_dur_ms.max(anim.appear_dur_ms),
-                    now_ms,
-                    framerate,
-                )
+                crate::live::frame_deadline_ms(anim.start_ms, anim.slot_dur_ms, now_ms, framerate)
             })
             .min_by(|a, b| a.total_cmp(b));
         let caret_frame = self.caret_anim.and_then(|anim| {
             crate::live::frame_deadline_ms(anim.start_ms, anim.dur_ms, now_ms, framerate)
         });
-        let hide_show_frame = self
-            .hide_show
+        let transition_frame = self
+            .overflow_transition
             .as_ref()
             .and_then(|transition| transition.next_deadline_ms(now_ms, framerate));
         [
             self.collapse_deadline_ms,
             self.move_exit_deadline_ms,
-            pending_start,
             fly_end,
             anim_end,
             caret_end,
             fly_frame,
             anim_frame,
             caret_frame,
-            hide_show_frame,
+            transition_frame,
         ]
         .into_iter()
         .flatten()
@@ -1120,9 +1341,9 @@ impl DockRow {
     }
 }
 
-mod hide_show;
 mod move_mode;
 mod reveal;
+mod transition;
 
 #[cfg(test)]
 mod tests;

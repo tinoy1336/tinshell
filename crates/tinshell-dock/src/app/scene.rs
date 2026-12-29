@@ -33,7 +33,7 @@ impl DockApp {
         self.row.is_move_mode().hash(&mut hasher);
         self.row.is_revealed().hash(&mut hasher);
         self.row.blocks_interaction().hash(&mut hasher);
-        if let Some((start, end)) = self.row.hide_show_pill_span() {
+        if let Some((start, end)) = self.row.transition_pill_span() {
             hash_f64(&mut hasher, start);
             hash_f64(&mut hasher, end);
         }
@@ -54,7 +54,6 @@ impl DockApp {
             entry.panel_open.hash(&mut hasher);
             hash_f64(&mut hasher, entry.panel_oh);
             hash_f64(&mut hasher, entry.region_oh);
-            hash_f64(&mut hasher, entry.appear);
         }
         self.menus.open.map(MenuKind::label).hash(&mut hasher);
         self.menus.capture_video.hash(&mut hasher);
@@ -141,7 +140,7 @@ impl DockApp {
         self.row.is_move_mode().hash(&mut hasher);
         self.row.is_revealed().hash(&mut hasher);
         self.row.blocks_interaction().hash(&mut hasher);
-        if let Some((start, end)) = self.row.hide_show_pill_span() {
+        if let Some((start, end)) = self.row.transition_pill_span() {
             hash_f64(&mut hasher, start);
             hash_f64(&mut hasher, end);
         }
@@ -160,14 +159,11 @@ impl DockApp {
             entry.suppressed.hash(&mut hasher);
             entry.panel_open.hash(&mut hasher);
             hash_f64(&mut hasher, entry.panel_oh);
-            hash_f64(&mut hasher, entry.appear);
-            let painted = !entry.suppressed || entry.appear > 0.001;
             match self.samples.get(&entry.name) {
-                Some(sample) if painted => {
+                Some(sample) => {
                     1u8.hash(&mut hasher);
                     hash_applet_sample(&mut hasher, sample);
                 }
-                Some(_) => 1u8.hash(&mut hasher),
                 None => 0u8.hash(&mut hasher),
             }
         }
@@ -331,11 +327,10 @@ impl DockApp {
             || self.clock_notch_fade.is_animating()
             || self.clock_text_fade.is_animating()
     }
-    /// Cache which applets are hidden for live easing deadlines.
+    /// Cache rendered applet visibility for live easing deadlines and models.
     pub fn sync_applet_visibility(&mut self) {
-        for (key, applet) in &mut self.live.applets {
-            applet.visible = self.models.applet_visible(key);
-        }
+        self.live.sync_activity_visibility(&self.row);
+        self.models.sync_activity_visibility(&self.row);
     }
     /// Compare readings against the dial lanes and arm transient readouts.
     pub fn update_clock_readouts(&mut self, now_ms: u64) {

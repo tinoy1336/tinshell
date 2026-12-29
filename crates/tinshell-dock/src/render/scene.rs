@@ -113,7 +113,8 @@ impl AppletSample {
     }
 }
 
-/// Overflow disc masking applet paint during a crescent reveal.
+/// Overflow disc masking applet paint during an eclipse transition or overflow
+/// expansion/contraction fan.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RevealOccluder {
     /// Surface-local row-axis slot of the overflow applet's disc.
@@ -127,7 +128,6 @@ pub struct SceneEntry {
     pub slot: f64,
     pub hidden: bool,
     pub suppressed: bool,
-    pub appear: f64,
     pub panel_open: bool,
     pub panel_oh: f64,
 }
@@ -168,7 +168,7 @@ impl<'a> DockScene<'a> {
             min = min.min(entry.slot);
             max = max.max(entry.slot + icon_size);
         }
-        if let Some((start, end)) = row.hide_show_pill_span() {
+        if let Some((start, end)) = row.transition_pill_span() {
             min = min.min(start);
             max = max.max(end);
         }
@@ -197,7 +197,6 @@ impl<'a> DockScene<'a> {
                 slot: entry.slot - band_start,
                 hidden: entry.hidden,
                 suppressed: entry.suppressed,
-                appear: entry.appear,
                 panel_open: entry.panel_open,
                 panel_oh: entry.panel_oh,
             })
@@ -208,12 +207,12 @@ impl<'a> DockScene<'a> {
             Axis::Y => (band_len, pill_height),
             Axis::X => (pill_height, band_len),
         };
-        let pill_span = row.hide_show_pill_span().map(|(start, end)| {
+        let pill_span = row.transition_pill_span().map(|(start, end)| {
             let a = (start - band_start).clamp(0.0, band_len);
             let b = (end - band_start).clamp(a, band_len);
             (a, b)
         });
-        let reveal_occluder = row.hide_show_occluder_slot().map(|slot| RevealOccluder {
+        let reveal_occluder = row.transition_occluder_slot().map(|slot| RevealOccluder {
             slot: slot - band_start,
         });
         Self {

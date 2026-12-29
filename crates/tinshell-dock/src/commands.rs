@@ -555,7 +555,9 @@ fn command_debug_overflow_auto(app: &mut DockApp, second: Option<&str>, args: &[
     if value != "0" && value != "1" {
         return Reply::error(ErrorKind::Usage, "usage: debug overflow auto <name> <0|1>");
     }
+    let was_transitioning = app.row.is_overflow_transitioning();
     app.row.set_applet_hidden(name, value == "1");
+    app.lock_input_for_visibility_transition(was_transitioning, app.host_now_ms as f64);
     if app.row.is_revealing() {
         app.router.recompute_band(&app.row, &app.typed_config, 0.0);
     } else {

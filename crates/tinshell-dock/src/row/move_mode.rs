@@ -21,8 +21,8 @@ impl DockRow {
         if self.move_mode {
             return;
         }
-        if self.hide_show.is_some() || self.interaction_blocked {
-            self.settle_to_show_settled();
+        if self.overflow_transition.is_some() || self.interaction_blocked {
+            self.settle_transition_end();
         }
         self.move_mode = true;
         self.move_dragging = false;
@@ -32,8 +32,9 @@ impl DockRow {
         self.revealing = false;
         self.pending_visible.clear();
         self.pending_hide.clear();
+        self.deferred_movement = false;
+        self.deferred_hidden_base.clear();
         self.entry_anims.clear();
-        self.pending_appear.clear();
         self.revealed_entries.clear();
         self.caret_anim = None;
         self.overflow_rot = self.caret_angles.0;
@@ -42,11 +43,9 @@ impl DockRow {
             if entry.name != APPLET_OVERFLOW {
                 entry.hidden = true;
                 entry.suppressed = true;
-                entry.appear = 0.0;
             } else {
                 entry.hidden = false;
                 entry.suppressed = false;
-                entry.appear = 1.0;
             }
         }
         let centre = self.overflow_disc_centre_for(&self.geometry);
@@ -68,7 +67,6 @@ impl DockRow {
         self.fly_from = None;
         self.fly_to = None;
         self.entry_anims.clear();
-        self.pending_appear.clear();
         self.revealed_entries.clear();
         self.caret_anim = None;
         let revealed = self.revealed;
@@ -80,7 +78,6 @@ impl DockRow {
                 && (hidden_names.contains(&entry.name) || !dock_visible);
             entry.hidden = hidden;
             entry.suppressed = false;
-            entry.appear = if entry.hidden { 0.0 } else { 1.0 };
         }
         self.overflow_rot = if self.revealed {
             self.caret_angles.1

@@ -608,8 +608,7 @@ impl LiveModels {
         config: &DockConfig,
         now: f64,
     ) {
-        let visible = self.applet_visible(APPLET_WIFI);
-        if !visible {
+        if self.wifi.hidden {
             self.wifi.net_visible = false;
             self.wifi.down_smoother.stop();
             self.wifi.up_smoother.stop();

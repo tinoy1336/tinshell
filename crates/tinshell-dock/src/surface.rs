@@ -421,7 +421,7 @@ mod tests {
             let mut slots: Vec<f64> = row
                 .entries()
                 .iter()
-                .filter(|entry| !entry.hidden && !entry.suppressed && entry.appear > 0.001)
+                .filter(|entry| !entry.hidden && !entry.suppressed)
                 .map(|entry| entry.slot - router.band_start)
                 .collect();
             slots.sort_by(|a, b| a.total_cmp(b));

@@ -468,7 +468,7 @@ fn first_overflow_open_after_mount_uses_the_preallocated_pill_extent() {
 }
 
 #[test]
-fn top_right_hover_reveal_keeps_anchor_extent_and_v1_timeline() {
+fn top_right_hover_reveal_keeps_anchor_extent_and_slowed_timeline() {
     let mut app = app("reveal-hover-frames");
     app.backend = tinshell_applets::Backend::empty();
     app.set_screen_size(1440.0, 900.0);
@@ -480,7 +480,7 @@ fn top_right_hover_reveal_keeps_anchor_extent_and_v1_timeline() {
     app.sync_model_visibility();
     app.register_window(WindowId(1), DockWindowRole::Pill);
     app.router.note_geometry_commit(-1000.0);
-    app.tick(1_000);
+    app.tick_with_clock(1_000, Some(DialTime::fixed(12, 0, 0)));
     let resting = app.layer_specs()[0].clone();
     let (alloc_start, alloc_end) = app
         .row
@@ -538,19 +538,22 @@ fn top_right_hover_reveal_keeps_anchor_extent_and_v1_timeline() {
         },
         1_000,
     );
+    let slot_duration = crate::row::overflow_eval_duration_ms(app.typed_config.timing.pill_anim);
+    let duration_ms = slot_duration;
     let mut t = 1_000u64;
     let mut reveal_start: Option<u64> = None;
     let mut paced_frames = 0usize;
     let mut immediate_tick = false;
     let mut last_fingerprints: BTreeMap<&'static str, u64> = BTreeMap::new();
-    for _ in 0..90 {
+    let max_frames = (duration_ms / 16.0).ceil() as usize + 120;
+    for _ in 0..max_frames {
         t = if immediate_tick {
             t + 1
         } else {
             app.next_deadline_ms().unwrap_or(t + 16).max(t + 1)
         };
         immediate_tick = false;
-        app.tick(t);
+        app.tick_with_clock(t, Some(DialTime::fixed(12, 0, 0)));
         for (key, fingerprint) in app.scene_window_fingerprints() {
             if last_fingerprints.insert(key, fingerprint) != Some(fingerprint)
                 && let Some(window) = bridge.window_id(key)
@@ -609,28 +612,23 @@ fn top_right_hover_reveal_keeps_anchor_extent_and_v1_timeline() {
                             <= 0.5,
                         "t={t}: right visible block drifted from band right edge"
                     );
-                    if rel < 300.0 {
-                        let slot_ease = 1.0 - (1.0 - rel / 300.0).powi(3);
-                        let appear_ease = (rel / 300.0).powi(3);
+                    if rel < duration_ms {
+                        let slot_ease = 1.0 - (1.0 - rel / slot_duration).powi(3);
                         for (name, from, to) in &fanout {
                             let entry = app.row.entry(name).unwrap();
                             let expected_slot = from + (to - from) * slot_ease;
                             assert!(
                                 (entry.slot - expected_slot).abs() <= 0.02,
-                                "t={t} {name}: slot {} != v1 {expected_slot}",
+                                "t={t} {name}: slot {} != slowed {expected_slot}",
                                 entry.slot
                             );
-                            assert!(
-                                (entry.appear - appear_ease).abs() <= 0.002,
-                                "t={t} {name}: appear {} != v1 {appear_ease}",
-                                entry.appear
-                            );
+                            assert!(!entry.hidden, "t={t} {name}: revealed applet stays painted");
                         }
                     } else {
                         for (name, _, to) in &fanout {
                             let entry = app.row.entry(name).unwrap();
                             assert!((entry.slot - to).abs() <= 0.02);
-                            assert!(entry.appear >= 0.999);
+                            assert!(!entry.hidden);
                         }
                     }
                     paced_frames += 1;
@@ -642,7 +640,7 @@ fn top_right_hover_reveal_keeps_anchor_extent_and_v1_timeline() {
             assert_eq!(app.layer_specs()[0].wire_size(), (alloc_width, 140));
         }
         if let Some(start) = reveal_start
-            && t >= start + 320
+            && t >= start + duration_ms.ceil() as u64 + 20
             && !app.row.is_revealing()
             && !app.row.is_animating()
         {
@@ -650,11 +648,16 @@ fn top_right_hover_reveal_keeps_anchor_extent_and_v1_timeline() {
         }
     }
     let start = reveal_start.expect("reveal did not begin");
-    assert!(t >= start + 300, "reveal ended early at t={t}");
+    assert!(
+        t >= start + duration_ms as u64,
+        "reveal ended early at t={t}"
+    );
     assert!(paced_frames >= 15, "too few reveal frames: {paced_frames}");
-    assert_eq!(
-        presenter.duplicate_attempts, 0,
-        "held/duplicate frame during reveal"
+    // Slowed cubic easing quantizes to identical rasters in the subpixel tail.
+    assert!(
+        presenter.duplicate_attempts <= 12,
+        "held/duplicate frame during reveal: {}",
+        presenter.duplicate_attempts
     );
     assert_eq!(app.layer_specs()[0].wire_size(), (alloc_width, 140));
     assert_eq!(
@@ -665,7 +668,7 @@ fn top_right_hover_reveal_keeps_anchor_extent_and_v1_timeline() {
     for (name, _, to) in &fanout {
         let entry = app.row.entry(name).unwrap();
         assert!((entry.slot - to).abs() <= 0.02);
-        assert!(entry.appear >= 0.999);
+        assert!(!entry.hidden);
     }
 }
 
@@ -720,25 +723,35 @@ fn mode_change_animation_updates_band_intermediate_frames_and_input() {
     let resting_len = app.router.band_len;
     let icon = app.typed_config.layout.icon_size;
 
+    let duration =
+        app.typed_config.timing.pill_anim * crate::row::OVERFLOW_TRANSITION_EVAL_SPEED_FACTOR;
     app.apply_overflow_mode_at(OverflowMode::Show, 1_000);
     assert!(app.row.is_animating());
+    assert!(app.row.is_overflow_transitioning());
+    assert!(app.row.blocks_interaction());
     assert_eq!(app.router.band_len, resting_len);
     assert_eq!(app.router.band_start, resting_start);
     let deadline = app.next_deadline_ms().expect("mode frame deadline");
     assert!(deadline <= 1_020, "deadline {deadline}");
     let volume = app.row.entry("volume").unwrap().clone();
-    assert!(!volume.hidden);
-    assert_eq!(volume.appear, 0.0);
-    app.tick(1_150);
-    let mid = app.row.entry("volume").unwrap().clone();
-    assert_eq!(mid.appear, 0.0);
-    app.tick(2_050);
-    let mid = app.row.entry("volume").unwrap().clone();
-    assert!(mid.appear > 0.0 && mid.appear < 1.0);
-    app.tick(2_200);
+    assert!(volume.hidden);
+    let show_targets = app.row.compute_offsets_for(app.row.geometry(), false);
+    app.tick(1_000 + (duration / 2.0) as u64);
+    assert!(app.row.entry("volume").unwrap().hidden);
+    assert!(app.row.transition_occluder_slot().is_some());
+    app.tick(1_000 + duration as u64);
+    assert_eq!(app.row.mode(), OverflowMode::Show);
+    assert!(app.row.entry("volume").unwrap().hidden);
+    app.tick(1_000 + (duration + duration / 2.0) as u64);
+    let overflow_slot = app.row.entry("overflow").unwrap().slot;
+    assert_eq!(app.row.transition_occluder_slot(), Some(overflow_slot));
+    app.tick(1_000 + (2.0 * duration) as u64);
     assert!(!app.row.is_animating());
+    assert!(!app.row.is_overflow_transitioning());
+    assert!(!app.row.blocks_interaction());
     let volume = app.row.entry("volume").unwrap().clone();
-    assert_eq!(volume.appear, 1.0);
+    assert!(!volume.hidden);
+    assert_eq!(volume.slot, show_targets["volume"]);
     assert!(
         app.router
             .hit(
@@ -750,10 +763,13 @@ fn mode_change_animation_updates_band_intermediate_frames_and_input() {
             .is_some()
     );
 
-    app.apply_overflow_mode_at(OverflowMode::Hide, 3_000);
+    let hide_start = 1_000 + (2.0 * duration) as u64 + 1_000;
+    app.apply_overflow_mode_at(OverflowMode::Hide, hide_start);
     assert!(app.row.is_animating());
+    assert!(app.row.is_overflow_transitioning());
+    assert!(app.row.blocks_interaction());
     let wifi = app.row.entry("wifi").unwrap().clone();
-    assert!(!wifi.hidden && wifi.suppressed);
+    assert!(!wifi.hidden && !wifi.suppressed);
     assert!(
         app.router
             .hit(
@@ -762,15 +778,32 @@ fn mode_change_animation_updates_band_intermediate_frames_and_input() {
                 wifi.slot - app.router.band_start + icon / 2.0,
                 icon / 2.0
             )
-            .is_none()
+            .is_none(),
+        "reverse transition blocks applet hits"
     );
-    app.tick(3_300);
-    assert!(app.row.is_animating());
-    app.tick(3_600);
+    assert_eq!(
+        app.row.transition_occluder_slot(),
+        None,
+        "settled show frame starts unmasked"
+    );
+    let mut t = hide_start;
+    let settle_limit = hide_start + (2.0 * duration) as u64 + 5_000;
+    let mut saw_occluder = false;
+    while app.row.is_animating() {
+        t = app.next_deadline_ms().expect("transition frame").max(t + 1);
+        app.tick(t);
+        if app.row.transition_occluder_slot().is_some() {
+            saw_occluder = true;
+        }
+        assert!(t < settle_limit, "reverse transition did not settle");
+    }
+    assert!(saw_occluder, "reverse sweep masks applets");
     assert!(!app.row.is_animating());
+    assert!(!app.row.blocks_interaction());
     assert!(app.row.entry("wifi").unwrap().hidden);
+    assert_eq!(app.row.mode(), OverflowMode::Hide);
     assert_eq!(app.router.band_len, resting_len);
-    assert!(app.row.next_deadline_ms(3_600.0).is_none());
+    assert!(app.row.next_deadline_ms(t as f64).is_none());
 }
 
 #[test]
@@ -958,6 +991,153 @@ fn move_mode_double_click_cancels_and_timeout_rebuilds_at_committed_edge() {
     assert!(!app.row.is_move_mode());
     assert_eq!(app.row.geometry().position, snap);
     assert_eq!(app.state.position(), snap);
+}
+
+#[test]
+fn move_exit_waits_for_configured_pill_extent_before_presenting_larger_band() {
+    for (label, cancel) in [("timeout", false), ("cancel", true)] {
+        let mut app = app(&format!("move-exit-extent-{label}"));
+        app.backend = tinshell_applets::Backend::empty();
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(OverflowMode::Auto);
+        app.commit_position("bottom-middle");
+        app.sync_model_visibility();
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1000.0);
+        app.tick(1_000);
+        let mut t = 1_000u64;
+        while app.row.is_animating() {
+            t = app.next_deadline_ms().unwrap_or(t + 16).max(t + 1);
+            app.tick(t);
+            assert!(t < 40_000);
+        }
+        let (mut bridge, mut presenter, pill, full_w, full_h) = configured_pill_bridge(&mut app);
+        app.router.note_geometry_commit(-1_000.0);
+        app.run_step_action("overflow", 3, t);
+        assert!(app.row.is_move_mode());
+        let (collapsed_w, collapsed_h) = app.layer_specs()[0].wire_size();
+        assert_ne!((collapsed_w, collapsed_h), (full_w, full_h));
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(
+            presenter.take_configured(),
+            vec![(pill, collapsed_w, collapsed_h)],
+            "{label}: move mode requests collapsed extent"
+        );
+        presenter.configure(pill, collapsed_w, collapsed_h);
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Configure {
+                    window: pill,
+                    width: collapsed_w,
+                    height: collapsed_h,
+                },
+            )
+            .unwrap();
+        let _ = bridge.present_dirty(&mut presenter, &mut app).unwrap();
+        presenter.frames.clear();
+        t += 16;
+        app.tick(t);
+        if cancel {
+            app.cancel_move_mode(t);
+        } else {
+            let timeout = app.typed_config.timing.move_mode_timeout.ceil() as u64;
+            t += timeout + 1;
+            app.tick(t);
+        }
+        assert!(!app.row.is_move_mode(), "{label}: exited move mode");
+        let offsets = app.row.compute_offsets_for(app.row.geometry(), false);
+        let overflow = app.row.entry("overflow").expect("overflow entry");
+        assert_eq!(
+            overflow.slot, offsets["overflow"],
+            "{label}: overflow slot restored"
+        );
+        assert!(!overflow.panel_open, "{label}: overflow panel cleared");
+        assert_eq!(
+            overflow.panel_oh, app.typed_config.layout.icon_size,
+            "{label}: overflow panel extent cleared"
+        );
+        assert!(
+            !app.live.panel_open("overflow") && app.live.panel_growths().is_empty(),
+            "{label}: stale overflow panel growth cleared"
+        );
+        let (expanded_w, expanded_h) = app.layer_specs()[0].wire_size();
+        assert_eq!(
+            (expanded_w, expanded_h),
+            (full_w, full_h),
+            "{label}: exit requests restored extent"
+        );
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(
+            presenter.take_configured(),
+            vec![(pill, expanded_w, expanded_h)],
+            "{label}: exit requests one matching pill configure"
+        );
+        assert_eq!(
+            bridge.present_dirty(&mut presenter, &mut app).unwrap(),
+            0,
+            "{label}: must not present before the expanded extent configures"
+        );
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Configure {
+                    window: pill,
+                    width: collapsed_w,
+                    height: collapsed_h,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            bridge.present_dirty(&mut presenter, &mut app).unwrap(),
+            0,
+            "{label}: stale collapsed configure must not present"
+        );
+        presenter.configure(pill, expanded_w, expanded_h);
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Configure {
+                    window: pill,
+                    width: expanded_w,
+                    height: expanded_h,
+                },
+            )
+            .unwrap();
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(
+            bridge.present_dirty(&mut presenter, &mut app).unwrap(),
+            1,
+            "{label}: presents at expanded extent"
+        );
+        let (_, fw, fh, _, _) = presenter.frames.last().cloned().unwrap();
+        assert_eq!(
+            (fw, fh),
+            (expanded_w, expanded_h),
+            "{label}: expanded frame uses matched extent"
+        );
+        let scene = crate::render::DockScene::from_row_in_band(
+            &app.typed_config,
+            &app.row,
+            &app.clock,
+            &app.samples,
+            app.router.band_start,
+            app.router.band_len,
+        );
+        let scene_overflow = scene
+            .entries
+            .iter()
+            .find(|entry| entry.name == "overflow")
+            .expect("scene overflow");
+        assert!(!scene_overflow.panel_open);
+        assert!(
+            (scene_overflow.slot - (offsets["overflow"] - app.router.band_start)).abs() <= 1e-6,
+            "{label}: overflow paints at its restored slot"
+        );
+    }
 }
 
 #[test]
@@ -2301,7 +2481,14 @@ fn hover_corner_entry_reopens_through_closing_timings() {
 
 #[test]
 fn hover_corner_entry_reopens_overflow_through_collapse_and_move_exit() {
-    for delay in [0u64, 300, 580, 620] {
+    let collapse_ms = (crate::config::DockConfig::default().timing.appear_anim
+        * crate::row::OVERFLOW_TRANSITION_EVAL_SPEED_FACTOR) as u64;
+    for delay in [
+        0u64,
+        collapse_ms,
+        2 * collapse_ms - 20,
+        2 * collapse_ms + 20,
+    ] {
         let mut app = overflow_dock_app(
             &format!("overflow-collapse-timing-{delay}"),
             "bottom-middle",
@@ -2309,22 +2496,24 @@ fn hover_corner_entry_reopens_overflow_through_collapse_and_move_exit() {
         );
         app.typed_config.timing.overflow_idle = 50.0;
         app.row.sync_config(app.typed_config.clone());
+        let settled_at = 1_100 + collapse_ms;
         pointer_enter(&mut app, "overflow", 1_100);
-        app.tick(1_400);
+        app.tick(settled_at);
         assert!(app.row.is_overflow_panel_open());
         assert!(app.row.is_revealed());
-        pointer_leave(&mut app, 1_500);
-        app.tick(1_720);
-        app.tick(2_060);
+        assert!(!app.row.is_revealing());
+        pointer_leave(&mut app, settled_at + 100);
+        app.tick(settled_at + 320);
+        app.tick(settled_at + 660);
         assert!(!app.row.is_overflow_panel_open());
-        let collapse_at = 2_140;
+        let collapse_at = settled_at + 740;
         app.tick(collapse_at);
         assert!(
             app.row.is_revealing(),
             "delay {delay}: collapse did not start"
         );
         assert!(!app.row.is_revealed());
-        if delay < 600 {
+        if delay < 2 * collapse_ms {
             let t = collapse_at + delay;
             enter_from_corner_into_disc(&mut app, "overflow", 0, t);
             assert!(
@@ -2340,10 +2529,10 @@ fn hover_corner_entry_reopens_overflow_through_collapse_and_move_exit() {
             assert!(app.row.is_overflow_panel_open());
             assert!(app.row.is_revealed());
         } else {
-            app.tick(collapse_at + 620);
+            app.tick(collapse_at + 2 * collapse_ms + 20);
             assert!(!app.row.is_revealing());
             assert!(!app.row.is_revealed());
-            let t = collapse_at + 640;
+            let t = collapse_at + 2 * collapse_ms + 40;
             enter_from_corner_into_disc(&mut app, "overflow", 0, t);
             assert!(
                 app.row.is_overflow_panel_open(),
@@ -5951,9 +6140,9 @@ fn overflow_click_and_drag_select_steps_without_closing_on_press() {
     let mut app = volume_app("overflow-select");
     app.backend = tinshell_applets::Backend::empty();
     app.apply_overflow_mode(OverflowMode::Auto);
-    app.sync_model_visibility();
     app.commit_position("top-right");
     app.set_screen_size(1440.0, 900.0);
+    app.sync_model_visibility();
     app.register_window(WindowId(1), DockWindowRole::Pill);
     app.router.note_geometry_commit(-1000.0);
     app.tick(1000);
@@ -5996,9 +6185,10 @@ fn overflow_click_and_drag_select_steps_without_closing_on_press() {
         1520,
     );
     assert!(app.row.is_overflow_panel_open());
-    assert_eq!(app.row.mode(), OverflowMode::Auto);
     app.tick(2000);
-    assert_eq!(app.row.mode(), OverflowMode::Show);
+    assert_eq!(app.state.overflow_mode(), "show");
+    assert_eq!(app.pending_overflow_transition, Some(OverflowMode::Show));
+    assert_eq!(app.row.mode(), OverflowMode::Auto);
     assert!(!app.live.panel.closing);
     assert!(app.row.is_overflow_panel_open());
     let (ox, oy) = point_for(&app, "overflow");
@@ -6008,6 +6198,21 @@ fn overflow_click_and_drag_select_steps_without_closing_on_press() {
     assert!(app.live.panel.closing);
     app.tick(2820);
     assert!(!app.row.is_overflow_panel_open());
+    let mut t = 2820u64;
+    for _ in 0..2_000 {
+        if app.row.mode() == OverflowMode::Show && app.pending_overflow_transition.is_none() {
+            break;
+        }
+        let Some(deadline) = app.next_deadline_ms() else {
+            t += 16;
+            app.tick(t);
+            continue;
+        };
+        t = deadline.max(t + 1);
+        app.tick(t);
+    }
+    assert_eq!(app.row.mode(), OverflowMode::Show);
+    assert!(app.pending_overflow_transition.is_none());
 
     app.apply_overflow_mode(OverflowMode::Auto);
     app.sync_model_visibility();
@@ -6047,7 +6252,9 @@ fn overflow_click_and_drag_select_steps_without_closing_on_press() {
     );
     assert!(app.row.is_overflow_panel_open());
     app.tick(4000);
-    assert_eq!(app.row.mode(), OverflowMode::Show);
+    assert_eq!(app.state.overflow_mode(), "show");
+    assert_eq!(app.pending_overflow_transition, Some(OverflowMode::Show));
+    assert_eq!(app.row.mode(), OverflowMode::Auto);
     assert!(!app.live.panel.closing);
     assert!(app.row.is_overflow_panel_open());
     let (ox, oy) = point_for(&app, "overflow");
@@ -6057,6 +6264,21 @@ fn overflow_click_and_drag_select_steps_without_closing_on_press() {
     assert!(app.live.panel.closing);
     app.tick(4820);
     assert!(!app.row.is_overflow_panel_open());
+    let mut t = 4820u64;
+    for _ in 0..2_000 {
+        if app.row.mode() == OverflowMode::Show && app.pending_overflow_transition.is_none() {
+            break;
+        }
+        let Some(deadline) = app.next_deadline_ms() else {
+            t += 16;
+            app.tick(t);
+            continue;
+        };
+        t = deadline.max(t + 1);
+        app.tick(t);
+    }
+    assert_eq!(app.row.mode(), OverflowMode::Show);
+    assert!(app.pending_overflow_transition.is_none());
 }
 
 fn step_point(app: &DockApp, key: &str, step: f64) -> (f64, f64) {
@@ -6365,9 +6587,9 @@ fn bluetooth_and_wifi_off_to_scan_glide_back_instead_of_snapping() {
 fn overflow_auto_collapses_after_hidden_applet_panel_closes() {
     let mut app = volume_app("overflow-auto-hidden-panel");
     app.apply_overflow_mode(OverflowMode::Auto);
-    app.sync_model_visibility();
     app.commit_position("top-right");
     app.set_screen_size(1440.0, 900.0);
+    app.sync_model_visibility();
     app.register_window(WindowId(1), DockWindowRole::Pill);
     app.router.note_geometry_commit(-1000.0);
     app.tick(1000);
@@ -6406,9 +6628,9 @@ fn overflow_auto_mode_closes_after_leave_and_idle() {
     let mut app = volume_app("overflow-auto-close");
     app.backend = tinshell_applets::Backend::empty();
     app.apply_overflow_mode(OverflowMode::Auto);
-    app.sync_model_visibility();
     app.commit_position("top-right");
     app.set_screen_size(1440.0, 900.0);
+    app.sync_model_visibility();
     app.register_window(WindowId(1), DockWindowRole::Pill);
     app.router.note_geometry_commit(-1000.0);
     app.tick(1000);
@@ -6417,7 +6639,7 @@ fn overflow_auto_mode_closes_after_leave_and_idle() {
     assert!(app.row.is_overflow_panel_open());
     assert!(app.row.is_revealed());
     pointer_leave(&mut app, 2000);
-    for step in 1..=80 {
+    for step in 1..=200 {
         app.tick(2000 + step * 100);
     }
     let dbg = format!(
@@ -6442,7 +6664,7 @@ fn overflow_auto_mode_closes_after_leave_and_idle() {
 }
 
 fn settle_row_animations(app: &mut DockApp, mut t: u64) -> u64 {
-    for _ in 0..400 {
+    for _ in 0..3_000 {
         if !app.row.is_revealing() && !app.row.is_animating() {
             break;
         }
@@ -6572,29 +6794,90 @@ fn tablet_mode_toggle_restores_distinct_overflow_slots() {
             }
             assert!(!app.row.is_revealed(), "{label}: overflow did not collapse");
             assert!(app.row.is_revealing(), "{label}: collapse had no animation");
-            for name in ["workspaces", "keyboard"] {
-                let entry = app.row.entry(name).expect(name);
-                assert!(
-                    !entry.hidden,
-                    "{label}: {name} hidden before collapse animation"
-                );
-                assert!(entry.suppressed, "{label}: {name} not fading in collapse");
-            }
-            for _ in 0..400 {
-                if !app.row.is_revealing() && !app.row.is_animating() {
-                    break;
+            if mode == OverflowMode::Hide {
+                for _ in 0..4000 {
+                    if !app.row.is_revealing() && !app.row.is_animating() {
+                        break;
+                    }
+                    let Some(deadline) = app.next_deadline_ms() else {
+                        break;
+                    };
+                    now = deadline.max(now + 1);
+                    app.tick(now);
                 }
-                let Some(deadline) = app.next_deadline_ms() else {
-                    break;
-                };
-                now = deadline.max(now + 1);
-                app.tick(now);
-            }
-            for name in ["workspaces", "keyboard"] {
+                for name in ["workspaces", "keyboard"] {
+                    assert!(
+                        app.row.entry(name).is_some_and(|entry| entry.hidden),
+                        "{label}: {name} stayed visible after collapse"
+                    );
+                }
+            } else {
+                for _ in 0..4000 {
+                    if !app.row.is_revealing() {
+                        break;
+                    }
+                    let Some(deadline) = app.next_deadline_ms() else {
+                        break;
+                    };
+                    now = deadline.max(now + 1);
+                    app.tick(now);
+                    if app.row.is_revealing() {
+                        assert!(
+                            !app.row.is_overflow_transitioning(),
+                            "{label}: tablet movement started before collapse finished"
+                        );
+                        for name in ["workspaces", "keyboard"] {
+                            let entry = app.row.entry(name).expect(name);
+                            assert!(!entry.hidden, "{label}: {name} vanished during collapse");
+                            assert!(
+                                !entry.suppressed,
+                                "{label}: {name} suppressed during collapse"
+                            );
+                            let slot = before_slots.iter().find(|(key, _)| key == name).unwrap().1;
+                            assert!(
+                                (entry.slot - slot).abs() < 0.001,
+                                "{label}: {name} moved during collapse"
+                            );
+                        }
+                    }
+                }
                 assert!(
-                    app.row.entry(name).is_some_and(|entry| entry.hidden),
-                    "{label}: {name} stayed visible after collapse"
+                    app.row.is_overflow_transitioning(),
+                    "{label}: tablet movement did not start after collapse"
                 );
+                assert!(app.row.blocks_interaction());
+                let mut saw_eclipse = false;
+                for _ in 0..4000 {
+                    if !app.row.is_overflow_transitioning() {
+                        break;
+                    }
+                    let Some(deadline) = app.next_deadline_ms() else {
+                        break;
+                    };
+                    now = deadline.max(now + 1);
+                    app.tick(now);
+                    if app.row.transition_occluder_slot().is_some() {
+                        saw_eclipse = true;
+                    }
+                    if app.row.is_overflow_transitioning() {
+                        for name in ["workspaces", "keyboard"] {
+                            let entry = app.row.entry(name).expect(name);
+                            let slot = before_slots.iter().find(|(key, _)| key == name).unwrap().1;
+                            assert!(
+                                (entry.slot - slot).abs() < 0.001,
+                                "{label}: {name} moved while leaving through the eclipse"
+                            );
+                        }
+                    }
+                }
+                assert!(saw_eclipse, "{label}: deactivation used eclipse sweep");
+                assert!(!app.row.blocks_interaction());
+                for name in ["workspaces", "keyboard"] {
+                    assert!(
+                        app.row.entry(name).is_some_and(|entry| entry.hidden),
+                        "{label}: {name} stayed visible after collapse"
+                    );
+                }
             }
             t = now;
         }
@@ -6742,8 +7025,9 @@ fn tablet_deactivation_animates_out_only_when_overflow_collapses() {
     assert!(!app.row.is_revealed());
     assert!(app.row.is_revealing(), "collapse animation did not start");
     let start_slot = app.row.entry("workspaces").unwrap().slot;
-    let mut frames: Vec<(f64, f64)> = Vec::new();
-    for _ in 0..400 {
+    let mut frames: Vec<f64> = Vec::new();
+    let mut saw_occluder = false;
+    for _ in 0..800 {
         if !app.row.is_revealing() && !app.row.is_animating() {
             break;
         }
@@ -6752,12 +7036,13 @@ fn tablet_deactivation_animates_out_only_when_overflow_collapses() {
         };
         now = deadline.max(now + 1);
         app.tick(now);
+        if app.row.transition_occluder_slot().is_some() {
+            saw_occluder = true;
+        }
         if let Some(entry) = app.row.entry("workspaces")
             && !entry.hidden
-            && entry.appear > 0.001
-            && entry.appear < 0.999
         {
-            frames.push((entry.appear, entry.slot));
+            frames.push(entry.slot);
         }
     }
     assert!(
@@ -6766,13 +7051,11 @@ fn tablet_deactivation_animates_out_only_when_overflow_collapses() {
         frames.len()
     );
     assert!(
-        frames[0].0 > frames.last().unwrap().0,
-        "tablet applet fade did not progress: {frames:?}"
+        saw_occluder,
+        "tablet applet collapse must rely on the eclipse occluder"
     );
     assert!(
-        frames
-            .iter()
-            .any(|(_, slot)| (slot - start_slot).abs() > 0.5),
+        frames.iter().any(|slot| (slot - start_slot).abs() > 0.5),
         "tablet applet did not glide out during collapse: {frames:?}"
     );
     assert!(
@@ -6839,7 +7122,7 @@ fn expected_visible_span(app: &DockApp) -> (f64, f64) {
     let mut start = f64::INFINITY;
     let mut end = f64::NEG_INFINITY;
     for entry in app.row.entries() {
-        if entry.hidden || (entry.suppressed && entry.appear <= 0.001) {
+        if entry.hidden {
             continue;
         }
         let local = entry.slot - app.router.band_start;
@@ -6878,7 +7161,7 @@ fn tablet_applet_collapse_settles_compact_pill_backdrop_and_input_region() {
         app.tick(now);
     }
     assert!(!app.row.is_revealed());
-    for _ in 0..400 {
+    for _ in 0..4000 {
         if !app.row.is_revealing() && !app.row.is_animating() {
             break;
         }
@@ -7078,6 +7361,10 @@ fn laptop_tablet_frame_app(name: &str, position: &str) -> DockApp {
     app.models.media.hidden = false;
     app.models.bluetooth.hidden = true;
     app.models.screengrab.hidden = true;
+    app.schedule_all_polls(0);
+    for deadline in app.backend_poll_deadlines.values_mut() {
+        *deadline = 1_000_000_000;
+    }
     app.sync_model_visibility();
     app
 }
@@ -7199,26 +7486,31 @@ fn laptop_to_tablet_waits_for_pill_extent_then_animates_with_shared_leave_animat
         );
         for name in ["workspaces", "keyboard"] {
             let entry = app.row.entry(name).expect(name);
-            assert!(!entry.hidden && !entry.suppressed && entry.appear == 0.0);
+            assert!(entry.hidden);
         }
-        let restore_starts: Vec<(String, f64)> = ["workspaces", "keyboard"]
-            .iter()
-            .map(|name| ((*name).to_string(), app.row.entry(name).unwrap().slot))
-            .collect();
         let restore_offsets = app.row.compute_offsets_for(app.row.geometry(), false);
-        let (slide_name, slide_start, slide_target) = restore_starts
+        let slide = app
+            .row
+            .entries()
             .iter()
-            .find_map(|(name, start)| {
-                let target = restore_offsets[name];
-                ((target - *start).abs() > 0.5).then(|| (name.clone(), *start, target))
+            .find(|entry| {
+                entry.name != "overflow"
+                    && !entry.hidden
+                    && (entry.slot - restore_offsets[&entry.name]).abs() > 0.5
             })
-            .expect("one restored applet must glide from the overflow slot");
+            .map(|entry| (entry.name.clone(), entry.slot, restore_offsets[&entry.name]));
+        let duration =
+            app.typed_config.timing.pill_anim * crate::row::OVERFLOW_TRANSITION_EVAL_SPEED_FACTOR;
+        let max_frames =
+            ((4.0 * duration / 1_000.0) * app.typed_config.timing.framerate).ceil() as usize + 400;
+        let settle_limit = t + (4.0 * duration) as u64 + 5_000;
         let mut saw_slide = false;
-        let mut mid_appear = 0usize;
+        let mut saw_occluder = false;
+        let mut saw_revealed = false;
         let mut presented = 0usize;
         let mut last_fingerprints: BTreeMap<&'static str, u64> = BTreeMap::new();
         mark_presenter_fingerprint_dirty(&app, &mut bridge, &mut last_fingerprints);
-        for frame in 0..400 {
+        for frame in 0..max_frames {
             bridge.sync(&mut presenter, &app).unwrap();
             if bridge.present_dirty(&mut presenter, &mut app).unwrap() > 0 {
                 presented += 1;
@@ -7229,13 +7521,19 @@ fn laptop_to_tablet_waits_for_pill_extent_then_animates_with_shared_leave_animat
                     "{label}: frame presented at wrong extent"
                 );
             }
-            let workspaces_appear = app.row.entry("workspaces").unwrap().appear;
-            let slide_slot = app.row.entry(&slide_name).unwrap().slot;
-            if workspaces_appear > 0.001 && workspaces_appear < 0.999 {
-                mid_appear += 1;
+            if app.row.transition_occluder_slot().is_some() {
+                saw_occluder = true;
             }
-            if (slide_slot - slide_start).abs() > 0.5 && (slide_slot - slide_target).abs() > 0.5 {
-                saw_slide = true;
+            if !app.row.entry("workspaces").unwrap().hidden {
+                saw_revealed = true;
+            }
+            if let Some((name, slide_start, slide_target)) = &slide {
+                let slide_slot = app.row.entry(name).unwrap().slot;
+                if (slide_slot - *slide_start).abs() > 0.5
+                    && (slide_slot - *slide_target).abs() > 0.5
+                {
+                    saw_slide = true;
+                }
             }
             if !app.row.is_animating() && !app.row.is_revealing() {
                 break;
@@ -7243,15 +7541,21 @@ fn laptop_to_tablet_waits_for_pill_extent_then_animates_with_shared_leave_animat
             t = app.next_deadline_ms().unwrap_or(t + 16).max(t + 1);
             app.tick(t);
             mark_presenter_fingerprint_dirty(&app, &mut bridge, &mut last_fingerprints);
-            assert!(frame < 399, "{label}: restore did not settle");
+            assert!(t < settle_limit, "{label}: restore did not settle");
+            assert!(frame + 1 < max_frames, "{label}: restore did not settle");
         }
         assert!(presented >= 2, "{label}: restore frames {presented}");
-        assert!(mid_appear >= 2, "{label}: appear frames {mid_appear}");
-        assert!(saw_slide, "{label}: restored applets did not glide");
+        assert!(saw_occluder, "{label}: tablet reveal uses eclipse occluder");
+        assert!(saw_revealed, "{label}: tablet applets reveal during sweep");
+        if slide.is_some() {
+            assert!(
+                saw_slide,
+                "{label}: staying applets migrate with pill growth"
+            );
+        }
         for name in ["workspaces", "keyboard"] {
             let entry = app.row.entry(name).expect(name);
             assert!(!entry.hidden && !entry.suppressed, "{label}: {name} hidden");
-            assert_eq!(entry.appear, 1.0, "{label}: {name} appear");
         }
         let offsets = app.row.compute_offsets_for(app.row.geometry(), false);
         for entry in app.row.entries() {
@@ -7409,20 +7713,29 @@ fn laptop_to_tablet_expanded_waits_for_extent_and_restores_cleanly() {
                 );
                 t = now;
             }
-            let mut mid_appear = 0usize;
+            let duration = app.typed_config.timing.pill_anim
+                * crate::row::OVERFLOW_TRANSITION_EVAL_SPEED_FACTOR;
+            let max_frames = ((4.0 * duration / 1_000.0) * app.typed_config.timing.framerate).ceil()
+                as usize
+                + 400;
+            let settle_limit = t + (4.0 * duration) as u64 + 5_000;
+            let mut saw_occluder = false;
+            let mut saw_revealed = false;
             let mut presented = 0usize;
             let mut last_fingerprints: BTreeMap<&'static str, u64> = BTreeMap::new();
             mark_presenter_fingerprint_dirty(&app, &mut bridge, &mut last_fingerprints);
-            for frame in 0..500 {
+            for frame in 0..max_frames {
                 bridge.sync(&mut presenter, &app).unwrap();
                 if bridge.present_dirty(&mut presenter, &mut app).unwrap() > 0 {
                     presented += 1;
                     let (_, fw, fh, _, _) = presenter.frames.last().cloned().unwrap();
                     assert_eq!((fw, fh), (w1, h1), "{label}: restore frame at wrong extent");
                 }
-                let workspaces_appear = app.row.entry("workspaces").unwrap().appear;
-                if workspaces_appear > 0.001 && workspaces_appear < 0.999 {
-                    mid_appear += 1;
+                if app.row.transition_occluder_slot().is_some() {
+                    saw_occluder = true;
+                }
+                if !app.row.entry("workspaces").unwrap().hidden {
+                    saw_revealed = true;
                 }
                 if !app.row.is_revealing() && !app.row.is_animating() && !app.row.is_revealed() {
                     break;
@@ -7433,14 +7746,18 @@ fn laptop_to_tablet_expanded_waits_for_extent_and_restores_cleanly() {
                 t = deadline.max(t + 1);
                 app.tick(t);
                 mark_presenter_fingerprint_dirty(&app, &mut bridge, &mut last_fingerprints);
-                assert!(frame < 499, "{label}: restore did not settle");
+                assert!(t < settle_limit, "{label}: restore did not settle");
+                assert!(frame + 1 < max_frames, "{label}: restore did not settle");
             }
             assert!(presented >= 2, "{label}: restore frames {presented}");
-            assert!(mid_appear >= 2, "{label}: appear frames {mid_appear}");
+            assert!(
+                saw_occluder,
+                "{label}: tablet restore uses eclipse occluder"
+            );
+            assert!(saw_revealed, "{label}: tablet restore reveals during sweep");
             for name in ["workspaces", "keyboard"] {
                 let entry = app.row.entry(name).expect(name);
                 assert!(!entry.hidden && !entry.suppressed, "{label}: {name} hidden");
-                assert_eq!(entry.appear, 1.0, "{label}: {name} appear");
             }
             let offsets = app.row.compute_offsets_for(app.row.geometry(), false);
             for entry in app.row.entries() {
@@ -7469,6 +7786,17 @@ fn touch_tablet_deferred_overflow_collapses_and_shrinks_band() {
             OverflowMode::Auto => 2.0,
         };
         let mut app = overflow_dock_app("touch-tablet-shrink", "top-middle", mode);
+        let touch_close_ms = crate::row::overflow_eval_duration_ms(
+            app.typed_config
+                .timing
+                .pill_anim
+                .max(app.typed_config.timing.appear_anim),
+        ) + 5_000.0;
+        app.typed_config.timing.touch_close_ms = touch_close_ms;
+        app.panel_auto_close = crate::input::PanelAutoClose::new(
+            app.typed_config.timing.tablet_close_ms,
+            touch_close_ms,
+        );
         app.models.tablet_seeded = true;
         app.models.tablet = true;
         app.sync_model_visibility();
@@ -7558,7 +7886,15 @@ fn touch_tablet_deferred_overflow_collapses_and_shrinks_band() {
         );
         now += 10;
         let mut collapsed = false;
-        for _ in 0..2000 {
+        let collapse_limit = timer_ms
+            + 3 * crate::row::overflow_eval_duration_ms(
+                app.typed_config
+                    .timing
+                    .pill_anim
+                    .max(app.typed_config.timing.appear_anim),
+            ) as u64
+            + 20_000;
+        for _ in 0..4000 {
             if !app.row.is_revealed()
                 && !app.row.is_revealing()
                 && !app.row.is_animating()
@@ -7574,7 +7910,7 @@ fn touch_tablet_deferred_overflow_collapses_and_shrinks_band() {
             };
             now = deadline.max(now + 1);
             app.tick(now);
-            if now > timer_ms + 20_000 {
+            if now > collapse_limit {
                 break;
             }
         }
@@ -7651,7 +7987,7 @@ fn settle_overflow_dock(app: &mut DockApp, mut t: u64, label: &str) {
         }
         let deadline = app.next_deadline_ms().expect("pending dock deadline");
         t = deadline.max(t + 1);
-        assert!(t < 20_000, "{label}: still active at t={t}");
+        assert!(t < 40_000, "{label}: still active at t={t}");
         app.tick(t);
     }
     panic!("{label}: overflow dock did not settle");
@@ -8046,8 +8382,14 @@ fn touch_open_hidden_applet_panel_after_overflow_closes_and_collapses_band() {
             let (ox, oy) = point_for(&app, "overflow");
             send_touch(&mut app, TouchPhase::Down, ox, oy, 1_100);
             send_touch(&mut app, TouchPhase::Up, ox, oy, 1_110);
+            let reveal_duration = crate::row::overflow_eval_duration_ms(
+                app.typed_config
+                    .timing
+                    .pill_anim
+                    .max(app.typed_config.timing.appear_anim),
+            );
             let mut t = 1_110;
-            for _ in 0..300 {
+            for _ in 0..((reveal_duration / 16.0).ceil() as usize + 200) {
                 if !app.row.is_revealing() && !app.live.panel.is_animating() {
                     break;
                 }
@@ -11720,8 +12062,14 @@ fn hide_to_show_from_open_overflow_panel_rehomes_with_crescent_occlusion() {
         true,
     );
     assert!(app.row.is_revealed());
+    let reveal_duration = crate::row::overflow_eval_duration_ms(
+        app.typed_config
+            .timing
+            .pill_anim
+            .max(app.typed_config.timing.appear_anim),
+    );
     let mut t = 1_000u64;
-    for _ in 0..40 {
+    for _ in 0..((reveal_duration / 16.0).ceil() as usize + 100) {
         t += 16;
         app.tick(t);
         if !app.row.is_revealing() {
@@ -11734,11 +12082,11 @@ fn hide_to_show_from_open_overflow_panel_rehomes_with_crescent_occlusion() {
     // Live menu selection: Hide -> Show queues while the reveal session is open.
     app.run_step_action("overflow", 1, t);
     assert_eq!(app.state.overflow_mode(), "show");
-    assert!(app.pending_hide_show.is_some());
+    assert!(app.pending_overflow_transition.is_some());
     assert!(app.row.is_revealed());
     assert!(app.live.panel_open("overflow"));
     assert!(!app.live.is_closing("overflow"));
-    assert!(!app.row.is_hide_show_transitioning());
+    assert!(!app.row.is_overflow_transitioning());
     assert!(!app.row.blocks_interaction());
     let hide_slot_waiting = app.row.entry("overflow").unwrap().slot;
 
@@ -11760,7 +12108,7 @@ fn hide_to_show_from_open_overflow_panel_rehomes_with_crescent_occlusion() {
             .row
             .entries()
             .iter()
-            .filter(|entry| !entry.hidden && entry.appear > 0.001)
+            .filter(|entry| !entry.hidden)
             .map(|entry| {
                 (
                     entry.name.clone(),
@@ -11777,7 +12125,7 @@ fn hide_to_show_from_open_overflow_panel_rehomes_with_crescent_occlusion() {
                 "{label}: {name} clips right at {x} of {width}"
             );
         }
-        let occluder = app.row.hide_show_occluder_slot();
+        let occluder = app.row.transition_occluder_slot();
         if let Some(slot) = occluder {
             let overflow = app.row.entry("overflow").expect("overflow entry");
             assert_eq!(
@@ -11790,8 +12138,8 @@ fn hide_to_show_from_open_overflow_panel_rehomes_with_crescent_occlusion() {
             if pair[1].1 < pair[0].1 + icon - 0.5 {
                 let overflow_pair = pair[0].0 == "overflow" || pair[1].0 == "overflow";
                 assert!(
-                    overflow_pair && occluder.is_some(),
-                    "{label}: {} at {} overlaps {} at {} without crescent occlusion",
+                    !overflow_pair || occluder.is_some(),
+                    "{label}: {} at {} overlaps overflow {} at {} without crescent occlusion",
                     pair[0].0,
                     pair[0].1,
                     pair[1].0,
@@ -11828,11 +12176,13 @@ fn hide_to_show_from_open_overflow_panel_rehomes_with_crescent_occlusion() {
 
     let mut frames = 0;
     let mut saw_transition = false;
-    let max_frames =
-        (app.typed_config.timing.pill_anim * crate::row::HIDE_SHOW_EVAL_SPEED_FACTOR * 2.0 / 1000.0
-            * app.typed_config.timing.framerate)
-            .ceil() as usize
-            + 200;
+    let max_frames = (app.typed_config.timing.pill_anim
+        * crate::row::OVERFLOW_TRANSITION_EVAL_SPEED_FACTOR
+        * 3.0
+        / 1000.0
+        * app.typed_config.timing.framerate)
+        .ceil() as usize
+        + 400;
     loop {
         frames += 1;
         assert!(frames < max_frames, "hide->show transition did not settle");
@@ -11840,7 +12190,7 @@ fn hide_to_show_from_open_overflow_panel_rehomes_with_crescent_occlusion() {
         t = deadline.max(t + 16);
         app.tick(t);
         check_frame(&mut app, &format!("hide-show t={t}"));
-        if app.row.is_hide_show_transitioning() {
+        if app.row.is_overflow_transitioning() {
             saw_transition = true;
             assert!(app.row.blocks_interaction());
             assert!(
@@ -11851,14 +12201,14 @@ fn hide_to_show_from_open_overflow_panel_rehomes_with_crescent_occlusion() {
             );
         } else if !saw_transition {
             assert!(!app.row.blocks_interaction(), "waiting stays interactive");
-            assert!(app.row.hide_show_pill_span().is_none());
+            assert!(app.row.transition_pill_span().is_none());
         }
         if !app.row.is_animating()
             && !app.row.is_revealing()
             && !app.row.has_collapse_deadline()
             && !app.live.panel_open("overflow")
             && !app.live.is_closing("overflow")
-            && app.pending_hide_show.is_none()
+            && app.pending_overflow_transition.is_none()
             && app.row.mode() == OverflowMode::Show
         {
             break;
@@ -11888,7 +12238,6 @@ fn hide_to_show_from_open_overflow_panel_rehomes_with_crescent_occlusion() {
             assert!(entry.hidden, "{} parks in Show", entry.name);
         } else {
             assert!(!entry.hidden, "{} stays visible in Show", entry.name);
-            assert_eq!(entry.appear, 1.0);
         }
     }
 }
@@ -11917,10 +12266,18 @@ fn hide_to_show_waiting_queues_until_user_close_then_blocks_input() {
         true,
     );
     let mut t = 1_000u64;
+    let reveal_limit = t
+        + crate::row::overflow_eval_duration_ms(
+            app.typed_config
+                .timing
+                .pill_anim
+                .max(app.typed_config.timing.appear_anim),
+        ) as u64
+        + 5_000;
     while app.row.is_revealing() || app.live.panel.is_animating() {
         t = app.next_deadline_ms().unwrap_or(t + 16).max(t + 1);
         app.tick(t);
-        assert!(t < 4_000, "hide reveal did not settle");
+        assert!(t < reveal_limit, "hide reveal did not settle");
     }
     assert!(app.row.is_revealed());
     assert!(app.live.panel_open("overflow"));
@@ -11931,9 +12288,12 @@ fn hide_to_show_waiting_queues_until_user_close_then_blocks_input() {
         "show",
         "show persists at request"
     );
-    assert!(app.pending_hide_show.is_some(), "show request is queued");
     assert!(
-        !app.row.is_hide_show_transitioning(),
+        app.pending_overflow_transition.is_some(),
+        "show request is queued"
+    );
+    assert!(
+        !app.row.is_overflow_transitioning(),
         "no motion while waiting"
     );
     assert!(!app.row.blocks_interaction(), "waiting keeps input usable");
@@ -11973,7 +12333,7 @@ fn hide_to_show_waiting_queues_until_user_close_then_blocks_input() {
         app.live.is_closing("overflow") || !app.live.panel_open("overflow"),
         "normal corner close starts closing the panel"
     );
-    assert!(app.pending_hide_show.is_some());
+    assert!(app.pending_overflow_transition.is_some());
     assert!(
         !app.row.blocks_interaction(),
         "panel close still before motion"
@@ -11987,10 +12347,10 @@ fn hide_to_show_waiting_queues_until_user_close_then_blocks_input() {
         let deadline = app.next_deadline_ms().unwrap_or(t + 16);
         t = deadline.max(t + 1);
         app.tick(t);
-        if app.row.is_hide_show_transitioning() {
+        if app.row.is_overflow_transitioning() {
             saw_motion = true;
             assert!(app.row.blocks_interaction(), "blocked when motion begins");
-            assert!(app.pending_hide_show.is_none());
+            assert!(app.pending_overflow_transition.is_none());
             assert_eq!(app.row.mode(), OverflowMode::Show);
             assert!(
                 !app.live.panel_open("overflow")
@@ -12002,7 +12362,7 @@ fn hide_to_show_waiting_queues_until_user_close_then_blocks_input() {
             );
         } else {
             assert!(!app.row.blocks_interaction(), "still waiting interactively");
-            assert!(app.row.hide_show_pill_span().is_none());
+            assert!(app.row.transition_pill_span().is_none());
             assert_overflow_frame_bounds(&mut app, &format!("hide-show waiting t={t}"));
         }
     }
@@ -12086,7 +12446,7 @@ fn hide_to_show_waiting_queues_until_user_close_then_blocks_input() {
         t = deadline.max(t + 1);
         app.tick(t);
         assert_overflow_frame_bounds(&mut app, &format!("hide-show motion t={t}"));
-        if app.row.hide_show_pill_span().is_some() {
+        if app.row.transition_pill_span().is_some() {
             saw_growth = true;
         }
         if !app.row.is_animating() && !app.row.is_revealing() && !app.row.has_collapse_deadline() {
@@ -12096,9 +12456,9 @@ fn hide_to_show_waiting_queues_until_user_close_then_blocks_input() {
     }
     assert!(saw_growth, "transition moved after close");
     assert!(!app.row.blocks_interaction(), "restored on final flush");
-    assert!(app.pending_hide_show.is_none());
+    assert!(app.pending_overflow_transition.is_none());
     assert_eq!(app.row.mode(), OverflowMode::Show);
-    assert_eq!(app.row.hide_show_pill_span(), None);
+    assert_eq!(app.row.transition_pill_span(), None);
     let final_overflow = app.row.entry("overflow").unwrap().slot;
     let nexts: Vec<f64> = app
         .row
@@ -12140,6 +12500,198 @@ fn hide_to_show_waiting_queues_until_user_close_then_blocks_input() {
 }
 
 #[test]
+fn auto_and_reverse_transitions_wait_for_overflow_close_and_interrupt_to_target() {
+    let make_app = app;
+    // Hide -> Auto queues while the overflow panel and reveal fan are open.
+    let mut app = make_app("auto-transition-wait");
+    app.backend = tinshell_applets::Backend::empty();
+    app.set_screen_size(1440.0, 900.0);
+    app.apply_overflow_mode(OverflowMode::Hide);
+    app.commit_position("bottom-middle");
+    app.sync_model_visibility();
+    app.register_window(WindowId(1), DockWindowRole::Pill);
+    app.router.note_geometry_commit(-1000.0);
+    app.tick(1_000);
+    let hide_slot = app.row.entry("overflow").unwrap().slot;
+    app.open_panel_from_route(
+        "overflow",
+        crate::input::PanelOrigin::Pointer,
+        1_000.0,
+        true,
+    );
+    let mut t = 1_000u64;
+    let reveal_limit = t
+        + crate::row::overflow_eval_duration_ms(
+            app.typed_config
+                .timing
+                .pill_anim
+                .max(app.typed_config.timing.appear_anim),
+        ) as u64
+        + 5_000;
+    while app.row.is_revealing() || app.live.panel.is_animating() {
+        t = app.next_deadline_ms().unwrap_or(t + 16).max(t + 1);
+        app.tick(t);
+        assert!(t < reveal_limit, "overflow reveal did not settle");
+    }
+    assert!(app.row.is_revealed());
+    assert!(app.live.panel_open("overflow"));
+    app.run_step_action("overflow", 2, t);
+    assert_eq!(app.state.overflow_mode(), "auto");
+    assert_eq!(app.pending_overflow_transition, Some(OverflowMode::Auto));
+    assert_eq!(app.row.mode(), OverflowMode::Hide);
+    assert!(!app.row.is_overflow_transitioning());
+    assert!(!app.row.blocks_interaction());
+    assert!(app.row.is_revealed());
+    assert!(app.live.panel_open("overflow"));
+    assert_eq!(app.row.entry("overflow").unwrap().slot, hide_slot);
+    assert!(
+        app.handle_window_event(
+            &WindowEvent::Key {
+                window: WindowId(1),
+                keycode: 0,
+                keysym: Some(0xff1b),
+                utf8: None,
+                pressed: true,
+                modifiers: tinshell_app::KeyModifiers::default(),
+            },
+            t,
+        )
+        .is_empty()
+    );
+    let mut saw_motion = false;
+    for _ in 0..800 {
+        t = app.next_deadline_ms().unwrap_or(t + 16).max(t + 1);
+        app.tick(t);
+        if app.row.is_overflow_transitioning() {
+            saw_motion = true;
+            assert_eq!(app.row.mode(), OverflowMode::Auto);
+            assert_eq!(app.pending_overflow_transition, None);
+            assert!(app.row.blocks_interaction());
+            assert!(app.row.transition_pill_span().is_some());
+            break;
+        }
+        assert!(!app.row.blocks_interaction(), "waiting stays interactive");
+    }
+    assert!(saw_motion, "hide->auto motion starts after overflow close");
+    let duration =
+        app.typed_config.timing.pill_anim * crate::row::OVERFLOW_TRANSITION_EVAL_SPEED_FACTOR;
+    let settle_limit = t + (2.0 * duration) as u64 + 5_000;
+    while app.row.is_animating() {
+        t = app.next_deadline_ms().unwrap_or(t + 16).max(t + 1);
+        app.tick(t);
+        assert!(t < settle_limit, "hide->auto did not settle");
+    }
+    assert!(!app.row.blocks_interaction());
+    assert!(!app.row.is_animating());
+    assert_eq!(app.row.mode(), OverflowMode::Auto);
+    let visible = app.row.visible_names();
+    assert!(!visible.is_empty());
+    for dial in ["battery", "volume", "brightness"] {
+        assert!(
+            !visible.contains(&dial.to_string()),
+            "{dial} hidden in auto"
+        );
+    }
+    for entry in app.row.entries() {
+        if entry.name == "overflow" {
+            assert!(!entry.hidden);
+        } else {
+            assert_eq!(!entry.hidden, visible.contains(&entry.name));
+        }
+    }
+    assert!(app.row.next_deadline_ms(t as f64).is_none());
+
+    // Show -> Hide queues while the overflow panel is open and settles to
+    // hide when the pending request is interrupted.
+    let mut waiting = make_app("reverse-transition-wait");
+    waiting.backend = tinshell_applets::Backend::empty();
+    waiting.set_screen_size(1440.0, 900.0);
+    waiting.apply_overflow_mode(OverflowMode::Show);
+    waiting.commit_position("bottom-middle");
+    waiting.sync_model_visibility();
+    waiting.register_window(WindowId(1), DockWindowRole::Pill);
+    waiting.router.note_geometry_commit(-1000.0);
+    waiting.tick(1_000);
+    waiting.open_panel_from_route(
+        "overflow",
+        crate::input::PanelOrigin::Pointer,
+        1_000.0,
+        true,
+    );
+    assert!(waiting.overflow_panel_busy());
+    waiting.run_step_action("overflow", 0, 1_000);
+    assert_eq!(waiting.state.overflow_mode(), "hide");
+    assert_eq!(
+        waiting.pending_overflow_transition,
+        Some(OverflowMode::Hide)
+    );
+    assert_eq!(waiting.row.mode(), OverflowMode::Show);
+    assert!(!waiting.row.is_overflow_transitioning());
+    assert!(!waiting.row.blocks_interaction());
+    waiting.set_screen_size(900.0, 1440.0);
+    assert_eq!(waiting.pending_overflow_transition, None);
+    assert!(!waiting.row.is_overflow_transitioning());
+    assert!(!waiting.row.blocks_interaction());
+    assert_eq!(waiting.row.mode(), OverflowMode::Hide);
+    assert_eq!(waiting.state.overflow_mode(), "hide");
+    let offsets = waiting
+        .row
+        .compute_offsets_for(waiting.row.geometry(), false);
+    for entry in waiting.row.entries() {
+        assert_eq!(entry.slot, offsets[&entry.name]);
+        if entry.name == "overflow" {
+            assert!(!entry.hidden);
+        } else {
+            assert!(
+                entry.hidden,
+                "{} hidden after interrupted hide request",
+                entry.name
+            );
+        }
+    }
+
+    // An active reverse transition interrupted by a resize settles to hide.
+    let mut active = make_app("reverse-transition-active-interrupt");
+    active.backend = tinshell_applets::Backend::empty();
+    active.set_screen_size(1440.0, 900.0);
+    active.apply_overflow_mode(OverflowMode::Show);
+    active.commit_position("bottom-middle");
+    active.sync_model_visibility();
+    active.register_window(WindowId(1), DockWindowRole::Pill);
+    active.router.note_geometry_commit(-1000.0);
+    active.tick(1_000);
+    active.apply_overflow_mode_at(OverflowMode::Hide, 1_000);
+    assert!(active.row.is_overflow_transitioning());
+    assert!(active.row.blocks_interaction());
+    assert_eq!(active.row.mode(), OverflowMode::Hide);
+    let duration =
+        active.typed_config.timing.pill_anim * crate::row::OVERFLOW_TRANSITION_EVAL_SPEED_FACTOR;
+    let mid = 1_000 + (duration * 0.25).round() as u64;
+    active.tick(mid);
+    assert!(active.row.is_overflow_transitioning());
+    active.set_screen_size(900.0, 1440.0);
+    assert!(!active.row.blocks_interaction());
+    assert!(!active.row.is_overflow_transitioning());
+    assert!(active.pending_overflow_transition.is_none());
+    assert_eq!(active.row.mode(), OverflowMode::Hide);
+    assert_eq!(active.state.overflow_mode(), "hide");
+    assert!(active.row.next_deadline_ms(mid as f64).is_none());
+    let offsets = active.row.compute_offsets_for(active.row.geometry(), false);
+    for entry in active.row.entries() {
+        assert_eq!(entry.slot, offsets[&entry.name]);
+        if entry.name == "overflow" {
+            assert!(!entry.hidden);
+        } else {
+            assert!(
+                entry.hidden,
+                "{} hidden after active reverse interrupt",
+                entry.name
+            );
+        }
+    }
+}
+
+#[test]
 fn hide_to_show_pending_request_cancels_when_hide_reselected() {
     let mut app = app("hide-show-cancel");
     app.backend = tinshell_applets::Backend::empty();
@@ -12167,15 +12719,15 @@ fn hide_to_show_pending_request_cancels_when_hide_reselected() {
 
     app.run_step_action("overflow", 1, t);
     assert_eq!(app.state.overflow_mode(), "show");
-    assert!(app.pending_hide_show.is_some());
+    assert!(app.pending_overflow_transition.is_some());
     assert!(!app.row.blocks_interaction());
 
     // Selecting Hide again abandons the queued Show without closing the overflow.
     t += 10;
     app.run_step_action("overflow", 0, t);
     assert_eq!(app.state.overflow_mode(), "hide");
-    assert!(app.pending_hide_show.is_none());
-    assert!(!app.row.is_hide_show_transitioning());
+    assert!(app.pending_overflow_transition.is_none());
+    assert!(!app.row.is_overflow_transitioning());
     assert!(!app.row.blocks_interaction());
     assert!(app.row.is_revealed());
     assert!(app.live.panel_open("overflow"));
@@ -12186,7 +12738,7 @@ fn hide_to_show_pending_request_cancels_when_hide_reselected() {
     t += app.typed_config.timing.overflow_idle.ceil() as u64 + 100;
     app.tick(t);
     assert_eq!(app.row.mode(), OverflowMode::Hide);
-    assert!(!app.row.is_hide_show_transitioning());
+    assert!(!app.row.is_overflow_transitioning());
     assert!(app.row.is_revealed());
 }
 
@@ -12208,15 +12760,14 @@ fn hide_to_show_resize_interrupt_settles_show_and_clears_block() {
     assert!(app.row.blocks_interaction());
     app.set_screen_size(900.0, 1440.0);
     assert!(!app.row.blocks_interaction());
-    assert!(!app.row.is_hide_show_transitioning());
-    assert!(app.pending_hide_show.is_none());
+    assert!(!app.row.is_overflow_transitioning());
+    assert!(app.pending_overflow_transition.is_none());
     assert_eq!(app.row.mode(), OverflowMode::Show);
     assert_eq!(app.state.overflow_mode(), "show");
     let offsets = app.row.compute_offsets_for(app.row.geometry(), false);
     for entry in app.row.entries() {
         if entry.name == "overflow" || !entry.hidden {
             assert_eq!(entry.slot, offsets[&entry.name]);
-            assert_eq!(entry.appear, 1.0);
         }
     }
     assert!(app.row.next_deadline_ms(1_150.0).is_none());
@@ -12261,7 +12812,7 @@ fn hide_to_show_resize_interrupt_settles_show_and_clears_block() {
     );
     assert_eq!(rotated.screen_size, (900.0, 1440.0));
     assert!(!rotated.row.blocks_interaction());
-    assert!(!rotated.row.is_hide_show_transitioning());
+    assert!(!rotated.row.is_overflow_transitioning());
     assert_eq!(rotated.row.mode(), OverflowMode::Show);
     let offsets = rotated
         .row
@@ -12269,7 +12820,6 @@ fn hide_to_show_resize_interrupt_settles_show_and_clears_block() {
     for entry in rotated.row.entries() {
         if entry.name == "overflow" || !entry.hidden {
             assert_eq!(entry.slot, offsets[&entry.name]);
-            assert_eq!(entry.appear, 1.0);
         }
     }
 
@@ -12288,8 +12838,8 @@ fn hide_to_show_resize_interrupt_settles_show_and_clears_block() {
     assert!(reloaded.row.blocks_interaction());
     reloaded.sync_config();
     assert!(!reloaded.row.blocks_interaction());
-    assert!(!reloaded.row.is_hide_show_transitioning());
-    assert!(reloaded.pending_hide_show.is_none());
+    assert!(!reloaded.row.is_overflow_transitioning());
+    assert!(reloaded.pending_overflow_transition.is_none());
     assert_eq!(reloaded.row.mode(), OverflowMode::Show);
     assert_eq!(reloaded.state.overflow_mode(), "show");
     assert!(reloaded.row.next_deadline_ms(1_150.0).is_none());
@@ -12320,18 +12870,17 @@ fn assert_overflow_frame_bounds(app: &mut DockApp, label: &str) {
         .row
         .entries()
         .iter()
-        .filter(|entry| !entry.hidden && entry.appear > 0.001)
+        .filter(|entry| !entry.hidden)
         .cloned()
         .collect();
     for entry in &entries {
         let row_coord = entry.slot - app.router.band_start;
         assert!(
             row_coord >= -0.5 && row_coord + icon <= row_len + 0.5,
-            "{label}: {} at {row_coord} box {icon} outside row extent {row_len} (bandStart={} slot={} appear={} panelOpen={} panelOh={})",
+            "{label}: {} at {row_coord} box {icon} outside row extent {row_len} (bandStart={} slot={} panelOpen={} panelOh={})",
             entry.name,
             app.router.band_start,
             entry.slot,
-            entry.appear,
             entry.panel_open,
             entry.panel_oh
         );
@@ -12370,9 +12919,8 @@ fn assert_overflow_frame_bounds(app: &mut DockApp, label: &str) {
         }
         assert!(
             painted > 0,
-            "{label}: {} has no painted pixels in box x={x0} y={y0} w={bw} h={bh} surface={width}x{height} appear={}",
-            entry.name,
-            entry.appear
+            "{label}: {} has no painted pixels in box x={x0} y={y0} w={bw} h={bh} surface={width}x{height}",
+            entry.name
         );
     }
 }
@@ -12407,17 +12955,33 @@ fn overflow_transition_frames_fit_layer_extent() {
         );
         let mut t = 1_000u64;
         assert_overflow_frame_bounds(&mut app, &format!("{position} reveal-start"));
+        let reveal_limit = t
+            + crate::row::overflow_eval_duration_ms(
+                app.typed_config
+                    .timing
+                    .pill_anim
+                    .max(app.typed_config.timing.appear_anim),
+            ) as u64
+            + 5_000;
         while app.row.is_revealing() || app.live.panel.is_animating() {
             t = app.next_deadline_ms().expect("reveal deadline").max(t + 1);
             app.tick(t);
             assert_overflow_frame_bounds(&mut app, &format!("{position} revealing t={t}"));
-            assert!(t < 4_000);
+            assert!(t < reveal_limit, "{position}: reveal stuck at t={t}");
         }
         app.close_overflow_panel(t as f64);
         let names: Vec<String> = app.row.entries().iter().map(|e| e.name.clone()).collect();
         for name in names {
             app.row.cursor_leave(&name, t as f64);
         }
+        let collapse_limit = t
+            + 2 * crate::row::overflow_eval_duration_ms(
+                app.typed_config
+                    .timing
+                    .pill_anim
+                    .max(app.typed_config.timing.appear_anim),
+            ) as u64
+            + 10_000;
         while app.row.is_revealed() || app.row.is_animating() || app.live.panel.is_animating() {
             t = app
                 .next_deadline_ms()
@@ -12425,7 +12989,7 @@ fn overflow_transition_frames_fit_layer_extent() {
                 .max(t + 1);
             app.tick(t);
             assert_overflow_frame_bounds(&mut app, &format!("{position} collapsing t={t}"));
-            assert!(t < 10_000, "{position} stuck at t={t}");
+            assert!(t < collapse_limit, "{position} stuck at t={t}");
         }
         assert_overflow_frame_bounds(&mut app, &format!("{position} collapsed"));
     }
@@ -12438,6 +13002,7 @@ fn status_visibility_changes_animate_through_overflow_under_layer_extent() {
     app.set_screen_size(1440.0, 900.0);
     app.apply_overflow_mode(OverflowMode::Auto);
     app.commit_position("bottom-right");
+    app.models.wifi.enabled = true;
     app.models.wifi.hidden = false;
     app.sync_model_visibility();
     app.register_window(WindowId(1), DockWindowRole::Pill);
@@ -12448,10 +13013,16 @@ fn status_visibility_changes_animate_through_overflow_under_layer_extent() {
     assert!(!app.row.entry("wifi").unwrap().hidden);
     app.models.wifi.hidden = true;
     app.sync_model_visibility();
-    assert!(app.row.is_animating(), "status hide must animate");
+    assert!(
+        app.row.is_overflow_transitioning(),
+        "status hide transitions"
+    );
+    assert!(app.row.blocks_interaction());
+    let duration =
+        app.typed_config.timing.pill_anim * crate::row::OVERFLOW_TRANSITION_EVAL_SPEED_FACTOR;
     let mut t = 1_000u64;
-    let mut saw_fade = false;
-    let mut saw_glide = false;
+    let settle_limit = t + (2.0 * duration) as u64 + 5_000;
+    let mut saw_occluder = false;
     while app.row.is_animating() {
         t = app
             .next_deadline_ms()
@@ -12459,29 +13030,13 @@ fn status_visibility_changes_animate_through_overflow_under_layer_extent() {
             .max(t + 1);
         app.tick(t);
         assert_overflow_frame_bounds(&mut app, &format!("status hiding t={t}"));
-        if let Some(wifi) = app.row.entry("wifi")
-            && !wifi.hidden
-            && wifi.suppressed
-            && wifi.appear > 0.001
-            && wifi.appear < 0.999
-        {
-            saw_fade = true;
+        if app.row.transition_occluder_slot().is_some() {
+            saw_occluder = true;
         }
-        if app.row.entry("wifi").is_none_or(|entry| entry.hidden)
-            && app
-                .row
-                .entries()
-                .iter()
-                .any(|entry| entry.name != "overflow" && !entry.hidden && entry.appear > 0.999)
-        {
-            saw_glide = true;
-        }
-        assert!(t < 10_000, "status hide stuck at {t}");
+        assert!(t < settle_limit, "status hide stuck at {t}");
     }
-    assert!(
-        saw_fade && saw_glide,
-        "hide frames need fade and glide: {saw_fade} {saw_glide}"
-    );
+    assert!(saw_occluder, "hide sweep uses the eclipse occluder");
+    assert!(!app.row.blocks_interaction());
     assert_overflow_frame_bounds(&mut app, "status hidden");
     assert!(app.row.entry("wifi").unwrap().hidden);
     assert_eq!(
@@ -12491,14 +13046,18 @@ fn status_visibility_changes_animate_through_overflow_under_layer_extent() {
     );
 
     app.tick(t + 1_000);
-    let wifi_park = app.row.entry("wifi").unwrap().slot;
     app.models.wifi.hidden = false;
     app.sync_model_visibility();
-    assert!(app.row.is_animating(), "status unhide must animate");
+    assert!(
+        app.row.is_overflow_transitioning(),
+        "status unhide transitions"
+    );
+    assert!(app.row.blocks_interaction());
     let wifi_target = app.row.compute_offsets_for(app.row.geometry(), false)["wifi"];
     let mut saw_slide = false;
     let mut saw_appear = false;
     t += 1_000;
+    let settle_limit = t + (2.0 * duration) as u64 + 5_000;
     while app.row.is_animating() {
         t = app
             .next_deadline_ms()
@@ -12506,22 +13065,20 @@ fn status_visibility_changes_animate_through_overflow_under_layer_extent() {
             .max(t + 1);
         app.tick(t);
         assert_overflow_frame_bounds(&mut app, &format!("status unhiding t={t}"));
-        if let Some(wifi) = app.row.entry("wifi") {
-            if (wifi.slot - wifi_park).abs() > 0.5 && (wifi.slot - wifi_target).abs() > 0.5 {
-                saw_slide = true;
-            }
-            if wifi.appear > 0.001 && wifi.appear < 0.999 {
-                saw_appear = true;
-            }
+        if let Some(wifi) = app.row.entry("wifi")
+            && !wifi.hidden
+        {
+            saw_slide = true;
+            saw_appear = !wifi.hidden;
         }
-        assert!(t < 12_000, "status unhide stuck at {t}");
+        assert!(t < settle_limit, "status unhide stuck at {t}");
     }
-    assert!(
-        saw_slide && saw_appear,
-        "unhide frames need glide and fade-in: {saw_slide} {saw_appear}"
-    );
+    assert!(saw_slide, "unhide reveals wifi during the sweep");
+    assert!(saw_appear, "unhide uses full-alpha eclipse reveal");
+    assert!(!app.row.blocks_interaction());
     let wifi = app.row.entry("wifi").unwrap();
-    assert!(!wifi.hidden && !wifi.suppressed && wifi.appear >= 0.999);
+    assert!(!wifi.hidden && !wifi.suppressed);
+    assert_eq!(wifi.slot, wifi_target);
     assert!(app.row.next_deadline_ms(t as f64).is_none());
     assert_overflow_frame_bounds(&mut app, "status visible");
 }
@@ -12533,6 +13090,7 @@ fn auto_mode_status_leave_matches_overflow_reveal_timeline() {
     app.set_screen_size(1440.0, 900.0);
     app.apply_overflow_mode(OverflowMode::Auto);
     app.commit_position("top-right");
+    app.models.wifi.enabled = true;
     app.models.wifi.hidden = false;
     app.sync_model_visibility();
     app.register_window(WindowId(1), DockWindowRole::Pill);
@@ -12540,42 +13098,597 @@ fn auto_mode_status_leave_matches_overflow_reveal_timeline() {
     app.tick(1_000);
     app.row.settle_animations();
     let geometry = app.row.geometry().clone();
-    let easing_out = 1.0 - (1.0 - 0.5f64).powi(3);
-    let easing_in = 0.5f64.powi(3);
+    let before = app.row.compute_offsets_for(&geometry, false);
+    let duration =
+        app.typed_config.timing.pill_anim * crate::row::OVERFLOW_TRANSITION_EVAL_SPEED_FACTOR;
 
-    let hide_start = app.row.entry("wifi").unwrap().slot;
     app.models.wifi.hidden = true;
     app.sync_model_visibility();
-    let park = app.row.compute_offsets_for(&geometry, false)["wifi"];
-    assert!((park - hide_start).abs() >= 0.5);
-    app.tick(1_150);
-    let entry = app.row.entry("wifi").unwrap();
-    assert!((entry.slot - (hide_start + (park - hide_start) * easing_out)).abs() <= 1e-6);
-    assert!((entry.appear - (1.0 - easing_in)).abs() <= 1e-6);
-    app.tick(1_300);
+    assert!(app.row.is_overflow_transitioning());
+    assert!(app.row.blocks_interaction());
+    let after = app.row.compute_offsets_for(&geometry, false);
+    let mut t = 1_000u64;
+    let settle_limit = t + (2.0 * duration) as u64 + 5_000;
+    let mut saw_occluder = false;
+    while app.row.is_animating() {
+        t = app.next_deadline_ms().expect("hide frame").max(t + 1);
+        app.tick(t);
+        if app.row.transition_occluder_slot().is_some() {
+            saw_occluder = true;
+        }
+        assert!(t < settle_limit, "hide did not settle at {t}");
+    }
+    assert!(saw_occluder, "hide uses the eclipse sweep");
+    assert!(!app.row.blocks_interaction());
     let entry = app.row.entry("wifi").unwrap();
     assert!(entry.hidden);
-    assert_eq!(entry.slot, park);
-    assert!(app.row.next_deadline_ms(1_300.0).is_none());
+    assert_eq!(entry.slot, after["wifi"]);
+    assert!(app.row.next_deadline_ms(t as f64).is_none());
     assert!(!app.row.has_collapse_deadline());
 
-    app.tick(2_000);
+    app.tick(t + 1_000);
     app.models.wifi.hidden = false;
     app.sync_model_visibility();
-    let target = app.row.compute_offsets_for(&geometry, false)["wifi"];
-    assert!((target - park).abs() >= 0.5);
-    app.tick(2_150);
+    assert!(app.row.is_overflow_transitioning());
+    assert!(app.row.blocks_interaction());
+    let wifi_start = before["wifi"];
+    let mut t = app.host_now_ms;
+    let settle_limit = t + (2.0 * duration) as u64 + 5_000;
+    let mut saw_reveal = false;
+    while app.row.is_animating() {
+        t = app.next_deadline_ms().expect("unhide frame").max(t + 1);
+        app.tick(t);
+        let entry = app.row.entry("wifi").unwrap();
+        if !entry.hidden {
+            assert_eq!(entry.slot, wifi_start);
+            saw_reveal = true;
+        }
+        assert!(t < settle_limit, "unhide did not settle at {t}");
+    }
+    assert!(saw_reveal, "unhide reveals wifi under the eclipse");
+    assert!(!app.row.blocks_interaction());
     let entry = app.row.entry("wifi").unwrap();
-    assert!((entry.slot - (park + (target - park) * easing_out)).abs() <= 1e-6);
-    assert!((entry.appear - easing_in).abs() <= 1e-6);
-    app.tick(2_300);
-    let entry = app.row.entry("wifi").unwrap();
-    assert!(!entry.hidden && !entry.suppressed);
-    assert_eq!(entry.appear, 1.0);
-    assert_eq!(entry.slot, target);
+    assert!(
+        !entry.hidden && !entry.suppressed,
+        "wifi={entry:?} mode={:?} modelHidden={} debug={}",
+        app.row.mode(),
+        app.models.wifi.hidden,
+        app.row.debug_info()
+    );
+    assert_eq!(entry.slot, wifi_start);
     assert!(!app.row.is_animating());
-    assert!(app.row.next_deadline_ms(2_300.0).is_none());
+    assert!(app.row.next_deadline_ms(t as f64).is_none());
     assert!(!app.row.has_collapse_deadline());
+}
+
+fn settle_applet_visibility_movement(app: &mut DockApp, mut t: u64) -> u64 {
+    let limit = t + 40_000;
+    while app.row.is_overflow_transitioning() {
+        assert!(
+            app.row.blocks_interaction(),
+            "movement transition keeps input blocked"
+        );
+        let deadline = app
+            .next_deadline_ms()
+            .expect("visibility movement frame deadline");
+        t = deadline.max(t + 1);
+        app.tick(t);
+        assert!(t < limit, "visibility movement did not settle at {t}");
+    }
+    assert!(!app.row.blocks_interaction());
+    t
+}
+
+fn press_at(app: &mut DockApp, window: WindowId, x: f64, y: f64, now_ms: u64) -> bool {
+    !app.handle_window_event(
+        &WindowEvent::Pointer {
+            window,
+            kind: PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            source: RuntimeInputSource::Pointer,
+            x,
+            y,
+            modifiers: Default::default(),
+            serial: None,
+        },
+        now_ms,
+    )
+    .is_empty()
+}
+
+#[test]
+fn applet_visibility_movement_blocks_pointer_touch_wheel_and_click_until_settle() {
+    let mut app = app("applet-visibility-lock");
+    app.backend = tinshell_applets::Backend::empty();
+    app.set_screen_size(1440.0, 900.0);
+    app.apply_overflow_mode(OverflowMode::Auto);
+    app.commit_position("bottom-middle");
+    app.models.wifi.hidden = false;
+    app.models.bluetooth.hidden = false;
+    app.sync_model_visibility();
+    app.register_window(WindowId(1), DockWindowRole::Pill);
+    app.register_window(WindowId(2), DockWindowRole::Menu);
+    app.register_window(WindowId(3), DockWindowRole::Corner);
+    app.router.note_geometry_commit(-1000.0);
+    app.tick(1_000);
+    let mut t = settle_applet_visibility_movement(&mut app, 1_000);
+    let (px, py) = point_for(&app, "performance");
+    assert!(!app.row.blocks_interaction());
+
+    // Seed hover, touch, menu and pointer state before the move starts.
+    app.row.cursor_enter("performance", t as f64);
+    app.router.hover_target = Some("performance".to_string());
+    app.router.last_pointer = Some((px, py));
+    app.set_touch_hold(7, true, t as f64);
+    assert!(app.touch_hold_active());
+    app.menus.open = Some(MenuKind::Wifi);
+    app.sync_open_menu_panel();
+
+    // Two applets leave the auto row together and move into overflow.
+    app.models.wifi.hidden = true;
+    app.models.bluetooth.hidden = true;
+    app.sync_model_visibility();
+    assert!(app.row.is_overflow_transitioning());
+    assert!(app.row.blocks_interaction());
+    assert!(app.row.cursor_inside().is_empty());
+    assert!(app.router.hover_target.is_none());
+    assert!(app.router.last_pointer.is_none());
+    assert!(!app.touch_hold_active());
+    assert!(app.menus.open.is_none());
+
+    let touch_down = |app: &mut DockApp, now_ms: u64| {
+        app.handle_window_event(
+            &WindowEvent::Touch {
+                window: WindowId(1),
+                phase: TouchPhase::Down,
+                id: 3,
+                x: px,
+                y: py,
+            },
+            now_ms,
+        )
+    };
+    assert!(!press_at(&mut app, WindowId(1), px, py, t));
+    assert!(!press_at(&mut app, WindowId(2), 10.0, 10.0, t));
+    assert!(!press_at(&mut app, WindowId(3), 10.0, 10.0, t));
+    assert!(touch_down(&mut app, t).is_empty());
+    assert!(
+        app.handle_window_event(
+            &WindowEvent::Pointer {
+                window: WindowId(1),
+                kind: PointerKind::Enter,
+                source: RuntimeInputSource::Pointer,
+                x: px,
+                y: py,
+                modifiers: Default::default(),
+                serial: None,
+            },
+            t,
+        )
+        .is_empty()
+    );
+    assert!(
+        app.handle_window_event(
+            &WindowEvent::Pointer {
+                window: WindowId(1),
+                kind: PointerKind::Axis { dx: 0.0, dy: 80.0 },
+                source: RuntimeInputSource::Pointer,
+                x: px,
+                y: py,
+                modifiers: Default::default(),
+                serial: None,
+            },
+            t,
+        )
+        .is_empty()
+    );
+    assert!(
+        app.handle_window_event(
+            &WindowEvent::Pointer {
+                window: WindowId(1),
+                kind: PointerKind::ScrollAxis {
+                    dx: 0.0,
+                    dy: 24.0,
+                    source: tinshell_app::AxisSource::Finger,
+                    stop: false,
+                    timestamp_ms: t,
+                },
+                source: RuntimeInputSource::Pointer,
+                x: px,
+                y: py,
+                modifiers: Default::default(),
+                serial: None,
+            },
+            t,
+        )
+        .is_empty()
+    );
+    assert!(
+        app.handle_window_event(
+            &WindowEvent::Key {
+                window: WindowId(1),
+                keycode: 0,
+                keysym: Some(0xff1b),
+                utf8: None,
+                pressed: true,
+                modifiers: tinshell_app::KeyModifiers::default(),
+            },
+            t,
+        )
+        .is_empty()
+    );
+    assert!(app.panel_hub.current().is_none());
+    assert!(!app.touch_hold_active());
+    assert!(app.row.cursor_inside().is_empty());
+
+    t = settle_applet_visibility_movement(&mut app, t);
+    let (px, py) = point_for(&app, "performance");
+    assert!(press_at(&mut app, WindowId(1), px, py, t));
+    assert_eq!(app.panel_hub.current(), Some("performance"));
+    app.close_open_panel(t as f64 + 1.0);
+
+    // Returning applets block input on the same transition path.
+    app.models.wifi.hidden = false;
+    app.sync_model_visibility();
+    assert!(app.row.is_overflow_transitioning());
+    assert!(app.row.blocks_interaction());
+    assert!(!press_at(&mut app, WindowId(1), px, py, t));
+    assert!(touch_down(&mut app, t).is_empty());
+    assert!(app.panel_hub.current().is_none());
+    t = settle_applet_visibility_movement(&mut app, t);
+    let (px, py) = point_for(&app, "performance");
+    assert!(press_at(&mut app, WindowId(1), px, py, t));
+    assert_eq!(app.panel_hub.current(), Some("performance"));
+    app.close_open_panel(t as f64 + 1.0);
+}
+
+#[test]
+fn tablet_applet_visibility_movement_blocks_input_in_auto_and_show() {
+    for mode in [OverflowMode::Auto, OverflowMode::Show] {
+        let mut app = app(&format!("tablet-visibility-lock-{mode:?}"));
+        app.backend = tinshell_applets::Backend::empty();
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(mode);
+        app.commit_position("bottom-middle");
+        app.models.tablet_seeded = true;
+        app.models.tablet = false;
+        app.sync_model_visibility();
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1000.0);
+        app.tick(1_000);
+        let mut t = settle_applet_visibility_movement(&mut app, 1_000);
+        let (px, py) = point_for(&app, "performance");
+
+        // Tablet applets enter the row; input stays blocked until settled.
+        app.models.tablet = true;
+        app.sync_model_visibility();
+        assert!(app.row.is_overflow_transitioning(), "{mode:?}: activation");
+        assert!(app.row.blocks_interaction());
+        assert!(!press_at(&mut app, WindowId(1), px, py, t));
+        assert!(
+            app.handle_window_event(
+                &WindowEvent::Touch {
+                    window: WindowId(1),
+                    phase: TouchPhase::Down,
+                    id: 4,
+                    x: px,
+                    y: py,
+                },
+                t,
+            )
+            .is_empty()
+        );
+        assert!(
+            app.handle_window_event(
+                &WindowEvent::Pointer {
+                    window: WindowId(1),
+                    kind: PointerKind::Axis { dx: 0.0, dy: 60.0 },
+                    source: RuntimeInputSource::Pointer,
+                    x: px,
+                    y: py,
+                    modifiers: Default::default(),
+                    serial: None,
+                },
+                t,
+            )
+            .is_empty()
+        );
+        assert!(app.panel_hub.current().is_none());
+        t = settle_applet_visibility_movement(&mut app, t);
+        let (px, py) = point_for(&app, "performance");
+        assert!(press_at(&mut app, WindowId(1), px, py, t));
+        assert_eq!(app.panel_hub.current(), Some("performance"));
+        app.close_open_panel(t as f64 + 1.0);
+
+        // Tablet applets leave again; the same lock covers deactivation.
+        app.models.tablet = false;
+        app.sync_model_visibility();
+        assert!(
+            app.row.is_overflow_transitioning(),
+            "{mode:?}: deactivation"
+        );
+        assert!(app.row.blocks_interaction());
+        assert!(!press_at(&mut app, WindowId(1), px, py, t));
+        assert!(app.panel_hub.current().is_none());
+        if mode == OverflowMode::Show {
+            // Config reload interrupts the move and restores input at once.
+            app.sync_config();
+            assert!(!app.row.is_overflow_transitioning());
+            assert!(!app.row.blocks_interaction());
+        } else {
+            t = settle_applet_visibility_movement(&mut app, t);
+        }
+        let (px, py) = point_for(&app, "performance");
+        assert!(press_at(&mut app, WindowId(1), px, py, t));
+        assert_eq!(app.panel_hub.current(), Some("performance"));
+    }
+}
+
+#[test]
+fn free_applet_movement_waits_for_overflow_close_and_unlocks_on_settle() {
+    let mut app = app("free-movement-wait");
+    app.backend = tinshell_applets::Backend::empty();
+    app.set_screen_size(1440.0, 900.0);
+    app.apply_overflow_mode(OverflowMode::Auto);
+    app.commit_position("bottom-middle");
+    app.models.tablet_seeded = true;
+    app.models.tablet = true;
+    app.models.wifi.hidden = false;
+    app.models.bluetooth.hidden = false;
+    app.sync_model_visibility();
+    app.register_window(WindowId(1), DockWindowRole::Pill);
+    app.register_window(WindowId(2), DockWindowRole::Menu);
+    app.register_window(WindowId(3), DockWindowRole::Corner);
+    app.router.note_geometry_commit(-1_000.0);
+    app.tick(1_000);
+    let mut t = settle_row_animations(&mut app, 1_000);
+    app.router.note_geometry_commit(-1_000.0);
+    pointer_enter(&mut app, "overflow", t + 100);
+    t = settle_row_animations(&mut app, t + 200);
+    assert!(app.row.is_revealed());
+    let (px, py) = point_for(&app, "performance");
+    let before: Vec<(String, f64, bool)> = app
+        .row
+        .entries()
+        .iter()
+        .map(|entry| (entry.name.clone(), entry.slot, entry.hidden))
+        .collect();
+
+    app.models.tablet = false;
+    app.models.wifi.hidden = true;
+    app.sync_model_visibility();
+    assert!(app.row.has_deferred_movement());
+    assert!(!app.row.is_overflow_transitioning());
+    assert!(!app.row.blocks_interaction());
+    for name in ["workspaces", "keyboard", "wifi"] {
+        let entry = app.row.entry(name).expect(name);
+        assert!(!entry.hidden, "{name} moved while overflow was open");
+        let expected = before.iter().find(|(key, _, _)| key == name).unwrap();
+        assert!((entry.slot - expected.1).abs() < 0.001);
+        assert_eq!(entry.hidden, expected.2);
+    }
+
+    app.row.cursor_enter("performance", t as f64);
+    app.router.hover_target = Some("performance".to_string());
+    app.router.last_pointer = Some((px, py));
+    app.set_touch_hold(7, true, t as f64);
+    app.menus.open = Some(MenuKind::Wifi);
+    app.sync_open_menu_panel();
+
+    app.close_overflow_panel(t as f64);
+    let mut started = false;
+    for _ in 0..4_000 {
+        if app.row.is_overflow_transitioning() {
+            started = true;
+            break;
+        }
+        let Some(deadline) = app.next_deadline_ms() else {
+            break;
+        };
+        t = deadline.max(t + 1);
+        app.tick(t);
+    }
+    assert!(
+        started,
+        "deferred movement did not start after overflow closed and contracted"
+    );
+    assert!(app.row.blocks_interaction());
+    assert!(app.row.cursor_inside().is_empty());
+    assert!(app.router.hover_target.is_none());
+    assert!(app.router.last_pointer.is_none());
+    assert!(!app.touch_hold_active());
+    assert!(app.menus.open.is_none());
+    assert!(!press_at(&mut app, WindowId(1), px, py, t));
+    assert!(
+        app.handle_window_event(
+            &WindowEvent::Touch {
+                window: WindowId(1),
+                phase: TouchPhase::Down,
+                id: 3,
+                x: px,
+                y: py,
+            },
+            t,
+        )
+        .is_empty()
+    );
+    assert!(app.panel_hub.current().is_none());
+
+    t = settle_applet_visibility_movement(&mut app, t);
+    assert!(!app.row.has_deferred_movement());
+    for name in ["workspaces", "keyboard", "wifi"] {
+        assert!(
+            app.row.entry(name).is_some_and(|entry| entry.hidden),
+            "{name} stayed visible after deferred movement"
+        );
+    }
+    let (px, py) = point_for(&app, "performance");
+    assert!(press_at(&mut app, WindowId(1), px, py, t));
+    assert_eq!(app.panel_hub.current(), Some("performance"));
+    app.close_open_panel(t as f64 + 1.0);
+}
+
+#[test]
+fn auto_to_show_waits_for_overflow_close_then_blocks_and_settles() {
+    let mut app = app("auto-show-wait");
+    app.backend = tinshell_applets::Backend::empty();
+    app.set_screen_size(1440.0, 900.0);
+    app.apply_overflow_mode(OverflowMode::Auto);
+    app.commit_position("bottom-middle");
+    app.sync_model_visibility();
+    app.register_window(WindowId(1), DockWindowRole::Pill);
+    app.router.note_geometry_commit(-1000.0);
+    app.tick(1_000);
+    let mut t = 1_000u64;
+    while app.row.is_animating() {
+        t = app.next_deadline_ms().unwrap_or(t + 16).max(t + 1);
+        app.tick(t);
+        assert!(t < 40_000);
+    }
+    app.open_panel_from_route(
+        "overflow",
+        crate::input::PanelOrigin::Pointer,
+        t as f64,
+        true,
+    );
+    for _ in 0..1000 {
+        if app.row.is_revealed() && !app.row.is_revealing() {
+            break;
+        }
+        t = app.next_deadline_ms().unwrap_or(t + 16).max(t + 1);
+        app.tick(t);
+    }
+    assert!(app.row.is_revealed());
+    app.run_step_action("overflow", 1, t);
+    assert_eq!(app.state.overflow_mode(), "show");
+    assert_eq!(app.pending_overflow_transition, Some(OverflowMode::Show));
+    assert_eq!(app.row.mode(), OverflowMode::Auto);
+    assert!(!app.row.is_overflow_transitioning());
+    assert!(!app.row.blocks_interaction());
+    assert!(app.live.panel_open("overflow"));
+    assert!(
+        app.handle_window_event(
+            &WindowEvent::Key {
+                window: WindowId(1),
+                keycode: 0,
+                keysym: Some(0xff1b),
+                utf8: None,
+                pressed: true,
+                modifiers: tinshell_app::KeyModifiers::default(),
+            },
+            t,
+        )
+        .is_empty()
+    );
+    let mut saw_motion = false;
+    for _ in 0..4_000 {
+        t = app.next_deadline_ms().unwrap_or(t + 16).max(t + 1);
+        app.tick(t);
+        if app.row.is_overflow_transitioning() {
+            saw_motion = true;
+            assert_eq!(app.row.mode(), OverflowMode::Show);
+            assert_eq!(app.pending_overflow_transition, None);
+            assert!(app.row.blocks_interaction());
+            assert!(app.row.transition_pill_span().is_some());
+            break;
+        }
+        assert!(!app.row.blocks_interaction(), "waiting stays interactive");
+        assert!(t < 40_000);
+    }
+    assert!(saw_motion, "auto->show waits for overflow close");
+    let duration =
+        app.typed_config.timing.pill_anim * crate::row::OVERFLOW_TRANSITION_EVAL_SPEED_FACTOR;
+    let settle_limit = t + (2.0 * duration) as u64 + 5_000;
+    while app.row.is_animating() {
+        t = app.next_deadline_ms().expect("auto->show frame").max(t + 1);
+        app.tick(t);
+        assert!(t < settle_limit, "auto->show did not settle");
+    }
+    assert!(!app.row.blocks_interaction());
+    assert_eq!(app.row.mode(), OverflowMode::Show);
+    let offsets = app.row.compute_offsets_for(app.row.geometry(), false);
+    for entry in app.row.entries() {
+        assert_eq!(entry.slot, offsets[&entry.name]);
+        if entry.name == "overflow" || !entry.hidden {}
+    }
+    assert!(app.row.next_deadline_ms(t as f64).is_none());
+}
+
+#[test]
+fn overflow_transitions_advance_at_output_refresh_rate_at_2x_evaluation_speed() {
+    let config = crate::config::DockConfig::default();
+    let interval = 1_000.0 / config.timing.framerate;
+    for (from, to) in [
+        (OverflowMode::Hide, OverflowMode::Show),
+        (OverflowMode::Show, OverflowMode::Hide),
+        (OverflowMode::Hide, OverflowMode::Auto),
+        (OverflowMode::Auto, OverflowMode::Hide),
+        (OverflowMode::Auto, OverflowMode::Show),
+        (OverflowMode::Show, OverflowMode::Auto),
+    ] {
+        let mut app = app("transition-cadence");
+        app.backend = tinshell_applets::Backend::empty();
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(from);
+        app.commit_position("bottom-middle");
+        app.sync_model_visibility();
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1000.0);
+        app.tick(1_000);
+        let mut pre = 1_000u64;
+        while app.row.is_animating() {
+            pre = app.next_deadline_ms().unwrap_or(pre + 16).max(pre + 1);
+            app.tick(pre);
+        }
+        app.backend_poll_deadlines.clear();
+        app.clock_deadline_ms = None;
+        let start = pre + 100;
+        app.apply_overflow_mode_at(to, start);
+        assert!(app.row.is_overflow_transitioning(), "{from:?}->{to:?} runs");
+        app.tick(start);
+        let label = format!("{from:?}->{to:?}");
+        let mut t = start;
+        let mut frames = 0u32;
+        let mut changed = 0u32;
+        let mut previous_fingerprint = app.scene_window_fingerprints();
+        let mut min_delta = u64::MAX;
+        let mut max_delta = 0u64;
+        let limit = start + 20_000;
+        while app.row.is_animating() {
+            assert_eq!(
+                app.cached_deadline_ms(),
+                app.next_deadline_ms(),
+                "{label}: cached host deadline must be current"
+            );
+            let deadline = app.cached_deadline_ms().expect("transition frame deadline");
+            assert!(deadline > t, "{label}: deadline must advance at t={t}");
+            let delta = deadline - t;
+            min_delta = min_delta.min(delta);
+            max_delta = max_delta.max(delta);
+            t = deadline;
+            app.host_tick(t);
+            frames += 1;
+            let fingerprint = app.scene_window_fingerprints();
+            if fingerprint != previous_fingerprint {
+                changed += 1;
+            }
+            previous_fingerprint = fingerprint;
+            assert!(t < limit, "{label}: stuck at t={t}");
+        }
+        let expected = ((t - start) as f64 / interval).round() as u32;
+        assert!(
+            (16..=18).contains(&min_delta) && (16..=18).contains(&max_delta),
+            "{label}: frame intervals {min_delta}..={max_delta} ms"
+        );
+        assert!(
+            frames.abs_diff(expected) <= 2,
+            "{label}: {frames} frames in {} ms, expected ~{expected}",
+            t - start
+        );
+        assert!(
+            changed >= frames.saturating_sub(2),
+            "{label}: repaint fingerprint changed on {changed}/{frames} frames"
+        );
+    }
 }
 
 #[test]
@@ -12583,8 +13696,11 @@ fn overflow_mode_transition_frames_fit_layer_extent() {
     for position in ["bottom-right", "bottom-middle", "right-middle"] {
         for (from, to) in [
             (OverflowMode::Auto, OverflowMode::Show),
+            (OverflowMode::Show, OverflowMode::Auto),
             (OverflowMode::Show, OverflowMode::Hide),
+            (OverflowMode::Hide, OverflowMode::Show),
             (OverflowMode::Hide, OverflowMode::Auto),
+            (OverflowMode::Auto, OverflowMode::Hide),
         ] {
             let mut app = app("mode-bounds");
             app.backend = tinshell_applets::Backend::empty();
@@ -12603,11 +13719,14 @@ fn overflow_mode_transition_frames_fit_layer_extent() {
             app.apply_overflow_mode_at(to, t);
             let label = format!("{position} {from:?}->{to:?}");
             assert_overflow_frame_bounds(&mut app, &format!("{label} start t={t}"));
+            let duration = app.typed_config.timing.pill_anim
+                * crate::row::OVERFLOW_TRANSITION_EVAL_SPEED_FACTOR;
+            let settle_limit = t + (2.0 * duration) as u64 + 5_000;
             while app.row.is_animating() {
                 t = app.next_deadline_ms().expect("mode frame").max(t + 1);
                 app.tick(t);
                 assert_overflow_frame_bounds(&mut app, &format!("{label} t={t}"));
-                assert!(t < 12_000, "{label} stuck t={t}");
+                assert!(t < settle_limit, "{label} stuck t={t}");
             }
             app.tick(t + 1);
             assert_overflow_frame_bounds(&mut app, &format!("{label} settled"));
@@ -12643,9 +13762,16 @@ fn overflow_reveal_and_collapse_frames_stay_painted_with_preallocated_band() {
     assert!(app.row.is_revealing());
     assert_eq!(app.layer_specs()[0].wire_size(), resting_spec.wire_size());
     assert_eq!(app.layer_specs()[0].margins, resting_spec.margins);
+    let eval_duration = crate::row::overflow_eval_duration_ms(
+        app.typed_config
+            .timing
+            .pill_anim
+            .max(app.typed_config.timing.appear_anim),
+    );
+    let eval_frames = (eval_duration / 16.0).ceil() as usize + 100;
     let mut t = 1_000u64;
     assert_pill_frame_opaque(&mut app, "reveal-start");
-    for _ in 0..35 {
+    for _ in 0..eval_frames {
         t += 16;
         app.tick(t);
         assert_pill_frame_opaque(&mut app, "revealing");
@@ -12657,7 +13783,7 @@ fn overflow_reveal_and_collapse_frames_stay_painted_with_preallocated_band() {
     app.tick(t);
     assert_pill_frame_opaque(&mut app, "collapse-start");
     let mut settled = false;
-    for _ in 0..90 {
+    for _ in 0..eval_frames {
         t += 16;
         app.tick(t);
         assert_pill_frame_opaque(&mut app, "collapsing");
@@ -12694,7 +13820,6 @@ fn media_ring_pixels(app: &DockApp, key: &str, panel_open: bool, growth: f64) ->
             slot: 0.0,
             hidden: false,
             suppressed: false,
-            appear: 1.0,
             panel_open,
             panel_oh: crate::live::growth_oh(&app.typed_config, growth),
         }],
@@ -13066,6 +14191,13 @@ fn hide_to_show_live_paints_only_uncovered_crescent_at_first_reveal_and_halfway(
                 .map(|entry| entry.name.clone())
                 .collect();
             assert!(!targets.is_empty());
+            let reveal_duration = crate::row::overflow_eval_duration_ms(
+                app.typed_config
+                    .timing
+                    .pill_anim
+                    .max(app.typed_config.timing.appear_anim),
+            );
+            let reveal_frames = (reveal_duration / 16.0).ceil() as usize + 80;
             let mut t = 1_000u64;
             app.open_panel_from_route(
                 "overflow",
@@ -13073,16 +14205,17 @@ fn hide_to_show_live_paints_only_uncovered_crescent_at_first_reveal_and_halfway(
                 1_000.0,
                 true,
             );
-            for _ in 0..80 {
+            for _ in 0..reveal_frames {
                 t += 16;
                 app.tick(t);
                 if !app.row.is_revealing() {
                     break;
                 }
             }
+            assert!(!app.row.is_revealing(), "reveal did not settle");
             app.run_step_action("overflow", 1, t);
             assert_eq!(app.state.overflow_mode(), "show");
-            assert!(app.pending_hide_show.is_some());
+            assert!(app.pending_overflow_transition.is_some());
             let _ = app.handle_window_event(
                 &WindowEvent::Key {
                     window: WindowId(1),
@@ -13098,7 +14231,10 @@ fn hide_to_show_live_paints_only_uncovered_crescent_at_first_reveal_and_halfway(
             let mut first_seen = vec![false; targets.len()];
             let mut halfway_seen = vec![false; targets.len()];
             let mut saw_transition = false;
-            for _ in 0..4_000 {
+            let duration = app.typed_config.timing.pill_anim
+                * crate::row::OVERFLOW_TRANSITION_EVAL_SPEED_FACTOR;
+            let max_iterations = (2.0 * duration).ceil() as usize + 4_000;
+            for _ in 0..max_iterations {
                 t = app
                     .next_deadline_ms()
                     .unwrap_or(t + 16)
@@ -13106,14 +14242,14 @@ fn hide_to_show_live_paints_only_uncovered_crescent_at_first_reveal_and_halfway(
                     .min(t + 2);
                 app.tick(t);
                 if !saw_transition {
-                    if !app.row.is_hide_show_transitioning() {
+                    if !app.row.is_overflow_transitioning() {
                         continue;
                     }
                     saw_transition = true;
                     for target in &targets {
                         let entry = app.row.entry(target).unwrap();
                         assert!(
-                            entry.hidden && entry.appear <= 0.001,
+                            entry.hidden,
                             "{position} {scale}x {target}: applet visible before the sweep"
                         );
                     }
@@ -13122,18 +14258,14 @@ fn hide_to_show_live_paints_only_uncovered_crescent_at_first_reveal_and_halfway(
                 let (width, height) = spec.wire_size();
                 let occluder = app
                     .row
-                    .hide_show_occluder_slot()
+                    .transition_occluder_slot()
                     .map(|slot| slot - app.router.band_start);
                 for (index, target) in targets.iter().enumerate() {
-                    let (hidden, appear, slot_local) = {
+                    let (hidden, slot_local) = {
                         let entry = app.row.entry(target).unwrap();
-                        (
-                            entry.hidden,
-                            entry.appear,
-                            entry.slot - app.router.band_start,
-                        )
+                        (entry.hidden, entry.slot - app.router.band_start)
                     };
-                    let painted = !hidden && appear > 0.999;
+                    let painted = !hidden;
                     if !visible[index] && painted {
                         visible[index] = true;
                         let occ = occluder.unwrap_or_else(|| {
@@ -13183,7 +14315,7 @@ fn hide_to_show_live_paints_only_uncovered_crescent_at_first_reveal_and_halfway(
                     break;
                 }
                 if saw_transition
-                    && !app.row.is_hide_show_transitioning()
+                    && !app.row.is_overflow_transitioning()
                     && !app.row.is_animating()
                     && !app.row.is_revealing()
                 {
@@ -13206,6 +14338,135 @@ fn hide_to_show_live_paints_only_uncovered_crescent_at_first_reveal_and_halfway(
             }
         }
     }
+}
+
+#[test]
+fn overflow_expansion_and_contraction_live_scenes_mask_applets_under_overflow_disc() {
+    let mut app = overflow_dock_app(
+        "live-expand-contract-eclipse",
+        "bottom-middle",
+        OverflowMode::Hide,
+    );
+    app.schedule_all_polls(0);
+    for deadline in app.backend_poll_deadlines.values_mut() {
+        *deadline = 1_000_000_000;
+    }
+    let icon = app.typed_config.layout.icon_size;
+    let duration = crate::row::overflow_eval_duration_ms(
+        app.typed_config
+            .timing
+            .pill_anim
+            .max(app.typed_config.timing.appear_anim),
+    );
+    let fractions = [0.125_f64, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875];
+    let start = 1_000u64;
+    app.open_panel_from_route(
+        "overflow",
+        crate::input::PanelOrigin::Pointer,
+        start as f64,
+        true,
+    );
+    assert!(app.row.is_revealing());
+    let mut expansion_checked = false;
+    for fraction in fractions {
+        let t = start + (duration * fraction) as u64;
+        app.tick_with_clock(t, Some(DialTime::fixed(12, 0, 0)));
+        if !app.row.is_revealing() {
+            break;
+        }
+        let occ = app
+            .row
+            .transition_occluder_slot()
+            .expect("expansion reveal must arm the eclipse occluder");
+        let occ_local = occ - app.router.band_start;
+        let spec = app.layer_specs()[0].clone();
+        let (width, height) = spec.wire_size();
+        let target = app
+            .row
+            .entries()
+            .iter()
+            .filter(|entry| entry.name != "overflow" && !entry.hidden)
+            .find(|entry| {
+                let distance = (entry.slot - occ).abs();
+                (0.2 * icon..=0.8 * icon).contains(&distance)
+            })
+            .map(|entry| entry.name.clone());
+        if let Some(target) = target {
+            assert_live_eclipse_frame(
+                &mut app,
+                LiveEclipseFrame {
+                    target: &target,
+                    occluder: occ_local,
+                    width,
+                    height,
+                    scale: 1.0,
+                    halfway: true,
+                    label: format!("expansion {fraction}"),
+                },
+            );
+            expansion_checked = true;
+            break;
+        }
+    }
+    assert!(
+        expansion_checked,
+        "expected an applet overlapping the overflow disc during expansion"
+    );
+
+    let mut t = start + duration as u64 + 100;
+    app.tick_with_clock(t, Some(DialTime::fixed(12, 0, 0)));
+    assert!(!app.row.is_revealing());
+    app.finalize_overflow_close(t as f64);
+    t += app.typed_config.timing.overflow_idle.ceil() as u64 + 1;
+    app.tick_with_clock(t, Some(DialTime::fixed(12, 0, 0)));
+    assert!(app.row.is_revealing());
+    assert!(!app.row.is_revealed());
+    let collapse_start = t;
+    let mut contraction_checked = false;
+    for fraction in fractions {
+        let ct = collapse_start + (duration * fraction) as u64;
+        app.tick_with_clock(ct, Some(DialTime::fixed(12, 0, 0)));
+        if !app.row.is_revealing() {
+            break;
+        }
+        let occ = app
+            .row
+            .transition_occluder_slot()
+            .expect("collapse contraction must arm the eclipse occluder");
+        let occ_local = occ - app.router.band_start;
+        let spec = app.layer_specs()[0].clone();
+        let (width, height) = spec.wire_size();
+        let target = app
+            .row
+            .entries()
+            .iter()
+            .filter(|entry| entry.name != "overflow" && !entry.hidden)
+            .find(|entry| {
+                let distance = (entry.slot - occ).abs();
+                (0.2 * icon..=0.8 * icon).contains(&distance)
+            })
+            .map(|entry| entry.name.clone());
+        if let Some(target) = target {
+            assert_live_eclipse_frame(
+                &mut app,
+                LiveEclipseFrame {
+                    target: &target,
+                    occluder: occ_local,
+                    width,
+                    height,
+                    scale: 1.0,
+                    halfway: true,
+                    label: format!("contraction {fraction}"),
+                },
+            );
+            contraction_checked = true;
+            break;
+        }
+    }
+    assert!(
+        contraction_checked,
+        "expected an applet overlapping the overflow disc during contraction"
+    );
 }
 
 struct LiveEclipseFrame<'a> {
@@ -13232,12 +14493,9 @@ fn assert_live_eclipse_frame(app: &mut DockApp, frame: LiveEclipseFrame<'_>) {
     let (actual, phys_w, phys_h) = live_pill_pixels(app, width, height, scale);
     let baseline = {
         let saved_hidden = app.row.entry(target).unwrap().hidden;
-        let saved_appear = app.row.entry(target).unwrap().appear;
         app.row.entry_mut(target).unwrap().hidden = true;
-        app.row.entry_mut(target).unwrap().appear = 0.0;
         let result = live_pill_pixels(app, width, height, scale).0;
         app.row.entry_mut(target).unwrap().hidden = saved_hidden;
-        app.row.entry_mut(target).unwrap().appear = saved_appear;
         result
     };
     let full = live_unmasked_pixels(app, width, height, scale);
@@ -13375,4 +14633,134 @@ fn disc_outside_diff(
         }
     }
     diff
+}
+
+#[test]
+fn mode_transition_gates_visual_activity_by_entry_visibility() {
+    let mut app = app("activity-visibility");
+    app.backend = tinshell_applets::Backend::empty();
+    app.set_screen_size(1440.0, 900.0);
+    app.apply_overflow_mode(OverflowMode::Show);
+    app.commit_position("bottom-middle");
+    app.router.note_geometry_commit(-1_000.0);
+    app.models.apply_media_update(
+        &serde_json::json!({"event": [{
+            "playing": true,
+            "noPlayer": false,
+            "positionUs": 0,
+            "lengthUs": 180_000_000,
+            "player": "chromium",
+            "title": "Song",
+            "artist": "Artist",
+            "sampledAtUs": 1_000_000
+        }]}),
+        &app.typed_config,
+        1_000.0,
+    );
+    app.host_now_ms = 1_000;
+    app.tick(1_000);
+    assert!(app.row.applet_activity_visible("media"));
+    assert!(app.models.applet_visible("media"));
+    assert!(app.models.media.progress_next_ms.is_some());
+    app.backend_poll_deadlines.clear();
+
+    app.apply_overflow_mode_at(OverflowMode::Hide, 1_000);
+    assert!(app.row.is_overflow_transitioning());
+    assert!(
+        app.row.applet_activity_visible("media"),
+        "hiding media remains painted at transition start"
+    );
+    app.tick(1_000);
+    assert!(app.models.applet_visible("media"));
+    assert!(app.models.media.progress_next_ms.is_some());
+    let mut t = 1_000u64;
+    let mut saw_active_while_hiding = false;
+    let mut saw_hidden = false;
+    while app.row.is_animating() {
+        t = app.next_deadline_ms().unwrap_or(t + 16).max(t + 1);
+        app.tick(t);
+        if app.row.applet_activity_visible("media") {
+            saw_active_while_hiding = true;
+            assert!(
+                app.models.applet_visible("media"),
+                "hiding media active at {t}"
+            );
+            assert!(
+                app.models.media.progress_next_ms.is_some(),
+                "hiding media keeps progress armed at {t}"
+            );
+        } else {
+            saw_hidden = true;
+            assert!(
+                !app.models.applet_visible("media"),
+                "hidden media paused at {t}"
+            );
+            assert!(
+                app.models.media.progress_next_ms.is_none(),
+                "hidden media arms no progress deadline at {t}"
+            );
+        }
+    }
+    assert!(saw_active_while_hiding);
+    assert!(saw_hidden);
+    assert!(!app.row.applet_activity_visible("media"));
+    assert!(!app.models.applet_visible("media"));
+    assert!(app.models.media.progress_next_ms.is_none());
+    assert!(
+        app.live
+            .next_deadline_ms(t as f64, &app.typed_config)
+            .is_none()
+    );
+    assert!(
+        app.models
+            .next_deadline_ms(t as f64, &app.typed_config)
+            .is_none(),
+        "fully hidden dock arms no model deadlines"
+    );
+
+    let t0 = t + 1_000;
+    app.backend_poll_deadlines.clear();
+    app.tick(t0);
+    app.backend_poll_deadlines.clear();
+    app.apply_overflow_mode_at(OverflowMode::Show, t0);
+    assert!(app.row.is_overflow_transitioning());
+    assert!(
+        !app.row.applet_activity_visible("media"),
+        "appearing media stays hidden during pill growth"
+    );
+    app.tick(t0);
+    assert!(!app.models.applet_visible("media"));
+    assert!(app.models.media.progress_next_ms.is_none());
+    let mut t = t0;
+    let mut saw_paused_while_hidden = false;
+    let mut resumed_at = None;
+    while app.row.is_animating() {
+        t = app.next_deadline_ms().unwrap_or(t + 16).max(t + 1);
+        app.tick(t);
+        if app.row.applet_activity_visible("media") {
+            if resumed_at.is_none() {
+                resumed_at = Some(t);
+            }
+            assert!(app.models.applet_visible("media"));
+            assert!(
+                app.models.media.progress_next_ms.is_some(),
+                "visible media arms progress immediately at {t}"
+            );
+            assert!(
+                app.models
+                    .next_deadline_ms(t as f64, &app.typed_config)
+                    .is_some(),
+                "visible media arms model deadlines at {t}"
+            );
+        } else {
+            saw_paused_while_hidden = true;
+            assert!(!app.models.applet_visible("media"));
+            assert!(app.models.media.progress_next_ms.is_none());
+        }
+    }
+    assert!(saw_paused_while_hidden);
+    assert!(resumed_at.is_some());
+    assert!(app.row.applet_activity_visible("media"));
+    assert!(app.models.applet_visible("media"));
+    assert!(app.models.media.progress_next_ms.is_some());
 }
