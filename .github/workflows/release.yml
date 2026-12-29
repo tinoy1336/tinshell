@@ -38,6 +38,8 @@ jobs:
             cairo \
             curl \
             cantarell-fonts \
+            cargo-deny \
+            cargo-machete \
             dbus \
             fontconfig \
             gdk-pixbuf2 \
@@ -118,6 +120,12 @@ jobs:
       - name: Fetch locked dependencies
         run: cargo fetch --locked
 
+      - name: Check dependency licenses, bans and sources
+        run: cargo deny check
+
+      - name: Check unused dependencies
+        run: cargo machete --with-metadata
+
       - name: Verify tag matches workspace version
         run: |
           tag_version="${GITHUB_REF_NAME#v}"
@@ -154,6 +162,9 @@ jobs:
 
       - name: Verify release binaries and source stamp
         run: bash scripts/check-builds.sh
+
+      - name: Check palette carriers
+        run: bash scripts/check-palette.sh
 
       - name: Package release artifacts
         run: |

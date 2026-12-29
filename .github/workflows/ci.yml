@@ -111,6 +111,15 @@ jobs:
       - name: Fetch locked dependencies
         run: cargo fetch --locked
 
+      - name: Install dependency gate tools
+        run: pacman -S --noconfirm --needed cargo-deny cargo-machete
+
+      - name: Check dependency licenses, bans and sources
+        run: cargo deny check
+
+      - name: Check unused dependencies
+        run: cargo machete --with-metadata
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -121,6 +130,12 @@ jobs:
         # Icon rendering falls back to librsvg without a display, so the tests
         # run headless with parallel test threads.
         run: cargo test --offline --workspace --no-fail-fast
+
+      - name: Build palette binary
+        run: cargo build --offline --locked --package tinshell-cli --bin tinshell-palette
+
+      - name: Check palette carriers
+        run: bash scripts/check-palette.sh
 
   scripts:
     name: script gates
@@ -151,6 +166,11 @@ jobs:
 
       - name: Check Hyprland rules
         run: bash scripts/check-hypr-rules.sh --target "$RUNNER_TEMP/tinshell-rules-check"
+
+      - name: Check build script dry runs
+        run: |
+          bash scripts/build-all.sh --dry-run
+          bash scripts/check-builds.sh --dry-run
 
       - name: Check portability
         run: python3 scripts/check-paths.py
