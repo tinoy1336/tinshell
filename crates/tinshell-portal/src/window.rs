@@ -17,7 +17,7 @@ use tinshell_ui::path_navigator::{
 use tinshell_ui::text_input::TextInput;
 use tinshell_ui::{Key, Modifiers, PopupFade, TextCaretPulse};
 
-use crate::chooser::{ChooserMode, ChooserOptions};
+use crate::chooser::{ChooserMode, ChooserOptions, validate_file_name, validate_file_names};
 use crate::config::PortalSettings;
 use crate::fs::{
     DirEntry, Place, absolute_path, basename, build_places, check_dir, dirname, guess_mime, join,
@@ -680,11 +680,8 @@ impl ChooserWindow {
 
     pub fn save_target_path(&self) -> Option<String> {
         let name = self.name_input.text().trim();
-        if name.is_empty() {
-            None
-        } else {
-            Some(join(&self.path, name))
-        }
+        validate_file_name(name).ok()?;
+        Some(join(&self.path, name))
     }
 
     pub fn collect_uris(&self) -> Vec<String> {
@@ -692,6 +689,9 @@ impl ChooserWindow {
             return vec![path_to_uri(&self.path)];
         }
         if self.mode == ChooserMode::SaveFiles && !self.options.input_files.is_empty() {
+            if validate_file_names(&self.options.input_files).is_err() {
+                return Vec::new();
+            }
             return self
                 .options
                 .input_files
@@ -737,6 +737,10 @@ impl ChooserWindow {
             return true;
         }
         if self.mode == ChooserMode::SaveFiles && !self.options.input_files.is_empty() {
+            if let Err(message) = validate_file_names(&self.options.input_files) {
+                self.set_footer_flash(message);
+                return false;
+            }
             let folder = self.path.clone();
             let clashes: Vec<String> = self
                 .options
@@ -768,12 +772,8 @@ impl ChooserWindow {
             return true;
         }
         let name = self.name_input.text().trim().to_string();
-        if name.is_empty() {
-            self.set_footer_flash("please enter a file name");
-            return false;
-        }
-        if name.contains('/') {
-            self.set_footer_flash("a file name cannot contain a slash");
+        if let Err(message) = validate_file_name(&name) {
+            self.set_footer_flash(message);
             return false;
         }
         let target = join(&self.path, &name);
@@ -1253,6 +1253,53 @@ mod tests {
         second.modal_ok();
         assert_eq!(second.response().unwrap().code, 0);
         assert!(second.response().unwrap().uris[0].ends_with("/exists.txt"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_names_reject_non_normal_and_save_files_outside_paths() {
+        let dir = temp_dir("save-validation");
+        let paths = paths_for(&dir);
+        let home = paths.home.clone();
+        let home_text = home.to_string_lossy().into_owned();
+        std::fs::write(dir.join("outside.txt"), b"outside").unwrap();
+
+        let mut options = ChooserOptions::default();
+        options.current_folder = Some(home_text.clone());
+        let mut win = window(ChooserMode::SaveFile, options.clone(), &paths);
+        for bad in ["", ".", "..", "a/b", "../outside.txt", "a\0b", "a\nb"] {
+            win.name_input.set_text(bad);
+            win.clear_footer_flash();
+            assert!(
+                win.save_target_path().is_none(),
+                "resolved invalid name {bad:?}"
+            );
+            assert!(!win.try_accept(), "accepted invalid name {bad:?}");
+            assert!(win.modal.is_none());
+            assert!(win.response().is_none());
+            assert!(win.footer_flash.message(win.now_ms).is_some());
+        }
+        win.name_input.set_text("ok.txt");
+        assert!(win.save_target_path().is_some());
+        assert!(win.try_accept());
+        assert!(win.response().unwrap().uris[0].ends_with("/ok.txt"));
+
+        let mut save_many = options;
+        save_many.input_files = vec!["../outside.txt".to_string(), "good.txt".to_string()];
+        let mut multi = window(ChooserMode::SaveFiles, save_many.clone(), &paths);
+        assert!(multi.collect_uris().is_empty());
+        assert!(!multi.try_accept());
+        assert!(multi.modal.is_none());
+        assert!(multi.response().is_none());
+        assert!(multi.footer_flash.message(multi.now_ms).is_some());
+        for bad in [".", "..", "sub/file.txt", "a\0b", "a\rb"] {
+            save_many.input_files = vec![bad.to_string()];
+            let mut invalid = window(ChooserMode::SaveFiles, save_many.clone(), &paths);
+            assert!(invalid.collect_uris().is_empty());
+            assert!(!invalid.try_accept(), "accepted {bad:?}");
+            assert!(invalid.modal.is_none());
+            assert!(invalid.response().is_none());
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

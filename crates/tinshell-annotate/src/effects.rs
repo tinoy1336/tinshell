@@ -1,5 +1,6 @@
 //! Clipboard and notification side effects, injectable for tests.
 
+use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -58,15 +59,7 @@ impl SideEffects for SystemEffects {
     }
 
     fn copy_image_file_mime(&self, path: &Path, mime: &str) {
-        let mime = if mime == "image/gif" {
-            "image/gif"
-        } else {
-            "image/png"
-        };
-        let command_line = format!("wl-copy -t {mime} < {}", shell_quote(path));
-        let mut command = Command::new("/bin/sh");
-        command.arg("-c").arg(command_line);
-        spawn_and_reap(command);
+        spawn_image_copy("wl-copy", path, mime);
     }
 
     fn copy_text(&self, text: &str) {
@@ -95,20 +88,73 @@ fn spawn_and_reap(mut command: Command) {
     });
 }
 
-fn shell_quote(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    format!("'{}'", text.replace('\'', "'\\''"))
+fn normalized_image_mime(mime: &str) -> &'static str {
+    if mime == "image/gif" {
+        "image/gif"
+    } else {
+        "image/png"
+    }
+}
+
+fn spawn_image_copy(program: &str, path: &Path, mime: &str) {
+    let Ok(file) = File::open(path) else {
+        return;
+    };
+    let mut command = Command::new(program);
+    command
+        .arg("-t")
+        .arg(normalized_image_mime(mime))
+        .stdin(Stdio::from(file));
+    spawn_and_reap(command);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
 
     #[test]
-    fn shell_quote_escapes_single_quotes() {
+    fn image_mime_only_preserves_gif_and_defaults_to_png() {
+        assert_eq!(normalized_image_mime("image/gif"), "image/gif");
+        assert_eq!(normalized_image_mime("image/png"), "image/png");
+        assert_eq!(normalized_image_mime("text/plain"), "image/png");
+    }
+
+    #[test]
+    fn image_copy_spawns_program_with_mime_and_file_stdin() {
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-annotate-effects-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("frame.gif");
+        let bytes = b"GIF89a-annotate";
+        std::fs::write(&image, bytes).unwrap();
+        let args_path = dir.join("args");
+        let stdin_path = dir.join("stdin");
+        let fake = dir.join("fake-wl-copy");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\n",
+                args_path.display(),
+                stdin_path.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        spawn_image_copy(fake.to_str().unwrap(), &image, "image/gif");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while std::fs::read(&stdin_path).ok().as_deref() != Some(bytes) && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(
-            shell_quote(Path::new("/tmp/a b'c.png")),
-            "'/tmp/a b'\\''c.png'"
+            std::fs::read_to_string(&args_path).unwrap(),
+            "-t\nimage/gif\n"
         );
+        assert_eq!(std::fs::read(&stdin_path).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

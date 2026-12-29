@@ -1,6 +1,6 @@
 //! Applets backend socket protocol, listener and peer policy.
 //!
-//! Frames are the length-prefixed JSON messages from `tinshell_ipc::applets`; the `tinshell-greeter` group is served while `fs` stays unexposed and mutating or store-destructive members stay owner-only.
+//! Frames are the length-prefixed JSON messages from `tinshell_ipc::applets`; the `tinshell-greeter` group reaches only explicit allowlisted members while unlisted domains or members stay owner-only.
 
 use std::fs;
 use std::io;
@@ -41,42 +41,64 @@ pub const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Domains that never cross the socket.
 pub const NEVER_EXPOSED_DOMAINS: &[&str] = &["fs", "screengrab", "screengrab-naming"];
 
-/// Members only the socket owner may call.
-pub const OWNER_ONLY_MEMBERS: &[&str] = &[
-    "power executePowerAction",
-    "power restoreInhibitState",
-    "power-profile writeProfile",
-    "mpris playPause",
-    "mpris next",
-    "mpris previous",
-    "notifications toggleCentre",
-    "notifications setDnd",
-    "tablet startTabletWatchdog",
-    "tablet setTabletOverride",
-    "volume setVolume",
-    "volume setMuted",
-    "wifi setWifiEnabled",
-    "wifi rescanWifi",
-    "wifi connectWifi",
-    "wifi forgetWifiNetwork",
-    "wifi disconnectWifi",
-    "bluetooth setBluetoothEnabled",
-    "bluetooth startDiscovery",
-    "bluetooth stopDiscovery",
-    "bluetooth connectDevice",
-    "bluetooth disconnectDevice",
-    "bluetooth removeDevice",
-    "bluetooth pairDevice",
-    "bluetooth registerAgent",
-    "bluetooth unregisterAgent",
-    "workspaces jumpToWorkspace",
+/// Members that group peers may call. Every other member is owner-only.
+pub const GROUP_ALLOWED_MEMBERS: &[&str] = &[
+    "battery batteryColour",
+    "battery batteryState",
+    "battery chargeThresholdStore.get",
+    "battery chargeThresholdStore.ready",
+    "battery chargeThresholdStore.reload",
+    "battery pluggedSinceStore.get",
+    "battery pluggedSinceStore.ready",
+    "battery pluggedSinceStore.reload",
+    "bluetooth adapterDiscovering",
+    "bluetooth adapterExists",
+    "bluetooth bluetoothEnabledStore.get",
+    "bluetooth bluetoothEnabledStore.ready",
+    "bluetooth bluetoothEnabledStore.reload",
+    "bluetooth bluetoothRate",
+    "bluetooth bluetoothStatus",
+    "bluetooth isBluetoothEnabled",
+    "bluetooth listBluetoothDevices",
+    "bluetooth subscribeBluetoothStatus",
+    "brightness brightnessState",
+    "brightness setScreenBrightness",
+    "cpu cpuTemperature",
+    "cpu cpuUtilization",
+    "cpu ramUtilization",
+    "keyboard enabled",
+    "keyboard layout",
+    "keyboard showMode",
+    "media-window findMediaWindow",
+    "mpris mprisState",
+    "network netState",
+    "notifications isDndEnabled",
+    "power isInhibitActive",
+    "power-profile onProfileChanged",
+    "power-profile profileStore.get",
+    "power-profile profileStore.ready",
+    "power-profile profileStore.reload",
+    "power-profile readProfile",
+    "power-supply-events onPowerSupplyEvent",
+    "system gpuColour",
+    "system gpuTelemetry",
+    "system systemTick",
+    "system systemUptime",
+    "tablet onTabletChange",
+    "tablet tabletInfo",
+    "tlp tlpProfile",
+    "tlp tlpProfileColour",
+    "volume sinkReady",
+    "volume volumeState",
+    "wifi activeWifiSsid",
+    "wifi savedSsidList",
+    "wifi scanWifiNetworks",
+    "wifi subscribeWifiStatus",
+    "wifi wifiSnapshot",
+    "wifi wifiStatus",
+    "workspaces fetchWorkspaceState",
+    "workspaces onWorkspaceEvents",
 ];
-
-/// Group-allowed exceptions to the owner-only member rule.
-pub const GROUP_ALLOWED_MEMBERS: &[&str] = &["brightness setScreenBrightness"];
-
-/// Store members whose value or durability belongs to the owner.
-pub const OWNER_ONLY_STORE_SUFFIXES: &[&str] = &[".set", ".dump", ".path"];
 
 /// What a socket peer may do with one resolved domain member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,16 +135,7 @@ pub fn socket_policy(domain: &str, member: &str) -> SocketPolicy {
     if listed(GROUP_ALLOWED_MEMBERS, domain, member) {
         return SocketPolicy::Allowed;
     }
-    if OWNER_ONLY_STORE_SUFFIXES
-        .iter()
-        .any(|suffix| member.ends_with(suffix))
-    {
-        return SocketPolicy::Owner;
-    }
-    if listed(OWNER_ONLY_MEMBERS, domain, member) {
-        return SocketPolicy::Owner;
-    }
-    SocketPolicy::Allowed
+    SocketPolicy::Owner
 }
 
 /// Check whether the peer may call one resolved member. A missing peer uid
@@ -887,6 +900,61 @@ mod tests {
         assert!(authorize_socket("volume", "setVolume", Some(owner), owner).is_ok());
         assert!(authorize_socket("volume", "setVolume", None, owner).is_err());
         assert!(authorize_socket("battery", "chargeThresholdStore.get", Some(2000), owner).is_ok());
+    }
+
+    #[test]
+    fn group_peer_allowlist_permits_explicit_reads_and_denies_other_members() {
+        let owner = 1000;
+        let peer = 2000;
+        for allowed in [
+            "mpris mprisState",
+            "media-window findMediaWindow",
+            "brightness brightnessState",
+            "brightness setScreenBrightness",
+            "notifications isDndEnabled",
+            "battery batteryState",
+            "battery chargeThresholdStore.get",
+            "volume volumeState",
+            "wifi wifiStatus",
+            "power isInhibitActive",
+            "keyboard showMode",
+            "system systemUptime",
+            "workspaces fetchWorkspaceState",
+        ] {
+            let (domain, member) = allowed.split_once(' ').unwrap();
+            assert_eq!(
+                socket_policy(domain, member),
+                SocketPolicy::Allowed,
+                "{allowed}"
+            );
+            assert!(authorize_socket(domain, member, Some(peer), owner).is_ok());
+        }
+        for denied in [
+            "mpris playPause",
+            "mpris next",
+            "mpris previous",
+            "volume setVolume",
+            "volume setMuted",
+            "wifi setWifiEnabled",
+            "wifi connectWifi",
+            "bluetooth setBluetoothEnabled",
+            "power executePowerAction",
+            "notifications setDnd",
+            "workspaces jumpToWorkspace",
+            "keyboard setShowMode",
+            "keyboard nextLayout",
+            "battery chargeThresholdStore.set",
+            "cpu futureMutator",
+        ] {
+            let (domain, member) = denied.split_once(' ').unwrap();
+            assert_eq!(
+                socket_policy(domain, member),
+                SocketPolicy::Owner,
+                "{denied}"
+            );
+            assert!(authorize_socket(domain, member, Some(peer), owner).is_err());
+            assert!(authorize_socket(domain, member, Some(owner), owner).is_ok());
+        }
     }
 
     #[test]

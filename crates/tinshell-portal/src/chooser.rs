@@ -1,8 +1,39 @@
 //! FileChooser request options and filter matching.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::path::{Component, Path};
 
 use crate::dbus::{DbusValue, DbusValueExt};
+
+/// Validate one output file name as a single normal path component.
+pub fn validate_file_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("please enter a file name");
+    }
+    if name.contains('/') {
+        return Err("a file name cannot contain a slash");
+    }
+    if name == "." || name == ".." {
+        return Err("a file name cannot be . or ..");
+    }
+    if name.chars().any(|ch| ch == '\0' || ch.is_control()) {
+        return Err("a file name cannot contain control characters");
+    }
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(part)), None) if part == OsStr::new(name) => Ok(()),
+        _ => Err("a file name must be a single normal path component"),
+    }
+}
+
+/// Validate every output file name in a SaveFiles request.
+pub fn validate_file_names(names: &[String]) -> Result<(), &'static str> {
+    for name in names {
+        validate_file_name(name)?;
+    }
+    Ok(())
+}
 
 /// Backend method a chooser dialog serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,8 +234,11 @@ pub struct ChooserOptions {
 
 impl ChooserOptions {
     /// Parse the `a{sv}` options dictionary. Values arrive with their variant
-    /// wrapper already removed.
-    pub fn parse(mode: ChooserMode, options: &BTreeMap<String, DbusValue>) -> Self {
+    /// wrapper already removed. Invalid SaveFiles names reject the request.
+    pub fn parse(
+        mode: ChooserMode,
+        options: &BTreeMap<String, DbusValue>,
+    ) -> Result<Self, &'static str> {
         let filters = options
             .get("filters")
             .and_then(parse_filters)
@@ -232,21 +266,23 @@ impl ChooserOptions {
             .or_else(|| string_option(options, "suggested_name"))
             .or_else(|| string_option(options, "suggestedName"));
         let input_files = if mode == ChooserMode::SaveFiles {
-            options
-                .get("files")
-                .and_then(|value| value.as_array())
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(bytes_to_utf8)
-                        .filter(|name| !name.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default()
+            match options.get("files").and_then(|value| value.as_array()) {
+                Some(items) => {
+                    let mut names = Vec::with_capacity(items.len());
+                    for item in items {
+                        let name =
+                            bytes_to_utf8(item).ok_or("save file name is not a byte array")?;
+                        validate_file_name(&name)?;
+                        names.push(name);
+                    }
+                    names
+                }
+                None => Vec::new(),
+            }
         } else {
             Vec::new()
         };
-        Self {
+        Ok(Self {
             title: string_option(options, "title").unwrap_or_default(),
             accept_label: string_option(options, "accept_label"),
             modal: options
@@ -267,7 +303,7 @@ impl ChooserOptions {
             current_name,
             current_file,
             input_files,
-        }
+        })
     }
 
     /// Button text with a caller mnemonic stripped.
@@ -444,10 +480,9 @@ mod tests {
             variant(DbusValue::Array(vec![
                 bytes_value(b"one.txt"),
                 bytes_value(b"two.txt\0"),
-                bytes_value(b""),
             ])),
         );
-        let options = ChooserOptions::parse(ChooserMode::SaveFiles, &raw);
+        let options = ChooserOptions::parse(ChooserMode::SaveFiles, &raw).unwrap();
         assert_eq!(options.title, "Pick");
         assert_eq!(options.accept_label(ChooserMode::SaveFiles), "Choose");
         assert!(options.directory && options.multiple && options.modal);
@@ -473,5 +508,33 @@ mod tests {
             ChooserOptions::default().accept_label(ChooserMode::OpenFile),
             "Open"
         );
+    }
+
+    #[test]
+    fn save_files_options_reject_non_normal_names() {
+        for bad in [
+            &b""[..],
+            b".",
+            b"..",
+            b"folder/file.txt",
+            b"../escape.txt",
+            b"nul\0name",
+            b"line\nbreak",
+        ] {
+            assert!(validate_file_name(&String::from_utf8_lossy(bad)).is_err());
+            let mut raw = BTreeMap::new();
+            raw.insert(
+                "files".to_string(),
+                variant(DbusValue::Array(vec![bytes_value(bad)])),
+            );
+            assert!(
+                ChooserOptions::parse(ChooserMode::SaveFiles, &raw).is_err(),
+                "accepted {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        for good in ["notes.txt", "a b.png", "...", ".hidden"] {
+            assert!(validate_file_name(good).is_ok(), "rejected {good:?}");
+        }
     }
 }

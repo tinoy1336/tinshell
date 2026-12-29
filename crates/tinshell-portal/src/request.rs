@@ -185,7 +185,18 @@ impl PortalBackend {
             });
             return Ok(());
         }
-        let mut parsed = ChooserOptions::parse(mode, options);
+        let mut parsed = match ChooserOptions::parse(mode, options) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                self.replies.push(QueuedReply {
+                    destination,
+                    reply_serial,
+                    code: 2,
+                    uris: None,
+                });
+                return Ok(());
+            }
+        };
         if !title.is_empty() {
             parsed.title = title;
         }
@@ -718,6 +729,79 @@ mod tests {
         assert_eq!(replies.len(), 1);
         assert_eq!(replies[0].reply_serial, 43);
         assert_eq!(replies[0].code, 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dbus_save_requests_reject_non_normal_names() {
+        let (mut backend, dir) = backend("save-validation");
+        let home = backend.paths().home.to_string_lossy().into_owned();
+        for bad in [
+            &b""[..],
+            b".",
+            b"..",
+            b"folder/file.txt",
+            b"../escape.txt",
+            b"nul\0name",
+            b"line\nbreak",
+        ] {
+            let mut opts = options(&home);
+            opts.insert(
+                "files".to_string(),
+                DbusValue::Array(vec![DbusValue::Array(
+                    bad.iter().copied().map(DbusValue::Byte).collect(),
+                )]),
+            );
+            backend
+                .start_request(
+                    ChooserMode::SaveFiles,
+                    HANDLE.to_string(),
+                    "app".to_string(),
+                    crate::request::RequestWindow {
+                        parent_window: String::new(),
+                        title: "Save Files".to_string(),
+                    },
+                    &opts,
+                    ReplyTarget {
+                        destination: ":1.9".to_string(),
+                        reply_serial: 44,
+                    },
+                )
+                .unwrap();
+            let replies = backend.take_replies();
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0].code, 2);
+            assert!(replies[0].uris.is_none());
+            assert!(backend.active_handles().is_empty());
+        }
+
+        let mut opts = options(&home);
+        opts.insert(
+            "current_name".to_string(),
+            DbusValue::String("../escape.txt".to_string()),
+        );
+        backend
+            .start_request(
+                ChooserMode::SaveFile,
+                HANDLE.to_string(),
+                "app".to_string(),
+                crate::request::RequestWindow {
+                    parent_window: String::new(),
+                    title: "Save File".to_string(),
+                },
+                &opts,
+                ReplyTarget {
+                    destination: ":1.9".to_string(),
+                    reply_serial: 45,
+                },
+            )
+            .unwrap();
+        let window = backend.window_mut(HANDLE).unwrap();
+        assert!(window.save_target_path().is_none());
+        assert!(!window.try_accept());
+        assert!(window.response().is_none());
+        backend.close_handle(HANDLE);
+        assert_eq!(backend.take_replies()[0].code, 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
