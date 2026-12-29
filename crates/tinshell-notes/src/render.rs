@@ -265,32 +265,35 @@ fn paint_note_content(request: NotePaintRequest<'_, '_, '_>) {
         group.rounded_rect_path(viewport, CornerRadii::uniform(content_radius));
     }
     context.clip();
-    let (model, layouts, cap) = cache_parts(cache, frame, style, viewport.width, viewport.height);
-    let visible = model.visible_range(geometry.scroll, viewport.height, 2.0);
-    for index in visible {
-        let line = &model.lines[index];
-        if let Some(image) = &line.image {
-            let dest = Rect::new(
-                viewport.x + image.rect.x,
-                viewport.y + image.rect.y - geometry.scroll,
-                image.rect.width,
-                image.rect.height,
-            );
-            let painted_animated = image.animated
-                && frame
-                    .editor
-                    .is_some_and(|editor| editor.paint_animated_image(group, &image.path, dest));
-            if !painted_animated && let Ok(surface) = images::load_image(&image.path) {
-                paint_image(group, &surface, dest, 1.0);
+    if let Some((model, layouts, cap)) =
+        cache_parts(cache, frame, style, viewport.width, viewport.height)
+    {
+        let visible = model.visible_range(geometry.scroll, viewport.height, 2.0);
+        for index in visible {
+            let line = &model.lines[index];
+            if let Some(image) = &line.image {
+                let dest = Rect::new(
+                    viewport.x + image.rect.x,
+                    viewport.y + image.rect.y - geometry.scroll,
+                    image.rect.width,
+                    image.rect.height,
+                );
+                let painted_animated = image.animated
+                    && frame.editor.is_some_and(|editor| {
+                        editor.paint_animated_image(group, &image.path, dest)
+                    });
+                if !painted_animated && let Ok(surface) = images::load_image(&image.path) {
+                    paint_image(group, &surface, dest, 1.0);
+                }
+            } else {
+                let layout = ensure_layout(layouts, cap, group, style, model, index);
+                paint_line_decoration(group, line, style, viewport, geometry.scroll, layouts);
+                group.draw_layout(
+                    viewport.x + line.spec.indent,
+                    viewport.y + line.top - geometry.scroll,
+                    &layout,
+                );
             }
-        } else {
-            let layout = ensure_layout(layouts, cap, group, style, model, index);
-            paint_line_decoration(group, line, style, viewport, geometry.scroll, layouts);
-            group.draw_layout(
-                viewport.x + line.spec.indent,
-                viewport.y + line.top - geometry.scroll,
-                &layout,
-            );
         }
     }
     if !geometry.selection.is_empty() {
@@ -337,8 +340,13 @@ fn render_with_cache_corners(
     }
     let (_, viewport) = viewport_rects(width, height, style.padding);
     let geometry = {
-        let (model, layouts, cap) =
-            cache_parts(cache, frame, style, viewport.width, viewport.height);
+        let Some((model, layouts, cap)) =
+            cache_parts(cache, frame, style, viewport.width, viewport.height)
+        else {
+            let geometry = empty_note_geometry(frame, style, width, height);
+            fill_card(canvas, geometry.card);
+            return geometry;
+        };
         let mut ctx = NoteGeomCtx {
             canvas,
             layouts,

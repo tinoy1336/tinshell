@@ -1324,10 +1324,15 @@ pub(crate) fn cache_parts<'a>(
     style: &NotesStyle,
     wrap_width: f64,
     viewport_height: f64,
-) -> (&'a LayoutModel, &'a mut LayoutLru, usize) {
+) -> Option<(&'a LayoutModel, &'a mut LayoutLru, usize)> {
     let cap = cache.sync(frame, style, wrap_width, viewport_height);
     let NoteLayoutCache { model, layouts, .. } = cache;
-    (model.as_ref().expect("layout model"), layouts, cap)
+    let model = model.as_ref()?;
+    Some((model, layouts, cap))
+}
+
+fn empty_line_layout(canvas: &Canvas, style: &NotesStyle) -> tinshell_ui::pango::Layout {
+    canvas.pango_layout_logical("", &line_text_style(style, &LineSpec::default()))
 }
 
 pub(crate) fn ensure_layout(
@@ -1338,17 +1343,16 @@ pub(crate) fn ensure_layout(
     model: &LayoutModel,
     index: usize,
 ) -> tinshell_ui::pango::Layout {
-    let line = &model.lines[index];
+    let Some(line) = model.lines.get(index) else {
+        return empty_line_layout(canvas, style);
+    };
     let hash = line.layout_hash;
     if let Some(position) = layouts
         .entries
         .iter()
         .position(|(line_index, layout_hash, _)| *line_index == index && *layout_hash == hash)
+        && let Some((_, _, layout)) = layouts.entries.remove(position)
     {
-        let (_, _, layout) = layouts
-            .entries
-            .remove(position)
-            .expect("position came from iter");
         let clone = layout.clone();
         layouts.entries.push_back((index, hash, layout));
         return clone;
@@ -1360,7 +1364,9 @@ pub(crate) fn ensure_layout(
     {
         layouts.entries.remove(position);
     }
-    let display = line.display.as_ref().expect("non-image line has display");
+    let Some(display) = line.display.as_ref() else {
+        return empty_line_layout(canvas, style);
+    };
     let layout = build_line_layout(canvas, display, style, &line.spec);
     let cap = capacity.max(8);
     while layouts.entries.len() >= cap {
@@ -1406,4 +1412,74 @@ pub(crate) fn display_to_raw_local(line: &LineMetric, display_char: usize) -> us
     display
         .display_to_raw(display_char.min(display.display_char_len()))
         .min(display.raw_char_len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line_without_display(image: Option<ImageLine>) -> LineMetric {
+        LineMetric {
+            start_byte: 0,
+            end_byte: 4,
+            start_char: 0,
+            end_char: 4,
+            top: 0.0,
+            height: 18.0,
+            first_line_height: 18.0,
+            render_raw_len: 4,
+            wrapped_lines: 1,
+            image,
+            parsed: None,
+            reveal: LineReveal::default(),
+            display: None,
+            spec: LineSpec::default(),
+            layout_hash: 0,
+            context_after: BlockContext::default(),
+        }
+    }
+
+    fn model_with_line(line: LineMetric) -> LayoutModel {
+        LayoutModel {
+            lines: vec![line],
+            content_height: 18.0,
+            line_count: 1,
+            line_height: 18.0,
+            view_cursor: 0,
+            view_selection: None,
+        }
+    }
+
+    #[test]
+    fn ensure_layout_uses_empty_layout_for_missing_lines_and_display() {
+        let style = NotesStyle::default();
+        let mut layouts = LayoutLru::default();
+        measure_canvas(|canvas| {
+            let empty_model = LayoutModel {
+                lines: Vec::new(),
+                content_height: 18.0,
+                line_count: 0,
+                line_height: 18.0,
+                view_cursor: 0,
+                view_selection: None,
+            };
+            let missing = ensure_layout(&mut layouts, 64, canvas, &style, &empty_model, 0);
+            assert!(missing.lines().iter().all(|line| line.length() == 0));
+            assert!(layouts.entries.is_empty());
+
+            let image_model = model_with_line(line_without_display(Some(ImageLine {
+                path: PathBuf::from("pic.png"),
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                animated: false,
+            })));
+            let image = ensure_layout(&mut layouts, 64, canvas, &style, &image_model, 0);
+            assert!(image.lines().iter().all(|line| line.length() == 0));
+            assert!(layouts.entries.is_empty());
+
+            let text_model = model_with_line(line_without_display(None));
+            let text = ensure_layout(&mut layouts, 64, canvas, &style, &text_model, 0);
+            assert!(text.lines().iter().all(|line| line.length() == 0));
+            assert!(layouts.entries.is_empty());
+        });
+    }
 }

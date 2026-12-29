@@ -453,7 +453,7 @@ pub(crate) fn geometry_inner(
     }
 }
 
-pub(crate) fn hidden_restoring_geometry(
+pub(crate) fn empty_note_geometry(
     frame: &RenderFrame<'_>,
     style: &NotesStyle,
     width: f64,
@@ -482,6 +482,15 @@ pub(crate) fn hidden_restoring_geometry(
     }
 }
 
+pub(crate) fn hidden_restoring_geometry(
+    frame: &RenderFrame<'_>,
+    style: &NotesStyle,
+    width: f64,
+    height: f64,
+) -> NoteRenderGeometry {
+    empty_note_geometry(frame, style, width, height)
+}
+
 pub(crate) fn geometry_with_cache(
     cache: &mut NoteLayoutCache,
     frame: &RenderFrame<'_>,
@@ -494,8 +503,11 @@ pub(crate) fn geometry_with_cache(
     }
     let (_, viewport) = viewport_rects(width, height, style.padding);
     measure_canvas(|canvas| {
-        let (model, layouts, cap) =
-            cache_parts(cache, frame, style, viewport.width, viewport.height);
+        let Some((model, layouts, cap)) =
+            cache_parts(cache, frame, style, viewport.width, viewport.height)
+        else {
+            return empty_note_geometry(frame, style, width, height);
+        };
         let mut ctx = NoteGeomCtx {
             canvas,
             layouts,
@@ -517,8 +529,10 @@ pub(crate) fn clamp_scroll_offset_with_cache(
     scroll_offset: f64,
 ) -> f64 {
     let (_, viewport) = viewport_rects(width, height, style.padding);
-    let (model, _, _) = cache_parts(cache, frame, style, viewport.width, viewport.height);
-    let max_scroll = (model.content_height - viewport.height).max(0.0);
+    let max_scroll = match cache_parts(cache, frame, style, viewport.width, viewport.height) {
+        Some((model, _, _)) => (model.content_height - viewport.height).max(0.0),
+        None => 0.0,
+    };
     scroll_offset.clamp(0.0, max_scroll)
 }
 
@@ -532,8 +546,11 @@ pub(crate) fn reveal_caret_offset_with_cache(
 ) -> f64 {
     let (_, viewport) = viewport_rects(width, height, style.padding);
     measure_canvas(|canvas| {
-        let (model, layouts, cap) =
-            cache_parts(cache, frame, style, viewport.width, viewport.height);
+        let Some((model, layouts, cap)) =
+            cache_parts(cache, frame, style, viewport.width, viewport.height)
+        else {
+            return 0.0;
+        };
         let line_height = model.line_height;
         let mut ctx = NoteGeomCtx {
             canvas,
@@ -574,7 +591,7 @@ pub(crate) fn visual_move_with_cache(
     let (_, viewport) = viewport_rects(width, height, style.padding);
     measure_canvas(|canvas| {
         let (model, layouts, cap) =
-            cache_parts(cache, frame, style, viewport.width, viewport.height);
+            cache_parts(cache, frame, style, viewport.width, viewport.height)?;
         let mut ctx = NoteGeomCtx {
             canvas,
             layouts,
@@ -714,7 +731,7 @@ pub(crate) fn hit_test_with_cache(
     let (_, viewport) = viewport_rects(width, height, style.padding);
     measure_canvas(|canvas| {
         let (model, layouts, cap) =
-            cache_parts(cache, frame, style, viewport.width, viewport.height);
+            cache_parts(cache, frame, style, viewport.width, viewport.height)?;
         let mut ctx = NoteGeomCtx {
             canvas,
             layouts,
@@ -1036,8 +1053,10 @@ pub(crate) fn editor_scroll_extent(
     let frame = RenderFrame::from_editor(editor, 0);
     let (_, viewport) = viewport_rects(width, height, style.padding);
     let mut cache = editor.layout_cache().borrow_mut();
-    let (model, _, _) = cache_parts(&mut cache, &frame, style, viewport.width, viewport.height);
-    (model.content_height, viewport.height)
+    let content_height = cache_parts(&mut cache, &frame, style, viewport.width, viewport.height)
+        .map(|(model, _, _)| model.content_height)
+        .unwrap_or(viewport.height);
+    (content_height, viewport.height)
 }
 
 pub(crate) fn editor_clamp_scroll(
@@ -1229,6 +1248,82 @@ mod tests {
             model: Some(model),
             ..NoteLayoutCache::default()
         }
+    }
+
+    fn cache_without_model(
+        frame: &RenderFrame<'_>,
+        style: &NotesStyle,
+        wrap_width: f64,
+    ) -> NoteLayoutCache {
+        NoteLayoutCache {
+            key: Some(LayoutKey {
+                revision: frame.revision,
+                content_len: frame.text.len(),
+                content_hash: fnv1a_str(frame.text),
+                wrap_bits: wrap_width.to_bits(),
+                style: style.clone(),
+                note_path: frame.note_path.map(Path::to_path_buf),
+            }),
+            model: None,
+            ..NoteLayoutCache::default()
+        }
+    }
+
+    #[test]
+    fn missing_layout_model_uses_empty_fallbacks_without_panicking() {
+        let style = NotesStyle::default();
+        let (_, viewport) = viewport_rects(250.0, 250.0, style.padding);
+        let frame = frame_for("line");
+        let mut cache = cache_without_model(&frame, &style, viewport.width);
+        assert!(cache_parts(&mut cache, &frame, &style, viewport.width, viewport.height).is_none());
+        let geometry = geometry_with_cache(&mut cache, &frame, &style, 250.0, 250.0);
+        assert_eq!(geometry.content_height, viewport.height);
+        assert_eq!(geometry.pad_opacity, 0.0);
+        assert!(geometry.caret.is_none());
+        assert!(geometry.selection.is_empty());
+        assert_eq!(
+            clamp_scroll_offset_with_cache(&mut cache, &frame, &style, 250.0, 250.0, 80.0),
+            0.0
+        );
+        assert_eq!(
+            reveal_caret_offset_with_cache(&mut cache, &frame, &style, 250.0, 250.0, 80.0),
+            0.0
+        );
+        assert_eq!(
+            visual_move_with_cache(&mut cache, &frame, &style, 250.0, 250.0, false),
+            None
+        );
+        let hit = hit_test_with_cache(
+            &mut cache,
+            &frame,
+            &style,
+            HitTestQuery {
+                width: 250.0,
+                height: 250.0,
+                scroll_offset: 0.0,
+                x: 20.0,
+                y: 10.0,
+            },
+        );
+        assert_eq!(hit, None);
+        let target = RenderTarget::new(250.0, 250.0, 1.0);
+        let rendered = HeadlessSurface::render(target, |canvas| {
+            let _ = render_with_cache(canvas, &mut cache, &frame, &style, 250.0, 250.0);
+        });
+        assert!(rendered.is_ok());
+    }
+
+    #[test]
+    fn malformed_line_model_render_uses_empty_layout_fallback() {
+        let style = NotesStyle::default();
+        let (_, viewport) = viewport_rects(250.0, 250.0, style.padding);
+        let frame = frame_for("line");
+        let mut cache = malformed_cache(&frame, &style, viewport.width, 1);
+        let target = RenderTarget::new(250.0, 250.0, 1.0);
+        let rendered = HeadlessSurface::render(target, |canvas| {
+            let _ = render_with_cache(canvas, &mut cache, &frame, &style, 250.0, 250.0);
+        });
+        assert!(rendered.is_ok());
     }
 
     #[test]
