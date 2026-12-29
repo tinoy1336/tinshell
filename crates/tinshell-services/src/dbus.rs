@@ -85,18 +85,26 @@ impl Sig {
     }
 }
 
+/// Maximum D-Bus signature container nesting depth.
+const MAX_SIGNATURE_DEPTH: usize = 32;
+
 /// Parse a D-Bus signature into its top-level argument types.
 pub fn parse_signature(signature: &str) -> Result<Vec<Sig>, DbusError> {
     let bytes = signature.as_bytes();
     let mut index = 0usize;
     let mut out = Vec::new();
     while index < bytes.len() {
-        out.push(parse_one(bytes, &mut index)?);
+        out.push(parse_one(bytes, &mut index, 0)?);
     }
     Ok(out)
 }
 
-fn parse_one(bytes: &[u8], index: &mut usize) -> Result<Sig, DbusError> {
+fn parse_one(bytes: &[u8], index: &mut usize, depth: usize) -> Result<Sig, DbusError> {
+    if depth > MAX_SIGNATURE_DEPTH {
+        return Err(DbusError::Protocol(
+            "signature nesting exceeds limit".into(),
+        ));
+    }
     let Some(&byte) = bytes.get(*index) else {
         return Err(DbusError::Protocol("empty signature".into()));
     };
@@ -115,9 +123,9 @@ fn parse_one(bytes: &[u8], index: &mut usize) -> Result<Sig, DbusError> {
         b'o' => Ok(Sig::ObjectPath),
         b'g' => Ok(Sig::Signature),
         b'v' => Ok(Sig::Variant),
-        b'a' => Ok(Sig::Array(Box::new(parse_one(bytes, index)?))),
-        b'{' => parse_dict_entry(bytes, index),
-        b'(' => parse_struct_signature(bytes, index),
+        b'a' => Ok(Sig::Array(Box::new(parse_one(bytes, index, depth + 1)?))),
+        b'{' => parse_dict_entry(bytes, index, depth + 1),
+        b'(' => parse_struct_signature(bytes, index, depth + 1),
         other => Err(DbusError::Protocol(format!(
             "unsupported signature byte '{}'",
             other as char
@@ -125,9 +133,14 @@ fn parse_one(bytes: &[u8], index: &mut usize) -> Result<Sig, DbusError> {
     }
 }
 
-fn parse_dict_entry(bytes: &[u8], index: &mut usize) -> Result<Sig, DbusError> {
-    let key = parse_one(bytes, index)?;
-    let value = parse_one(bytes, index)?;
+fn parse_dict_entry(bytes: &[u8], index: &mut usize, depth: usize) -> Result<Sig, DbusError> {
+    let key = parse_one(bytes, index, depth)?;
+    let value = parse_one(bytes, index, depth)?;
+    if !is_basic_signature(&key) {
+        return Err(DbusError::Protocol(
+            "dict entry key must be a basic type".into(),
+        ));
+    }
     if bytes.get(*index) != Some(&b'}') {
         return Err(DbusError::Protocol("unterminated dict entry".into()));
     }
@@ -135,12 +148,22 @@ fn parse_dict_entry(bytes: &[u8], index: &mut usize) -> Result<Sig, DbusError> {
     Ok(Sig::DictEntry(Box::new(key), Box::new(value)))
 }
 
-fn parse_struct_signature(bytes: &[u8], index: &mut usize) -> Result<Sig, DbusError> {
+fn is_basic_signature(signature: &Sig) -> bool {
+    !matches!(
+        signature,
+        Sig::Array(_) | Sig::Variant | Sig::DictEntry(_, _) | Sig::Struct(_)
+    )
+}
+
+fn parse_struct_signature(bytes: &[u8], index: &mut usize, depth: usize) -> Result<Sig, DbusError> {
     let mut fields = Vec::new();
     while bytes.get(*index) != Some(&b')') {
-        fields.push(parse_one(bytes, index)?);
+        fields.push(parse_one(bytes, index, depth)?);
     }
     *index += 1;
+    if fields.is_empty() {
+        return Err(DbusError::Protocol("empty struct signature".into()));
+    }
     Ok(Sig::Struct(fields))
 }
 
@@ -212,14 +235,16 @@ fn marshal_into(value: &DbusValue, signature: &Sig, buffer: &mut Vec<u8>) -> Res
         (DbusValue::Array(items), Sig::Array(element)) => {
             marshal_array(items, element, buffer)?;
         }
-        (DbusValue::Dict(entries), Sig::Array(inner))
-            if matches!(**inner, Sig::DictEntry(_, _)) =>
-        {
-            let Sig::DictEntry(key_sig, value_sig) = &**inner else {
-                unreachable!("guard checked dict entry");
-            };
-            marshal_dict(entries, key_sig, value_sig, buffer)?;
-        }
+        (DbusValue::Dict(entries), Sig::Array(inner)) => match inner.as_ref() {
+            Sig::DictEntry(key_sig, value_sig) => {
+                marshal_dict(entries, key_sig, value_sig, buffer)?;
+            }
+            _ => {
+                return Err(DbusError::Protocol(format!(
+                    "dict value does not match signature {signature:?}"
+                )));
+            }
+        },
         (DbusValue::Struct(fields), Sig::Struct(sig_fields)) => {
             marshal_struct(fields, sig_fields, buffer)?;
         }
@@ -355,18 +380,41 @@ impl<'a> Reader<'a> {
         Ok(byte)
     }
 
+    fn read_u32_le(&mut self, truncated: &str) -> Result<u32, DbusError> {
+        let raw = self
+            .take(4)
+            .map_err(|_| DbusError::Protocol(truncated.into()))?;
+        let bytes: [u8; 4] = raw
+            .try_into()
+            .map_err(|_| DbusError::Protocol(truncated.into()))?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
     fn read_signature_text(&mut self, truncated: &str) -> Result<String, DbusError> {
         let len = self.read_u8()? as usize;
-        let end = self
+        let body_end = self
             .offset
-            .checked_add(len + 1)
+            .checked_add(len)
+            .ok_or_else(|| DbusError::Protocol(truncated.into()))?;
+        let end = body_end
+            .checked_add(1)
             .ok_or_else(|| DbusError::Protocol(truncated.into()))?;
         if end > self.bytes.len() {
             return Err(DbusError::Protocol(truncated.into()));
         }
-        let text = String::from_utf8_lossy(&self.bytes[self.offset..self.offset + len]).to_string();
+        let body = self
+            .bytes
+            .get(self.offset..body_end)
+            .ok_or_else(|| DbusError::Protocol(truncated.into()))?;
+        if self.bytes.get(body_end) != Some(&0) {
+            return Err(DbusError::Protocol(
+                "signature missing nul terminator".into(),
+            ));
+        }
+        let text = std::str::from_utf8(body)
+            .map_err(|_| DbusError::Protocol("signature is not valid utf-8".into()))?;
         self.offset = end;
-        Ok(text)
+        Ok(text.to_string())
     }
 
     fn read_fixed<const N: usize>(&mut self, alignment: usize) -> Result<[u8; N], DbusError> {
@@ -375,6 +423,19 @@ impl<'a> Reader<'a> {
         raw.try_into()
             .map_err(|_| DbusError::Protocol("message truncated".into()))
     }
+}
+
+fn wire_u32(bytes: &[u8], offset: usize) -> Result<u32, DbusError> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| DbusError::Protocol("message truncated".into()))?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or_else(|| DbusError::Protocol("message truncated".into()))?;
+    let raw: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| DbusError::Protocol("message truncated".into()))?;
+    Ok(u32::from_le_bytes(raw))
 }
 
 fn unmarshal_from(
@@ -399,7 +460,11 @@ fn unmarshal_fixed(
         Sig::Byte => DbusValue::Byte(reader.read_u8()?),
         Sig::Bool => {
             let raw = reader.read_fixed::<4>(4)?;
-            DbusValue::Bool(u32::from_le_bytes(raw) != 0)
+            match u32::from_le_bytes(raw) {
+                0 => DbusValue::Bool(false),
+                1 => DbusValue::Bool(true),
+                _ => return Err(DbusError::Protocol("invalid boolean value".into())),
+            }
         }
         Sig::Int16 => {
             let raw = reader.read_fixed::<2>(2)?;
@@ -455,7 +520,9 @@ fn unmarshal_value(reader: &mut Reader<'_>, signature: &Sig) -> Result<DbusValue
             Ok(DbusValue::Struct(values))
         }
         Sig::DictEntry(_, _) => Err(DbusError::Protocol("dict entry outside array".into())),
-        _ => unreachable!("fixed scalar signatures are handled above"),
+        _ => Err(DbusError::Protocol(
+            "fixed scalar signature not decoded".into(),
+        )),
     }
 }
 
@@ -473,29 +540,36 @@ fn unmarshal_variant(reader: &mut Reader<'_>) -> Result<DbusValue, DbusError> {
 
 fn unmarshal_array(reader: &mut Reader<'_>, element: &Sig) -> Result<DbusValue, DbusError> {
     reader.align(4)?;
-    let len_raw = reader.take(4)?;
-    let byte_len = u32::from_le_bytes(len_raw.try_into().unwrap()) as usize;
+    let byte_len = reader.read_u32_le("array length truncated")? as usize;
     reader.align(element.alignment())?;
     let end = reader
         .offset
         .checked_add(byte_len)
         .ok_or_else(|| DbusError::Protocol("array overflow".into()))?;
-    if end > reader.bytes.len() {
-        return Err(DbusError::Protocol("array truncated".into()));
-    }
+    let bounds = reader
+        .bytes
+        .get(..end)
+        .ok_or_else(|| DbusError::Protocol("array truncated".into()))?;
+    let mut inner = Reader {
+        bytes: bounds,
+        offset: reader.offset,
+    };
     let value = if let Sig::DictEntry(key_sig, value_sig) = element {
         let mut entries = Vec::new();
-        while reader.offset < end {
-            reader.align(8)?;
-            let key = unmarshal_value(reader, key_sig)?;
-            let value = unmarshal_value(reader, value_sig)?;
+        while inner.offset < end {
+            inner.align(8)?;
+            if inner.offset >= end {
+                return Err(DbusError::Protocol("dict entry truncated".into()));
+            }
+            let key = unmarshal_value(&mut inner, key_sig)?;
+            let value = unmarshal_value(&mut inner, value_sig)?;
             entries.push((key, value));
         }
         DbusValue::Dict(entries)
     } else {
         let mut items = Vec::new();
-        while reader.offset < end {
-            items.push(unmarshal_value(reader, element)?);
+        while inner.offset < end {
+            items.push(unmarshal_value(&mut inner, element)?);
         }
         DbusValue::Array(items)
     };
@@ -507,18 +581,29 @@ fn read_string_like_reader(reader: &mut Reader<'_>) -> Result<String, DbusError>
     reader
         .align(4)
         .map_err(|_| DbusError::Protocol("string truncated".into()))?;
-    let len_raw = reader
-        .take(4)
-        .map_err(|_| DbusError::Protocol("string truncated".into()))?;
-    let len = u32::from_le_bytes(len_raw.try_into().unwrap()) as usize;
-    let end = reader
+    let len = reader.read_u32_le("string truncated")? as usize;
+    let body_end = reader
         .offset
-        .checked_add(len + 1)
+        .checked_add(len)
+        .ok_or_else(|| DbusError::Protocol("string body truncated".into()))?;
+    let end = body_end
+        .checked_add(1)
         .ok_or_else(|| DbusError::Protocol("string body truncated".into()))?;
     if end > reader.bytes.len() {
         return Err(DbusError::Protocol("string body truncated".into()));
     }
-    let text = String::from_utf8_lossy(&reader.bytes[reader.offset..reader.offset + len]);
+    let body = reader
+        .bytes
+        .get(reader.offset..body_end)
+        .ok_or_else(|| DbusError::Protocol("string body truncated".into()))?;
+    if reader.bytes.get(body_end) != Some(&0) {
+        return Err(DbusError::Protocol("string missing nul terminator".into()));
+    }
+    if body.contains(&0) {
+        return Err(DbusError::Protocol("string contains nul".into()));
+    }
+    let text = std::str::from_utf8(body)
+        .map_err(|_| DbusError::Protocol("string is not valid utf-8".into()))?;
     reader.offset = end;
     Ok(text.to_string())
 }
@@ -664,6 +749,9 @@ impl Message {
     /// Decode the body as the supplied signature.
     pub fn body_values(&self) -> Result<Vec<DbusValue>, DbusError> {
         if self.body_signature.is_empty() {
+            if !self.body.is_empty() {
+                return Err(DbusError::Protocol("body without signature".into()));
+            }
             return Ok(Vec::new());
         }
         let sigs = parse_signature(&self.body_signature)?;
@@ -671,6 +759,9 @@ impl Message {
         let mut out = Vec::new();
         for sig in &sigs {
             out.push(unmarshal_from(&self.body, &mut offset, sig)?);
+        }
+        if offset != self.body.len() {
+            return Err(DbusError::Protocol("body has trailing bytes".into()));
         }
         Ok(out)
     }
@@ -733,54 +824,134 @@ impl Message {
                 "only little-endian is supported".into(),
             ));
         }
+        if bytes[3] != 1 {
+            return Err(DbusError::Protocol("unsupported protocol version".into()));
+        }
         let msg_type = bytes[1];
+        if !(TYPE_METHOD_CALL..=TYPE_SIGNAL).contains(&msg_type) {
+            return Err(DbusError::Protocol(format!(
+                "invalid message type {msg_type}"
+            )));
+        }
         let flags = bytes[2];
-        let body_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-        let serial = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        let fields_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-        if bytes.len() < 16 + fields_len {
+        let body_len = wire_u32(bytes, 4)? as usize;
+        let serial = wire_u32(bytes, 8)?;
+        if serial == 0 {
+            return Err(DbusError::Protocol("zero message serial".into()));
+        }
+        let fields_len = wire_u32(bytes, 12)? as usize;
+        let fields_end = 16usize
+            .checked_add(fields_len)
+            .ok_or_else(|| DbusError::Protocol("header fields length overflow".into()))?;
+        if bytes.len() < fields_end {
             return Err(DbusError::Protocol("header fields truncated".into()));
         }
+        let header_end = align_up(fields_end, 8)?;
+        let total = header_end
+            .checked_add(body_len)
+            .ok_or_else(|| DbusError::Protocol("message length overflow".into()))?;
+        if total > MAX_MESSAGE_LEN {
+            return Err(DbusError::Protocol(format!(
+                "message length {total} exceeds limit"
+            )));
+        }
+        if bytes.len() < total {
+            return Err(DbusError::Protocol("message body truncated".into()));
+        }
+        if bytes.len() > total {
+            return Err(DbusError::Protocol("trailing bytes after message".into()));
+        }
+        let fields = bytes
+            .get(..fields_end)
+            .ok_or_else(|| DbusError::Protocol("header fields truncated".into()))?;
         let mut offset = 16usize;
         let mut headers = BTreeMap::new();
-        let fields_end = 16 + fields_len;
         while offset < fields_end {
             let padding = (8 - (offset % 8)) % 8;
-            offset += padding;
+            offset = offset
+                .checked_add(padding)
+                .ok_or_else(|| DbusError::Protocol("header field offset overflow".into()))?;
             if offset >= fields_end {
-                break;
+                return Err(DbusError::Protocol("header field padding truncated".into()));
             }
-            let code = match unmarshal_from(bytes, &mut offset, &Sig::Byte)? {
+            let code = match unmarshal_from(fields, &mut offset, &Sig::Byte)? {
                 DbusValue::Byte(code) => code,
-                _ => unreachable!(),
+                other => {
+                    return Err(DbusError::Protocol(format!(
+                        "header field code is not a byte: {other:?}"
+                    )));
+                }
             };
-            let value = match unmarshal_from(bytes, &mut offset, &Sig::Variant)? {
+            if code == 0 {
+                return Err(DbusError::Protocol("invalid header field code 0".into()));
+            }
+            if headers.contains_key(&code) {
+                return Err(DbusError::Protocol(format!(
+                    "duplicate header field {code}"
+                )));
+            }
+            let value = match unmarshal_from(fields, &mut offset, &Sig::Variant)? {
                 DbusValue::Variant(_, inner) => *inner,
-                _ => unreachable!(),
+                other => {
+                    return Err(DbusError::Protocol(format!(
+                        "header field value is not a variant: {other:?}"
+                    )));
+                }
             };
+            validate_header_field(code, &value)?;
             headers.insert(code, value);
-        }
-        let header_end = align_up(fields_end, 8);
-        if bytes.len() < header_end + body_len {
-            return Err(DbusError::Protocol("message body truncated".into()));
         }
         let body_signature = match headers.get(&HEADER_SIGNATURE) {
             Some(DbusValue::Signature(sig)) => sig.clone(),
             _ => String::new(),
         };
+        if body_signature.is_empty() && body_len != 0 {
+            return Err(DbusError::Protocol("body without signature".into()));
+        }
+        let body = bytes
+            .get(header_end..total)
+            .ok_or_else(|| DbusError::Protocol("message body truncated".into()))?
+            .to_vec();
         Ok(Self {
             msg_type,
             flags,
             serial,
             headers,
             body_signature,
-            body: bytes[header_end..header_end + body_len].to_vec(),
+            body,
         })
     }
 }
 
-fn align_up(value: usize, alignment: usize) -> usize {
-    value + ((alignment - (value % alignment)) % alignment)
+fn validate_header_field(code: u8, value: &DbusValue) -> Result<(), DbusError> {
+    let valid = match code {
+        HEADER_PATH => matches!(value, DbusValue::ObjectPath(_)),
+        HEADER_INTERFACE | HEADER_MEMBER | HEADER_ERROR_NAME | HEADER_DESTINATION
+        | HEADER_SENDER => matches!(value, DbusValue::String(_)),
+        HEADER_REPLY_SERIAL | HEADER_UNIX_FDS => matches!(value, DbusValue::UInt32(_)),
+        HEADER_SIGNATURE => match value {
+            DbusValue::Signature(signature) => {
+                parse_signature(signature)?;
+                true
+            }
+            _ => false,
+        },
+        _ => true,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(DbusError::Protocol(format!(
+            "header field {code} has the wrong type"
+        )))
+    }
+}
+
+fn align_up(value: usize, alignment: usize) -> Result<usize, DbusError> {
+    let padding = (alignment - (value % alignment)) % alignment;
+    value
+        .checked_add(padding)
+        .ok_or_else(|| DbusError::Protocol("message alignment overflow".into()))
 }
 
 /// Bus name request result.
@@ -1066,18 +1237,34 @@ impl SessionBus {
     }
 
     fn buffered_message_len(&self) -> Result<usize, DbusError> {
-        let fixed = &self.read_buffer[..16];
+        let fixed = self
+            .read_buffer
+            .get(..16)
+            .ok_or_else(|| DbusError::Protocol("message shorter than header".into()))?;
         if fixed[0] != b'l' {
             return Err(DbusError::Protocol(
                 "only little-endian is supported".into(),
             ));
         }
-        let body_len = u32::from_le_bytes(fixed[4..8].try_into().unwrap()) as usize;
-        let fields_len = u32::from_le_bytes(fixed[12..16].try_into().unwrap()) as usize;
+        if fixed[3] != 1 {
+            return Err(DbusError::Protocol("unsupported protocol version".into()));
+        }
+        let msg_type = fixed[1];
+        if !(TYPE_METHOD_CALL..=TYPE_SIGNAL).contains(&msg_type) {
+            return Err(DbusError::Protocol(format!(
+                "invalid message type {msg_type}"
+            )));
+        }
+        let body_len = wire_u32(fixed, 4)? as usize;
+        let serial = wire_u32(fixed, 8)?;
+        if serial == 0 {
+            return Err(DbusError::Protocol("zero message serial".into()));
+        }
+        let fields_len = wire_u32(fixed, 12)? as usize;
         let fields_end = 16usize
             .checked_add(fields_len)
             .ok_or_else(|| DbusError::Protocol("header fields length overflow".into()))?;
-        let total = align_up(fields_end, 8)
+        let total = align_up(fields_end, 8)?
             .checked_add(body_len)
             .ok_or_else(|| DbusError::Protocol("message length overflow".into()))?;
         if total > MAX_MESSAGE_LEN {
@@ -1246,6 +1433,37 @@ mod tests {
         .unwrap()
     }
 
+    fn raw_frame(
+        msg_type: u8,
+        serial: u32,
+        fields: &[(u8, &str, DbusValue)],
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut bytes = vec![b'l', msg_type, 0, 1];
+        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&serial.to_le_bytes());
+        let len_pos = bytes.len();
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        let data_start = bytes.len();
+        for (code, signature, value) in fields {
+            align_len(&mut bytes, 8);
+            marshal_into(&DbusValue::Byte(*code), &Sig::Byte, &mut bytes).unwrap();
+            marshal_variant(signature, value, &mut bytes).unwrap();
+        }
+        let fields_len = (bytes.len() - data_start) as u32;
+        bytes[len_pos..len_pos + 4].copy_from_slice(&fields_len.to_le_bytes());
+        align_len(&mut bytes, 8);
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    fn body_message(signature: &str, body: Vec<u8>) -> Message {
+        let mut message = Message::new(TYPE_METHOD_CALL, 1);
+        message.body_signature = signature.to_string();
+        message.body = body;
+        message
+    }
+
     #[test]
     fn repeated_poll_timeout_reuses_active_socket_mode() {
         let (left, _right) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -1297,7 +1515,7 @@ mod tests {
             .encode()
             .unwrap();
         let fields_len = u32::from_le_bytes(encoded[12..16].try_into().unwrap()) as usize;
-        let header_end = align_up(16 + fields_len, 8);
+        let header_end = align_up(16 + fields_len, 8).unwrap();
         assert!(header_end + 2 < encoded.len());
         let cut = encoded.len() - 2;
         right.write_all(&encoded[..cut]).unwrap();
@@ -1429,6 +1647,218 @@ mod tests {
         right.write_all(&fixed).unwrap();
         let error = bus.read_message().unwrap_err();
         assert!(matches!(error, DbusError::Protocol(_)));
+    }
+
+    #[test]
+    fn malformed_frame_corpus_rejects_prefix_length_and_header_errors() {
+        let valid = test_call(7, "Corpus", "body").encode().unwrap();
+        for cut in 0..valid.len() {
+            assert!(
+                Message::decode(&valid[..cut]).is_err(),
+                "prefix {cut} accepted"
+            );
+        }
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        assert!(Message::decode(&trailing).is_err());
+
+        let mut bad = valid.clone();
+        bad[0] = b'B';
+        assert!(Message::decode(&bad).is_err());
+        bad = valid.clone();
+        bad[3] = 2;
+        assert!(Message::decode(&bad).is_err());
+        bad = valid.clone();
+        bad[1] = 0;
+        assert!(Message::decode(&bad).is_err());
+        bad = valid.clone();
+        bad[1] = 5;
+        assert!(Message::decode(&bad).is_err());
+        bad = valid.clone();
+        bad[8..12].copy_from_slice(&0u32.to_le_bytes());
+        assert!(Message::decode(&bad).is_err());
+        bad = valid.clone();
+        bad[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Message::decode(&bad).is_err());
+        bad = valid.clone();
+        bad[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Message::decode(&bad).is_err());
+        bad = valid.clone();
+        let fields_len = u32::from_le_bytes(valid[12..16].try_into().unwrap());
+        bad[12..16].copy_from_slice(&(fields_len + 1).to_le_bytes());
+        assert!(Message::decode(&bad).is_err());
+
+        let mut oversized = vec![0u8; 16];
+        oversized[0] = b'l';
+        oversized[1] = TYPE_METHOD_CALL;
+        oversized[3] = 1;
+        oversized[4..8].copy_from_slice(&((MAX_MESSAGE_LEN + 1) as u32).to_le_bytes());
+        oversized[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert!(Message::decode(&oversized).is_err());
+    }
+
+    #[test]
+    fn malformed_header_fields_are_rejected() {
+        let wrong_path_type = Message::new(TYPE_METHOD_CALL, 1)
+            .set_header(HEADER_PATH, DbusValue::String("/path".into()))
+            .encode()
+            .unwrap();
+        assert!(Message::decode(&wrong_path_type).is_err());
+
+        let wrong_signature_type = Message::new(TYPE_METHOD_CALL, 1)
+            .set_header(HEADER_SIGNATURE, DbusValue::String("s".into()))
+            .encode()
+            .unwrap();
+        assert!(Message::decode(&wrong_signature_type).is_err());
+
+        let bad_signature = raw_frame(
+            TYPE_METHOD_CALL,
+            1,
+            &[(HEADER_SIGNATURE, "g", DbusValue::Signature("a".into()))],
+            &[],
+        );
+        assert!(Message::decode(&bad_signature).is_err());
+
+        let duplicate = raw_frame(
+            TYPE_METHOD_CALL,
+            1,
+            &[
+                (HEADER_PATH, "o", DbusValue::ObjectPath("/a".into())),
+                (HEADER_PATH, "o", DbusValue::ObjectPath("/b".into())),
+            ],
+            &[],
+        );
+        assert!(Message::decode(&duplicate).is_err());
+
+        let zero_code = raw_frame(
+            TYPE_METHOD_CALL,
+            1,
+            &[(0, "s", DbusValue::String("x".into()))],
+            &[],
+        );
+        assert!(Message::decode(&zero_code).is_err());
+
+        let mut truncated_field = vec![b'l', TYPE_METHOD_CALL, 0, 1];
+        truncated_field.extend_from_slice(&0u32.to_le_bytes());
+        truncated_field.extend_from_slice(&1u32.to_le_bytes());
+        truncated_field.extend_from_slice(&8u32.to_le_bytes());
+        truncated_field.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(Message::decode(&truncated_field).is_err());
+
+        let body_without_signature = raw_frame(TYPE_METHOD_CALL, 1, &[], &[1, 2, 3]);
+        assert!(Message::decode(&body_without_signature).is_err());
+    }
+
+    #[test]
+    fn parse_signature_rejects_malformed_and_deep_signatures() {
+        for signature in [
+            "a", "(", "(s", "{su", "a{", "()", "a()", "z", "a{s}", "a{vs}",
+        ] {
+            assert!(
+                parse_signature(signature).is_err(),
+                "signature {signature} accepted"
+            );
+        }
+        let accepted = format!("{}s", "a".repeat(32));
+        assert!(parse_signature(&accepted).is_ok());
+        let too_deep = format!("{}s", "a".repeat(33));
+        assert!(parse_signature(&too_deep).is_err());
+    }
+
+    #[test]
+    fn body_values_rejects_invalid_values_and_array_boundaries() {
+        assert!(
+            body_message("b", 2u32.to_le_bytes().to_vec())
+                .body_values()
+                .is_err()
+        );
+        assert!(
+            body_message("s", vec![2, 0, 0, 0, b'h', b'i'])
+                .body_values()
+                .is_err()
+        );
+        assert!(
+            body_message("s", vec![1, 0, 0, 0, 0xff, 0])
+                .body_values()
+                .is_err()
+        );
+        assert!(
+            body_message("s", vec![3, 0, 0, 0, b'a', 0, b'b', 0])
+                .body_values()
+                .is_err()
+        );
+        assert!(
+            body_message("s", vec![10, 0, 0, 0, b'a', 0])
+                .body_values()
+                .is_err()
+        );
+        assert!(body_message("", vec![0, 0, 0, 0]).body_values().is_err());
+        assert!(
+            body_message("u", vec![1, 0, 0, 0, 0, 0, 0, 0])
+                .body_values()
+                .is_err()
+        );
+        assert!(
+            body_message("au", vec![10, 0, 0, 0, 1, 0, 0, 0])
+                .body_values()
+                .is_err()
+        );
+        assert!(
+            body_message("au", vec![0xff, 0xff, 0xff, 0xff])
+                .body_values()
+                .is_err()
+        );
+        assert!(
+            body_message("as", vec![4, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                .body_values()
+                .is_err()
+        );
+        assert!(
+            body_message("a{sv}", vec![4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0])
+                .body_values()
+                .is_err()
+        );
+        assert!(body_message("v", vec![0]).body_values().is_err());
+        assert!(body_message("v", vec![1, b'z', 0]).body_values().is_err());
+        assert!(
+            body_message("v", vec![1, b'b', 0, 0, 2, 0, 0, 0])
+                .body_values()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn buffered_message_len_rejects_malformed_fixed_headers() {
+        let (left, _right) = UnixStream::pair().unwrap();
+        let mut bus = test_bus(left);
+        bus.read_buffer = vec![0; 15];
+        assert!(bus.buffered_message_len().is_err());
+
+        let mut fixed = [0u8; 16];
+        fixed[0] = b'l';
+        fixed[1] = TYPE_METHOD_CALL;
+        fixed[3] = 1;
+        fixed[8..12].copy_from_slice(&1u32.to_le_bytes());
+        bus.read_buffer = fixed.to_vec();
+        assert_eq!(bus.buffered_message_len().unwrap(), 16);
+
+        for mutate in [
+            |bytes: &mut [u8; 16]| bytes[0] = b'B',
+            |bytes: &mut [u8; 16]| bytes[3] = 2,
+            |bytes: &mut [u8; 16]| bytes[1] = 0,
+            |bytes: &mut [u8; 16]| bytes[1] = 5,
+            |bytes: &mut [u8; 16]| bytes[8..12].copy_from_slice(&0u32.to_le_bytes()),
+            |bytes: &mut [u8; 16]| bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes()),
+            |bytes: &mut [u8; 16]| bytes[12..16].copy_from_slice(&u32::MAX.to_le_bytes()),
+        ] {
+            let mut bad = fixed;
+            mutate(&mut bad);
+            bus.read_buffer = bad.to_vec();
+            assert!(bus.buffered_message_len().is_err());
+        }
+        assert!(wire_u32(&[], 0).is_err());
+        assert!(wire_u32(&[0, 0, 0], 0).is_err());
+        assert!(wire_u32(&[0, 0, 0, 0], 1).is_err());
     }
 
     #[test]
@@ -1593,7 +2023,7 @@ mod tests {
         stream.read_exact(&mut fixed).unwrap();
         let fields_len = u32::from_le_bytes(fixed[12..16].try_into().unwrap()) as usize;
         let body_len = u32::from_le_bytes(fixed[4..8].try_into().unwrap()) as usize;
-        let header_end = align_up(16 + fields_len, 8);
+        let header_end = align_up(16 + fields_len, 8).unwrap();
         let remaining = header_end + body_len - 16;
         let mut bytes = fixed.to_vec();
         let mut rest = vec![0u8; remaining];

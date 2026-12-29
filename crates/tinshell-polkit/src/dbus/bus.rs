@@ -467,48 +467,61 @@ fn validate_outgoing(message: &Message) -> Result<(), BusError> {
     Ok(())
 }
 
+fn invalid_wire(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn wire_u32(bytes: &[u8], offset: usize) -> io::Result<u32> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| invalid_wire("message truncated"))?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or_else(|| invalid_wire("message truncated"))?;
+    let raw: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| invalid_wire("message truncated"))?;
+    Ok(u32::from_le_bytes(raw))
+}
+
 fn read_message_from<R: Read>(reader: &mut R) -> io::Result<Message> {
     let mut fixed = [0u8; 16];
     reader.read_exact(&mut fixed)?;
     if fixed[0] != b'l' {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "only little-endian messages are supported",
-        ));
+        return Err(invalid_wire("only little-endian messages are supported"));
     }
     if fixed[3] != 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unsupported D-Bus protocol version",
-        ));
+        return Err(invalid_wire("unsupported D-Bus protocol version"));
     }
-    let serial = u32::from_le_bytes(fixed[8..12].try_into().unwrap());
+    let serial = wire_u32(&fixed, 8)?;
     if serial == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "zero message serial",
-        ));
+        return Err(invalid_wire("zero message serial"));
     }
-    let body_len = u32::from_le_bytes(fixed[4..8].try_into().unwrap()) as usize;
-    let fields_len = u32::from_le_bytes(fixed[12..16].try_into().unwrap()) as usize;
-    let header_end = (16 + fields_len).div_ceil(8) * 8;
-    let total = header_end + body_len;
+    let body_len = wire_u32(&fixed, 4)? as usize;
+    let fields_len = wire_u32(&fixed, 12)? as usize;
+    let fields_end = 16usize
+        .checked_add(fields_len)
+        .ok_or_else(|| invalid_wire("header fields length overflow"))?;
+    let header_end = fields_end
+        .checked_add((8 - (fields_end % 8)) % 8)
+        .ok_or_else(|| invalid_wire("message alignment overflow"))?;
+    let total = header_end
+        .checked_add(body_len)
+        .ok_or_else(|| invalid_wire("message length overflow"))?;
     if total > MAX_MESSAGE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "message exceeds size limit",
-        ));
+        return Err(invalid_wire("message exceeds size limit"));
     }
     let mut bytes = Vec::with_capacity(total);
     bytes.extend_from_slice(&fixed);
-    let remaining = total.saturating_sub(16);
+    let remaining = total
+        .checked_sub(16)
+        .ok_or_else(|| invalid_wire("message shorter than header"))?;
     if remaining > 0 {
         let mut rest = vec![0u8; remaining];
         reader.read_exact(&mut rest)?;
         bytes.extend_from_slice(&rest);
     }
-    Message::decode(&bytes)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
+    Message::decode(&bytes).map_err(|error| invalid_wire(&error.to_string()))
 }
 
 #[cfg(test)]
@@ -891,6 +904,50 @@ mod tests {
 
         let truncated = bare_header(TYPE_METHOD_RETURN, 1, 8);
         assert!(read_message_from(&mut std::io::Cursor::new(truncated)).is_err());
+    }
+
+    #[test]
+    fn malformed_framing_corpus_rejects_lengths_and_truncation() {
+        for cut in 0..16 {
+            let header = bare_header(TYPE_METHOD_CALL, 1, 0);
+            assert!(read_message_from(&mut std::io::Cursor::new(&header[..cut])).is_err());
+        }
+
+        let valid = Message::method_call(
+            3,
+            "org.example.Service",
+            "/org/example/Object",
+            "org.example.Interface",
+            "Member",
+            "s",
+            &[DbusValue::String("x".into())],
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        for cut in 0..valid.len() {
+            assert!(
+                read_message_from(&mut std::io::Cursor::new(&valid[..cut])).is_err(),
+                "prefix {cut} accepted"
+            );
+        }
+
+        let mut fields_max = bare_header(TYPE_METHOD_CALL, 1, 0);
+        fields_max[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(read_message_from(&mut std::io::Cursor::new(fields_max)).is_err());
+
+        let mut both_max = bare_header(TYPE_METHOD_CALL, 1, u32::MAX);
+        both_max[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(read_message_from(&mut std::io::Cursor::new(both_max)).is_err());
+
+        let mut bad_fields = bare_header(TYPE_METHOD_CALL, 1, 0);
+        bad_fields[12..16].copy_from_slice(&8u32.to_le_bytes());
+        bad_fields.extend_from_slice(&[0u8; 8]);
+        assert!(read_message_from(&mut std::io::Cursor::new(bad_fields)).is_err());
+
+        assert!(wire_u32(&[], 0).is_err());
+        assert!(wire_u32(&[0, 0, 0], 0).is_err());
+        assert!(wire_u32(&[0, 0, 0, 0], 1).is_err());
     }
 
     #[test]
