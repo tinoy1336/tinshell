@@ -100,12 +100,7 @@ pub fn build_thumbnail(source: &Path, out: &Path) -> Result<(i32, i32), ThumbErr
     surface
         .write_to_png(&mut encoded)
         .map_err(|error| ThumbError::Encode(error.to_string()))?;
-    let temp = out.with_extension(format!("png.tmp-{}", std::process::id()));
-    fs::write(&temp, &encoded).map_err(|error| ThumbError::Io(error.to_string()))?;
-    if let Err(error) = fs::rename(&temp, out) {
-        let _ = fs::remove_file(&temp);
-        return Err(ThumbError::Io(error.to_string()));
-    }
+    tinshell_fs::write_atomic(out, &encoded).map_err(|error| ThumbError::Io(error.to_string()))?;
     if let Some(parent) = out.parent() {
         write_cache_marker(parent);
     }
@@ -118,10 +113,9 @@ fn write_cache_marker(dir: &Path) {
     if fs::read_to_string(&marker).ok().as_deref() == Some(expected.as_str()) {
         return;
     }
-    let temp = dir.join(format!(".version.tmp-{}", std::process::id()));
-    if fs::write(&temp, expected.as_bytes()).is_ok() && fs::rename(&temp, &marker).is_err() {
-        let _ = fs::remove_file(&temp);
-    }
+    // The marker is advisory cache metadata; a failed write only leaves the
+    // cache stale so the next mount rebuilds it.
+    let _ = tinshell_fs::write_atomic(&marker, expected.as_bytes());
 }
 
 /// Thumbnail build attempts and decoded textures for one process instance.
@@ -529,6 +523,37 @@ mod tests {
         );
         assert!(legacy.ensure_thumb("id1", ImageExt::Png));
         assert_eq!(legacy.texture("id1").unwrap().width(), 96);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn thumbnail_and_marker_replace_symlinks_without_following() {
+        use std::os::unix::fs::symlink;
+
+        let dir = scratch("thumbs", "symlink");
+        let src = dir.join("src.png");
+        write_fixture_png(&src, 200, 100, Paint::from_rgb8(10, 20, 30, 1.0));
+        let out = dir.join("thumbs/abc.png");
+        fs::create_dir_all(out.parent().unwrap()).unwrap();
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"keep").unwrap();
+        symlink(&victim, &out).unwrap();
+        let marker = out.parent().unwrap().join(THUMBNAIL_VERSION_FILE);
+        let marker_victim = dir.join("marker-victim.txt");
+        fs::write(&marker_victim, b"marker-keep").unwrap();
+        symlink(&marker_victim, &marker).unwrap();
+
+        let (w, h) = build_thumbnail(&src, &out).unwrap();
+        assert_eq!((w, h), (96, 48));
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        assert_eq!(fs::read(&marker_victim).unwrap(), b"marker-keep");
+        assert!(fs::symlink_metadata(&out).unwrap().file_type().is_file());
+        assert!(fs::symlink_metadata(&marker).unwrap().file_type().is_file());
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap(),
+            format!("{THUMBNAIL_CACHE_VERSION}\n")
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

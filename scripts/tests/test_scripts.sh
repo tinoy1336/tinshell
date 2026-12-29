@@ -682,6 +682,7 @@ printf '{"dock":"stage"}\n' >"$stage_home/.config/tinshell/dock.json"
 printf 'auth required pam_unix.so\n' >"$stage_sys/etc/pam.d/astal-auth"
 printf 'old-route\n' >"$stage_home/.local/bin/tinshell-route"
 chmod 750 "$stage_home/.local/bin/tinshell-route"
+# Existing legacy probe file: switchover leaves user files outside its target list untouched.
 printf 'old-probe\n' >"$stage_home/.local/bin/shell-mem-probe"
 chmod 750 "$stage_home/.local/bin/shell-mem-probe"
 touch -d @1600000000 "$stage_home/.local/bin/tinshell-route"
@@ -782,8 +783,14 @@ env "${stage_env[@]}" "$scripts/switchover.sh" apply --no-build --backup-dir "$s
 [ -x "$stage_sys/etc/greetd/tinshell-lock.sh" ] || fail "staging greeter lock entry"
 [ -L "$stage_home/.local/bin/tinshell-route" ] || fail "staging user route link installed"
 [ -L "$stage_home/.local/bin/tinshell-perf" ] || fail "staging user perf link installed"
-[ -f "$stage_home/.local/bin/shell-mem-probe" ] && [ ! -L "$stage_home/.local/bin/shell-mem-probe" ] || fail "staging old probe file kept"
-assert_eq "old-probe" "$(cat "$stage_home/.local/bin/shell-mem-probe")" "staging old probe content"
+python3 - "$stage/backup/manifest.json" "$stage_home/.local/bin/shell-mem-probe" <<'PY'
+import json, sys
+manifest = json.load(open(sys.argv[1]))
+paths = [entry["path"] for entry in manifest["entries"]]
+assert sys.argv[2] not in paths, "retired legacy probe is not a switchover target"
+PY
+[ -f "$stage_home/.local/bin/shell-mem-probe" ] && [ ! -L "$stage_home/.local/bin/shell-mem-probe" ] || fail "staging legacy probe file kept"
+assert_eq "old-probe" "$(cat "$stage_home/.local/bin/shell-mem-probe")" "staging legacy probe content"
 printf 'changed\n' >"$stage_sys/etc/modprobe.d/asus-nb-wmi.conf"
 env "${stage_env[@]}" "$scripts/switchover.sh" rollback --backup-dir "$stage/backup" >/dev/null
 [ ! -e "$stage_sys/etc/modprobe.d/asus-nb-wmi.conf" ] || fail "staging root rollback removed new file"
@@ -803,6 +810,8 @@ assert_eq "$route_mtime" "$(stat -c %Y "$stage_home/.local/bin/tinshell-route")"
 assert_eq "$route_hash" "$(sha256sum "$stage_home/.local/bin/tinshell-route" | cut -d' ' -f1)" "staging route hash restored"
 assert_eq "old-prompt.sh" "$(readlink "$stage_home/.local/bin/prompt")" "staging prompt symlink restored"
 [ ! -e "$stage_home/.local/bin/tinshell-perf" ] || fail "staging new perf link rolled back"
+[ -f "$stage_home/.local/bin/shell-mem-probe" ] && [ ! -L "$stage_home/.local/bin/shell-mem-probe" ] || fail "staging legacy probe file kept after rollback"
+assert_eq "old-probe" "$(cat "$stage_home/.local/bin/shell-mem-probe")" "staging legacy probe content after rollback"
 [ -d "$stage_home/.local/bin" ] || fail "staging preexisting bin directory kept"
 [ ! -e "$stage_home/.config/hypr" ] || fail "staging rollback removed created hypr directory"
 [ ! -e "$stage_home/.config/systemd" ] || fail "staging rollback removed created systemd directory"
