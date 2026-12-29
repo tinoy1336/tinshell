@@ -53,7 +53,7 @@ impl NotesApp {
     pub(super) fn open_blank_note(&mut self, now_ms: u64) {
         let storage = store::storage_dir(&self.env.paths, &self.config);
         let base_ms = if now_ms == 0 {
-            store::now_ms()
+            tinshell_app::localtime::now_ms()
         } else {
             now_ms as i64
         };

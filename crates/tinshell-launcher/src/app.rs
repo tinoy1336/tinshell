@@ -34,7 +34,6 @@ use crate::sources::applications::AppIndex;
 use crate::sources::bangs::system_services;
 use crate::state::{HistoryStore, LauncherState};
 use crate::text_tools::ServiceTable;
-use crate::time_util;
 use crate::types::RowAction;
 use crate::window::{Activation, LauncherWindow};
 
@@ -830,7 +829,8 @@ impl LauncherApp {
     }
 
     pub fn now_ms(&self) -> u64 {
-        self.now_ms.unwrap_or_else(time_util::now_ms)
+        self.now_ms
+            .unwrap_or_else(|| tinshell_app::localtime::now_ms().max(0) as u64)
     }
 
     fn tree_root(&self) -> PathBuf {

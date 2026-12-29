@@ -2,7 +2,7 @@ use super::*;
 use crate::config;
 use crate::store::{ClipboardEntry, EntryMime, ImageExt, content_hash};
 use crate::test_support::{paths, scratch};
-use crate::time::now_ms;
+use tinshell_app::localtime::now_ms;
 use tinshell_ui::input::{InputEvent, InputSource, PointerButton};
 
 struct StubWriter {

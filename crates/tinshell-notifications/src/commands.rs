@@ -161,7 +161,7 @@ fn inhibitor_add(app: &mut NotificationsApp, args: &[String]) -> Reply {
         return Reply::text("usage: inhibitor add <app-id>");
     }
     if app.store.add_inhibitor(id) {
-        app.sync_centre(crate::app::now_ms());
+        app.sync_centre(tinshell_app::localtime::now_ms());
         Reply::text("ok")
     } else {
         Reply::error(ErrorKind::InvalidValue, "already present")
@@ -174,7 +174,7 @@ fn inhibitor_remove(app: &mut NotificationsApp, args: &[String]) -> Reply {
         return Reply::text("usage: inhibitor remove <app-id>");
     }
     if app.store.remove_inhibitor(&id) {
-        app.sync_centre(crate::app::now_ms());
+        app.sync_centre(tinshell_app::localtime::now_ms());
         Reply::text("ok")
     } else {
         Reply::error(ErrorKind::InvalidValue, "not present")
@@ -183,7 +183,7 @@ fn inhibitor_remove(app: &mut NotificationsApp, args: &[String]) -> Reply {
 
 fn inhibitor_clear(app: &mut NotificationsApp, _args: &[String]) -> Reply {
     app.store.clear_inhibitors();
-    app.sync_centre(crate::app::now_ms());
+    app.sync_centre(tinshell_app::localtime::now_ms());
     Reply::text("ok")
 }
 

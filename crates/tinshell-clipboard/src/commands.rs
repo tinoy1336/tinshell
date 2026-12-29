@@ -9,7 +9,8 @@ use tinshell_ipc::{ErrorKind, Reply};
 use crate::app::ClipboardApp;
 use crate::capture::CaptureClock;
 use crate::store::{ClipboardEntry, ClipboardEntryMeta, ImageExt};
-use crate::time::{format_iso, now_ms};
+use crate::time::format_iso;
+use tinshell_app::localtime::now_ms;
 
 /// Command paths under `clipboard`.
 pub const COMMAND_PATHS: &[&[&str]] = &[
@@ -65,7 +66,7 @@ fn toggle(app: &mut ClipboardApp, args: &[String]) -> Reply {
     }
     let store = app.store.clone();
     app.picker.toggle(&store);
-    app.refresh_gifs(crate::time::now_ms());
+    app.refresh_gifs(now_ms());
     Reply::text("ok")
 }
 
@@ -75,7 +76,7 @@ fn show(app: &mut ClipboardApp, args: &[String]) -> Reply {
     }
     let store = app.store.clone();
     app.picker.show(&store);
-    app.refresh_gifs(crate::time::now_ms());
+    app.refresh_gifs(now_ms());
     Reply::text("ok")
 }
 
@@ -84,7 +85,7 @@ fn hide(app: &mut ClipboardApp, args: &[String]) -> Reply {
         return reply;
     }
     app.picker.hide();
-    app.refresh_gifs(crate::time::now_ms());
+    app.refresh_gifs(now_ms());
     Reply::text("ok")
 }
 

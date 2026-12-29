@@ -561,7 +561,7 @@ pub fn time_convert_at(q: &str, now_ms: i64) -> Vec<LauncherRow> {
 
 /// Convert a time-zone query using the current clock.
 pub fn time_convert(q: &str) -> Vec<LauncherRow> {
-    time_convert_at(q, time_util::now_ms() as i64)
+    time_convert_at(q, tinshell_app::localtime::now_ms())
 }
 
 #[cfg(test)]

@@ -257,7 +257,7 @@ fn launcher_window_attaches_renders_and_routes_keys() {
 #[test]
 fn notifications_windows_attach_render_and_route_centre_input() {
     let fixture = Fixture::new("notifications");
-    let now = tinshell_notifications::app::now_ms();
+    let now = tinshell_app::localtime::now_ms();
     let mut app = NotificationsApp::mount_with(
         fixture.env.clone(),
         &[],

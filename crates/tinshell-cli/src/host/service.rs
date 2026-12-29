@@ -130,7 +130,7 @@ pub(super) fn notifications_service_hooks(dirty: Rc<Cell<u64>>) -> ServiceHooks<
             let expiry_before = app.next_expiry_ms();
             let popups_before = app.popups.visible;
             let centre_before = app.centre_visible;
-            app.service_tick_at(runtime_now_ms, tinshell_notifications::app::now_ms());
+            app.service_tick_at(runtime_now_ms, tinshell_app::localtime::now_ms());
             if expiry_before != app.next_expiry_ms()
                 || popups_before != app.popups.visible
                 || centre_before != app.centre_visible

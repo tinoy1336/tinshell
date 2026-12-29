@@ -20,7 +20,6 @@ use crate::text_tools::{
     site_arch_wiki, site_aur, site_dictionary, site_github, site_search, site_translate,
     site_wikipedia, site_youtube, split_translate_target,
 };
-use crate::time_util;
 use crate::types::{LauncherRow, LauncherSource, RowAction, RowCategory};
 
 use super::path::{FileKind, file_type_at};
@@ -108,7 +107,7 @@ fn random_uuid() -> String {
         })
         .is_ok();
     if !read_ok {
-        let now = time_util::now_ms();
+        let now = tinshell_app::localtime::now_ms().max(0) as u64;
         bytes[..8].copy_from_slice(&now.to_le_bytes());
     }
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -996,7 +995,7 @@ pub fn python_row(query: &str, stdout: &str) -> Option<LauncherRow> {
     if out.len() > MAX_COPY {
         let path = std::env::temp_dir().join(format!(
             "tinshell-py-{}-{}.txt",
-            time_util::now_ms(),
+            tinshell_app::localtime::now_ms(),
             std::process::id()
         ));
         if fs::write(&path, out).is_ok() {

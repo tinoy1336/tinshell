@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use cairo::ImageSurface;
 use serde_json::{Value, json};
+use tinshell_app::localtime::now_ms;
 use tinshell_app::{
     AppEnv, AppError, CommandRegistry, ConfigApp, KeyModifiers, PointerKind, RuntimeControl,
     RuntimeFdWatch, Service, ServiceHooks, WindowApplication, WindowBinding, WindowEvent,
@@ -803,14 +804,6 @@ fn copy_surface(source: &ImageSurface) -> Result<ImageSurface, String> {
     drop(cr);
     out.flush();
     Ok(out)
-}
-
-/// Wall-clock milliseconds for live calls.
-pub fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 fn wall_deadline_to_monotonic(deadline_ms: u64, wall_offset_ms: i64) -> u64 {

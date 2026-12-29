@@ -1,5 +1,6 @@
 //! Window bindings, events and config hooks for the notifications app.
 use super::*;
+use tinshell_app::localtime::now_ms;
 
 impl WindowApplication for NotificationsApp {
     fn window_bindings(&self) -> Vec<WindowBinding> {

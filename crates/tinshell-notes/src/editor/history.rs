@@ -66,7 +66,7 @@ impl NoteEditor {
         }
         self.history.cursor = self.buffer.cursor();
         self.history.owner = history_store::current_owner(&self.instance);
-        self.history.updated = (store::now_ms().max(0) / 1000) as u64;
+        self.history.updated = (tinshell_app::localtime::now_ms().max(0) / 1000) as u64;
         let _ = now_ms;
         let _ = history_store::save_for_note(&self.paths, &self.history);
     }

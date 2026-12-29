@@ -247,13 +247,6 @@ pub fn epoch_from_utc(year: i64, month: u32, day: u32, hour: u32, minute: u32, s
         + second as i64
 }
 
-pub fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 pub fn pad2(value: u32) -> String {
     format!("{value:02}")
 }

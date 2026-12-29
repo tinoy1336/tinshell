@@ -1,4 +1,4 @@
-//! Local timezone offset from the system TZif database.
+//! Wall-clock milliseconds and local timezone offset from the system TZif database.
 //! `TZ` overrides the zone file; with no override the offset comes from
 //! `/etc/localtime`, matching the system's civil time.
 
@@ -7,6 +7,14 @@ use std::env;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, Mutex, OnceLock};
+
+/// Current wall-clock time in milliseconds since the Unix epoch.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 /// Read an i32 big-endian at `offset`.
 fn read_be_i32(bytes: &[u8], offset: usize) -> Option<i32> {

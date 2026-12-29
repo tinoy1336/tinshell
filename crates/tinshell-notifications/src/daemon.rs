@@ -386,7 +386,14 @@ pub fn serve_daemon<B: BusTransport>(
 pub fn run_session_daemon(app: &mut NotificationsApp) -> Result<(), DbusError> {
     let bus_name = app.daemon_bus_name().to_string();
     let mut session = SessionBus::connect_session()?;
-    serve_daemon(&mut session, &bus_name, app, crate::app::now_ms, None).map(|_| ())
+    serve_daemon(
+        &mut session,
+        &bus_name,
+        app,
+        tinshell_app::localtime::now_ms,
+        None,
+    )
+    .map(|_| ())
 }
 
 impl BusTransport for SessionBus {

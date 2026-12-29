@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use tinshell_app::localtime::local_offset_seconds;
 use tinshell_config::ConfigStore;
@@ -65,14 +65,6 @@ pub fn resolve_note_path(
             .into_owned();
     }
     Some(PathBuf::from(expand_tilde(&path, &paths.home)))
-}
-
-/// Current wall-clock time in milliseconds since the Unix epoch.
-pub fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 /// Ensure a directory exists, returning whether it is present afterwards.

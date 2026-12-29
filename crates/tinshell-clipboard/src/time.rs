@@ -1,16 +1,6 @@
 //! Timestamp formatting for metadata lines and picker labels.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use tinshell_app::localtime::local_offset_seconds;
-
-/// Current wall-clock time in milliseconds since the Unix epoch.
-pub fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
-}
 
 /// Convert epoch milliseconds to a UTC civil date and time.
 fn civil_from_epoch_ms(ts_ms: i64) -> (i64, u32, u32, u32, u32, u32, u32) {

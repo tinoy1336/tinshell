@@ -6,7 +6,6 @@ use std::time::Duration;
 use tinshell_config::ConfigStore;
 
 use crate::config;
-use crate::time_util;
 use crate::types::{LauncherRow, LauncherSource, RowAction, RowCategory};
 use crate::units::is_amount;
 
@@ -460,7 +459,13 @@ pub fn calc_with(
 pub fn calc_row(query: &str, store: &ConfigStore) -> Option<LauncherRow> {
     static LAST_REFRESH: OnceLock<Mutex<u64>> = OnceLock::new();
     let mut guard = LAST_REFRESH.get_or_init(|| Mutex::new(0)).lock().ok()?;
-    calc_with(query, store, &SystemQalc, &mut guard, time_util::now_ms())
+    calc_with(
+        query,
+        store,
+        &SystemQalc,
+        &mut guard,
+        tinshell_app::localtime::now_ms().max(0) as u64,
+    )
 }
 
 /// Run qalc in a detached thread and post the row back over a channel.

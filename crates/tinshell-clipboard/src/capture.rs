@@ -18,7 +18,8 @@ use crate::store::{
     ClipboardEntry, ClipboardStore, EntryMime, ImageExt, RestoreTextRead, content_hash, fresh_id,
 };
 use crate::thumbs::build_thumbnail;
-use crate::time::{format_iso, now_ms};
+use crate::time::format_iso;
+use tinshell_app::localtime::now_ms;
 
 /// Echo backstop window in monotonic microseconds.
 pub const OWN_ECHO_WINDOW_US: i64 = 500_000;

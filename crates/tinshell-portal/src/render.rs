@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight};
-use tinshell_theme::{Colour, FONT_FAMILY};
+use tinshell_theme::FONT_FAMILY;
 use tinshell_ui::chrome::{
     HEADER_HEIGHT as SHARED_HEADER_HEIGHT, HeaderButtonSpec, HeaderButtonState, draw_header_button,
     draw_status_fallback_line, layout_header as shared_header_layout,
@@ -170,17 +170,13 @@ impl ChooserPalette {
 /// Parse `#rrggbb` or `rgb()/rgba()` colour strings.
 pub fn parse_colour(text: &str, default_alpha: f64) -> Paint {
     let trimmed = text.trim();
-    if let Some(hex) = trimmed.strip_prefix('#') {
-        if hex.len() == 6 {
-            let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(0);
-            let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(0);
-            let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(0);
-            return Paint::from_rgb8(r, g, b, default_alpha);
-        }
-        if let Ok(colour) = Colour::hex(trimmed) {
-            let (r, g, b, _) = colour.channels();
-            return Paint::new(r, g, b, default_alpha);
-        }
+    if let Some(hex) = trimmed.strip_prefix('#')
+        && hex.len() == 6
+    {
+        let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(0);
+        let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(0);
+        let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(0);
+        return Paint::from_rgb8(r, g, b, default_alpha);
     }
     if let Some(inner) = trimmed
         .strip_prefix("rgba(")

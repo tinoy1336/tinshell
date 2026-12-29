@@ -36,7 +36,7 @@ use crate::preview::PreviewHost;
 use crate::store::ClipboardStore;
 use crate::style::ClipboardStyle;
 use crate::thumbs::ThumbnailStore;
-use tinshell_app::localtime::local_offset_seconds;
+use tinshell_app::localtime::{local_offset_seconds, now_ms as wall_now_ms};
 
 /// Interval between thumbnail backfill steps while work is pending.
 const SERVICE_POLL_MS: u64 = 100;
@@ -190,7 +190,7 @@ impl ClipboardApp {
             .map(|entry| entry.id)
             .collect();
         self.thumbs.prune_textures(&live_ids);
-        self.refresh_gifs(crate::time::now_ms());
+        self.refresh_gifs(wall_now_ms());
     }
 
     /// Create players for GIF entries, run only the selected row and advance
@@ -429,12 +429,10 @@ impl ClipboardApp {
                 let clock = CaptureClock::now();
                 app.poll_hook(clock);
             })
-            .with_deadline(move |app| {
-                app.next_deadline_ms(deadline_state.get(), crate::time::now_ms())
-            })
+            .with_deadline(move |app| app.next_deadline_ms(deadline_state.get(), wall_now_ms()))
             .with_tick(move |app: &mut ClipboardApp, now_ms| {
                 last_tick_ms.set(now_ms);
-                app.advance_flick(now_ms, crate::time::now_ms());
+                app.advance_flick(now_ms, wall_now_ms());
             })
     }
 
@@ -468,7 +466,7 @@ impl ClipboardApp {
 
     /// Render the current picker frame to an ARGB32 surface.
     pub fn render_picker_frame(&mut self, scale: f64) -> Result<ImageSurface, String> {
-        self.render_picker_frame_at(scale, crate::time::now_ms())
+        self.render_picker_frame_at(scale, wall_now_ms())
     }
 
     /// Render the picker frame at an explicit animation clock.
@@ -827,7 +825,7 @@ impl WindowApplication for ClipboardApp {
         if !self.picker.visible {
             return Vec::new();
         }
-        let layout = self.picker_layout(crate::time::now_ms());
+        let layout = self.picker_layout(wall_now_ms());
         let width = layout.card.width.round().max(1.0) as u32;
         let height = layout.card.height.round().max(1.0) as u32;
         let spec = WindowSpec::layer(
@@ -850,7 +848,7 @@ impl WindowApplication for ClipboardApp {
         }
         let mut writer = self.live_writer();
         let mut preview = HostPreview::new(self.env.socket_path(), &self.env.paths.home);
-        let now = crate::time::now_ms();
+        let now = wall_now_ms();
         let _ = self.handle_window_event(event, &mut writer, &mut preview, now);
         if preview.hide_requested {
             self.picker.hide();
@@ -864,7 +862,7 @@ impl WindowApplication for ClipboardApp {
         if self.picker_scrollbar_drag.is_some() {
             return tinshell_ui::CursorRole::Grabbing;
         }
-        let layout = self.picker_layout(crate::time::now_ms());
+        let layout = self.picker_layout(wall_now_ms());
         if layout.scroll.max_offset() > 0.0 {
             let zone = self.picker.scrollbar.hover_rect(layout.rows_viewport);
             if x >= zone.x && x < zone.right() && y >= zone.y && y < zone.bottom() {
