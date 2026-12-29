@@ -927,3 +927,337 @@ fn checkbox_toggle_is_an_undoable_raw_character_edit() {
     );
     let _ = std::fs::remove_dir_all(scratch.dir);
 }
+
+#[test]
+fn smart_enter_continues_indentation_lists_quotes_and_checkboxes() {
+    let scratch = scratch("smart-enter-continue");
+    let mods = Modifiers::default();
+    let cases: [(&str, &str, &str, usize); 12] = [
+        ("indent.md", "  alpha", "  alpha\n  ", 10),
+        ("tab-indent.md", "\tcode", "\tcode\n\t", 7),
+        ("bullet.md", "  * one", "  * one\n  * ", 12),
+        ("plus.md", "+ plus", "+ plus\n+ ", 9),
+        ("ordered.md", "9. nine", "9. nine\n10. ", 12),
+        ("ordered-paren.md", "3) item", "3) item\n4) ", 11),
+        ("quote.md", "> quote", "> quote\n> ", 10),
+        ("nested-quote.md", "> > quote", "> > quote\n> > ", 14),
+        ("tight-quote.md", ">quote", ">quote\n> ", 9),
+        ("checkbox.md", "- [x] done", "- [x] done\n- [ ] ", 17),
+        (
+            "nested-checkbox.md",
+            "  - [ ] task",
+            "  - [ ] task\n  - [ ] ",
+            21,
+        ),
+        ("star-checkbox.md", "* [x] done", "* [x] done\n- [ ] ", 17),
+    ];
+    for (name, before, after, caret) in cases {
+        let mut editor = editor_at(&scratch, name, before);
+        let end = before.chars().count();
+        editor.buffer_mut().set_cursor(end);
+        assert_eq!(
+            editor.handle_key(Key::Enter, mods, 1000),
+            NoteKeyAction::Handled,
+            "{name}"
+        );
+        assert_eq!(editor.text(), after, "{name}");
+        assert_eq!(editor.buffer().cursor(), caret, "{name}");
+        assert_eq!(editor.history().steps.len(), 1, "{name}");
+        assert!(editor.undo(1100), "{name}");
+        assert_eq!(editor.text(), before, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(scratch.dir);
+}
+
+#[test]
+fn smart_enter_inside_code_fence_and_prefix_keeps_plain_newline() {
+    let scratch = scratch("smart-enter-code");
+    let mods = Modifiers::default();
+    let fenced = "```\n- item\n```";
+    let mut editor = editor_at(&scratch, "fence.md", fenced);
+    editor.buffer_mut().set_cursor(10);
+    assert_eq!(
+        editor.handle_key(Key::Enter, mods, 1000),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(editor.text(), "```\n- item\n\n```");
+    assert_eq!(editor.buffer().cursor(), 11);
+
+    let mut marker = editor_at(&scratch, "marker.md", "- item");
+    marker.buffer_mut().set_cursor(0);
+    assert_eq!(
+        marker.handle_key(Key::Enter, mods, 1000),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(marker.text(), "\n- item");
+    let _ = std::fs::remove_dir_all(scratch.dir);
+}
+
+#[test]
+fn smart_enter_clears_empty_list_checkbox_and_quote_items() {
+    let scratch = scratch("smart-enter-empty");
+    let mods = Modifiers::default();
+    for (name, before, after, caret) in [
+        ("list.md", "- item\n- ", "- item\n", 7),
+        ("nested.md", "  - ", "", 0),
+        ("checkbox.md", "- [ ] ", "", 0),
+        ("quote.md", "> ", "", 0),
+        ("nested-quote.md", "> > ", "", 0),
+        ("spaces.md", "-   ", "", 0),
+    ] {
+        let mut editor = editor_at(&scratch, name, before);
+        let end = before.chars().count();
+        editor.buffer_mut().set_cursor(end);
+        assert_eq!(
+            editor.handle_key(Key::Enter, mods, 1000),
+            NoteKeyAction::Handled,
+            "{name}"
+        );
+        assert_eq!(editor.text(), after, "{name}");
+        assert_eq!(editor.buffer().cursor(), caret, "{name}");
+        assert_eq!(editor.history().steps.len(), 1, "{name}");
+        assert!(editor.undo(1100), "{name}");
+        assert_eq!(editor.text(), before, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(scratch.dir);
+}
+
+#[test]
+fn tab_and_shift_tab_indent_current_and_selected_lines_as_one_step() {
+    let scratch = scratch("tab-indent");
+    let mods = Modifiers::default();
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    let mut editor = editor_at(&scratch, "current.md", "one\ntwo");
+    editor.buffer_mut().set_cursor(6);
+    assert_eq!(
+        editor.handle_key(Key::Tab, mods, 1000),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(editor.text(), "one\n  two");
+    assert_eq!(editor.buffer().cursor(), 8);
+    assert_eq!(editor.history().steps.len(), 1);
+    assert_eq!(editor.history().steps[0].ca, 8, "stored caret");
+    assert!(editor.undo(1100));
+    assert_eq!(editor.text(), "one\ntwo");
+    assert!(editor.redo(1200));
+    assert_eq!(editor.text(), "one\n  two");
+    assert_eq!(editor.buffer().cursor(), 8, "after redo");
+    assert_eq!(
+        editor.handle_key(Key::Tab, shift, 1300),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(editor.text(), "one\ntwo");
+    assert_eq!(editor.buffer().cursor(), 6);
+
+    let mut selection = editor_at(&scratch, "selection.md", "one\ntwo\nthree");
+    selection.buffer_mut().select_range(0, 8);
+    assert_eq!(
+        selection.handle_key(Key::Tab, mods, 1000),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(selection.text(), "  one\n  two\nthree");
+    assert_eq!(selection.buffer().selection(), Some((2, 12)));
+    assert_eq!(selection.history().steps.len(), 1);
+    assert!(selection.undo(1100));
+    assert_eq!(selection.text(), "one\ntwo\nthree");
+    assert!(selection.redo(1200));
+    assert_eq!(selection.text(), "  one\n  two\nthree");
+    selection.buffer_mut().select_range(2, 12);
+    assert_eq!(
+        selection.handle_key(Key::Tab, shift, 1300),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(selection.text(), "one\ntwo\nthree");
+    assert_eq!(selection.buffer().selection(), Some((0, 8)));
+
+    let mut empty = editor_at(&scratch, "empty.md", "");
+    assert_eq!(
+        empty.handle_key(Key::Tab, mods, 1000),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(empty.text(), "  ");
+    assert_eq!(empty.buffer().cursor(), 2);
+    assert_eq!(
+        empty.handle_key(Key::Tab, shift, 1100),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(empty.text(), "");
+
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+    assert_eq!(
+        editor.handle_key(Key::Tab, alt, 1400),
+        NoteKeyAction::Ignored
+    );
+    assert_eq!(editor.text(), "one\ntwo");
+    let _ = std::fs::remove_dir_all(scratch.dir);
+}
+
+#[test]
+fn smart_backspace_drops_indent_marker_and_quote_before_join() {
+    let scratch = scratch("smart-backspace");
+    let mods = Modifiers::default();
+    let mut nested = editor_at(&scratch, "nested.md", "  - item");
+    nested.buffer_mut().set_cursor(4);
+    assert_eq!(
+        nested.handle_key(Key::Backspace, mods, 1000),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(nested.text(), "- item");
+    assert_eq!(nested.buffer().cursor(), 2);
+    assert_eq!(
+        nested.handle_key(Key::Backspace, mods, 1010),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(nested.text(), "item");
+    assert_eq!(nested.buffer().cursor(), 0);
+    assert_eq!(nested.history().steps.len(), 2);
+    assert!(nested.undo(1020));
+    assert_eq!(nested.text(), "- item");
+    assert!(nested.undo(1030));
+    assert_eq!(nested.text(), "  - item");
+
+    let mut join = editor_at(&scratch, "join.md", "prev\n  - item");
+    join.buffer_mut().set_cursor(5);
+    assert_eq!(
+        join.handle_key(Key::Backspace, mods, 1000),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(join.text(), "prev\n- item");
+    assert_eq!(
+        join.handle_key(Key::Backspace, mods, 1010),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(join.text(), "prev\nitem");
+    assert_eq!(
+        join.handle_key(Key::Backspace, mods, 1020),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(join.text(), "previtem");
+    assert_eq!(join.buffer().cursor(), 4);
+
+    let mut quote = editor_at(&scratch, "quote.md", "> > quote");
+    quote.buffer_mut().set_cursor(4);
+    assert_eq!(
+        quote.handle_key(Key::Backspace, mods, 1000),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(quote.text(), "> quote");
+    assert_eq!(quote.buffer().cursor(), 2);
+    assert_eq!(
+        quote.handle_key(Key::Backspace, mods, 1010),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(quote.text(), "quote");
+    assert_eq!(quote.buffer().cursor(), 0);
+
+    let mut spaced = editor_at(&scratch, "spaced.md", "    code");
+    spaced.buffer_mut().set_cursor(4);
+    assert_eq!(
+        spaced.handle_key(Key::Backspace, mods, 1000),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(spaced.text(), "  code");
+    assert_eq!(
+        spaced.handle_key(Key::Backspace, mods, 1010),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(spaced.text(), "code");
+
+    let mut selected = editor_at(&scratch, "selected.md", "- item");
+    selected.buffer_mut().select_range(0, 1);
+    assert_eq!(
+        selected.handle_key(Key::Backspace, mods, 1000),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(selected.text(), " item");
+
+    let mut empty_item = editor_at(&scratch, "empty.md", "- ");
+    empty_item.buffer_mut().set_cursor(2);
+    assert_eq!(
+        empty_item.handle_key(Key::Backspace, mods, 1000),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(empty_item.text(), "");
+
+    let mut code = editor_at(&scratch, "code.md", "```\n- item\n```");
+    code.buffer_mut().set_cursor(4);
+    assert_eq!(
+        code.handle_key(Key::Backspace, mods, 1000),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(code.text(), "```- item\n```");
+    let _ = std::fs::remove_dir_all(scratch.dir);
+}
+
+#[test]
+fn automatic_typing_edits_stay_isolated_undo_steps() {
+    let scratch = scratch("typing-undo");
+    let mods = Modifiers::default();
+    let mut editor = editor_at(&scratch, "enter.md", "- item");
+    editor.buffer_mut().set_cursor(6);
+    assert_eq!(
+        editor.handle_key(Key::Enter, mods, 1000),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(editor.text(), "- item\n- ");
+    assert_eq!(
+        editor.handle_key(Key::Character('x'), mods, 1000),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(editor.text(), "- item\n- x");
+    assert_eq!(editor.history().steps.len(), 2);
+    assert!(editor.undo(1010));
+    assert_eq!(editor.text(), "- item\n- ");
+    assert!(editor.undo(1020));
+    assert_eq!(editor.text(), "- item");
+
+    let mut indent = editor_at(&scratch, "indent.md", "- item");
+    indent.buffer_mut().set_cursor(6);
+    assert_eq!(
+        indent.handle_key(Key::Character('a'), mods, 1000),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(
+        indent.handle_key(Key::Tab, mods, 1010),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(indent.text(), "  - itema");
+    assert_eq!(indent.history().steps.len(), 2);
+    assert!(indent.undo(1020));
+    assert_eq!(indent.text(), "- itema");
+    assert!(indent.undo(1030));
+    assert_eq!(indent.text(), "- item");
+    let _ = std::fs::remove_dir_all(scratch.dir);
+}
+
+#[test]
+fn smart_typing_keeps_live_markdown_projection_and_caret_geometry() {
+    let scratch = scratch("typing-markdown");
+    let style = crate::style::NotesStyle::default();
+    let mut editor = editor_at(&scratch, "markdown.md", "- one");
+    editor.buffer_mut().set_cursor(5);
+    assert_eq!(
+        editor.handle_key(Key::Enter, Modifiers::default(), 1000),
+        NoteKeyAction::Handled
+    );
+    for ch in "two".chars() {
+        assert_eq!(
+            editor.handle_key(Key::Character(ch), Modifiers::default(), 1000),
+            NoteKeyAction::Handled
+        );
+    }
+    assert_eq!(editor.text(), "- one\n- two");
+    editor.focus_text();
+    let geometry = editor.note_geometry(&style, 250.0, 250.0, 1100);
+    assert!(geometry.caret.is_some());
+    let cache = editor.layout_cache().borrow();
+    assert_eq!(cache.test_line_display_text(0).as_deref(), Some("one"));
+    assert_eq!(cache.test_line_display_text(1).as_deref(), Some("two"));
+    let _ = std::fs::remove_dir_all(scratch.dir);
+}

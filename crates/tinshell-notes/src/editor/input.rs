@@ -157,6 +157,25 @@ impl NoteEditor {
         now_ms: u64,
         edit: Option<crate::render::NoteEdit>,
     ) {
+        self.on_user_edit_with_edit_inner(now_ms, edit, false);
+    }
+
+    /// Record an automatic typing edit as its own undo step and keep the next
+    /// edit separate from it.
+    pub(super) fn on_standalone_user_edit_with_edit(
+        &mut self,
+        now_ms: u64,
+        edit: Option<crate::render::NoteEdit>,
+    ) {
+        self.on_user_edit_with_edit_inner(now_ms, edit, true);
+    }
+
+    fn on_user_edit_with_edit_inner(
+        &mut self,
+        now_ms: u64,
+        edit: Option<crate::render::NoteEdit>,
+        standalone: bool,
+    ) {
         self.bump_text_revision();
         self.record_layout_edit(edit);
         self.update_title();
@@ -165,23 +184,39 @@ impl NoteEditor {
             self.history
                 .reanchor_edit_in_place(self.buffer.text(), caret);
             self.history_base_deferred = false;
+            self.isolate_next_step = false;
             self.last_text.clear();
             self.last_text_valid = false;
         } else {
             let next = self.buffer.text().to_string();
+            let isolated = standalone || self.isolate_next_step;
             if self.last_text_valid {
                 let prev = self.last_text.clone();
-                self.history = record_step(
-                    &self.history,
-                    &prev,
-                    &next,
-                    self.last_caret,
-                    caret,
-                    now_ms,
-                    HistoryOrigin::User,
-                );
+                self.history = if isolated {
+                    record_standalone_step(
+                        &self.history,
+                        &prev,
+                        &next,
+                        self.last_caret,
+                        caret,
+                        now_ms,
+                        HistoryOrigin::User,
+                    )
+                } else {
+                    record_step(
+                        &self.history,
+                        &prev,
+                        &next,
+                        self.last_caret,
+                        caret,
+                        now_ms,
+                        HistoryOrigin::User,
+                    )
+                };
+                self.isolate_next_step = standalone;
             } else {
                 self.history.reanchor_edit_in_place(&next, caret);
+                self.isolate_next_step = false;
             }
             self.last_text = next;
             self.last_text_valid = true;
@@ -687,6 +722,15 @@ impl NoteEditor {
         }
         self.reset_blink(now_ms);
         let plain = !modifiers.ctrl && !modifiers.alt && !modifiers.super_key;
+        if plain && key == Key::Tab {
+            return self.handle_tab_indent(modifiers.shift, now_ms);
+        }
+        if plain && key == Key::Enter && self.smart_enter(now_ms) {
+            return NoteKeyAction::Handled;
+        }
+        if plain && key == Key::Backspace && self.smart_backspace(now_ms) {
+            return NoteKeyAction::Handled;
+        }
         if plain && matches!(key, Key::Backspace | Key::Delete | Key::Left | Key::Right) {
             let note_path = PathBuf::from(&self.path);
             if self.handle_image_key(&note_path, key, modifiers.shift, now_ms) {

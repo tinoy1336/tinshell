@@ -19,7 +19,7 @@ use crate::context_menu::NoteContextMenu;
 use crate::config;
 use crate::history::{
     HistoryOrigin, HistoryOwner, HistoryStep, NoteHistory, record as record_step,
-    redo as redo_step, undo as undo_step,
+    record_standalone as record_standalone_step, redo as redo_step, undo as undo_step,
 };
 use crate::history_store;
 use crate::images::{self, ClipboardImage};
@@ -33,6 +33,7 @@ mod history;
 mod input;
 mod persist;
 mod scroll;
+mod typing;
 
 /// Pointer travel allowed between the two clicks of a double click.
 const DOUBLE_CLICK_SLOP: f64 = 4.0;
@@ -271,6 +272,7 @@ pub struct NoteEditor {
     context_menu_frost: RefCell<Option<tinshell_ui::PopupSurfaceCache>>,
     text_revision: u64,
     history_base_deferred: bool,
+    isolate_next_step: bool,
     layout_cache: RefCell<crate::render::NoteLayoutCache>,
     image_animations: RefCell<images::ImageAnimations>,
     pending_layout_edit: Cell<Option<(u64, crate::render::NoteEdit)>>,
@@ -422,6 +424,7 @@ impl NoteEditor {
             context_menu_frost: RefCell::new(None),
             text_revision: 0,
             history_base_deferred: false,
+            isolate_next_step: false,
             layout_cache: RefCell::new(crate::render::NoteLayoutCache::default()),
             image_animations: RefCell::new(images::ImageAnimations::default()),
             pending_layout_edit: Cell::new(None),
@@ -518,6 +521,7 @@ impl NoteEditor {
             context_menu_frost: RefCell::new(None),
             text_revision: 0,
             history_base_deferred,
+            isolate_next_step: false,
             layout_cache: RefCell::new(layout_cache),
             image_animations: RefCell::new(images::ImageAnimations::default()),
             pending_layout_edit: Cell::new(None),

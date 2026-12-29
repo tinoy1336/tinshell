@@ -1379,7 +1379,7 @@ Notes, files, annotate and media:
   (`CursorRole::Pointer`) only over checkbox and link interiors; edges that
   place a caret or reveal raw markdown keep the text cursor. Host key repeat
   allows Return and KP Enter while keeping Escape and Tab excluded; holding
-  Enter inserts repeated newlines with one edit per repeat event, and
+  Enter repeats the smart Enter edit once per repeat event, and
   Ctrl/Alt/Super shortcuts remain suppressed. Fresh notes pick
   unique timestamped paths
   against open and on-disk notes so repeated `notes fresh` opens new windows
@@ -1454,7 +1454,18 @@ Notes, files, annotate and media:
   still resolve; `**foo*` renders `*foo` with the leading star literal, `foo`
   italic and the closing marker hidden, and `***foo*` resolves two literal
   stars plus italic `foo`. Delete/Backspace edit raw chars directly, so
-  removing a closing marker exposes incomplete syntax. Reveal state is
+  removing a closing marker exposes incomplete syntax. Raw-text typing aids keep
+  Markdown markers consistent: Enter preserves the current line's leading
+  indentation and continues `-`/`*`/`+` bullets, ordered lists with the next
+  number and kept delimiter, `>` blockquotes, and task checkboxes as unchecked
+  `- [ ] ` at the same indent; Enter on an empty list/checkbox/quote item
+  clears its marker and indentation instead of extending, fenced code blocks
+  suppress list and quote continuation, and selection Enter stays a plain
+  replacement newline. Tab and Shift+Tab indent or outdent the current or
+  selected lines by two spaces; smart Backspace drops one indent level, quote
+  level or list marker at a line or content start before joining; each
+  automatic edit is one isolated undo step with the caret after the inserted
+  marker. Reveal state is
   view-only; cursor/selection changes update affected line projections without
   bumping `text_revision` or rebuilding the whole model, and per-line cache
   keys include projection spans, block kind, reveal state and indent/spec.

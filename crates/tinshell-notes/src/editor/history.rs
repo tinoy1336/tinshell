@@ -23,6 +23,7 @@ impl NoteEditor {
             self.last_text_valid = true;
         }
         self.last_caret = clamped;
+        self.isolate_next_step = false;
         self.applying = false;
         self.arm_save_timer(now_ms);
     }

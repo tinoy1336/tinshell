@@ -350,6 +350,64 @@ pub fn record(
     now_ms: u64,
     origin: HistoryOrigin,
 ) -> NoteHistory {
+    record_inner(
+        history,
+        RecordRequest {
+            prev_text,
+            next_text,
+            caret_before,
+            caret_after,
+            now_ms,
+            origin,
+            coalesce: true,
+        },
+    )
+}
+
+/// Record one user edit as its own undo step without merging adjacent edits.
+pub(crate) fn record_standalone(
+    history: &NoteHistory,
+    prev_text: &str,
+    next_text: &str,
+    caret_before: usize,
+    caret_after: usize,
+    now_ms: u64,
+    origin: HistoryOrigin,
+) -> NoteHistory {
+    record_inner(
+        history,
+        RecordRequest {
+            prev_text,
+            next_text,
+            caret_before,
+            caret_after,
+            now_ms,
+            origin,
+            coalesce: false,
+        },
+    )
+}
+
+struct RecordRequest<'a> {
+    prev_text: &'a str,
+    next_text: &'a str,
+    caret_before: usize,
+    caret_after: usize,
+    now_ms: u64,
+    origin: HistoryOrigin,
+    coalesce: bool,
+}
+
+fn record_inner(history: &NoteHistory, request: RecordRequest<'_>) -> NoteHistory {
+    let RecordRequest {
+        prev_text,
+        next_text,
+        caret_before,
+        caret_after,
+        now_ms,
+        origin,
+        coalesce,
+    } = request;
     if origin == HistoryOrigin::Replay {
         return history.clone();
     }
@@ -371,9 +429,10 @@ pub fn record(
         ca: caret_after,
         t: now_ms,
     };
-    let merged = steps
-        .last()
-        .is_some_and(|last| continues(last, &head, now_ms));
+    let merged = coalesce
+        && steps
+            .last()
+            .is_some_and(|last| continues(last, &head, now_ms));
     if merged {
         let last = steps.pop().expect("checked by is_some_and");
         let merged = if last.d.is_empty() {
@@ -444,13 +503,14 @@ pub fn undo(history: &NoteHistory, text: &str) -> Option<HistoryReplay> {
     if source.get(start..end) != Some(units(&step.i).as_slice()) {
         return None;
     }
-    let cursor = step.cb.min(utf16_len(text));
+    let next_text = apply_backward(text, step);
+    let cursor = step.cb.min(utf16_len(&next_text));
     let mut next = history.clone();
     next.at -= 1;
     next.cursor = cursor;
     Some(HistoryReplay {
         history: next,
-        text: apply_backward(text, step),
+        text: next_text,
         cursor,
     })
 }
@@ -467,13 +527,14 @@ pub fn redo(history: &NoteHistory, text: &str) -> Option<HistoryReplay> {
     if source.get(start..end) != Some(units(&step.d).as_slice()) {
         return None;
     }
-    let cursor = step.ca.min(utf16_len(text));
+    let next_text = apply_forward(text, step);
+    let cursor = step.ca.min(utf16_len(&next_text));
     let mut next = history.clone();
     next.at += 1;
     next.cursor = cursor;
     Some(HistoryReplay {
         history: next,
-        text: apply_forward(text, step),
+        text: next_text,
         cursor,
     })
 }
