@@ -11,6 +11,7 @@ serde_json.workspace = true
 tinshell-app = { path = "../tinshell-app" }
 tinshell-config = { path = "../tinshell-config" }
 tinshell-draw = { path = "../tinshell-draw" }
+tinshell-fs = { path = "../tinshell-fs" }
 tinshell-ipc = { path = "../tinshell-ipc" }
 tinshell-paths = { path = "../tinshell-paths" }
 tinshell-theme = { path = "../tinshell-theme" }

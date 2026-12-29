@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -614,48 +614,19 @@ impl ClipboardStore {
     }
 
     fn write_history_atomic(path: &Path, entries: &[ClipboardEntry]) -> bool {
-        if let Some(parent) = path.parent()
-            && fs::create_dir_all(parent).is_err()
-        {
-            return false;
-        }
-        let counter = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("store");
-        let temp =
-            path.with_file_name(format!(".{file_name}.tmp-{}-{counter}", std::process::id()));
-        let Ok(file) = File::create(&temp) else {
-            return false;
-        };
-        let mut writer = BufWriter::new(file);
-        let mut ok = true;
-        if entries.is_empty() {
-            ok = writer.write_all(b"\n").is_ok();
-        } else {
-            for entry in entries {
-                if serde_json::to_writer(&mut writer, entry).is_err()
-                    || writer.write_all(b"\n").is_err()
-                {
-                    ok = false;
-                    break;
+        tinshell_fs::write_atomic_with(path, tinshell_fs::AtomicWriteOptions::default(), |file| {
+            let mut writer = BufWriter::new(file);
+            if entries.is_empty() {
+                writer.write_all(b"\n")?;
+            } else {
+                for entry in entries {
+                    serde_json::to_writer(&mut writer, entry).map_err(io::Error::other)?;
+                    writer.write_all(b"\n")?;
                 }
             }
-        }
-        if ok && writer.flush().is_err() {
-            ok = false;
-        }
-        drop(writer);
-        if !ok {
-            let _ = fs::remove_file(&temp);
-            return false;
-        }
-        if fs::rename(&temp, path).is_err() {
-            let _ = fs::remove_file(&temp);
-            return false;
-        }
-        true
+            writer.flush()
+        })
+        .is_ok()
     }
 
     pub fn read_pinned(&self) -> BTreeSet<String> {
@@ -880,11 +851,6 @@ impl ClipboardStore {
             self.store_history_meta_cache(Vec::new());
             return true;
         }
-        if let Some(parent) = self.history_path().parent()
-            && fs::create_dir_all(parent).is_err()
-        {
-            return false;
-        }
         let mut source = if plan
             .iter()
             .any(|item| matches!(item, HistoryPlanItem::Existing(_)))
@@ -896,75 +862,61 @@ impl ClipboardStore {
         } else {
             None
         };
-        let counter = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = self.history_path();
-        let file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("store");
-        let temp =
-            path.with_file_name(format!(".{file_name}.tmp-{}-{counter}", std::process::id()));
-        let Ok(file) = File::create(&temp) else {
-            return false;
-        };
-        let mut writer = BufWriter::new(file);
-        let mut offset = 0u64;
         let mut next_rows = Vec::with_capacity(plan.len());
-        let mut ok = true;
-        for item in plan {
-            let line_start = offset;
-            match item {
-                HistoryPlanItem::Existing(index) => {
-                    let Some(row) = rows.get(*index) else {
-                        ok = false;
-                        break;
-                    };
-                    let Some(source) = source.as_mut() else {
-                        ok = false;
-                        break;
-                    };
-                    if copy_line_range(source, &mut writer, row.line_offset, row.line_len).is_err()
-                        || writer.write_all(b"\n").is_err()
-                    {
-                        ok = false;
-                        break;
+        let ok = tinshell_fs::write_atomic_with(
+            &self.history_path(),
+            tinshell_fs::AtomicWriteOptions::default(),
+            |file| {
+                let mut writer = BufWriter::new(file);
+                let mut offset = 0u64;
+                for item in plan {
+                    let line_start = offset;
+                    match item {
+                        HistoryPlanItem::Existing(index) => {
+                            let Some(row) = rows.get(*index) else {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "stale history row",
+                                ));
+                            };
+                            let Some(source) = source.as_mut() else {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "missing history source",
+                                ));
+                            };
+                            copy_line_range(source, &mut writer, row.line_offset, row.line_len)?;
+                            writer.write_all(b"\n")?;
+                            let mut next = row.clone();
+                            next.line_offset = line_start;
+                            next_rows.push(next);
+                            offset += row.line_len + 1;
+                        }
+                        HistoryPlanItem::New => {
+                            let Some(entry) = new_entry else {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "missing new history entry",
+                                ));
+                            };
+                            let mut counter_writer = CountingWriter::new(&mut writer);
+                            serde_json::to_writer(&mut counter_writer, entry)
+                                .map_err(io::Error::other)?;
+                            let bytes = counter_writer.bytes();
+                            writer.write_all(b"\n")?;
+                            next_rows.push(HistoryMeta::from_entry(entry, line_start, bytes));
+                            offset += bytes + 1;
+                        }
                     }
-                    let mut next = row.clone();
-                    next.line_offset = line_start;
-                    next_rows.push(next);
-                    offset += row.line_len + 1;
                 }
-                HistoryPlanItem::New => {
-                    let Some(entry) = new_entry else {
-                        ok = false;
-                        break;
-                    };
-                    let mut counter_writer = CountingWriter::new(&mut writer);
-                    let serialized = serde_json::to_writer(&mut counter_writer, entry);
-                    let bytes = counter_writer.bytes();
-                    if serialized.is_err() || writer.write_all(b"\n").is_err() {
-                        ok = false;
-                        break;
-                    }
-                    next_rows.push(HistoryMeta::from_entry(entry, line_start, bytes));
-                    offset += bytes + 1;
-                }
-            }
+                writer.flush()
+            },
+        )
+        .is_ok();
+        if ok {
+            self.store_history_meta_cache(next_rows);
         }
-        if ok && writer.flush().is_err() {
-            ok = false;
-        }
-        drop(writer);
-        if !ok {
-            let _ = fs::remove_file(&temp);
-            return false;
-        }
-        if fs::rename(&temp, &path).is_err() {
-            let _ = fs::remove_file(&temp);
-            return false;
-        }
-        self.store_history_meta_cache(next_rows);
-        true
+        ok
     }
 
     fn store_history_meta_cache(&self, rows: Vec<HistoryMeta>) {
@@ -1502,26 +1454,7 @@ fn parse_pinned_text(text: &str) -> BTreeSet<String> {
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> bool {
-    if let Some(parent) = path.parent()
-        && fs::create_dir_all(parent).is_err()
-    {
-        return false;
-    }
-    let counter = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("store");
-    let temp = path.with_file_name(format!(".{file_name}.tmp-{}-{counter}", std::process::id()));
-    if fs::write(&temp, bytes).is_err() {
-        let _ = fs::remove_file(&temp);
-        return false;
-    }
-    if fs::rename(&temp, path).is_err() {
-        let _ = fs::remove_file(&temp);
-        return false;
-    }
-    true
+    tinshell_fs::write_atomic(path, bytes).is_ok()
 }
 
 #[cfg(test)]

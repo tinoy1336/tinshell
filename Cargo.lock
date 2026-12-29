@@ -1274,6 +1274,7 @@ dependencies = [
  "tinshell-app",
  "tinshell-config",
  "tinshell-draw",
+ "tinshell-fs",
  "tinshell-ipc",
  "tinshell-paths",
  "tinshell-theme",
@@ -1342,6 +1343,9 @@ dependencies = [
 [[package]]
 name = "tinshell-fs"
 version = "2.0.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "tinshell-greeter"
@@ -1444,6 +1448,7 @@ dependencies = [
  "tinshell-app",
  "tinshell-config",
  "tinshell-draw",
+ "tinshell-fs",
  "tinshell-ipc",
  "tinshell-media",
  "tinshell-paths",

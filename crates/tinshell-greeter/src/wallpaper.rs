@@ -144,21 +144,11 @@ pub fn publish_user_wallpaper(
         ));
     };
     let bytes = std::fs::read(source)?;
-    tinshell_fs::write_atomic(&destination, &bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o644));
-    }
+    tinshell_fs::write_atomic_with_mode(&destination, &bytes, 0o644)?;
     let fit = fit.unwrap_or_else(|| read_user_fit(greeter_dir, username));
     let meta = serde_json::to_vec(&WallpaperMeta { fit })
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    tinshell_fs::write_atomic(&meta_path, &meta)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&meta_path, std::fs::Permissions::from_mode(0o644));
-    }
+    tinshell_fs::write_atomic_with_mode(&meta_path, &meta, 0o644)?;
     Ok(destination)
 }
 
@@ -275,6 +265,14 @@ mod tests {
         assert_eq!(published, dir.join("users").join("tinoy.png"));
         assert_eq!(std::fs::read(&published).unwrap(), b"image-bytes");
         assert_eq!(read_user_fit(&dir, "tinoy"), WallpaperFit::Stretch);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::metadata(&published).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+            let sidecar = std::fs::metadata(dir.join("users").join("tinoy.json")).unwrap();
+            assert_eq!(sidecar.permissions().mode() & 0o777, 0o644);
+        }
         std::fs::write(&source, b"bytes2").unwrap();
         publish_user_wallpaper(&dir, "tinoy", &source, None).unwrap();
         assert_eq!(read_user_fit(&dir, "tinoy"), WallpaperFit::Stretch);

@@ -3,11 +3,11 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use cairo::{Format, ImageSurface};
@@ -27,7 +27,6 @@ pub const IMAGE_BLOCK_MARGIN: f64 = 4.0;
 const MAX_CACHE_ENTRIES: usize = 16;
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_ALT: &str = "image";
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Supported clipboard/stored image formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -427,28 +426,84 @@ fn note_parent(note_path: &Path) -> PathBuf {
     }
 }
 
+/// Canonicalize `path`, or the nearest existing ancestor when the tail is
+/// missing. Returns `None` for a dangling symlink or an unreadable ancestor.
+fn canonicalize_nearest_existing(path: &Path) -> Option<(PathBuf, Vec<OsString>)> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut current = absolute;
+    let mut missing = Vec::new();
+    loop {
+        match fs::canonicalize(&current) {
+            Ok(canonical) => {
+                missing.reverse();
+                return Some((canonical, missing));
+            }
+            Err(_) => {
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) if meta.file_type().is_symlink() => return None,
+                    Ok(_) => return None,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return None,
+                }
+                let name = current.file_name()?.to_os_string();
+                missing.push(name);
+                if !current.pop() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 /// Resolve a markdown image destination relative to the note file, rejecting
-/// absolute paths, parent traversal and symlink escapes.
+/// absolute paths, parent traversal, symlinks, escapes and missing targets.
 pub(crate) fn resolve_image_path(note_path: &Path, destination: &str) -> Option<PathBuf> {
     let decoded = decode_relative_path(destination.trim())?;
     if decoded.is_empty() || decoded.contains('\0') || decoded.contains("://") {
         return None;
     }
     let relative = Path::new(&decoded);
+    let mut parts = Vec::new();
     for component in relative.components() {
         match component {
-            Component::Normal(_) | Component::CurDir => {}
+            Component::Normal(part) => parts.push(part),
+            Component::CurDir => {}
             Component::RootDir | Component::Prefix(_) | Component::ParentDir => return None,
         }
     }
-    let base = note_parent(note_path);
-    let joined = base.join(relative);
-    if let (Ok(base_canon), Ok(path_canon)) = (base.canonicalize(), joined.canonicalize())
-        && !path_canon.starts_with(&base_canon)
-    {
+    if parts.is_empty() {
         return None;
     }
-    Some(joined)
+    let base = note_parent(note_path);
+    let (base_canon, base_missing) = canonicalize_nearest_existing(&base)?;
+    if !base_missing.is_empty() {
+        return None;
+    }
+    let joined = base.join(relative);
+    let (existing_ancestor, missing_suffix) = canonicalize_nearest_existing(&joined)?;
+    if !existing_ancestor.starts_with(&base_canon) || !missing_suffix.is_empty() {
+        return None;
+    }
+    let mut current = base_canon;
+    for (index, part) in parts.iter().enumerate() {
+        current.push(part);
+        let meta = fs::symlink_metadata(&current).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        if index + 1 == parts.len() {
+            if !meta.file_type().is_file() {
+                return None;
+            }
+        } else if !meta.file_type().is_dir() {
+            return None;
+        }
+    }
+    (current == existing_ancestor).then_some(current)
 }
 
 fn has_symlink_ancestor_or_is_symlink(dir: &Path) -> bool {
@@ -473,35 +528,18 @@ fn ensure_assets_dir(dir: &Path) -> Result<(), ImageError> {
 }
 
 fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), ImageError> {
-    let Some(parent) = path.parent() else {
+    if path.parent().is_none() {
         return Err(ImageError::Io("missing parent directory".to_string()));
-    };
-    if let Some(existing) = fs::symlink_metadata(path).ok()
-        && (existing.file_type().is_symlink() || !existing.file_type().is_file())
-    {
-        return Err(ImageError::PathEscape);
     }
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "asset".to_string());
-    let counter = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let temp_name = format!(".{name}.tmp-{}-{counter}", std::process::id());
-    let temp = parent.join(temp_name);
-    let result = (|| -> Result<(), ImageError> {
-        let mut file =
-            fs::File::create(&temp).map_err(|error| ImageError::Io(error.to_string()))?;
-        file.write_all(bytes)
-            .map_err(|error| ImageError::Io(error.to_string()))?;
-        file.sync_all()
-            .map_err(|error| ImageError::Io(error.to_string()))?;
-        drop(file);
-        fs::rename(&temp, path).map_err(|error| ImageError::Io(error.to_string()))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+    tinshell_fs::write_atomic_with(
+        path,
+        tinshell_fs::AtomicWriteOptions::default().regular_file_only(),
+        |file| std::io::Write::write_all(file, bytes),
+    )
+    .map_err(|error| match error.kind() {
+        std::io::ErrorKind::InvalidInput => ImageError::PathEscape,
+        _ => ImageError::Io(error.to_string()),
+    })
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {

@@ -54,15 +54,54 @@ fn path_encoding_round_trips_and_rejects_escapes() {
     assert!(decode_relative_path("bad%2").is_none());
     let dir = scratch("paths");
     let note = dir.join("note.md");
+    fs::create_dir_all(dir.join("My Note.assets")).unwrap();
+    let target = dir.join("My Note.assets/a (1).png");
+    fs::write(&target, b"image").unwrap();
     assert_eq!(
         resolve_image_path(&note, &encoded),
-        Some(dir.join("My Note.assets/a (1).png"))
+        Some(fs::canonicalize(&target).unwrap())
     );
     assert!(resolve_image_path(&note, "/etc/passwd").is_none());
     assert!(resolve_image_path(&note, "../outside.png").is_none());
     assert!(resolve_image_path(&note, "assets/%2e%2e/out.png").is_none());
     assert!(resolve_image_path(&note, "https://example.test/a.png").is_none());
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn resolve_image_path_rejects_missing_symlinks_and_escapes() {
+    let dir = scratch("resolve-reject");
+    let note = dir.join("note.md");
+    fs::write(&note, "").unwrap();
+    let valid = dir.join("valid.png");
+    fs::write(&valid, b"image").unwrap();
+    assert_eq!(
+        resolve_image_path(&note, "valid.png"),
+        Some(fs::canonicalize(&valid).unwrap())
+    );
+    assert!(resolve_image_path(&note, "missing.png").is_none());
+    assert!(resolve_image_path(&note, "missing/child.png").is_none());
+
+    let file_link = dir.join("link.png");
+    std::os::unix::fs::symlink(&valid, &file_link).unwrap();
+    assert!(resolve_image_path(&note, "link.png").is_none());
+
+    let dangling = dir.join("dangling.png");
+    std::os::unix::fs::symlink(dir.join("absent.png"), &dangling).unwrap();
+    assert!(resolve_image_path(&note, "dangling.png").is_none());
+
+    let outside = dir.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("escape.png"), b"outside").unwrap();
+    let assets = dir.join("assets");
+    std::os::unix::fs::symlink(&outside, &assets).unwrap();
+    assert!(resolve_image_path(&note, "assets/escape.png").is_none());
+    assert!(resolve_image_path(&note, "assets/missing.png").is_none());
+
+    let subdir = dir.join("subdir");
+    fs::create_dir_all(&subdir).unwrap();
+    assert!(resolve_image_path(&note, "subdir").is_none());
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

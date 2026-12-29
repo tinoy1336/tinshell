@@ -13,7 +13,6 @@ use crate::history::{
     HistoryOwner, HistoryStatus, NoteHistory, agrees, deferred_snapshot, empty_history,
     history_file_name, hydrate, owner_read_only, parse_history, parse_history_tail, serialize,
 };
-use crate::store::write_atomic_text;
 
 /// History files kept on disk; the oldest by mtime beyond this are deleted.
 pub const HISTORY_FILE_MAX: usize = 300;
@@ -149,7 +148,11 @@ pub fn load_for_note(
 
 /// Persist a chain. False when the write failed.
 pub fn save_for_note(paths: &Paths, history: &NoteHistory) -> bool {
-    write_atomic_text(&history_path_for(paths, &history.path), &serialize(history)).is_ok()
+    tinshell_fs::write_atomic(
+        &history_path_for(paths, &history.path),
+        serialize(history).as_bytes(),
+    )
+    .is_ok()
 }
 
 /// Re-anchor when the note file no longer matches the chain.

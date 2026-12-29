@@ -1,16 +1,12 @@
 //! Note file storage: path resolution, reads, serialized writes and pruning.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tinshell_app::localtime::local_offset_seconds;
 use tinshell_config::ConfigStore;
 use tinshell_paths::Paths;
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn config_string(store: &ConfigStore, path: &str, fallback: &str) -> String {
     store
@@ -90,40 +86,9 @@ pub fn ensure_dir(dir: &Path) -> bool {
     fs::create_dir_all(dir).is_ok() && dir.exists()
 }
 
-/// Replace a file at `path` with `contents` atomically, creating parents.
-pub(crate) fn write_atomic_text(path: &Path, contents: &str) -> Result<(), std::io::Error> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "note".to_string());
-    let counter = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let temp_name = format!(".{name}.tmp-{}-{counter}", std::process::id());
-    let temp = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(temp_name),
-        _ => PathBuf::from(temp_name),
-    };
-    let result = (|| -> Result<(), std::io::Error> {
-        let mut file = fs::File::create(&temp)?;
-        file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
-}
-
 /// Synchronous note write used by window close and shutdown.
 pub fn write_note_sync(path: &Path, contents: &str) -> bool {
-    write_atomic_text(path, contents).is_ok()
+    tinshell_fs::write_atomic(path, contents.as_bytes()).is_ok()
 }
 
 /// Write initial contents unless the note file already holds the same text.
