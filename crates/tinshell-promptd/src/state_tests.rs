@@ -690,3 +690,92 @@ fn json_form_values_preserve_order_and_payload_errors() {
     );
     assert_eq!(base64::encode(b"{}"), "e30=");
 }
+
+fn ask_with_body(body: &str) -> PromptRequest {
+    PromptRequest {
+        mode: InputMode::Text,
+        title: "save note as file".into(),
+        body: Some(body.into()),
+        placeholder: None,
+    }
+}
+
+#[test]
+fn dialog_bodies_follow_the_house_message_convention() {
+    let home = PathBuf::from("/tmp");
+    let mut ask = DialogState::with_home(home.clone());
+    ask.open_ask(ask_with_body("Write this note to a markdown file."), 0)
+        .unwrap();
+    assert_eq!(
+        ask.body.as_deref(),
+        Some("write this note to a markdown file")
+    );
+    assert_eq!(
+        ask.body.as_deref(),
+        Some(
+            tinshell_ui::footer_flash::house_message("Write this note to a markdown file.".into())
+                .as_str()
+        )
+    );
+
+    let mut confirm = DialogState::with_home(home.clone());
+    confirm
+        .open_confirm(
+            ConfirmPayload {
+                title: "Move to trash".into(),
+                body: Some("Remove this item permanently!".into()),
+                ok_label: None,
+                cancel_label: None,
+            },
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        confirm.body.as_deref(),
+        Some("remove this item permanently")
+    );
+
+    let mut choice = DialogState::with_home(home.clone());
+    choice
+        .open_choice(
+            ChoicePayload {
+                title: "Pick".into(),
+                body: Some("Select an option;".into()),
+                options: vec!["one".into()],
+            },
+            0,
+        )
+        .unwrap();
+    assert_eq!(choice.body.as_deref(), Some("select an option"));
+
+    let mut form = DialogState::with_home(home.clone());
+    form.open_form(
+        FormPayload {
+            title: "Details".into(),
+            body: Some("Fill the fields?".into()),
+            fields: vec![],
+        },
+        0,
+    )
+    .unwrap();
+    assert_eq!(form.body.as_deref(), Some("fill the fields"));
+
+    let mut approve = DialogState::with_home(home);
+    approve
+        .open_approve(
+            ApprovePayload {
+                title: Some("Run command".into()),
+                commands: vec![],
+                justification: Some("Apply the update.".into()),
+                error: None,
+                cache_valid: Some(false),
+            },
+            0,
+        )
+        .unwrap();
+    assert_eq!(approve.body.as_deref(), Some("apply the update"));
+
+    let mut punctuation_only = DialogState::with_home(PathBuf::from("/tmp"));
+    punctuation_only.open_ask(ask_with_body("..."), 0).unwrap();
+    assert!(punctuation_only.body.is_none());
+}

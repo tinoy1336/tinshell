@@ -30,6 +30,11 @@ pub const SPINNER_EASE_BACK_MS: u64 = 250;
 /// Spinner frame interval.
 pub const SPINNER_FRAME_MS: u64 = 16;
 
+fn prompt_body(text: Option<String>) -> Option<String> {
+    text.map(tinshell_ui::footer_flash::house_message)
+        .filter(|text| !text.is_empty())
+}
+
 fn ease_out_cubic(t: f64) -> f64 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
@@ -613,7 +618,7 @@ impl DialogState {
             mode: request.mode,
         });
         self.title = request.title;
-        self.body = request.body.filter(|text| !text.is_empty());
+        self.body = prompt_body(request.body);
         let masked = request.mode == InputMode::Masked;
         self.entry_masked = masked;
         self.entry.masked = masked;
@@ -648,7 +653,7 @@ impl DialogState {
         let id = self.next_id();
         self.pending = Some(Pending::Confirm { id });
         self.title = payload.title;
-        self.body = payload.body.filter(|text| !text.is_empty());
+        self.body = prompt_body(payload.body);
         self.ok_label = payload.ok_label;
         self.cancel_label = payload.cancel_label;
         Ok(())
@@ -663,7 +668,7 @@ impl DialogState {
         let id = self.next_id();
         self.pending = Some(Pending::Choice { id });
         self.title = payload.title;
-        self.body = payload.body.filter(|text| !text.is_empty());
+        self.body = prompt_body(payload.body);
         self.choice_options = payload.options;
         self.choice_selected = 0;
         self.choice_scroll = 0.0;
@@ -676,7 +681,7 @@ impl DialogState {
         let id = self.next_id();
         self.pending = Some(Pending::Form { id });
         self.title = payload.title;
-        self.body = payload.body.filter(|text| !text.is_empty());
+        self.body = prompt_body(payload.body);
         self.form_fields = payload
             .fields
             .into_iter()
@@ -705,10 +710,7 @@ impl DialogState {
             .title
             .clone()
             .unwrap_or_else(|| "Approve as root?".to_string());
-        self.body = payload
-            .justification
-            .clone()
-            .filter(|text| !text.is_empty());
+        self.body = prompt_body(payload.justification.clone());
         self.approve_error = payload.error.clone().filter(|text| !text.is_empty());
         self.commands = payload.commands.clone();
         self.attempts = 0;
@@ -1153,22 +1155,14 @@ impl DialogState {
     }
 
     pub fn entry_display(&self) -> String {
-        if self.entry_masked {
-            "*".repeat(self.entry.char_count())
-        } else {
-            self.entry.text().to_string()
-        }
+        self.entry.visible_text()
     }
 
     pub fn field_display(&self, index: usize) -> String {
-        let Some(field) = self.form_fields.get(index) else {
-            return String::new();
-        };
-        if field.masked {
-            "*".repeat(field.input.char_count())
-        } else {
-            field.input.text().to_string()
-        }
+        self.form_fields
+            .get(index)
+            .map(|field| field.input.visible_text())
+            .unwrap_or_default()
     }
 }
 

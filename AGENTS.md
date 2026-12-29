@@ -410,9 +410,9 @@ paths, names or machine state.
   The shared confirmation popup uses
   the glass panel fill, promptd-style outset shadows and compact padding with
   content-sized wrapped text and glyph-only glowing cancel and confirm actions.
-  `ConfirmPopup` and `FooterFlash` normalize messages through
-  `footer_flash::house_message` to lowercase first letter and no trailing
-  sentence punctuation. It focuses Confirm by default; a held Enter arms the focused action glow
+  `ConfirmPopup`, `FooterFlash` and Promptd dialog bodies normalize messages
+  through `footer_flash::house_message` to lowercase first letter and no
+  trailing sentence punctuation. It focuses Confirm by default; a held Enter arms the focused action glow
   without committing, and release commits only while that same popup still has
   the press armed. Pointer press, pointer leave, cancel, focus loss and popup
   close clear hover and armed press glow.
@@ -1195,7 +1195,13 @@ Promptd:
   `error` renders as visible error text and clears between dialogs. Cancel
   returns `error: cancelled` or the approve cancel object. The password file is
   mode 0600 with trailing newline. Only text mode seeds a path-shaped
-  placeholder as entry text; masked and number modes never seed.
+  placeholder as entry text; masked and number modes never seed. Dialog body
+  descriptions normalize through `footer_flash::house_message` to lowercase
+  first letter with no trailing sentence punctuation.
+- Entry and form field text paint uses the shared `TextInput` scroll offset
+  and visible text, so a pointer click holds the horizontal scroll and keeps
+  the clicked glyph boundary under the pointer through padding, proportional
+  text and 1x/2x scale.
 - Dialog layout renders its natural padded outer card in logical pixels with
   uniform content scale: content rects translate by card padding, window specs
   and 1x/2x surfaces share that natural extent with no anisotropic squeezing,

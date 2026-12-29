@@ -27,29 +27,14 @@ pub(super) fn draw_label(
     canvas.draw_layout(rect.x, rect.y + offset, &layout);
 }
 
-pub(super) fn text_prefix_width(
-    canvas: &Canvas,
-    chars: &[char],
-    end: usize,
-    style: &TextStyle,
-) -> f64 {
-    if end == 0 {
-        return 0.0;
-    }
-    let prefix: String = chars[..end.min(chars.len())].iter().collect();
-    let layout = canvas.pango_layout_logical(&prefix, style);
-    canvas.layout_metrics(&layout).logical_width
-}
-
 pub(super) struct EntryTextSpec<'a, 'b> {
     canvas: &'a Canvas<'b>,
     rect: Rect,
-    display: &'a str,
+    input: &'a tinshell_ui::TextInput,
     placeholder: &'a str,
     size: f64,
     colour: Paint,
     selection: Option<(usize, usize)>,
-    cursor: usize,
     focused: bool,
 }
 
@@ -57,31 +42,34 @@ pub(super) fn draw_entry_text(spec: EntryTextSpec<'_, '_>) {
     let EntryTextSpec {
         canvas,
         rect,
-        display,
+        input,
         placeholder,
         size,
         colour,
         selection,
-        cursor,
         focused,
     } = spec;
     let cr = canvas.context();
     let _ = cr.save();
     cr.rectangle(rect.x, rect.y, rect.width, rect.height);
     cr.clip();
+    let display = input.visible_text();
+    let cursor = input.cursor();
     let is_placeholder = display.is_empty();
-    let text = if is_placeholder { placeholder } else { display };
+    let text = if is_placeholder {
+        placeholder
+    } else {
+        display.as_str()
+    };
     let paint = if is_placeholder { ink_paint() } else { colour };
     let style = text_style(size, paint, TextStyleWeight::Normal);
     let layout = canvas.pango_layout_logical(text, &style);
     let metrics = canvas.layout_metrics(&layout);
-    let chars: Vec<char> = text.chars().collect();
+    let viewport = (rect.width - ENTRY_TEXT_VIEWPORT_INSET).max(0.0);
     let offset = if is_placeholder || !focused {
         0.0
     } else {
-        let cursor_x = text_prefix_width(canvas, &chars, cursor.min(chars.len()), &style);
-        let viewport = (rect.width - ENTRY_TEXT_VIEWPORT_INSET).max(0.0);
-        entry_scroll_offset(metrics.logical_width, viewport, cursor_x)
+        input.scroll_offset(canvas, viewport, &style)
     };
     if !text.is_empty() {
         let line_h = metrics.logical_height.ceil();
@@ -105,14 +93,9 @@ pub(super) fn draw_entry_text(spec: EntryTextSpec<'_, '_>) {
     tinshell_ui::draw_text_caret_and_selection(
         canvas,
         &tinshell_ui::TextCaretSpec {
-            text: if is_placeholder { "" } else { display },
+            text: if is_placeholder { "" } else { &display },
             style: &style,
-            inner: Rect::new(
-                rect.x,
-                rect.y,
-                (rect.width - ENTRY_TEXT_VIEWPORT_INSET).max(0.0),
-                rect.height,
-            ),
+            inner: Rect::new(rect.x, rect.y, viewport, rect.height),
             cursor: if is_placeholder { 0 } else { cursor },
             selection: if is_placeholder {
                 None
@@ -475,16 +458,14 @@ fn draw_dialog_inputs(canvas: &Canvas, layout: &DialogLayout, state: &DialogStat
             (field.width - FORM_FIELD_PAD_X * 2.0).max(0.0),
             ENTRY_HEIGHT,
         );
-        let display = state.field_display(row.index);
         draw_entry_text(EntryTextSpec {
             canvas,
             rect: entry_rect,
-            display: &display,
+            input: &state.form_fields[row.index].input,
             placeholder: "",
             size: FORM_ENTRY_SIZE,
             colour: ink_paint(),
             selection: state.field_visual_selection(row.index),
-            cursor: state.form_fields[row.index].input.cursor(),
             focused: state.focus == crate::state::FocusTarget::FormField(row.index),
         });
     }
@@ -495,7 +476,6 @@ fn draw_dialog_inputs(canvas: &Canvas, layout: &DialogLayout, state: &DialogStat
     }
     if let Some(entry) = layout.entry {
         let rect = content(entry);
-        let display = state.entry_display();
         let colour = if state.entry_red_error {
             error_paint()
         } else if state.locked {
@@ -513,12 +493,11 @@ fn draw_dialog_inputs(canvas: &Canvas, layout: &DialogLayout, state: &DialogStat
         draw_entry_text(EntryTextSpec {
             canvas,
             rect,
-            display: &display,
+            input: &state.entry,
             placeholder,
             size: ENTRY_SIZE,
             colour,
             selection: state.entry_selection(),
-            cursor: state.entry.cursor(),
             focused: state.focus == crate::state::FocusTarget::Entry,
         });
     }

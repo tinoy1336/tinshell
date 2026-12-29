@@ -274,7 +274,13 @@ fn save_as_cancels_ignores_errors_writes_remembers_and_notifies() {
     );
     let prompt = editor.save_as_prompt(&scratch.store);
     assert_eq!(prompt.title, "save note as file");
-    assert_eq!(prompt.body, "Write this note to a markdown file.");
+    assert_eq!(prompt.body, "write this note to a markdown file");
+    assert_eq!(
+        prompt.body,
+        tinshell_ui::footer_flash::house_message(prompt.body.clone()),
+        "save-as description must already follow the house message convention"
+    );
+    assert!(!prompt.body.ends_with(['.', '!', '?', ';']));
     assert!(prompt.placeholder.ends_with("home/notes/hello.md"));
     let _ = std::fs::remove_dir_all(scratch.dir);
 }

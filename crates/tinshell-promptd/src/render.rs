@@ -6,9 +6,7 @@ use std::hash::{Hash, Hasher};
 use tinshell_draw::{
     Canvas, CornerRadii, GskShadow, Paint, Point, Rect, TextStyle, TextStyleWeight,
 };
-use tinshell_ui::{
-    HeadlessSurface, HitMap, HitRegion, RenderTarget, UiStyle, WidgetId, entry_scroll_offset,
-};
+use tinshell_ui::{HeadlessSurface, HitMap, HitRegion, RenderTarget, UiStyle, WidgetId};
 
 use crate::state::{DialogKind, DialogState};
 

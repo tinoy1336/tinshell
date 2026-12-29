@@ -580,6 +580,59 @@ fn long_entry_follows_cursor_and_keeps_tail_and_selection_visible() {
 }
 
 #[test]
+fn saved_path_click_keeps_painted_caret_under_pointer_at_both_scales() {
+    let long = "/tmp/fixture/Projects/2026-annual-report-export/very-long-exported-filename-for-layout-checks.md";
+    for scale in [1.0_f64, 2.0] {
+        let mut state = ask_state(InputMode::Text, Some(long));
+        assert_eq!(state.entry.text(), long);
+        assert_eq!(state.entry.cursor(), long.chars().count());
+        let layout = state.layout();
+        let entry = layout.entry.unwrap();
+        let click_x = entry.x + entry.width * 0.45;
+        let click_y = entry.y + entry.height / 2.0;
+        assert!(matches!(
+            state.click(Point::new(click_x, click_y), 0),
+            StateStep::None
+        ));
+        let cursor = state.entry.cursor();
+        assert!(
+            cursor > 0 && cursor < long.chars().count(),
+            "click must land inside the scrolled path, got cursor {cursor}"
+        );
+        let frame = render_dialog_frame(&state, scale).unwrap();
+        let entry = frame.layout.entry.unwrap();
+        let x0 = (entry.x * scale).floor() as i32;
+        let x1 = (entry.right() * scale).ceil() as i32;
+        let y0 = (entry.y * scale).floor() as i32;
+        let y1 = (entry.bottom() * scale).ceil() as i32;
+        let mut min_x = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut count = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let [r, g, b, a] = frame_pixel(&frame, x, y);
+                if a > 150
+                    && b > 110
+                    && i32::from(b) > i32::from(r) + 30
+                    && i32::from(g) > i32::from(r) + 10
+                {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    count += 1;
+                }
+            }
+        }
+        assert!(count > 0, "scale {scale}: caret should paint inside entry");
+        let caret_x = f64::from(min_x + max_x) / 2.0 / scale;
+        assert!(
+            (caret_x - click_x).abs() <= 12.0,
+            "scale {scale}: clicked x {click_x} painted caret at {caret_x}"
+        );
+        state.pointer_release();
+    }
+}
+
+#[test]
 fn long_approve_matches_live_card_width_wrapping_and_height() {
     let mut state = state();
     state

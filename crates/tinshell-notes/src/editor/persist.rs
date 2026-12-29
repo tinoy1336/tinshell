@@ -57,7 +57,7 @@ impl NoteEditor {
         SaveAsPrompt {
             mode: "text".to_string(),
             title: "save note as file".to_string(),
-            body: "Write this note to a markdown file.".to_string(),
+            body: "write this note to a markdown file".to_string(),
             placeholder: default_path.to_string_lossy().into_owned(),
         }
     }
