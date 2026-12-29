@@ -9,6 +9,7 @@ use crate::worker::WorkerResult;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::rc::Rc;
 use tinshell_app::AxisSource;
 use tinshell_app::{PointerKind, WindowEvent, WindowId};
@@ -618,6 +619,103 @@ fn live_backend_validation_runs_off_loop_and_ignores_late_results() {
     );
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+fn approve_with_success(
+    backend: &mut LivePromptBackend,
+    jobs: &Rc<RefCell<ManualJobs>>,
+) -> PathBuf {
+    let enter = key(Some(0xff0d), Some("\r"));
+    assert!(backend.handle_window_event(&enter, 100));
+    let job = jobs.borrow().validations[0];
+    jobs.borrow_mut()
+        .results
+        .push_back(WorkerResult::Validated {
+            seq: job.0,
+            id: job.1,
+            result: report_to_result(PamReport {
+                outcome: PamOutcome::Success,
+                code: 0,
+                message: "Success".into(),
+            }),
+        });
+    backend.tick(110).unwrap();
+    let Some(Ok(PromptAnswer::Approved(ApproveResult::Approve {
+        password_file: Some(path),
+    }))) = backend.take_answer()
+    else {
+        panic!("expected approval with a password file");
+    };
+    PathBuf::from(path)
+}
+
+fn password_files_in(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name().is_some_and(|name| {
+                name.to_string_lossy()
+                    .starts_with(crate::system::PASSWORD_FILE_PREFIX)
+            })
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn approved_password_file_is_owner_only_and_wrapper_unlinks_it() {
+    let (mut backend, dir, jobs) = begin_approval("approval-unlink");
+    let path = approve_with_success(&mut backend, &jobs);
+    assert_eq!(path.parent(), Some(dir.as_path()));
+    assert_eq!(
+        std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/clients/sudo-approve-password-cat.sh");
+    let output = std::process::Command::new("bash")
+        .arg(&script)
+        .env("SUDO_APPROVE_PASSWORD_FILE", &path)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"fixture-pass\n");
+    assert!(!path.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancel_and_close_remove_outstanding_password_file() {
+    let (mut backend, dir, jobs) = begin_approval("approval-cancel");
+    let path = approve_with_success(&mut backend, &jobs);
+    assert!(path.exists());
+    backend.cancel();
+    assert!(!path.exists());
+    assert!(password_files_in(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validation_timeout_and_cancel_leave_no_password_files() {
+    let (mut backend, dir, jobs) = begin_approval("approval-timeout");
+    let enter = key(Some(0xff0d), Some("\r"));
+    assert!(backend.handle_window_event(&enter, 100));
+    assert_eq!(jobs.borrow().validations.len(), 1);
+    backend
+        .tick(100 + crate::system::VALIDATION_TIMEOUT_MS)
+        .unwrap();
+    assert!(!backend.window_state().unwrap().validating);
+    assert!(password_files_in(&dir).is_empty());
+    backend.cancel();
+    assert!(password_files_in(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn open_scrolling_choice(backend: &mut LivePromptBackend) -> (Point, f64) {

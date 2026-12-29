@@ -17,7 +17,8 @@ use crate::dialog::{
 use crate::path::{PathAutofill, is_path_shaped};
 use crate::system::{
     CACHE_EXPIRED_NOTE, CACHE_NOTE, CACHE_PROBE_TIMEOUT_MS, CACHE_WATCH_INTERVAL_MS,
-    VALIDATION_TIMEOUT_ERROR, VALIDATION_TIMEOUT_MS, ValidationResult, write_password_file,
+    VALIDATION_TIMEOUT_ERROR, VALIDATION_TIMEOUT_MS, ValidationResult, remove_password_file,
+    write_password_file,
 };
 use crate::worker::{SystemDispatcher, WorkerResult};
 
@@ -1199,9 +1200,16 @@ pub struct DialogController {
     state: DialogState,
     dispatcher: Box<dyn SystemDispatcher>,
     password_dir: PathBuf,
+    outstanding_password_file: Option<PathBuf>,
     outcome: Option<PromptOutcome>,
     next_seq: u64,
     pending_validation: Option<(u64, u64)>,
+}
+
+impl Drop for DialogController {
+    fn drop(&mut self) {
+        self.discard_outstanding_password_file();
+    }
 }
 
 impl DialogController {
@@ -1214,9 +1222,16 @@ impl DialogController {
             state,
             dispatcher,
             password_dir,
+            outstanding_password_file: None,
             outcome: None,
             next_seq: 0,
             pending_validation: None,
+        }
+    }
+
+    fn discard_outstanding_password_file(&mut self) {
+        if let Some(path) = self.outstanding_password_file.take() {
+            let _ = remove_password_file(&path);
         }
     }
 
@@ -1281,9 +1296,16 @@ impl DialogController {
                     let password = self.state.entry.text().to_string();
                     match write_password_file(&self.password_dir, &password) {
                         Ok(path) => {
-                            step = self
+                            let next = self
                                 .state
                                 .complete_approval(id, path.to_string_lossy().into_owned());
+                            if matches!(next, StateStep::None) {
+                                let _ = remove_password_file(&path);
+                                return Ok(());
+                            }
+                            self.discard_outstanding_password_file();
+                            self.outstanding_password_file = Some(path);
+                            step = next;
                         }
                         Err(error) => {
                             self.state.abandon_approval();
@@ -1380,6 +1402,7 @@ impl DialogController {
     }
 
     pub fn cancel(&mut self, now_ms: u64) -> Result<(), PromptFailure> {
+        self.discard_outstanding_password_file();
         let step = self.state.cancel(now_ms);
         self.advance(step, now_ms)
     }

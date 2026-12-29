@@ -65,7 +65,19 @@ impl PromptdApp {
             )));
         }
         let home = env.paths.home.clone();
-        let backend = LivePromptBackend::new(home, std::env::temp_dir());
+        let password_dir = env.paths.runtime_dir.clone();
+        crate::system::prepare_password_dir(&password_dir).map_err(|error| {
+            AppError::Runtime(format!("could not prepare password directory: {error}"))
+        })?;
+        crate::system::cleanup_stale_password_files(&password_dir).map_err(|error| {
+            AppError::Runtime(format!("could not clean stale password files: {error}"))
+        })?;
+        if env.paths.deployment == tinshell_paths::Deployment::Production {
+            // Legacy files lived in the shared temporary directory; a read or
+            // permission failure there must not block startup.
+            let _ = crate::system::cleanup_stale_password_files(&std::env::temp_dir());
+        }
+        let backend = LivePromptBackend::new(home, password_dir);
         Ok(Self {
             config: config::open(&env.paths),
             env,

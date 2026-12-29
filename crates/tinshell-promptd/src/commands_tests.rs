@@ -215,6 +215,30 @@ fn b64(value: &str) -> String {
 }
 
 #[test]
+fn mount_prepares_runtime_password_dir_and_clears_stale_files() {
+    let (_dir, env) = promptd_home();
+    let runtime_dir = env.paths.runtime_dir.clone();
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let stale = runtime_dir.join(format!("{}deadbeef", crate::system::PASSWORD_FILE_PREFIX));
+    std::fs::write(&stale, b"stale\n").unwrap();
+    let keep = runtime_dir.join("keep.txt");
+    std::fs::write(&keep, b"keep").unwrap();
+    let app = PromptdApp::mount(env, &[]).unwrap();
+    assert!(!stale.exists());
+    assert!(keep.exists());
+    assert_eq!(
+        std::fs::metadata(&runtime_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    drop(app);
+}
+
+#[test]
 fn registry_routes_and_closed_schema_reject_every_write() {
     let (_dir, env) = promptd_home();
     let mut app = PromptdApp::mount(env, &[]).unwrap();

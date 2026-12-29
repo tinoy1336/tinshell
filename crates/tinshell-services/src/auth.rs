@@ -8,13 +8,16 @@ pub const LOCK_PAM_SERVICE: &str = "astal-auth";
 /// greetd's PAM service name for the login screen.
 pub const GREETER_LOGIN_SERVICE: &str = "greetd";
 
-/// Process owner's account name from the password database.
-/// The lock screen authenticates the process owner rather than trusting the
-/// mutable `USER` environment variable.
+/// Process owner's numeric user id from the kernel.
 #[allow(unsafe_code)]
-pub fn current_user_name() -> Option<String> {
+pub fn current_uid() -> u32 {
     // SAFETY: getuid has no preconditions and returns the process owner id.
-    let uid = unsafe { libc::getuid() };
+    unsafe { libc::getuid() }
+}
+
+/// Account name from the password database for one numeric user id.
+#[allow(unsafe_code)]
+pub fn user_name_for_uid(uid: u32) -> Option<String> {
     let mut size: usize = 1024;
     for _ in 0..5 {
         let mut entry = std::mem::MaybeUninit::<libc::passwd>::zeroed();
@@ -49,6 +52,13 @@ pub fn current_user_name() -> Option<String> {
         return (!name.is_empty()).then(|| name.to_string());
     }
     None
+}
+
+/// Process owner's account name from the password database.
+/// The lock screen and promptd authenticate the process owner rather than
+/// trusting the mutable `USER` environment variable.
+pub fn current_user_name() -> Option<String> {
+    user_name_for_uid(current_uid())
 }
 
 /// Password authentication backend used by the lock screen and tests.
@@ -138,6 +148,16 @@ mod tests {
     fn current_user_name_is_nonempty() {
         let name = current_user_name().expect("process owner resolves");
         assert!(!name.trim().is_empty());
+    }
+
+    #[test]
+    fn current_user_name_matches_process_uid_lookup() {
+        assert_eq!(current_user_name(), user_name_for_uid(current_uid()));
+    }
+
+    #[test]
+    fn unknown_uid_has_no_account_name() {
+        assert!(user_name_for_uid(u32::MAX).is_none());
     }
 
     #[test]

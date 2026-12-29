@@ -31,5 +31,5 @@ pub use state::{
 };
 pub use system::{
     PamPasswordValidator, PasswordValidator, SudoCommandProbe, SudoProbe, ValidationResult,
-    write_password_file,
+    cleanup_stale_password_files, prepare_password_dir, remove_password_file, write_password_file,
 };
