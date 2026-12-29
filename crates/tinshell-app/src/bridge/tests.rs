@@ -162,6 +162,7 @@ struct FakeApp {
     rendered_generations: Vec<(String, u32, u32, f64, u64)>,
     layer_margins: i32,
     layer_height: u32,
+    layer_auto_width: bool,
     layer_keyboard: KeyboardInteractivity,
     layer_region: Option<InputRegion>,
     layer_blur: Option<InputRegion>,
@@ -182,6 +183,7 @@ impl FakeApp {
             rendered_generations: Vec::new(),
             layer_margins: 0,
             layer_height: 10,
+            layer_auto_width: false,
             layer_keyboard: KeyboardInteractivity::None,
             layer_region: None,
             layer_blur: None,
@@ -215,7 +217,11 @@ impl WindowApplication for FakeApp {
                         .anchors(Anchors::TOP)
                         .keyboard(self.layer_keyboard)
                         .size(
-                            SurfaceDimension::Px(30),
+                            if self.layer_auto_width {
+                                SurfaceDimension::Auto
+                            } else {
+                                SurfaceDimension::Px(30)
+                            },
                             SurfaceDimension::Px(self.layer_height),
                         )
                         .margins(Margins::all(self.layer_margins));
@@ -1057,6 +1063,22 @@ fn layer_resize_updates_in_place_and_presents_after_configure() {
             &WindowEvent::Configure {
                 window: id,
                 width: 30,
+                height: 10,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        bridge.present_dirty(&mut presenter, &mut app).unwrap(),
+        0,
+        "stale configure before the resize settles must not present"
+    );
+    bridge
+        .handle_event(
+            &mut presenter,
+            &mut app,
+            &WindowEvent::Configure {
+                window: id,
+                width: 30,
                 height: 84,
             },
         )
@@ -1065,6 +1087,71 @@ fn layer_resize_updates_in_place_and_presents_after_configure() {
     assert_eq!(presenter.presented.last(), Some(&(id, 30, 84)));
     assert_eq!(presenter.created.len(), 1);
     assert!(presenter.destroyed.is_empty());
+}
+
+#[test]
+fn first_layer_configure_adopts_compositor_size_before_any_resize() {
+    let mut presenter = FakePresenter::new();
+    presenter.accept_updates = true;
+    let mut bridge = WindowBridge::new(1.0);
+    let mut app = FakeApp::new(&["layer"]);
+    app.layer_height = 10;
+    bridge.sync(&mut presenter, &app).unwrap();
+    let id = bridge.window_id("layer").unwrap();
+    bridge
+        .handle_event(
+            &mut presenter,
+            &mut app,
+            &WindowEvent::Configure {
+                window: id,
+                width: 620,
+                height: 420,
+            },
+        )
+        .unwrap();
+    assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+    assert_eq!(presenter.presented, vec![(id, 620, 420)]);
+}
+
+#[test]
+fn auto_width_layer_keeps_compositor_width_through_height_resize() {
+    let mut presenter = FakePresenter::new();
+    presenter.accept_updates = true;
+    let mut bridge = WindowBridge::new(1.0);
+    let mut app = FakeApp::new(&["layer"]);
+    app.layer_auto_width = true;
+    app.layer_height = 86;
+    bridge.sync(&mut presenter, &app).unwrap();
+    let id = bridge.window_id("layer").unwrap();
+    bridge
+        .handle_event(
+            &mut presenter,
+            &mut app,
+            &WindowEvent::Configure {
+                window: id,
+                width: 1440,
+                height: 86,
+            },
+        )
+        .unwrap();
+    assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+    assert_eq!(presenter.presented.last(), Some(&(id, 1440, 86)));
+
+    app.layer_height = 225;
+    bridge.sync(&mut presenter, &app).unwrap();
+    bridge
+        .handle_event(
+            &mut presenter,
+            &mut app,
+            &WindowEvent::Configure {
+                window: id,
+                width: 1440,
+                height: 225,
+            },
+        )
+        .unwrap();
+    assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+    assert_eq!(presenter.presented.last(), Some(&(id, 1440, 225)));
 }
 
 #[test]

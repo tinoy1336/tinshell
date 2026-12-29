@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use cairo::ImageSurface;
 use tinshell_window::{
-    ContentExtent, CursorRole, InputRegion, KeyboardInteractivity, WindowKind, WindowSpec,
+    ContentExtent, CursorRole, InputRegion, KeyboardInteractivity, SurfaceDimension, WindowKind,
+    WindowSpec,
 };
 
 use crate::event::{OutputEvent, OutputInfo, WindowEvent, WindowId};
@@ -298,6 +299,17 @@ fn layer_dimensions(spec: &WindowSpec) -> Option<(u32, u32)> {
         WindowKind::Layer(layer) => Some(layer.wire_size()),
         _ => None,
     }
+}
+
+fn layer_configure_mismatch(spec: &WindowSpec, width: u32, height: u32) -> bool {
+    let WindowKind::Layer(layer) = &spec.kind else {
+        return false;
+    };
+    let axis_mismatch = |dimension: SurfaceDimension, value: u32| match dimension {
+        SurfaceDimension::Px(px) => px != value,
+        SurfaceDimension::Auto => false,
+    };
+    axis_mismatch(layer.width, width) || axis_mismatch(layer.height, height)
 }
 
 fn resolve_binding<A: WindowApplication + ?Sized>(
@@ -751,12 +763,12 @@ impl WindowBridge {
         };
         match event {
             WindowEvent::Configure { width, height, .. } => {
-                let target = self
-                    .windows
-                    .get(&id)
-                    .and_then(|window| layer_dimensions(&window.spec));
-                let stale = target.is_some_and(|dimensions| {
-                    *width > 0 && *height > 0 && dimensions != (*width, *height)
+                // Only a configure during an in-flight layer resize can be stale.
+                let stale = self.windows.get(&id).is_some_and(|window| {
+                    window.awaiting_resize
+                        && *width > 0
+                        && *height > 0
+                        && layer_configure_mismatch(&window.spec, *width, *height)
                 });
                 if stale {
                     if let Some(window) = self.windows.get_mut(&id) {
