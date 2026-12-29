@@ -76,17 +76,26 @@ pub fn draw_pill_backdrop(
 
     let lift = config.backdrop_lift();
     if lift.a > 0.0 && strip.width > 0.0 && strip.height > 0.0 {
+        let outer = Rect::new(
+            strip.x - 1.0,
+            strip.y - 1.0,
+            strip.width + 2.0,
+            strip.height + 2.0,
+        );
+        // Each slot hole clips on its own so overlapping slots clear the union
+        // instead of toggling an even-odd fill back on under the eclipse disc.
         let _ = cr.save();
         cr.new_path();
         stadium_path(canvas, strip);
         cr.clip();
-        cr.new_path();
-        stadium_path(canvas, strip);
         for slot in disc_slots {
             let rect = band_rect(geometry, *slot, *slot + th, flush, flush + th);
             if rect.width <= 0.0 || rect.height <= 0.0 {
                 continue;
             }
+            cr.new_path();
+            cr.set_fill_rule(FillRule::EvenOdd);
+            cr.rectangle(outer.x, outer.y, outer.width, outer.height);
             cr.new_sub_path();
             cr.arc(
                 rect.x + rect.width / 2.0,
@@ -95,11 +104,18 @@ pub fn draw_pill_backdrop(
                 0.0,
                 std::f64::consts::TAU,
             );
+            cr.clip();
         }
         for stadium in &stadiums {
+            cr.new_path();
+            cr.set_fill_rule(FillRule::EvenOdd);
+            cr.rectangle(outer.x, outer.y, outer.width, outer.height);
             stadium_path(canvas, *stadium);
+            cr.clip();
         }
-        cr.set_fill_rule(FillRule::EvenOdd);
+        cr.new_path();
+        cr.set_fill_rule(FillRule::Winding);
+        stadium_path(canvas, strip);
         cr.set_source_rgba(lift.r, lift.g, lift.b, lift.a);
         let _ = cr.fill();
         let _ = cr.restore();
@@ -994,6 +1010,11 @@ fn draw_scene_entry(canvas: &Canvas, scene: &DockScene<'_>, entry: &SceneEntry) 
 }
 
 fn live_strip_span(scene: &DockScene<'_>) -> (f64, f64) {
+    if let Some((start, end)) = scene.pill_span {
+        let a = start.clamp(0.0, scene.band_len);
+        let b = end.clamp(a, scene.band_len);
+        return (a, b);
+    }
     let icon_size = scene.config.layout.icon_size;
     let mut start = f64::INFINITY;
     let mut end = f64::NEG_INFINITY;
@@ -1010,6 +1031,45 @@ fn live_strip_span(scene: &DockScene<'_>) -> (f64, f64) {
     let a = start.clamp(0.0, scene.band_len);
     let b = end.clamp(a, scene.band_len);
     (a, b)
+}
+
+fn draw_entry_with_appear(canvas: &Canvas, scene: &DockScene<'_>, entry: &SceneEntry) {
+    let appear = entry.appear.clamp(0.0, 1.0);
+    if appear <= 0.001 {
+        return;
+    }
+    if appear < 0.999 {
+        canvas.paint_group(appear, |group| draw_scene_entry(group, scene, entry));
+    } else {
+        draw_scene_entry(canvas, scene, entry);
+    }
+}
+
+/// Paint one applet through the eclipse mask: render it unclipped into a group,
+/// then clip that group's paint to the disc complement. Clipping the
+/// pre-rasterized group keeps glyph antialias identical to the unmasked paint.
+fn draw_entry_outside_disc(
+    canvas: &Canvas,
+    scene: &DockScene<'_>,
+    entry: &SceneEntry,
+    centre: Point,
+    radius: f64,
+) {
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.push_group();
+    draw_entry_with_appear(canvas, scene, entry);
+    let _ = cr.pop_group_to_source();
+    let _ = cr.save();
+    cr.new_path();
+    cr.set_fill_rule(FillRule::EvenOdd);
+    cr.rectangle(0.0, 0.0, scene.width, scene.height);
+    cr.new_sub_path();
+    cr.arc(centre.x, centre.y, radius, 0.0, std::f64::consts::TAU);
+    cr.clip();
+    let _ = cr.paint();
+    let _ = cr.restore();
+    let _ = cr.restore();
 }
 
 /// Draw one complete dock frame into `canvas`.
@@ -1056,16 +1116,26 @@ pub fn draw_scene(canvas: &Canvas, scene: &DockScene<'_>) {
             &disc_slots,
         );
     }
+    if let Some(occluder) = scene.reveal_occluder {
+        let icon_size = scene.config.layout.icon_size;
+        let (ox, oy) = icon_xy(scene, occluder.slot);
+        let centre = Point::new(ox + icon_size / 2.0, oy + icon_size / 2.0);
+        let radius = icon_size / 2.0;
+        let mut overflow = None;
+        for entry in displayed {
+            if entry.name == APPLET_OVERFLOW {
+                overflow = Some(entry);
+                continue;
+            }
+            draw_entry_outside_disc(canvas, scene, entry, centre, radius);
+        }
+        if let Some(entry) = overflow {
+            draw_entry_with_appear(canvas, scene, entry);
+        }
+        return;
+    }
     for entry in displayed {
-        let appear = entry.appear.clamp(0.0, 1.0);
-        if appear <= 0.001 {
-            continue;
-        }
-        if appear < 0.999 {
-            canvas.paint_group(appear, |group| draw_scene_entry(group, scene, entry));
-        } else {
-            draw_scene_entry(canvas, scene, entry);
-        }
+        draw_entry_with_appear(canvas, scene, entry);
     }
 }
 
@@ -1181,11 +1251,34 @@ mod tests {
         painted
     }
 
-    fn assert_disjoint_boxes(painted: &[&crate::row::RowEntry], icon: f64, label: &str) {
-        for pair in painted.windows(2) {
+    fn assert_painted_layout(row: &DockRow, icon: f64, label: &str) {
+        let painted: Vec<&crate::row::RowEntry> = row
+            .entries()
+            .iter()
+            .filter(|entry| !entry.hidden && entry.appear > 0.001)
+            .collect();
+        let mut opaque: Vec<&crate::row::RowEntry> = painted
+            .iter()
+            .copied()
+            .filter(|entry| !entry.suppressed)
+            .collect();
+        opaque.sort_by(|a, b| a.slot.total_cmp(&b.slot));
+        let occluder = row.hide_show_occluder_slot();
+        if let Some(slot) = occluder {
+            let overflow = row
+                .entry(crate::config::APPLET_OVERFLOW)
+                .expect("overflow entry");
+            assert_eq!(slot, overflow.slot, "{label}: occluder follows overflow");
+        }
+        for pair in opaque.windows(2) {
+            if pair[1].slot >= pair[0].slot + icon - 0.5 {
+                continue;
+            }
+            let overflow_pair = pair[0].name == crate::config::APPLET_OVERFLOW
+                || pair[1].name == crate::config::APPLET_OVERFLOW;
             assert!(
-                pair[1].slot >= pair[0].slot + icon - 0.5,
-                "{label}: {} overlaps {}",
+                overflow_pair && occluder.is_some(),
+                "{label}: {} overlaps {} without crescent occlusion",
                 pair[0].name,
                 pair[1].name
             );
@@ -1247,6 +1340,85 @@ mod tests {
             }
             assert!(alpha > 0, "{label}: {} has no painted pixels", entry.name);
         }
+    }
+
+    fn render_pixels(scene: &DockScene<'_>, scale: f64) -> (usize, usize, Vec<u8>) {
+        let mut surface = render_scene_surface(scene, scale).unwrap();
+        let width = surface.width() as usize;
+        let height = surface.height() as usize;
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let mut pixels = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            pixels.extend_from_slice(&data[y * stride..y * stride + width * 4]);
+        }
+        (width, height, pixels)
+    }
+
+    fn pixel_channel_diff(left: &[u8], right: &[u8]) -> u8 {
+        left.iter()
+            .zip(right.iter())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn changed_pixel_count(left: &[u8], right: &[u8], threshold: u8) -> usize {
+        left.chunks_exact(4)
+            .zip(right.chunks_exact(4))
+            .filter(|(a, b)| pixel_channel_diff(a, b) >= threshold)
+            .count()
+    }
+
+    fn scene_with<'a>(
+        scene: &DockScene<'a>,
+        entries: Vec<SceneEntry>,
+        reveal_occluder: Option<RevealOccluder>,
+    ) -> DockScene<'a> {
+        DockScene {
+            config: scene.config,
+            geometry: scene.geometry,
+            width: scene.width,
+            height: scene.height,
+            band_len: scene.band_len,
+            entries,
+            clock: scene.clock,
+            row_active: scene.row_active,
+            revealed: scene.revealed,
+            caret_angle: scene.caret_angle,
+            samples: scene.samples,
+            opacity: scene.opacity,
+            pill_span: scene.pill_span,
+            reveal_occluder,
+        }
+    }
+
+    fn manual_occlusion_scene<'a>(
+        config: &'a DockConfig,
+        geometry: &'a DockGeometry,
+        clock: &'a ClockState,
+        samples: &'a BTreeMap<String, AppletSample>,
+        appear: f64,
+        occluder: Option<f64>,
+    ) -> DockScene<'a> {
+        let icon = config.layout.icon_size;
+        let mut scene = DockScene::manual(
+            config,
+            geometry,
+            vec![SceneEntry {
+                name: "probe".into(),
+                slot: 0.0,
+                hidden: false,
+                suppressed: false,
+                appear,
+                panel_open: false,
+                panel_oh: icon,
+            }],
+            clock,
+            samples,
+        );
+        scene.reveal_occluder = occluder.map(|slot| RevealOccluder { slot });
+        scene
     }
 
     fn decode(bytes: &[u8]) -> (i32, i32, Vec<u8>) {
@@ -1527,6 +1699,8 @@ mod tests {
         let clock = ClockState::resting(DialTime::fixed(12, 0, 0));
         let icon = config.layout.icon_size;
         let pill_height = config.layout.pill_height.round() as u32;
+        let settle_limit_ms =
+            config.timing.pill_anim * crate::row::HIDE_SHOW_EVAL_SPEED_FACTOR * 4.0 + 5_000.0;
         let modes = [OverflowMode::Show, OverflowMode::Hide, OverflowMode::Auto];
         for from in modes {
             for to in modes {
@@ -1549,11 +1723,13 @@ mod tests {
                 }
                 row.set_mode(to, 100.0);
                 let mut t = 100.0_f64;
+                let mut pending_hide_show =
+                    from == OverflowMode::Hide && to == OverflowMode::Show && row.is_revealed();
                 loop {
                     row.tick(t);
                     let painted = painted_entries(&row);
                     let label = format!("{from:?}->{to:?} reveal={revealed} t={t}");
-                    assert_disjoint_boxes(&painted, icon, &label);
+                    assert_painted_layout(&row, icon, &label);
                     let (min, band_len) = band_bounds(&painted, icon);
                     let scene_input = BandScene {
                         config: &config,
@@ -1562,11 +1738,26 @@ mod tests {
                         samples: &samples,
                     };
                     assert_band_paint(&scene_input, &painted, min, band_len, pill_height, &label);
+                    if pending_hide_show
+                        && !row.is_animating()
+                        && !row.is_revealing()
+                        && !row.has_collapse_deadline()
+                    {
+                        assert!(!row.is_revealed(), "normal collapse settles before show");
+                        pending_hide_show = false;
+                        row.set_mode(to, t);
+                        assert!(row.is_animating(), "show starts once overflow settled");
+                        continue;
+                    }
                     if !row.is_animating() && !row.is_revealing() && !row.has_collapse_deadline() {
+                        assert!(!pending_hide_show, "collapse must settle before show");
                         break;
                     }
                     t = row.next_deadline_ms(t).expect("transition frame deadline");
-                    assert!(t <= 5_000.0);
+                    assert!(
+                        t <= settle_limit_ms,
+                        "{from:?}->{to:?} reveal={revealed} t={t} limit={settle_limit_ms}"
+                    );
                 }
                 let mut fresh = DockRow::with_applets(
                     config.clone(),
@@ -1687,12 +1878,509 @@ mod tests {
     }
 
     #[test]
+    fn hide_to_show_frames_paint_growing_pill_and_crescent_reveal() {
+        let config = DockConfig::default();
+        let samples = sample_map();
+        let clock = ClockState::resting(DialTime::fixed(12, 0, 0));
+        let icon = config.layout.icon_size;
+        let applets = vec![
+            "volume".to_string(),
+            "brightness".to_string(),
+            "workspaces".to_string(),
+        ];
+        let mut row = DockRow::with_applets(
+            config.clone(),
+            applets.clone(),
+            "bottom-middle",
+            OverflowMode::Hide,
+            1440.0,
+            900.0,
+        );
+        row.initial_layout();
+        row.settle_animations();
+        row.tick(1_000.0);
+        let hide_slot = row.entry("overflow").unwrap().slot;
+        let hide_png = render_row_png(&config, &row, &clock, &samples, 1.0).unwrap();
+
+        row.set_mode(OverflowMode::Show, 1_000.0);
+        let duration = config.timing.pill_anim * crate::row::HIDE_SHOW_EVAL_SPEED_FACTOR;
+        row.tick(1_000.0 + duration / 2.0);
+        let mid_scene = DockScene::from_row(&config, &row, &clock, &samples);
+        let (a_edge, b_edge) = row.hide_show_pill_span().expect("transition pill span");
+        assert!(a_edge < hide_slot);
+        assert_eq!(b_edge, hide_slot + icon);
+        let expected_local = (0.0, b_edge - a_edge);
+        let (span_start, span_end) = mid_scene.pill_span.expect("scene pill span");
+        assert!((span_start - expected_local.0).abs() < 1e-6);
+        assert!((span_end - expected_local.1).abs() < 1e-6);
+        let mid_png = render_scene_png(&mid_scene, 1.0).unwrap();
+        assert_ne!(mid_png, hide_png, "growing pill paints new frames");
+        let mut surface = render_scene_surface(&mid_scene, 1.0).unwrap();
+        let stride = surface.stride() as usize;
+        let width = surface.width() as usize;
+        let height = surface.height() as usize;
+        let data = surface.data().unwrap();
+        let empty_x = ((icon + 12.0) as usize).min(width.saturating_sub(1));
+        let flush = if mid_scene.geometry.grow_dir < 0 {
+            (config.layout.pill_height - icon).round().max(0.0) as usize
+        } else {
+            0
+        };
+        let mut empty_alpha = 0u8;
+        for y in flush..(flush + icon.round() as usize).min(height) {
+            empty_alpha = empty_alpha.max(data[y * stride + empty_x * 4 + 3]);
+        }
+        assert!(
+            empty_alpha > 0,
+            "growing empty pill area paints the pill backdrop"
+        );
+        for entry in row.entries() {
+            if entry.name != "overflow" {
+                assert!(entry.hidden, "applets stay hidden during grow phase");
+            }
+        }
+
+        row.tick(1_000.0 + duration);
+        let mut t = 1_000.0 + duration;
+        let mut saw_crescent_reveal = false;
+        while row.is_animating() {
+            t = row.next_deadline_ms(t).expect("hide->show frame deadline");
+            row.tick(t);
+            for entry in row.entries() {
+                assert!(
+                    entry.appear == 0.0 || entry.appear == 1.0,
+                    "{} must not fade during hide->show: {}",
+                    entry.name,
+                    entry.appear
+                );
+            }
+            if !saw_crescent_reveal
+                && row
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.name != "overflow" && !entry.hidden)
+            {
+                saw_crescent_reveal = true;
+                let scene = DockScene::from_row(&config, &row, &clock, &samples);
+                let revealed = scene
+                    .entries
+                    .iter()
+                    .find(|entry| entry.name != "overflow" && !entry.hidden)
+                    .expect("revealed applet");
+                let overflow = scene
+                    .entries
+                    .iter()
+                    .find(|entry| entry.name == "overflow")
+                    .expect("overflow entry");
+                assert_eq!(revealed.appear, 1.0);
+                assert_eq!(
+                    scene.reveal_occluder.map(|occluder| occluder.slot),
+                    Some(overflow.slot),
+                    "scene occluder follows the overflow disc"
+                );
+                let mut surface = render_scene_surface(&scene, 1.0).unwrap();
+                let stride = surface.stride() as usize;
+                let height = surface.height() as usize;
+                let width = surface.width() as usize;
+                let data = surface.data().unwrap();
+                let x0 = revealed.slot.round().max(0.0) as usize;
+                let x1 = (x0 + icon.round() as usize).min(width);
+                let mut painted = 0u32;
+                for y in 0..height {
+                    for x in x0..x1 {
+                        if data[y * stride + x * 4 + 3] > 0 {
+                            painted += 1;
+                        }
+                    }
+                }
+                assert!(painted > 0, "revealed applet paints at full alpha");
+            }
+        }
+        assert!(saw_crescent_reveal);
+        assert!(!row.blocks_interaction());
+    }
+
+    #[test]
+    fn crescent_occluder_masks_applet_progression_at_1x_and_2x() {
+        let config = DockConfig::default();
+        let clock = ClockState::resting(DialTime::fixed(12, 0, 0));
+        let icon = config.layout.icon_size;
+        let samples = BTreeMap::new();
+        for position in ["bottom-middle", "right-middle"] {
+            let geometry = dock_geometry(position, &config.layout);
+            for scale in [1.0, 2.0] {
+                let hidden =
+                    manual_occlusion_scene(&config, &geometry, &clock, &samples, 0.0, None);
+                let full = manual_occlusion_scene(&config, &geometry, &clock, &samples, 1.0, None);
+                let (width, height, hidden_px) = render_pixels(&hidden, scale);
+                let (_, _, full_px) = render_pixels(&full, scale);
+                let full_count = changed_pixel_count(&hidden_px, &full_px, 8);
+                assert!(full_count > 0, "{position} scale {scale}: applet paints");
+                let mut visible_counts = Vec::new();
+                for fraction in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    let slot = fraction * icon;
+                    let scene = manual_occlusion_scene(
+                        &config,
+                        &geometry,
+                        &clock,
+                        &samples,
+                        1.0,
+                        Some(slot),
+                    );
+                    let (clip_width, clip_height, clip_px) = render_pixels(&scene, scale);
+                    assert_eq!((clip_width, clip_height), (width, height));
+                    let (ix, iy) = icon_xy(&scene, slot);
+                    let centre = Point::new(ix + icon / 2.0, iy + icon / 2.0);
+                    let radius = icon / 2.0;
+                    let mut inside_checked = 0usize;
+                    for py in 0..clip_height {
+                        for px in 0..clip_width {
+                            let lx = (px as f64 + 0.5) / scale;
+                            let ly = (py as f64 + 0.5) / scale;
+                            let dist = ((lx - centre.x).powi(2) + (ly - centre.y).powi(2)).sqrt();
+                            let offset = (py * clip_width + px) * 4;
+                            if dist > radius + 2.5 {
+                                let diff = pixel_channel_diff(
+                                    &clip_px[offset..offset + 4],
+                                    &full_px[offset..offset + 4],
+                                );
+                                assert!(
+                                    diff <= 8,
+                                    "{position} scale {scale} slot {slot}: outside disc keeps applet paint at ({lx},{ly}) diff={diff}"
+                                );
+                            } else if dist < radius - 1.0 {
+                                inside_checked += 1;
+                                assert_eq!(
+                                    &clip_px[offset..offset + 4],
+                                    &hidden_px[offset..offset + 4],
+                                    "{position} scale {scale} slot {slot}: disc masks applet paint"
+                                );
+                            }
+                        }
+                    }
+                    if fraction < 1.0 {
+                        assert!(inside_checked > 0);
+                    }
+                    visible_counts.push(changed_pixel_count(&clip_px, &hidden_px, 8));
+                }
+                assert!(
+                    visible_counts.windows(2).all(|pair| pair[0] <= pair[1]),
+                    "{position} scale {scale}: crescent never shrinks {visible_counts:?}"
+                );
+                assert!(
+                    visible_counts[0] < visible_counts[1]
+                        && visible_counts[1] < visible_counts[2]
+                        && visible_counts[2] < visible_counts[3],
+                    "{position} scale {scale}: crescent grows as the disc passes {visible_counts:?}"
+                );
+                assert!(
+                    (visible_counts[4] as f64) >= 0.95 * full_count as f64,
+                    "{position} scale {scale}: disc clears to the full applet"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hide_to_show_eclipse_mask_draws_only_uncovered_crescent_at_1x_and_2x() {
+        let config = DockConfig::default();
+        let samples = sample_map();
+        let clock = ClockState::resting(DialTime::fixed(12, 0, 0));
+        let icon = config.layout.icon_size;
+        let target_name = "volume";
+        for position in ["bottom-middle", "right-middle"] {
+            for scale in [1.0, 2.0] {
+                let mut row = DockRow::with_applets(
+                    config.clone(),
+                    vec!["volume".into(), "brightness".into(), "workspaces".into()],
+                    position,
+                    OverflowMode::Hide,
+                    1440.0,
+                    900.0,
+                );
+                row.initial_layout();
+                row.settle_animations();
+                row.tick(1_000.0);
+                row.set_mode(OverflowMode::Show, 1_000.0);
+                let mut t = 1_000.0;
+                let mut reached = false;
+                for _ in 0..2_000 {
+                    t = row.next_deadline_ms(t).expect("hide->show deadline");
+                    row.tick(t);
+                    let scene = DockScene::from_row(&config, &row, &clock, &samples);
+                    let Some(occluder) = scene.reveal_occluder else {
+                        continue;
+                    };
+                    let Some(target) = scene
+                        .entries
+                        .iter()
+                        .find(|entry| entry.name == target_name && !entry.hidden)
+                    else {
+                        continue;
+                    };
+                    if occluder.slot - target.slot >= icon * 0.45 {
+                        reached = true;
+                        break;
+                    }
+                }
+                assert!(reached, "sweep reaches halfway eclipse");
+                let scene = DockScene::from_row(&config, &row, &clock, &samples);
+                let occluder = scene.reveal_occluder.expect("sweep occluder");
+                let target = scene
+                    .entries
+                    .iter()
+                    .find(|entry| entry.name == target_name)
+                    .expect("revealed target")
+                    .clone();
+                assert!(
+                    occluder.slot > target.slot && occluder.slot < target.slot + icon,
+                    "{position} scale {scale}: disc overlaps the revealed applet"
+                );
+                let hidden_scene = scene_with(
+                    &scene,
+                    scene
+                        .entries
+                        .iter()
+                        .cloned()
+                        .map(|mut entry| {
+                            if entry.name == target_name {
+                                entry.appear = 0.0;
+                            }
+                            entry
+                        })
+                        .collect(),
+                    Some(occluder),
+                );
+                let full_scene = scene_with(&scene, scene.entries.clone(), None);
+                let (width, height, clipped_px) = render_pixels(&scene, scale);
+                let (_, _, hidden_px) = render_pixels(&hidden_scene, scale);
+                let (_, _, full_px) = render_pixels(&full_scene, scale);
+                assert_eq!(hidden_px.len(), clipped_px.len());
+                assert_eq!(full_px.len(), clipped_px.len());
+                let (ix, iy) = icon_xy(&scene, occluder.slot);
+                let centre = Point::new(ix + icon / 2.0, iy + icon / 2.0);
+                let radius = icon / 2.0;
+                let interior_margin = 2.5 / scale;
+                let mut edge_antialias = 0usize;
+                for py in 0..height {
+                    for px in 0..width {
+                        let lx = (px as f64 + 0.5) / scale;
+                        let ly = (py as f64 + 0.5) / scale;
+                        let dist = ((lx - centre.x).powi(2) + (ly - centre.y).powi(2)).sqrt();
+                        let offset = (py * width + px) * 4;
+                        let clipped = &clipped_px[offset..offset + 4];
+                        let hidden = &hidden_px[offset..offset + 4];
+                        let full = &full_px[offset..offset + 4];
+                        if dist < radius - interior_margin {
+                            assert_eq!(
+                                clipped, hidden,
+                                "{position} scale {scale}: disc interior has no applet at ({lx},{ly})"
+                            );
+                        } else if dist > radius + 2.5 {
+                            let diff = pixel_channel_diff(clipped, full);
+                            assert!(
+                                diff <= 2,
+                                "{position} scale {scale}: uncovered region keeps applet paint at ({lx},{ly}) diff={diff} clipped={clipped:?} full={full:?} hidden={hidden:?}"
+                            );
+                        } else if pixel_channel_diff(full, hidden) >= 8
+                            && pixel_channel_diff(clipped, hidden) >= 1
+                            && pixel_channel_diff(clipped, full) >= 1
+                        {
+                            edge_antialias += 1;
+                        }
+                    }
+                }
+                assert!(
+                    edge_antialias > 0,
+                    "{position} scale {scale}: eclipse edge is antialiased"
+                );
+                let visible = changed_pixel_count(&clipped_px, &hidden_px, 8);
+                let full = changed_pixel_count(&full_px, &hidden_px, 8);
+                assert!(
+                    visible > 0 && visible < full,
+                    "{position} scale {scale}: halfway frame draws only the uncovered crescent visible={visible} full={full}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hide_to_show_crescent_occluder_tracks_disc_at_1x_and_2x() {
+        let config = DockConfig::default();
+        let samples = sample_map();
+        let clock = ClockState::resting(DialTime::fixed(12, 0, 0));
+        let icon = config.layout.icon_size;
+        for position in ["bottom-middle", "right-middle"] {
+            for scale in [1.0, 2.0] {
+                let mut row = DockRow::with_applets(
+                    config.clone(),
+                    vec!["volume".into(), "brightness".into(), "workspaces".into()],
+                    position,
+                    OverflowMode::Hide,
+                    1440.0,
+                    900.0,
+                );
+                row.initial_layout();
+                row.settle_animations();
+                row.tick(1_000.0);
+                row.set_mode(OverflowMode::Show, 1_000.0);
+                let mut t = 1_000.0;
+                let mut saw_crescent_overlap = false;
+                while row.is_animating() {
+                    t = row.next_deadline_ms(t).expect("hide->show deadline");
+                    row.tick(t);
+                    let occluder = row.hide_show_occluder_slot();
+                    let scene = DockScene::from_row(&config, &row, &clock, &samples);
+                    let overflow = scene
+                        .entries
+                        .iter()
+                        .find(|entry| entry.name == "overflow")
+                        .expect("overflow entry");
+                    let overflow_slot = overflow.slot;
+                    let scene_occluder = scene.reveal_occluder.map(|occluder| occluder.slot);
+                    match occluder {
+                        Some(slot) => {
+                            assert!(
+                                (slot - row.entry("overflow").unwrap().slot).abs() < 1e-9,
+                                "{position} scale {scale}: row occluder tracks overflow"
+                            );
+                            assert_eq!(
+                                scene_occluder,
+                                Some(overflow_slot),
+                                "{position} scale {scale}: scene occluder tracks overflow"
+                            );
+                        }
+                        None => assert_eq!(scene_occluder, None),
+                    }
+                    let overlapping = occluder.is_some()
+                        && scene.entries.iter().any(|entry| {
+                            entry.name != "overflow"
+                                && !entry.hidden
+                                && entry.appear > 0.5
+                                && entry.slot < overflow_slot
+                                && overflow_slot < entry.slot + icon - 0.5
+                        });
+                    if overlapping && !saw_crescent_overlap {
+                        saw_crescent_overlap = true;
+                        let mut unclipped = DockScene::from_row(&config, &row, &clock, &samples);
+                        unclipped.reveal_occluder = None;
+                        let (width, height, clipped_px) = render_pixels(&scene, scale);
+                        let (_, _, unclipped_px) = render_pixels(&unclipped, scale);
+                        assert_ne!(
+                            clipped_px, unclipped_px,
+                            "{position} scale {scale}: crescent clip changes pixels"
+                        );
+                        let (ix, iy) = icon_xy(&scene, scene_occluder.expect("scene occluder"));
+                        let centre = Point::new(ix + icon / 2.0, iy + icon / 2.0);
+                        let radius = icon / 2.0;
+                        let mut changed = 0usize;
+                        let mut outside = Vec::new();
+                        for py in 0..height {
+                            for px in 0..width {
+                                let offset = (py * width + px) * 4;
+                                let diff = pixel_channel_diff(
+                                    &clipped_px[offset..offset + 4],
+                                    &unclipped_px[offset..offset + 4],
+                                );
+                                if diff >= 8 {
+                                    changed += 1;
+                                    let lx = (px as f64 + 0.5) / scale;
+                                    let ly = (py as f64 + 0.5) / scale;
+                                    let dist =
+                                        ((lx - centre.x).powi(2) + (ly - centre.y).powi(2)).sqrt();
+                                    if dist > radius + 2.5 {
+                                        outside.push((lx, ly, dist));
+                                    }
+                                }
+                            }
+                        }
+                        assert!(
+                            outside.is_empty(),
+                            "{position} scale {scale}: crescent diff outside disc at {outside:?}"
+                        );
+                        assert!(changed > 0, "{position} scale {scale}: disc masks applet");
+                    }
+                }
+                assert!(
+                    saw_crescent_overlap,
+                    "{position} scale {scale}: sweep produced a crescent overlap"
+                );
+                assert!(!row.blocks_interaction());
+                assert_eq!(row.hide_show_occluder_slot(), None);
+                assert!(!row.is_hide_show_transitioning());
+            }
+        }
+    }
+
+    #[test]
+    fn hide_to_show_final_pixels_match_settled_show_across_positions_and_scales() {
+        let config = DockConfig::default();
+        let samples = sample_map();
+        let clock = ClockState::resting(DialTime::fixed(12, 0, 0));
+        let settle_limit_ms =
+            config.timing.pill_anim * crate::row::HIDE_SHOW_EVAL_SPEED_FACTOR * 2.0 + 2_000.0;
+        let applets = vec![
+            "volume".to_string(),
+            "brightness".to_string(),
+            "workspaces".to_string(),
+        ];
+        for position in [
+            "bottom-middle",
+            "bottom-left",
+            "bottom-right",
+            "left-middle",
+            "right-top",
+            "top-left",
+        ] {
+            for scale in [1.0, 2.0] {
+                let mut row = DockRow::with_applets(
+                    config.clone(),
+                    applets.clone(),
+                    position,
+                    OverflowMode::Hide,
+                    1440.0,
+                    900.0,
+                );
+                row.initial_layout();
+                row.settle_animations();
+                row.tick(1_000.0);
+                row.set_mode(OverflowMode::Show, 1_000.0);
+                let mut t = 1_000.0;
+                while row.is_animating() {
+                    t = row.next_deadline_ms(t).expect("hide->show deadline");
+                    row.tick(t);
+                    assert!(t <= settle_limit_ms, "{position} transition did not settle");
+                }
+                let mut fresh = DockRow::with_applets(
+                    config.clone(),
+                    applets.clone(),
+                    position,
+                    OverflowMode::Show,
+                    1440.0,
+                    900.0,
+                );
+                fresh.initial_layout();
+                fresh.settle_animations();
+                let final_scene = DockScene::from_row(&config, &row, &clock, &samples);
+                let fresh_scene = DockScene::from_row(&config, &fresh, &clock, &samples);
+                assert_eq!(
+                    render_scene_png(&final_scene, scale).unwrap(),
+                    render_scene_png(&fresh_scene, scale).unwrap(),
+                    "{position} scale {scale} final pixels match settled show"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn mode_transition_frames_render_disjoint_boxes_and_settle_to_settled_pixels() {
         let config = DockConfig::default();
         let samples = sample_map();
         let clock = ClockState::resting(DialTime::fixed(12, 0, 0));
         let icon = config.layout.icon_size;
         let pill_height = config.layout.pill_height.round() as u32;
+        let settle_limit_ms =
+            config.timing.pill_anim * crate::row::HIDE_SHOW_EVAL_SPEED_FACTOR * 2.0 + 2_000.0;
         let pairs = [
             (OverflowMode::Show, OverflowMode::Hide),
             (OverflowMode::Hide, OverflowMode::Show),
@@ -1718,7 +2406,7 @@ mod tests {
                 row.tick(t);
                 let painted = painted_entries(&row);
                 let label = format!("{from:?}->{to:?} t={t}");
-                assert_disjoint_boxes(&painted, icon, &label);
+                assert_painted_layout(&row, icon, &label);
                 let (min, band_len) = band_bounds(&painted, icon);
                 let scene_input = BandScene {
                     config: &config,
@@ -1731,7 +2419,7 @@ mod tests {
                     break;
                 }
                 t = row.next_deadline_ms(t).expect("transition frame deadline");
-                assert!(t <= 2_000.0);
+                assert!(t <= settle_limit_ms);
             }
             let mut fresh = DockRow::with_applets(
                 config.clone(),

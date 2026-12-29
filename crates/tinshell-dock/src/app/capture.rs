@@ -102,6 +102,9 @@ impl DockApp {
         CaptureOutcome::Pending { file, video }
     }
     pub(crate) fn sync_capture_visibility(&mut self, now_ms: f64) {
+        if self.pending_hide_show.is_some() || self.row.is_hide_show_transitioning() {
+            self.interrupt_hide_show(now_ms);
+        }
         let visible = self.typed_config.screengrab.show_dock || !self.capture_active;
         self.row.set_dock_visible(visible, now_ms);
         self.router.set_ghosted(!visible, now_ms);

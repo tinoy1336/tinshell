@@ -2008,7 +2008,11 @@ Dock and applets:
   step actions use the same `panel_open` guard, capture still and video steps
   switch the menu mode without closing it, reselecting the active mode closes
   through `close_menu`, and settings step 3 closes through `close_menu`;
-  overflow mode steps stay open while move mode animates the panel closed. Escape or corner cancel,
+  overflow mode steps stay open while move mode animates the panel closed;
+  selecting Show from Hide queues the hide->show transition without force-closing
+  the overflow panel or revealing fan; it waits for the user's normal close path
+  to settle the overflow applet before movement and input blocking begin.
+  Escape or corner cancel,
   touch or tablet auto-close, leave grace and applet switching run the same
   cubic ease-in close timeline. Deactivating a tablet-mode applet while overflow
   is revealed defers its removal so currently visible entries keep their
@@ -2141,10 +2145,62 @@ Dock and applets:
   same way. The greeter shared engine paints the same models and ring layers;
   media progress rings and clock notch layers keep their direct and cross-fade
   drawing where values stay present.
-- Overflow mode changes end an active reveal session. Fan-out entries fade out
-  in place and queue their appear at the new layout slot after staying entries
-  and the overflow icon glide, so mode switches never cross painted applets or
-  wait on the overflow idle collapse timer.
+- Overflow mode changes other than Hide -> Show end an active reveal session.
+  Fan-out entries fade out in place and queue their appear at the new layout
+  slot after staying entries and the overflow icon glide, so those mode
+  switches never cross painted applets or wait on the overflow idle collapse
+  timer. Hide -> Show has a dedicated transition instead: the request persists
+  `overflowMode: show` immediately. If the overflow panel or hide reveal fan is
+  open or animating, the request waits while the dock stays interactive so the
+  user's normal close path (Escape, corner cancel, outside press, panel toggle
+  or close, auto-close) closes and settles the overflow applet; no forced
+  panel close or fan collapse runs. If the overflow applet is already closed
+  and settled, motion starts immediately. When motion starts, input is blocked
+  on the pill, menu and corner layers, hover, touch, panel and overflow
+  deadlines clear, and the pill a-edge and overflow grow toward the settled
+  show a-edge with an ease-out cubic curve over the hide->show phase duration
+  (skipped when the distance is zero), with the b-edge fixed at the hide pill
+  b-edge and the grown empty area painted as the pill backdrop. Overflow then
+  sweeps toward its trailing show slot with an ease-out quartic curve; applets
+  in settled show order (configured order excluding disabled and
+  tablet-deactivated entries) become visible at their final slot at
+  `appear = 1.0` with no fade on the first frame where the overflow disc's
+  a-side edge passes each slot. The overflow applet paints on top as an
+  occluding moon: each applet renders unclipped into an isolated group and the
+  group's paint is masked to the complement of the overflow disc circle
+  (`icon_size / 2` centred on the overflow box). No applet pixels or slot
+  lift-hole paint inside the disc; the backdrop subtracts each slot hole as a
+  union so overlapping eclipse slots cannot toggle an even-odd fill back on.
+  Glyph antialias and placement stay those of the unmasked applet, and the
+  uncovered crescent grows as the disc sweeps on. The dock and the greeter's
+  shared strip painter both draw through this `DockScene` path. The pill b-edge stays
+  fixed until overflow reaches it, then expands flush with overflow to the show
+  b-edge; overflow takes the trailing slot and the dock becomes interactive on
+  the final flush frame with no synthetic activation. Phase durations are
+  `timing.pillAnim` per phase through the `HIDE_SHOW_EVAL_SPEED_FACTOR`
+  constant in `crates/tinshell-dock/src/row.rs`, currently 1.0.
+  Direction `a` is the row start side and `b` the row end side derived from
+  live `DockGeometry`, so horizontal and vertical placements and screen
+  rotation need no hardcoded axes. Selecting another mode while a Show request
+  is queued cancels the queued request and applies that mode. An interruption
+  (config reload, output rotation or resize, dock hide, tablet deactivation
+  change, capture change, debug or IPC request) settles immediately to the
+  show layout and clears the request and block.
+  Regression tests:
+  `tinshell-dock/src/row/tests.rs::hide_to_show_grows_pill_a_then_sweeps_overflow_b_with_crescent_occlusion`,
+  `tinshell-dock/src/row/tests.rs::hide_to_show_zero_distance_phase_skip_and_start_end_alignment`,
+  `tinshell-dock/src/row/tests.rs::hide_to_show_reveals_in_order_under_occluding_disc_and_catches_up_b_edge`,
+  `tinshell-dock/src/row/tests.rs::hide_to_show_blocks_hits_and_handles_orientation_and_interruptions`,
+  `tinshell-dock/src/row/tests.rs::hide_to_show_waits_for_reveal_fan_settle_without_force_close`,
+  `tinshell-dock/src/host/tests.rs::hide_to_show_waiting_queues_until_user_close_then_blocks_input`,
+  `tinshell-dock/src/host/tests.rs::hide_to_show_pending_request_cancels_when_hide_reselected`,
+  `tinshell-dock/src/host/tests.rs::hide_to_show_resize_interrupt_settles_show_and_clears_block`,
+  `tinshell-dock/src/host/tests.rs::hide_to_show_live_paints_only_uncovered_crescent_at_first_reveal_and_halfway`,
+  `tinshell-dock/src/render.rs::hide_to_show_frames_paint_growing_pill_and_crescent_reveal`,
+  `tinshell-dock/src/render.rs::crescent_occluder_masks_applet_progression_at_1x_and_2x`,
+  `tinshell-dock/src/render.rs::hide_to_show_eclipse_mask_draws_only_uncovered_crescent_at_1x_and_2x`
+  and
+  `tinshell-dock/src/render.rs::hide_to_show_crescent_occluder_tracks_disc_at_1x_and_2x`.
 - Move mode uses absolute pointer reconstruction for drag and incremental touch
   motion; position and overflow mode persist in the state store. Pointer and
   touch double presses inside 400 ms cancel move mode; a motion past the drag

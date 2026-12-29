@@ -479,6 +479,11 @@ impl SurfaceRouter {
     /// backdrop renderer so the input band follows the visible capsule.
     fn strip_span(&self, row: &DockRow, config: &DockConfig) -> (f64, f64) {
         let icon_size = config.layout.icon_size;
+        if let Some((start, end)) = row.hide_show_pill_span() {
+            let a = (start - self.band_start).clamp(0.0, self.band_len);
+            let b = (end - self.band_start).clamp(a, self.band_len);
+            return (a, b - a);
+        }
         let mut start = f64::INFINITY;
         let mut end = f64::NEG_INFINITY;
         for entry in row.entries() {
@@ -534,7 +539,7 @@ impl SurfaceRouter {
     }
 
     pub fn hit(&self, row: &DockRow, config: &DockConfig, x: f64, y: f64) -> Option<String> {
-        if self.ghosted {
+        if self.ghosted || row.blocks_interaction() {
             return None;
         }
         for entry in row.entries().iter().rev() {

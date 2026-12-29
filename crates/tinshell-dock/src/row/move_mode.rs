@@ -21,6 +21,9 @@ impl DockRow {
         if self.move_mode {
             return;
         }
+        if self.hide_show.is_some() || self.interaction_blocked {
+            self.settle_to_show_settled();
+        }
         self.move_mode = true;
         self.move_dragging = false;
         self.move_snap_pos = None;

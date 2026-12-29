@@ -343,6 +343,7 @@ impl DockApp {
         self.refresh_output();
     }
     pub fn handle_output_event(&mut self, event: OutputEvent) {
+        let interrupted = self.pending_hide_show.is_some() || self.row.is_hide_show_transitioning();
         match event.change {
             tinshell_app::event::OutputChange::Removed => {
                 self.outputs.remove(&event.output.id);
@@ -353,6 +354,11 @@ impl DockApp {
         }
         self.select_output_if_needed();
         self.refresh_output();
+        if interrupted
+            && (self.pending_hide_show.is_some() || self.row.is_hide_show_transitioning())
+        {
+            self.interrupt_hide_show(self.host_now_ms as f64);
+        }
     }
     fn select_output_if_needed(&mut self) {
         if self
@@ -509,6 +515,9 @@ impl DockApp {
             self.focused_window = None;
         }
         let role = self.window_role(window);
+        if self.row.blocks_interaction() {
+            return Vec::new();
+        }
         let events = self
             .router
             .route_focus(focused && role == Some(DockWindowRole::Pill), now);
@@ -523,6 +532,9 @@ impl DockApp {
         y: f64,
         now: f64,
     ) -> Vec<RouteEvent> {
+        if self.row.blocks_interaction() {
+            return Vec::new();
+        }
         let role = self.window_role(window);
         let source = match runtime_source {
             RuntimeInputSource::Pointer => InputSource::Pointer,
@@ -590,6 +602,9 @@ impl DockApp {
         y: f64,
         now: f64,
     ) -> Vec<RouteEvent> {
+        if self.row.blocks_interaction() {
+            return Vec::new();
+        }
         let role = self.window_role(window);
         if role == Some(DockWindowRole::Pill) {
             match phase {
@@ -664,6 +679,9 @@ impl DockApp {
         modifiers: tinshell_app::KeyModifiers,
         now: f64,
     ) -> Vec<RouteEvent> {
+        if self.row.blocks_interaction() {
+            return Vec::new();
+        }
         if pressed && let Some(keysym) = keysym {
             if self.menu_key_with(keysym, modifiers, utf8) {
                 return Vec::new();

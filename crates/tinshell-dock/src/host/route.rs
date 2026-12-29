@@ -62,6 +62,9 @@ impl DockApp {
     /// Apply routed row events to panel, reveal and clock state, returning the
     /// events for applet consumers.
     pub fn apply_route_events(&mut self, events: Vec<RouteEvent>, now_ms: f64) -> Vec<RouteEvent> {
+        if self.row.blocks_interaction() {
+            return Vec::new();
+        }
         for event in &events {
             match event {
                 RouteEvent::HoverEnter(name) => {
@@ -134,7 +137,7 @@ impl DockApp {
         now_ms: f64,
         toggle: bool,
     ) {
-        if self.row.is_move_mode() {
+        if self.row.is_move_mode() || self.row.blocks_interaction() {
             return;
         }
         if name == APPLET_LOCK_SESSION {
@@ -309,8 +312,33 @@ impl DockApp {
         self.row.end_reveal(now_ms);
         self.refresh_live_samples();
     }
+    fn tablet_deactivation_changed(&self) -> bool {
+        if !self.models.tablet_seeded {
+            return false;
+        }
+        let desired = !self.models.tablet;
+        let workspaces = self.row.deactivated().contains(APPLET_WORKSPACES);
+        let keyboard = self.row.deactivated().contains(APPLET_KEYBOARD);
+        desired != workspaces || desired != keyboard
+    }
     /// Apply live hide/deactivate/attention rules from the applet models.
     pub fn sync_model_visibility(&mut self) -> Vec<RouteEvent> {
+        if self.pending_hide_show.is_some() || self.row.blocks_interaction() {
+            if self.tablet_deactivation_changed() {
+                self.interrupt_hide_show(self.host_now_ms as f64);
+            } else {
+                self.sync_applet_visibility();
+                let now = self.host_now_ms as f64;
+                self.refresh_allocation_band(now, false);
+                if self.row.is_animating() {
+                    self.router
+                        .recompute_band(&self.row, &self.typed_config, now);
+                } else {
+                    let _ = self.router.settle_band(&self.row, &self.typed_config, now);
+                }
+                return Vec::new();
+            }
+        }
         let models = &self.models;
         if models.tablet_seeded {
             let deactivated = !models.tablet;
@@ -371,7 +399,7 @@ impl DockApp {
         self.refresh_live_samples();
         self.router.settle_band(&self.row, &self.typed_config, now)
     }
-    pub(super) fn close_overflow_panel(&mut self, now_ms: f64) {
+    pub(crate) fn close_overflow_panel(&mut self, now_ms: f64) {
         let config = self.typed_config.clone();
         if !self.panel_hub.is_open() {
             self.panel_auto_close
@@ -387,7 +415,7 @@ impl DockApp {
         }
         self.finalize_overflow_close(now_ms);
     }
-    pub(super) fn finalize_overflow_close(&mut self, now_ms: f64) {
+    pub(crate) fn finalize_overflow_close(&mut self, now_ms: f64) {
         if !self.panel_hub.is_open() {
             self.panel_auto_close
                 .set_panel_state(false, PanelOrigin::Pointer, now_ms);

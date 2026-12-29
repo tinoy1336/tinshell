@@ -15,12 +15,18 @@ pub const DIAL_APPLETS: [&str; 3] = [APPLET_BATTERY, APPLET_VOLUME, APPLET_BRIGH
 
 const EASE_OUT_CUBIC: u8 = 1;
 const EASE_CUBIC_IN: u8 = 2;
+const EASE_OUT_QUARTIC: u8 = 3;
+
+/// Multiplier applied to hide -> show phase durations. 1.0 uses
+/// `timing.pillAnim` per phase.
+pub(crate) const HIDE_SHOW_EVAL_SPEED_FACTOR: f64 = 1.0;
 
 fn ease_by(kind: u8, t: f64) -> f64 {
     let t = t.clamp(0.0, 1.0);
     match kind {
         EASE_OUT_CUBIC => 1.0 - (1.0 - t).powi(3),
         EASE_CUBIC_IN => t * t * t,
+        EASE_OUT_QUARTIC => 1.0 - (1.0 - t).powi(4),
         _ => {
             if t < 0.5 {
                 2.0 * t * t
@@ -140,6 +146,8 @@ pub struct DockRow {
     attention: BTreeMap<String, bool>,
     entry_anims: BTreeMap<String, EntryAnim>,
     caret_anim: Option<CaretAnim>,
+    hide_show: Option<hide_show::HideShowTransition>,
+    interaction_blocked: bool,
 }
 
 /// Whether a row carries the dock overflow control or is a plain strip.
@@ -292,6 +300,8 @@ impl DockRow {
             attention: BTreeMap::new(),
             entry_anims: BTreeMap::new(),
             caret_anim: None,
+            hide_show: None,
+            interaction_blocked: false,
         }
     }
     pub fn config(&self) -> &DockConfig {
@@ -330,6 +340,7 @@ impl DockRow {
             || !self.pending_appear.is_empty()
             || self.caret_anim.is_some()
             || self.fly_to.is_some()
+            || self.hide_show.is_some()
     }
     /// Row span of the final layout for the current mode.
     pub fn target_band(&self, icon_size: f64) -> Option<(f64, f64)> {
@@ -431,11 +442,16 @@ impl DockRow {
         let layout_changed = config.layout != self.config.layout;
         self.config = config;
         if layout_changed {
+            let interrupted = self.hide_show.is_some() || self.interaction_blocked;
             let position = self.geometry.position.clone();
             self.geometry = dock_geometry(&position, &self.config.layout);
             self.caret_angles = overflow_caret_angles(&self.geometry);
             if self.laid_out {
-                self.initial_layout();
+                if interrupted {
+                    self.settle_to_show_settled();
+                } else {
+                    self.initial_layout();
+                }
             }
         }
     }
@@ -446,6 +462,11 @@ impl DockRow {
             if self.move_mode {
                 self.reset_move_for_screen();
             } else {
+                let interrupted = self.hide_show.is_some() || self.interaction_blocked;
+                if interrupted {
+                    self.settle_to_show_settled();
+                    return;
+                }
                 if self.is_animating() || self.revealing {
                     self.finish_animations();
                     self.entry_anims.clear();
@@ -764,6 +785,9 @@ impl DockRow {
         if previous == deactivated {
             return;
         }
+        if self.hide_show.is_some() || self.interaction_blocked {
+            self.settle_to_show_settled();
+        }
         let prev_effective = self.effective_hidden(name);
         if deactivated {
             self.deactivated.insert(name.to_string());
@@ -869,7 +893,11 @@ impl DockRow {
         self.refresh_session(now_ms);
     }
     pub fn note_interaction(&mut self, name: &str, now_ms: f64) {
-        if !self.revealed || self.move_mode || !self.effective_hidden(name) {
+        if !self.revealed
+            || self.move_mode
+            || self.blocks_interaction()
+            || !self.effective_hidden(name)
+        {
             return;
         }
         self.refresh_session(now_ms);
@@ -894,6 +922,7 @@ impl DockRow {
         self.last_now_ms = now_ms;
         self.advance_fly(now_ms);
         self.advance_animations(now_ms);
+        self.advance_hide_show_transition(now_ms);
         if let Some(deadline) = self.move_exit_deadline_ms
             && now_ms >= deadline
             && self.move_mode
@@ -945,6 +974,9 @@ impl DockRow {
         self.attention.insert(name.to_string(), active);
     }
     pub fn set_dock_visible(&mut self, visible: bool, now_ms: f64) {
+        if self.hide_show.is_some() || self.interaction_blocked {
+            self.settle_to_show_settled();
+        }
         if self.dock_visible == visible {
             return;
         }
@@ -1018,6 +1050,10 @@ impl DockRow {
         let caret_frame = self.caret_anim.and_then(|anim| {
             crate::live::frame_deadline_ms(anim.start_ms, anim.dur_ms, now_ms, framerate)
         });
+        let hide_show_frame = self
+            .hide_show
+            .as_ref()
+            .and_then(|transition| transition.next_deadline_ms(now_ms, framerate));
         [
             self.collapse_deadline_ms,
             self.move_exit_deadline_ms,
@@ -1028,6 +1064,7 @@ impl DockRow {
             fly_frame,
             anim_frame,
             caret_frame,
+            hide_show_frame,
         ]
         .into_iter()
         .flatten()
@@ -1083,6 +1120,7 @@ impl DockRow {
     }
 }
 
+mod hide_show;
 mod move_mode;
 mod reveal;
 

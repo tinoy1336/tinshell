@@ -94,7 +94,7 @@ impl DockRow {
     /// transition: departing and arriving applets glide between dock slots and
     /// the parked overflow slot while fading, and staying entries glide to slots.
     pub(super) fn reconcile_visibility(&mut self) {
-        if !self.laid_out || self.move_mode {
+        if !self.laid_out || self.move_mode || self.blocks_interaction() {
             return;
         }
         if !self.dock_visible {
@@ -291,7 +291,7 @@ impl DockRow {
         true
     }
     pub(super) fn apply_visibility_change(&mut self, name: &str, now_hidden: bool) {
-        if self.move_mode {
+        if self.move_mode || self.blocks_interaction() {
             return;
         }
         if now_hidden {
@@ -315,7 +315,7 @@ impl DockRow {
         self.reconcile_visibility();
     }
     pub(super) fn apply_pending_visible(&mut self) {
-        if self.move_mode || self.pending_visible.is_empty() {
+        if self.move_mode || self.blocks_interaction() || self.pending_visible.is_empty() {
             return;
         }
         let names: Vec<String> = self.pending_visible.iter().cloned().collect();
@@ -327,7 +327,7 @@ impl DockRow {
         }
     }
     pub fn refresh_session(&mut self, now_ms: f64) {
-        if self.move_mode {
+        if self.move_mode || self.blocks_interaction() {
             return;
         }
         self.collapse_deadline_ms = None;
@@ -337,7 +337,7 @@ impl DockRow {
         self.collapse_deadline_ms = Some(now_ms + self.config.timing.overflow_idle.max(0.0));
     }
     pub fn begin_reveal(&mut self, now_ms: f64) -> bool {
-        if self.revealed || !self.dock_visible {
+        if self.revealed || !self.dock_visible || self.blocks_interaction() {
             return false;
         }
         if self.is_animating() || self.revealing {
@@ -382,6 +382,9 @@ impl DockRow {
     /// Finish any running layout animation immediately and park entries hidden
     /// by the current mode at their final offsets.
     pub fn settle_animations(&mut self) {
+        if self.hide_show.is_some() || self.interaction_blocked {
+            self.finish_hide_show_layout();
+        }
         self.finish_animations();
         self.entry_anims.clear();
         self.pending_appear.clear();
@@ -769,10 +772,23 @@ impl DockRow {
         }
     }
     pub fn set_mode(&mut self, mode: OverflowMode, now_ms: f64) {
+        if self.hide_show.is_some() || self.interaction_blocked {
+            self.settle_to_show_settled();
+        }
         if self.mode == mode {
             return;
         }
         let previous_mode = self.mode;
+        if previous_mode == OverflowMode::Hide
+            && mode == OverflowMode::Show
+            && !self.strip
+            && self.include_overflow
+            && self.laid_out
+            && !self.move_mode
+        {
+            self.begin_hide_show_transition(now_ms);
+            return;
+        }
         let previous: BTreeMap<String, bool> = self
             .applets
             .iter()

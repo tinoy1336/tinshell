@@ -32,6 +32,11 @@ impl DockApp {
         self.router.ghosted.hash(&mut hasher);
         self.row.is_move_mode().hash(&mut hasher);
         self.row.is_revealed().hash(&mut hasher);
+        self.row.blocks_interaction().hash(&mut hasher);
+        if let Some((start, end)) = self.row.hide_show_pill_span() {
+            hash_f64(&mut hasher, start);
+            hash_f64(&mut hasher, end);
+        }
         let (x_margin, y_margin) = self.row.free_margins();
         hash_f64(&mut hasher, x_margin);
         hash_f64(&mut hasher, y_margin);
@@ -135,6 +140,11 @@ impl DockApp {
         }
         self.row.is_move_mode().hash(&mut hasher);
         self.row.is_revealed().hash(&mut hasher);
+        self.row.blocks_interaction().hash(&mut hasher);
+        if let Some((start, end)) = self.row.hide_show_pill_span() {
+            hash_f64(&mut hasher, start);
+            hash_f64(&mut hasher, end);
+        }
         self.live.panel.closing.hash(&mut hasher);
         for (name, growth) in self.live.panel_growths() {
             name.hash(&mut hasher);

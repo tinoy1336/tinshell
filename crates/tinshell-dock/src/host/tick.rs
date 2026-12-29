@@ -177,6 +177,7 @@ impl DockApp {
         let action = self.row.tick(now);
         let row_changed = !matches!(action, RowAction::None);
         self.apply_row_action(action, now);
+        self.advance_pending_hide_show(now);
         self.update_clock_readouts(now_ms);
         let settled = self.sync_model_visibility();
         self.apply_route_events(settled, now);

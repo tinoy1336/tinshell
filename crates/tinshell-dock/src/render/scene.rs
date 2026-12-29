@@ -113,6 +113,13 @@ impl AppletSample {
     }
 }
 
+/// Overflow disc masking applet paint during a crescent reveal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RevealOccluder {
+    /// Surface-local row-axis slot of the overflow applet's disc.
+    pub slot: f64,
+}
+
 /// One entry of a dock render in surface-local row coordinates.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneEntry {
@@ -139,6 +146,8 @@ pub struct DockScene<'a> {
     pub caret_angle: f64,
     pub samples: &'a BTreeMap<String, AppletSample>,
     pub opacity: f64,
+    pub pill_span: Option<(f64, f64)>,
+    pub reveal_occluder: Option<RevealOccluder>,
 }
 
 impl<'a> DockScene<'a> {
@@ -158,6 +167,10 @@ impl<'a> DockScene<'a> {
             }
             min = min.min(entry.slot);
             max = max.max(entry.slot + icon_size);
+        }
+        if let Some((start, end)) = row.hide_show_pill_span() {
+            min = min.min(start);
+            max = max.max(end);
         }
         let (band_start, band_len) = if min.is_finite() {
             (min, max - min)
@@ -195,6 +208,14 @@ impl<'a> DockScene<'a> {
             Axis::Y => (band_len, pill_height),
             Axis::X => (pill_height, band_len),
         };
+        let pill_span = row.hide_show_pill_span().map(|(start, end)| {
+            let a = (start - band_start).clamp(0.0, band_len);
+            let b = (end - band_start).clamp(a, band_len);
+            (a, b)
+        });
+        let reveal_occluder = row.hide_show_occluder_slot().map(|slot| RevealOccluder {
+            slot: slot - band_start,
+        });
         Self {
             config,
             geometry: row.geometry(),
@@ -208,6 +229,8 @@ impl<'a> DockScene<'a> {
             caret_angle: row.overflow_caret_rot(),
             samples,
             opacity: 1.0,
+            pill_span,
+            reveal_occluder,
         }
     }
 
@@ -245,6 +268,8 @@ impl<'a> DockScene<'a> {
             caret_angle: crate::layout::overflow_caret_angles(geometry).0,
             samples,
             opacity: 1.0,
+            pill_span: None,
+            reveal_occluder: None,
         }
     }
 }
