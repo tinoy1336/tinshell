@@ -1,8 +1,8 @@
 # tinshell
 
 tinshell is a Hyprland desktop shell written in Rust. Its windows are Wayland
-layer-shell surfaces and XDG windows drawn with Cairo and Pango. The tree has
-no GTK or AGS dependency.
+layer-shell surfaces and XDG windows drawn with Cairo and Pango. The tree uses
+no GTK widgets, CSS or AGS; `libgtk-4` is linked only to rasterize SVG icons.
 
 The workspace builds the shell, its apps and the greetd login and session-lock
 screens from one set of crates. A resident shell process hosts the apps on an
@@ -39,8 +39,8 @@ behaviour contract.
 
 The installer targets Arch or EndeavourOS. `scripts/install-packages.sh`
 installs the system packages, including Rust, Cairo, Pango, GStreamer, GTK 4
-for the reference path, greetd and the compositor tools; `--dry-run` prints the
-list.
+for SVG icon rasterization and the reference path, greetd and the compositor
+tools; `--dry-run` prints the list.
 
 Build all release binaries and write the source stamp:
 

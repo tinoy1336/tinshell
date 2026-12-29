@@ -13,7 +13,8 @@ The codebase has one runtime shape in production and one development shape:
   set and runtime crates.
 
 All binaries and scripts are built from the workspace at the repository root.
-The project does not depend on GTK or AGS.
+No GTK widgets, CSS or AGS are used. `tinshell-ui` links `libgtk-4` through raw
+FFI to rasterize SVG icons with `GtkSvg` and Gsk, falling back to `librsvg`.
 
 ## Architecture
 
@@ -44,8 +45,10 @@ The UI is custom Rust on Wayland and layer-shell with Cairo and Pango drawing.
   background thread, and an eligible image arriving before warm-up completes
   falls back to Cairo. Any unsupported matrix, format, size or adapter, and any
   init, shader or device error, falls back to Cairo.
-- GTK CSS, GTK widget layout and `GSK_RENDERER=gl` are not used. The Rust layout
-  and style engine reproduces the measured geometry, colours, text metrics and
+- GTK CSS, GTK widget layout and `GSK_RENDERER=gl` are not used. `tinshell-ui::icon`
+  links `libgtk-4` through raw FFI to rasterize SVG icons with `GtkSvg` and Gsk
+  render nodes, falling back to `librsvg` without a display. The Rust layout and
+  style engine reproduces the measured geometry, colours, text metrics and
   decorations of every surface.
 - Probes stay off the active workspace, use isolated environment directories and
   distinct names, and are cleaned up by exact process id.
