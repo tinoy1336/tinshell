@@ -81,7 +81,7 @@ paths, names or machine state.
 | Crate | Contract |
 | --- | --- |
 | `tinshell-paths` | XDG path resolution for config, state, data, cache, runtime and machine paths. Production paths use the installed locations; `TINSHELL_DEV=1` requires isolated XDG directories or `TINSHELL_*` overrides. Internal runtime files use `v2-` names while developing. |
-| `tinshell-fs` | Atomic file replacement through a temporary file in the same directory and a rename. |
+| `tinshell-fs` | Atomic file replacement through a unique `/dev/urandom`-suffixed temporary file in the same directory created with `create_new(true)` and `O_NOFOLLOW`, synced with `sync_all`, renamed into place and cleaned up on failure. `write_atomic` preserves an existing regular file's mode and defaults new files to `0o644`; `write_atomic_with`, `write_atomic_with_mode` and `AtomicWriteOptions` take an explicit mode or `ExistingTarget::RegularFileOnly` to refuse an existing symlink or non-regular target. Rename replaces any existing entry without following it, and the parent directory sync is best-effort. |
 | `tinshell-config` | Schema-driven config store: draft-07 subset, closed and open roots, tier lookup, lenient initial load, atomic reload validation, save reconciliation against the file on disk, dotted paths and CLI coercion. |
 | `tinshell-state` | Versioned per-app `state.json` store with key validators, dropping invalid values on load and rejecting invalid values on set. |
 | `tinshell-theme` | Token values and palette parsing: derives every colour and geometry token from the pinned palette document, checks carrier records and pin digests, and maps drift, pin mismatch and render failure to exit codes 1 and 2. |
@@ -89,12 +89,12 @@ paths, names or machine state.
 | `tinshell-window` | Production and development layer namespaces and app ids, layer-surface descriptors, anchors, keyboard modes, margins, input and blur regions, floating size rules, session-lock and input-panel descriptors, and the shared `AxisSource` and `KeyModifiers` input value types. |
 | `tinshell-log` | Tagged log lines with stderr, append-only file and tee sinks, best-effort `log_to`, and debug switch parsing. |
 | `tinshell-ipc` | Length-prefixed JSON request and reply frames, versioned calls, structured error categories, exit-code rules, typed applets frames and envelopes, route map parsing and routing decisions. |
-| `tinshell-services` | External service names for production and development, notification, portal file-chooser and polkit client traits, the XDG portal FileChooser frontend session-bus client, PAM authentication through system libpam, greetd framing and client, the `Authenticator` interface, Hyprland command and event socket protocols, the shared media preview store and systemd user unit command builders. |
+| `tinshell-services` | External service names for production and development, notification, portal file-chooser and polkit client traits, the XDG portal FileChooser frontend session-bus client, the fallible strict D-Bus codec, PAM authentication through system libpam with the uid-based `auth::{current_uid, user_name_for_uid, current_user_name}` helpers, greetd framing and client, the `Authenticator` interface, Hyprland command and event socket protocols, the shared media preview store and systemd user unit command builders. |
 | `tinshell-slice` | Dock pill with the clock applet, dock menu, floating card shell and header, deterministic Cairo/Pango PNG renders and an isolated Wayland host entry for development. |
-| `tinshell-app` | Shared app runtime: calloop event loop, timer scheduling, service event channel, command registry over the IPC protocol, shared `config get\|set\|reload\|all` handlers, IPC listener and request bridge, deployment identity and paths, Wayland layer-shell, XDG card and session-lock window hosting through `tinshell-window`, the `bridge` window attach and present API, the lazy app lifecycle, shared `mime` guessing with one Gio FFI helper, `localtime` TZif parsing with a file-stamp cache, and shared `md5` and `base64` helpers. |
+| `tinshell-app` | Shared app runtime: calloop event loop, timer scheduling, service event channel, command registry over the IPC protocol, shared `config get\|set\|reload\|all` handlers, IPC listener and request bridge, deployment identity and paths, Wayland layer-shell, XDG card and session-lock window hosting through `tinshell-window`, the `bridge` window attach and present API, the lazy app lifecycle, shared `mime` guessing with one Gio FFI helper, `localtime` TZif parsing with a file-stamp cache and shared wall-clock `now_ms`, and shared `md5` and `base64` helpers. |
 | `tinshell-ui` | Shared Cairo/Pango widget toolkit: logical geometry and row/column layout, hit regions, hover/focus/press/scroll/key input routing, text and icon drawing (including shared SVG theme lookup and rendering), bounded decoded-image surface cache, buttons, rows, scrolling lists, menus, text input editing, popup placement, the card window framework and deterministic headless PNG rendering. |
 | `tinshell-cli` | Binaries, host, mode, router, boot, rules, palette, emoji and greeter entry points. |
-| `tinshell-applets` | Applet contract, one module file per applet in `src/applets/`, one OS-domain file per domain in `src/domains/`, backend dispatch and applets socket frame handler. |
+| `tinshell-applets` | Applet contract, one module file per applet in `src/applets/`, one OS-domain file per domain in `src/domains/`, backend dispatch, allowlisted applets socket frame handler and poison-recovering `AsyncProbe`. |
 | `tinshell-notes` | Open-root config, session state (`notes`, `closed`, `named`), per-note history, note windows, storage cap prune, restore and `notes` commands. |
 | `tinshell-files` | Closed-root config, hidden-filter state, browser windows, directory listing and sort, preview pane, mkdir, rename, trash, reveal and `files` commands. |
 | `tinshell-annotate` | Open-root config, colour history state, tool and stroke model, editor windows, export to suffixed PNG, clipboard copy and `annotate` commands. |
@@ -105,9 +105,9 @@ paths, names or machine state.
 | `tinshell-notifications` | Notification daemon, popups, centre, config, DND state, live stack and history, inhibitor set and command routes. |
 | `tinshell-clipboard` | Clipboard capture loop, storage, thumbnails, picker window, config and strict command argument rules. |
 | `tinshell-keyboard` | Keyboard config with `enabled` default false, layout and show-mode state, startup gate, on-screen keyboard window, key repeat and injection, command routes. |
-| `tinshell-promptd` | Closed empty config schema, prompt payload models, dialog window for all prompt kinds, PAM password validation and command routes. |
-| `tinshell-polkit` | Polkit agent registration and helper socket conversation, `unix-session` subject replies, command routes and service names. |
-| `tinshell-portal` | Portal FileChooser implementation, option model, deferred D-Bus replies, chooser window and command routes. |
+| `tinshell-promptd` | Closed empty config schema, prompt payload models, dialog window for all prompt kinds, owner-only runtime approval-password files, PAM password validation for the process uid and command routes. |
+| `tinshell-polkit` | Polkit agent registration and helper socket conversation, checked bus framing, `unix-session` subject replies, command routes and service names. |
+| `tinshell-portal` | Portal FileChooser implementation, option model, save-name validation, deferred D-Bus replies, chooser window and command routes. |
 
 ### Shared app runtime
 
@@ -118,8 +118,10 @@ paths, names or machine state.
   the app default and never collide with production names.
 - `tinshell_app::mime` owns `guess_mime` and the single `gio_content_type` FFI
   helper used by Files and Portal. `tinshell_app::localtime` owns the unified
-  TZif parser and the file-stamp offset cache shared by Files, Notes, Portal and
-  the dock clock. `tinshell_app::md5::md5_hex` and `tinshell_app::base64`
+  TZif parser, the file-stamp offset cache shared by Files, Notes, Portal and the
+  dock clock, and the shared wall-clock millisecond helper `now_ms()` used by
+  notifications, clipboard, notes, launcher and host frame logging.
+  `tinshell_app::md5::md5_hex` and `tinshell_app::base64`
   (`encode`, `decode`, `decode_text`) back clipboard hashes, launcher bangs,
   note/file prompt payloads and promptd/polkit tokens.
 - `tinshell_app::session` carries the shared `workspace_focus_dispatch`,
@@ -638,7 +640,8 @@ whole reload and leaves the live config untouched.
   `<username>.json` carrying `{"fit":"crop|fit|stretch|no"}`; the directory is
   `2775` with group `tinshell-greeter`, and both the greeter and session users
   are in that group. `wallpapers apply`, `next`, `set` and `fit` publish the
-  session user's copy atomically, `unset` removes it, and `apply-greeter`
+  session user's copy atomically through `write_atomic_with_mode` at mode
+  `0o644` for both image and fit sidecar, `unset` removes it, and `apply-greeter`
   prefers the user copy before falling back to `wallpaper.png`.
 - `/etc/greetd/config.toml`, `/etc/greetd/greeter.lua` and `/etc/pam.d/greetd`
   are always replaced from templates with the superseded md5 reported.
@@ -750,11 +753,30 @@ whole reload and leaves the live config untouched.
   0660, directory mode 2750; `AppletsServer` accepts requests on a background
   thread and the dock poll hook serves them on the owning backend thread. The
   socket accepts only the typed framing, denies unauthenticated and wrong-member
-  access, and fails closed on an unresolved member. Group peers read allowed
-  domains, `fs` user files and stores are denied, mutators are owner-only except
-  brightness write. The greeter reaches session domains through `RemoteDomain`,
-  so lock/preview share the user owner path while login reads MPRIS but gets
-  owner-only action denials that surface as strip errors.
+  access, and fails closed on an unresolved member. Group peers are limited to
+  the explicit `GROUP_ALLOWED_MEMBERS` allowlist, and every unlisted
+  domain/member pair is owner-only by construction. `fs`, `screengrab` and
+  `screengrab-naming` are never exposed, brightness write
+  (`setScreenBrightness`) is the explicit mutating exception, and keyboard
+  `setShowMode`/`nextLayout` and store mutators stay owner-only. The greeter
+  reaches session domains through `RemoteDomain`, so lock/preview share the
+  user owner path while login reads MPRIS but gets owner-only action denials
+  that surface as strip errors.
+
+### D-Bus codecs
+
+- `tinshell-services::dbus` decodes untrusted wire bytes through fallible
+  helpers: checked lengths and alignment, a 128 MiB message cap, valid
+  endianness, protocol version 1, valid message types, non-zero serials, strict
+  UTF-8 NUL-terminated strings, boolean values of 0 or 1, signature nesting
+  limited to 32 with non-empty structs and basic dict keys, array elements
+  bounded to the declared byte length, exact header-field bounds with duplicate
+  or zero codes and value-type checks, and no trailing body bytes. Malformed
+  frames return `DbusError::Protocol` without panicking.
+- `tinshell-polkit` bus framing uses checked arithmetic and reports malformed
+  fixed headers as `io::ErrorKind::InvalidData`.
+- Both crates carry deterministic malformed-frame regression corpora in their
+  unit tests.
 
 ### Systemd units and installed files
 
@@ -804,13 +826,13 @@ whole reload and leaves the live config untouched.
 | `scripts/hypr-rules.json`, `gen-hypr-rules.py`, `gen-hypr-rules.sh`, `check-hypr-rules.sh` | Hyprland rule and bind data, renderer and stale check. |
 | `scripts/lib/deploy-config.sh`, `lib/common.sh`, `lib/install.sh`, `lib/tinshell-bin.sh`, `lib/palette_pin_check.py` | Template rendering, binary lookup, install helpers and deploy rules. |
 | `scripts/install-user.sh`, `install-root.sh`, `install-greeter.sh`, `install-boot-splash.sh`, `install-packages.sh` | Idempotent install steps invoked in order by `setup.sh`; root and greeter install preflight stamps, PAM and boot prerequisites before writing. |
-| `scripts/switchover.sh`, `snapshot.py` | Reversible installed-file switchover. `plan` lists targets, `apply` preflights root install then snapshots and installs, `rollback` restores files, symlinks, modes, mtimes and created-directory state from the manifest. |
+| `scripts/switchover.sh`, `snapshot.py` | Reversible installed-file switchover. `plan` lists targets, `apply` preflights root install then snapshots and installs, `rollback` restores files, symlinks, modes, mtimes and created-directory state from the manifest. `snapshot.py restore` requires the trusted `--path` target allowlist and `--link-root` roots for absolute symlinks; it validates backup-directory, manifest and blob ownership, permissions, regular-file and no-symlink status, entry, blob and created-directory containment, symlink targets and file modes before any write or delete. Snapshot creation writes owner-only blobs and manifest with `O_EXCL\|O_NOFOLLOW` and refuses symlinked backup paths. |
 | `scripts/dev-env.sh` | Runs a command with `TINSHELL_DEV=1`, isolated XDG directories, distinct instance name, isolated crash and debug logs, and the tree route map. |
 | `scripts/build-all.sh`, `build_stamp.py`, `check-builds.sh`, `check-scripts.sh`, `check-paths.py` | Build, source stamp, binary and path gates. |
 | `scripts/palette/pin.json`, `check-palette.sh`, `check-emoji.sh`, `check-boot-splash.sh` | Pinned palette inputs and external-data gates. |
 | `scripts/boot-splash/` | C boot splash source and `tinshell-boot-refresh` build step. |
 | `scripts/greeter/templates/` | Greetd config, greeter compositor config, handoff script, PAM stack and lock launcher. |
-| `scripts/tests/run.sh`, `test_scripts.sh`, `test_rules.py`, `test_tools.py`, `test_perf.py` | Static, dry-run and unit checks. |
+| `scripts/tests/run.sh`, `test_scripts.sh`, `test_rules.py`, `test_tools.py`, `test_perf.py` | Static, dry-run and unit checks, including hostile snapshot manifest coverage in `test_tools.py`. |
 
 ### Hyprland fragments
 
@@ -916,6 +938,24 @@ exists.
   every blob digest, restores file content, mode and mtime and symlink target
   and mtime, and removes empty created directories deepest-first while keeping
   pre-existing directories, non-empty created directories and unrelated files.
+  `snapshot.py restore` accepts only explicit `--path` targets and `--link-root`
+  prefixes for absolute symlink targets. Before any restore write or delete it
+  checks that manifest entry paths are normalized absolute paths in the
+  allowlist with no duplicates, backup names match `^[0-9]{4}\.blob$`, the
+  backup directory, manifest and blobs are owned by the invoking euid without
+  group or world write permission or symlink path components, `mtime_ns` is a
+  bounded non-negative integer, file modes exclude setuid, setgid and sticky
+  bits and group/world write bits are cleared before `chmod`, symlink targets
+  are relative without `..` or absolute under a `--link-root`, and
+  `created_dirs` are normalized
+  absolute paths, not `/` or an allowed target, and strict ancestors of a
+  validated entry. Restore removes only validated directories and skips
+  symlinks and non-directories; creation secures new backup directories to
+  `0700` and writes blobs and manifest owner-only (`0600`) with
+  `O_EXCL|O_NOFOLLOW`. Retired `shell-mem-probe` is not an install or
+  switchover target; an existing `~/.local/bin/shell-mem-probe` is left
+  untouched by apply and rollback, and `tinshell-perf probe` owns sampling with
+  the `SHELL_MEM_PROBE_*` and `shell-mem.tsv` contract.
   `--dry-run` writes nothing.
 - `TINSHELL_SYSROOT` prefixes machine paths in root install checks; it is for
   staging only.
@@ -926,7 +966,9 @@ exists.
 
 - Legacy keys migrate where listed above and are pruned so reload succeeds.
   Unknown paths in a closed schema answer an unknown path error and change
-  nothing.
+  nothing. `ConfigStore::delete_live` and `set_dotted_path` return `false` for
+  missing or non-object intermediate segments; the shipped schema and defaults
+  `.expect`s in `app_config!` remain compile-time asset invariants.
 
 ### Lazy apps
 
@@ -999,10 +1041,14 @@ exists.
   before PNG, and stores images and 96 px thumbnails. Thumbnails downsample
   through the Cairo good filter on premultiplied ARGB32 preserving transparent
   areas; a `thumbs/.version` marker (version 2) invalidates older thumbnails and
-  regenerates them from stored blobs on mount. Picker `draw_thumbnail` clips the
-  pattern paint to the fitted aspect rectangle after scaling, so letterboxed
-  rows and columns show the row backdrop instead of padded edge pixels, and
-  transparent thumbnail areas show the row background. Development deployments
+  regenerates them from stored blobs on mount. Cached thumbnail PNGs and the
+  `thumbs/.version` cache marker are written through the shared `tinshell-fs`
+  atomic writer; an existing symlink at either cache path is replaced by the
+  rename without following it, and a marker write failure is best-effort.
+  Picker `draw_thumbnail` clips the pattern paint to the fitted aspect
+  rectangle after scaling, so letterboxed rows and columns show the row
+  backdrop instead of padded edge pixels, and transparent thumbnail areas show
+  the row background. Development deployments
   disable live capture and selection writes before any tool spawn. Watcher lines
   wake the host through the wake notifier; idle capture keeps a 2 s store
   revalidation deadline and a 1 s watcher respawn deadline. The poll hook serves
@@ -1076,10 +1122,13 @@ exists.
   with `auth-failed` and the attempt count. Validation uses libpam on the
   `astal-auth` service with authenticate-only flow (`pam_authenticate`, no
   account stage), matching the auth-only stack; greetd login keeps its account
-  stage and the lock screen skips it for `astal-auth`. The 8 s validation
-  timeout stays, a result arriving at the deadline wins, and a late result from
-  a timed-out attempt is discarded after retry. A successful validation locks
-  the window with a spinner and resets state on next placement.
+  stage and the lock screen skips it for `astal-auth`. Validation resolves the
+  account name from the kernel uid through
+  `tinshell_services::auth::current_user_name()` (`getuid`/`getpwuid_r`);
+  `USER` and `LOGNAME` are ignored. The 8 s validation timeout stays, a result
+  arriving at the deadline wins, and a late result from a timed-out attempt is
+  discarded after retry. A successful validation locks the window with a
+  spinner and resets state on next placement.
 - Dialog layout and rendered frames are cached by geometry and visual
   fingerprint. Deadlines request a redraw only while a visible dialog's visual
   state differs from the last render, not on 16 ms worker polls. Window event
@@ -1089,11 +1138,20 @@ exists.
   -n -v`. Cache mode hides password and commits directly. The final cache
   re-check locks the dialog and blocks Escape. Caller-provided approve payload
   `error` renders as visible error text and clears between dialogs. Cancel
-  returns `error: cancelled` or the approve cancel object. The password file is
-  mode 0600 with trailing newline. Only text mode seeds a path-shaped
-  placeholder as entry text; masked and number modes never seed. Dialog body
-  descriptions normalize through `footer_flash::house_message` to lowercase
-  first letter with no trailing sentence punctuation.
+  returns `error: cancelled` or the approve cancel object. Approved password
+  files live under `$XDG_RUNTIME_DIR/tinshell/sudo-approve-pw-*` in a directory
+  promptd prepares at mode 0700 and rejects when symlinked or non-directory;
+  each file is created with `create_new(true)` at mode 0600 with a trailing
+  newline, and write failure removes it. On mount promptd removes stale
+  `sudo-approve-pw-*` files owned by the current uid and, in production only,
+  best-effort stale files from the legacy shared temporary directory. Cancel,
+  close, window close, drop and failed approval completion remove an
+  outstanding file; `scripts/clients/sudo-approve-password-cat.sh` reads
+  `SUDO_APPROVE_PASSWORD_FILE`, refuses symlinks and unlinks the file on exit.
+  Only text mode seeds a path-shaped placeholder as entry text; masked and
+  number modes never seed. Dialog body descriptions normalize through
+  `footer_flash::house_message` to lowercase first letter with no trailing
+  sentence punctuation.
 - Entry and form field text paint uses the shared `TextInput` scroll offset and
   visible text, so a pointer click holds the horizontal scroll and keeps the
   clicked glyph boundary under the pointer through padding, proportional text
@@ -1120,7 +1178,13 @@ exists.
   inline replies. Reply exactly once per request; `Close()` answers cancelled;
   `SaveFiles` checks collisions before replying. Variant-wrapped options unpack
   deeply, preserving suggested name, folder, filters, directory, multiple and
-  modal flags. Shared card listing, places rail, preview pane, multi-select,
+  modal flags. SaveFile and SaveFiles output names pass one normal-component
+  validator that rejects empty names, `/`, `.`, `..`, NUL and control
+  characters and non-normal components; `ChooserOptions::parse` returns a
+  `Result` and invalid SaveFiles request options answer response code 2 without
+  opening a chooser, and the same validation applies to `save_target_path`,
+  `collect_uris`, `try_accept` and SaveFiles collision checks. Shared card
+  listing, places rail, preview pane, multi-select,
   save-name and overwrite guards apply. The chooser renders as a Files sister
   app through `tinshell_ui::file_browser`, `tinshell_ui::chrome`,
   `tinshell_ui::path_navigator`, `tinshell_ui::preview_divider` and
@@ -1294,30 +1358,40 @@ stops on release, leave, blur or returning inside. Note content (text, images,
 selection fill and caret) clips to the rounded inner viewport with radius
 `panel_radius - padding`, keeping content corners concentric with the card, and
 wrapped-line selection fill spans the full viewport width so right padding
-matches left. A user-closed note records its workspace and output identity with
-its geometry; the explicit reopen path clamps only the saved output rectangle,
-keeps saved numeric or named workspace identity even when empty or missing,
-seeds placement before tracking so the next poll keeps it off the active
-workspace, maps the reopened window on its saved workspace and focuses that
-workspace, while session restore keeps other windows silent and keeps each note
-on its saved workspace. Note windows restore persisted cursor, selection
-endpoints, scroll offset and active note order; `NoteEditor::create` applies
-them instead of resetting to zero, and the restored active note is presented
-without stealing focus. A restored window's first presented frame paints the
-themed card background while content stays gated; reveal starts the fade and
-arms frame deadlines until settled.
+matches left. Notes geometry treats a missing line display projection as an
+empty fallback: line-start caret at the line indent and top, zeroed visual
+position, line-start hit and visual target, and no selection rects. A
+user-closed note records its workspace and output identity with its geometry;
+the explicit reopen path clamps only the saved output rectangle, keeps saved
+numeric or named workspace identity even when empty or missing, seeds placement
+before tracking so the next poll keeps it off the active workspace, maps the
+reopened window on its saved workspace and focuses that workspace, while session
+restore keeps other windows silent and keeps each note on its saved workspace.
+Note windows restore persisted cursor, selection endpoints, scroll offset and
+active note order; `NoteEditor::create` applies them instead of resetting to
+zero, and the restored active note is presented without stealing focus. A
+restored window's first presented frame paints the themed card background
+while content stays gated; reveal starts the fade and arms frame deadlines
+until settled.
 
 #### Notes images
 
 A line whose trimmed content is exactly `![alt](relative-path)` renders as a
 block image; text-only notes keep the existing Pango layout. Pasted image bytes
 are saved in a sibling `<note-stem>.assets/` directory under content-hash names
-with atomic writes, and markdown links use percent-encoded relative paths.
-Missing, corrupt, oversized or escaping image targets fall back to literal
-markdown text. `storage.maxFiles` pruning removes a note's sidecar without
-following symlinks; deleted tokens keep assets for undo until prune or delete.
-Paste is text-first and reads an image only when no `text/plain` is offered
-through a production-only bounded `wl-paste`/`wl-copy` adapter; the text read
+through the shared atomic writer, and markdown links use percent-encoded
+relative paths. Image destinations resolve through `resolve_image_path`, which
+canonicalizes the note parent and the nearest existing ancestor of the target,
+requires containment under the note parent, and rejects empty, absolute,
+parent-traversing, URL, NUL, missing, dangling-symlink, symlink-component,
+escaping and non-file targets; asset writes use
+`ExistingTarget::RegularFileOnly` and refuse symlinked or non-regular
+destinations. Missing, corrupt, oversized or escaping image targets fall back to
+literal markdown text. `storage.maxFiles` pruning removes a note's sidecar
+without following symlinks; deleted tokens keep assets for undo until prune or
+delete. Paste is text-first and reads an image only when no `text/plain` is
+offered through a production-only bounded `wl-paste`/`wl-copy` adapter; the text
+read
 matches the offered `text/plain` MIME type and refuses invalid UTF-8 or NUL
 payloads so binary clipboard data never becomes note text. Development
 identities refuse clipboard reads and writes and log `tinshell-notes: image
@@ -1749,10 +1823,13 @@ non-first preview frames premultiply lazily into one cached surface until the
 frame changes. Saving a GIF source derives `<stem><suffix>.gif` by default,
 Save-as honours `.gif` and `.png` (PNG bytes are never written under a `.gif`
 name), and Ctrl+C writes an animated GIF copied as `image/gif` while stills stay
-PNG. `DecodedAnimation.loop_count` carries `None` when absent, `Some(0)`
-infinite and a finite count otherwise; per-frame delays round trip clamped to
-the 20 ms media floor; animations are capped at 300 frames, 4096 px per edge and
-64 MP total with clear refusals; GIF frames stay in undo snapshots through
+PNG. Image clipboard copy spawns `wl-copy -t <mime>` directly with the image
+file as stdin and no shell wrapper, preserving `image/gif` and defaulting other
+images to `image/png`. `DecodedAnimation.loop_count` carries `None` when absent,
+`Some(0)` infinite and a finite count otherwise; per-frame delays round trip
+clamped to the 20 ms media floor; animations are capped at 300 frames, 4096 px
+per edge and 64 MP total with clear refusals; GIF frames stay in undo snapshots
+through
 shared `Arc` frames, path-backed GIFs restore by re-decoding, and pasted GIFs
 remain in-memory and absent from session snapshots.
 
@@ -1984,7 +2061,10 @@ while the pointer stays over overflow.
   flag. Periodic safety probes (volume, workspaces, MPRIS, TLP, power profile,
   Wi-Fi, Bluetooth) run on background worker threads with cached values, request
   coalescing and completion notification so host ticks do not wait on
-  subprocesses. `build_media_service` seeds `MediaApp::now_ms` from the service
+  subprocesses. `tinshell_applets::domains::probe::AsyncProbe` recovers poisoned
+  mutexes with `unwrap_or_else(|poisoned| poisoned.into_inner())`, so a
+  poisoned probe cache keeps serving values and scheduling refreshes instead of
+  panicking. `build_media_service` seeds `MediaApp::now_ms` from the service
   runtime monotonic clock at mount and refreshes it before every IPC command, so
   the first media window's placement poll deadline lands in the future instead
   of firing synchronously with stale zero time. Wi-Fi and Bluetooth mutation
@@ -2342,6 +2422,8 @@ cargo fmt --all -- --check
 cargo clippy --offline --all-targets -- -D warnings
 cargo check --offline --workspace --all-targets
 cargo test --offline --workspace --no-fail-fast
+cargo deny check
+cargo machete --with-metadata
 cargo llvm-cov --offline --workspace --lcov --output-path coverage/lcov.info
 cargo llvm-cov report --summary-only
 bash scripts/check-scripts.sh
@@ -2353,6 +2435,13 @@ bash scripts/build-all.sh --dry-run
 bash scripts/check-builds.sh --dry-run
 bash scripts/check-palette.sh
 ```
+
+`rust-toolchain.toml` pins channel `1.95.0` with the `rustfmt` and `clippy`
+components, and `Cargo.toml` sets `[workspace.package] rust-version = "1.95.0"`;
+each workflow toolchain install pins 1.95.0. The `rust` and release jobs install
+`rustfmt` and `clippy`, and the coverage job installs `llvm-tools-preview`.
+Dependency gates `cargo deny check` and `cargo machete --with-metadata` need the
+Arch packages `cargo-deny` and `cargo-machete`.
 
 `scripts/build-all.sh` takes an exclusive lock at `target/.build-all.lock` while
 building and writing the release stamp and binary artifacts;
@@ -2372,12 +2461,21 @@ target/release or target/debug; it exits 2 when no binary exists.
 `scripts/check-hypr-rules.sh` renders the fragments to a target directory and
 fails on duplicate keys or stale fragments.
 
-The CI `coverage` job installs `cargo-llvm-cov` and writes `coverage/lcov.info`
-and `coverage/summary.txt` artifacts without repository secrets; cargo skips the
-`tinshell-cli` binary unit targets while the integration suite builds and runs
-them and their sources stay in the lcov report. `.github/workflows/release.yml`
-runs on matching `v*` tags, repeats the checks and release build, packages the
-release binaries with checksums and creates the GitHub Release from
+The CI `rust` job installs Arch packages `cargo-deny` and `cargo-machete`,
+runs `cargo deny check` against `deny.toml` and `cargo machete --with-metadata`
+(honouring `[workspace.metadata.cargo-machete]`) before formatting, clippy and
+workspace tests, then builds the debug `tinshell-palette` binary with
+`cargo build --offline --locked --package tinshell-cli --bin tinshell-palette`
+and runs `scripts/check-palette.sh`; the `scripts` job runs
+`scripts/build-all.sh --dry-run` and `scripts/check-builds.sh --dry-run`
+alongside shell, Hyprland and portability checks. The CI `coverage` job installs
+`cargo-llvm-cov` and writes `coverage/lcov.info` and `coverage/summary.txt`
+artifacts without repository secrets; cargo skips the `tinshell-cli` binary unit
+targets while the integration suite builds and runs them and their sources stay
+in the lcov report. `.github/workflows/release.yml` runs on matching `v*` tags,
+repeats `cargo deny check`, `cargo machete --with-metadata`, the checks, the
+release build, `scripts/check-builds.sh` and `scripts/check-palette.sh`, packages
+the release binaries with checksums and creates the GitHub Release from
 `CHANGELOG.md`.
 
 ## Writing style
