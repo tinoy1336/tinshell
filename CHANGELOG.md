@@ -3,6 +3,21 @@
 All notable changes to tinshell are recorded in this file. Versions follow
 semantic versioning.
 
+## [2.1.1]
+
+This release supersedes 2.1.0 and fixes the palette carrier gate on clean
+runners so CI and release verification complete without a user palette
+configuration.
+
+### Checks
+
+- `scripts/check-palette.sh` falls back to the committed pinned palette copy
+  when `COLOURWAY_PALETTE` is unset and no user palette config exists, so clean
+  CI and release runners verify carriers without network access while local
+  configs keep precedence.
+- `scripts/palette/palette.json` matches `scripts/palette/pin.json`, with
+  script and digest regression tests.
+
 ## [2.1.0]
 
 This release reworks dock overflow motion, adds applet activity gating and
