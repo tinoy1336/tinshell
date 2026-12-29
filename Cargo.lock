@@ -1170,7 +1170,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-annotate"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cairo-rs",
  "image",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-app"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cairo-rs",
  "calloop",
@@ -1217,7 +1217,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-applets"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cairo-rs",
  "libc",
@@ -1237,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-cli"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cairo-rs",
  "serde",
@@ -1270,7 +1270,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-clipboard"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cairo-rs",
  "serde",
@@ -1288,7 +1288,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-config"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1300,7 +1300,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-dock"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cairo-rs",
  "serde",
@@ -1318,7 +1318,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-draw"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cairo-rs",
  "pango",
@@ -1328,7 +1328,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-files"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cairo-rs",
  "serde",
@@ -1347,7 +1347,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-fs"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "libc",
  "tinshell-test-support",
@@ -1355,7 +1355,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-greeter"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cairo-rs",
  "serde",
@@ -1376,7 +1376,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-ipc"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1386,7 +1386,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-keyboard"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cairo-rs",
  "serde",
@@ -1405,7 +1405,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-launcher"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cairo-rs",
  "serde",
@@ -1423,11 +1423,11 @@ dependencies = [
 
 [[package]]
 name = "tinshell-log"
-version = "2.0.0"
+version = "2.1.0"
 
 [[package]]
 name = "tinshell-media"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cairo-rs",
  "image",
@@ -1448,7 +1448,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-notes"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cairo-rs",
  "serde",
@@ -1468,7 +1468,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-notifications"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cairo-rs",
  "serde_json",
@@ -1485,14 +1485,14 @@ dependencies = [
 
 [[package]]
 name = "tinshell-paths"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "tinshell-polkit"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cairo-rs",
  "serde",
@@ -1507,7 +1507,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-portal"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cairo-rs",
  "libc",
@@ -1528,7 +1528,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-promptd"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cairo-rs",
  "serde",
@@ -1547,7 +1547,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-services"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "libc",
  "serde",
@@ -1559,7 +1559,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-slice"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cairo-rs",
  "serde",
@@ -1576,7 +1576,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-state"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1587,14 +1587,14 @@ dependencies = [
 
 [[package]]
 name = "tinshell-test-support"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "tinshell-paths",
 ]
 
 [[package]]
 name = "tinshell-theme"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1604,7 +1604,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-ui"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cairo-rs",
  "image",
@@ -1621,7 +1621,7 @@ dependencies = [
 
 [[package]]
 name = "tinshell-window"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "tinshell-paths",
  "wayland-protocols",

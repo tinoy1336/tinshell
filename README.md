@@ -197,7 +197,7 @@ the release stamp matches the tree.
 ## Releases
 
 The workspace version is set in `[workspace.package] version` in `Cargo.toml`
-(currently `2.0.0`); crate manifests inherit it and `Cargo.lock` records the
+(currently `2.1.0`); crate manifests inherit it and `Cargo.lock` records the
 matching package versions. `CHANGELOG.md` holds the release notes.
 
 Releases are cut from tags named `v<version>` that match the workspace version.

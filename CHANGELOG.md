@@ -3,6 +3,40 @@
 All notable changes to tinshell are recorded in this file. Versions follow
 semantic versioning.
 
+## [2.1.0]
+
+This release reworks dock overflow motion, adds applet activity gating and
+hardens the shell's boundaries and release checks.
+
+### Dock and applets
+
+- Overflow transitions share one implementation with eclipse masking: reveal
+  and collapse sweep under the overflow disc, direction reverses expand and
+  contract frames on hide, auto and show changes, and transition input locks
+  until the row settles.
+- Applet visual activity follows rendered row visibility, so hidden applets
+  pause animation deadlines and resume when they reappear.
+- Volume and brightness keybind changes cross-fade the closed applet to the
+  readout and back, media progress rings ease unavailable readings and seek
+  sweeps, and a no-player reading waits through a one-second hide grace.
+- Applet domains publish updates through wakeable background probes, media
+  viewer pan and zoom follow the pointer, and dGPU rings, chase spinner and
+  temperature gradients report hardware state.
+
+### Security, maintenance and checks
+
+- Switchover snapshot restore validates manifest ownership, paths, modes,
+  symlink targets and digests before writing or deleting anything.
+- Promptd keeps approval password files in an owner-only runtime directory
+  and resolves PAM identity from the process uid.
+- Atomic file replacement is shared through `tinshell-fs` with explicit
+  existing-target rules, and note image paths reject escaping or non-file
+  targets.
+- Portal save names, applet allowlists, D-Bus frame decoding, PAM handles and
+  annotate spawns are hardened against malformed or unauthorized input.
+- CI pins Rust 1.95.0 with clippy, adds cargo-deny and cargo-machete gates,
+  and keeps test isolation checks over Rust and script tests.
+
 ## [2.0.0]
 
 The 2.0.0 release ships the Rust Hyprland shell, its resident apps and the
