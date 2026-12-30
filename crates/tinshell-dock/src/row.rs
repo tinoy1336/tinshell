@@ -444,6 +444,21 @@ impl DockRow {
     pub fn deactivated(&self) -> &BTreeSet<String> {
         &self.deactivated
     }
+    /// Carry layout-independent visibility flags into a rebuilt row.
+    pub fn inherit_visibility_from(&mut self, previous: &DockRow) {
+        self.auto_hidden = previous
+            .auto_hidden
+            .iter()
+            .filter(|(name, _)| self.applets.contains(name))
+            .map(|(name, hidden)| (name.clone(), *hidden))
+            .collect();
+        self.deactivated = previous
+            .deactivated
+            .iter()
+            .filter(|name| self.applets.contains(name))
+            .cloned()
+            .collect();
+    }
     pub fn attention(&self, name: &str) -> f64 {
         if self.attention.get(name).copied().unwrap_or(false) {
             1.0

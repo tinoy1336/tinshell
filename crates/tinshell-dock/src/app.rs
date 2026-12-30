@@ -1267,6 +1267,7 @@ impl DockApp {
             self.screen_size.0,
             self.screen_size.1,
         );
+        row.inherit_visibility_from(&self.row);
         row.initial_layout();
         self.router = SurfaceRouter::new(CaptureAxes::from_geometry(row.geometry()));
         self.router.attach(&row, &typed_config, 0.0);

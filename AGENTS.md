@@ -2333,7 +2333,10 @@ rearms the clock tick deadline and starts the caret-to-clock crossfade on frame
 deadlines. Timeout, explicit cancels, touch and pointer exits all use the same
 fade rather than snapping the clock on. A pointer cancel over overflow in Hide
 mode keeps the normal pointer handling so the overflow panel opens there; Auto
-and Show exits run the reveal transition with input blocked until it settles.
+and Show exits run the reveal transition with input blocked until it settles. A
+corner-orientation rebuild carries the row's `autoHidden` and `deactivated`
+visibility flags into the new row, so the following model sync does not see a
+tablet-deactivation mismatch and interrupt the return transition.
 
 Pointer and touch double presses inside 400 ms cancel move mode; a motion past
 the drag dead zone clears the press for both inputs.

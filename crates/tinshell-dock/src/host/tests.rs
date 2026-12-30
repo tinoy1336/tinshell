@@ -2057,6 +2057,265 @@ fn queued_mode_switch_waits_for_move_exit() {
 }
 
 #[test]
+fn double_click_move_cancel_blocks_input_until_exit_transition_settles() {
+    for (mode, position) in [
+        (OverflowMode::Show, "bottom-middle"),
+        (OverflowMode::Auto, "bottom-middle"),
+        (OverflowMode::Auto, "bottom-right"),
+        (OverflowMode::Auto, "top-left"),
+    ] {
+        let mut app = app(&format!("move-double-exit-{mode:?}"));
+        app.set_screen_size(1440.0, 900.0);
+        app.models.tablet_seeded = true;
+        app.models.tablet = false;
+        app.apply_overflow_mode(mode);
+        app.commit_position(position);
+        app.sync_model_visibility();
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1_000.0);
+        app.tick(1_000);
+        app.run_step_action("overflow", 3, 1_000);
+        let mut t = settle_move_entry(&mut app, 1_000);
+        assert!(app.row.is_move_mode(), "{mode:?}: move mode active");
+        let (x, y) = point_for(&app, "overflow");
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            t,
+        );
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            t + 40,
+        );
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            t + 80,
+        );
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            t + 100,
+        );
+        assert!(
+            !app.row.is_move_mode(),
+            "{mode:?}: double-click cancels move"
+        );
+        assert!(
+            app.row.is_overflow_transitioning(),
+            "{mode:?}: exit animates"
+        );
+        assert!(
+            app.row.blocks_interaction(),
+            "{mode:?}: exit blocks interaction"
+        );
+        let before = app.panel_hub.current().map(str::to_string);
+        let (px, py) = point_for(&app, "performance");
+        assert!(
+            app.handle_window_event(
+                &WindowEvent::Pointer {
+                    window: WindowId(1),
+                    kind: PointerKind::Press(PRIMARY_POINTER_BUTTON),
+                    source: RuntimeInputSource::Pointer,
+                    x: px,
+                    y: py,
+                    modifiers: Default::default(),
+                    serial: None,
+                },
+                t + 120,
+            )
+            .is_empty(),
+            "{mode:?}: click ignored during exit"
+        );
+        assert_eq!(
+            app.panel_hub.current().map(str::to_string),
+            before,
+            "{mode:?}: panel unchanged"
+        );
+        let mut frames = 0usize;
+        while app.row.is_overflow_transitioning() {
+            t = app.next_deadline_ms().expect("exit frame").max(t + 1);
+            app.tick(t);
+            frames += 1;
+            assert!(t < 30_000);
+        }
+        assert!(frames > 2, "{mode:?}: exit animation ran {frames} frames");
+        assert_eq!(app.row.mode(), mode, "{mode:?}: exit returns to mode");
+        assert!(!app.row.blocks_interaction(), "{mode:?}: input resumes");
+    }
+}
+
+#[test]
+fn double_tap_move_cancel_blocks_input_until_exit_transition_settles() {
+    let mut app = app("move-double-tap-exit");
+    app.set_screen_size(1440.0, 900.0);
+    app.apply_overflow_mode(OverflowMode::Auto);
+    app.commit_position("bottom-right");
+    app.sync_model_visibility();
+    app.register_window(WindowId(1), DockWindowRole::Pill);
+    app.router.note_geometry_commit(-1_000.0);
+    app.tick(1_000);
+    app.run_step_action("overflow", 3, 1_000);
+    let mut t = settle_move_entry(&mut app, 1_000);
+    let (x, y) = point_for(&app, "overflow");
+    send_touch(&mut app, TouchPhase::Down, x, y, t);
+    send_touch(&mut app, TouchPhase::Up, x, y, t + 40);
+    send_touch(&mut app, TouchPhase::Down, x, y, t + 80);
+    assert!(!app.row.is_move_mode(), "double tap cancels move");
+    assert!(app.row.is_overflow_transitioning(), "exit animates");
+    assert!(app.row.blocks_interaction(), "exit blocks interaction");
+    let before = app.panel_hub.current().map(str::to_string);
+    let (px, py) = point_for(&app, "performance");
+    assert!(
+        app.handle_window_event(
+            &WindowEvent::Touch {
+                window: WindowId(1),
+                phase: TouchPhase::Down,
+                id: 2,
+                x: px,
+                y: py,
+            },
+            t + 120,
+        )
+        .is_empty(),
+        "touch ignored during exit"
+    );
+    assert_eq!(
+        app.panel_hub.current().map(str::to_string),
+        before,
+        "panel unchanged"
+    );
+    while app.row.is_overflow_transitioning() {
+        t = app.next_deadline_ms().expect("exit frame").max(t + 1);
+        app.tick(t);
+        assert!(t < 30_000);
+    }
+    assert!(!app.row.blocks_interaction(), "input resumes after settle");
+}
+
+#[test]
+fn hide_mode_double_click_move_cancel_resumes_input_immediately() {
+    let mut app = app("move-double-hide-exit");
+    app.set_screen_size(1440.0, 900.0);
+    app.apply_overflow_mode(OverflowMode::Hide);
+    app.commit_position("bottom-middle");
+    app.sync_model_visibility();
+    app.register_window(WindowId(1), DockWindowRole::Pill);
+    app.router.note_geometry_commit(-1_000.0);
+    app.tick(1_000);
+    app.run_step_action("overflow", 3, 1_000);
+    let t = settle_move_entry(&mut app, 1_000);
+    let (x, y) = point_for(&app, "overflow");
+    send_pointer(
+        &mut app,
+        PointerKind::Press(PRIMARY_POINTER_BUTTON),
+        x,
+        y,
+        t,
+    );
+    send_pointer(
+        &mut app,
+        PointerKind::Release(PRIMARY_POINTER_BUTTON),
+        x,
+        y,
+        t + 40,
+    );
+    send_pointer(
+        &mut app,
+        PointerKind::Press(PRIMARY_POINTER_BUTTON),
+        x,
+        y,
+        t + 80,
+    );
+    assert!(!app.row.is_move_mode(), "double-click cancels move");
+    assert!(
+        !app.row.is_overflow_transitioning(),
+        "hide exit has no animation"
+    );
+    assert!(!app.row.blocks_interaction(), "hide exit stays interactive");
+}
+
+#[test]
+fn double_click_move_cancel_after_drag_blocks_until_rebuild_transition_settles() {
+    for (mode, position) in [
+        (OverflowMode::Show, "bottom-middle"),
+        (OverflowMode::Auto, "bottom-right"),
+    ] {
+        let mut app = app(&format!("move-double-rebuild-{mode:?}"));
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(mode);
+        app.commit_position(position);
+        app.sync_model_visibility();
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1_000.0);
+        app.tick(1_000);
+        app.run_step_action("overflow", 3, 1_000);
+        let mut t = settle_move_entry(&mut app, 1_000);
+        let (x, y) = point_for(&app, "overflow");
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            t,
+        );
+        send_pointer(&mut app, PointerKind::Motion, x, y - 700.0, t + 50);
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x,
+            y - 700.0,
+            t + 100,
+        );
+        let snap = app.row.move_snap_pos().expect("snap target").to_string();
+        let fly_end = t + 100 + app.typed_config.timing.move_snap.ceil() as u64 + 5;
+        app.tick(fly_end);
+        t = fly_end + 100;
+        let (nx, ny) = point_for(&app, "overflow");
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            nx,
+            ny,
+            t,
+        );
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            nx,
+            ny,
+            t + 50,
+        );
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            nx,
+            ny,
+            t + 100,
+        );
+        assert!(!app.row.is_move_mode(), "{mode:?}: double-click exits move");
+        assert_eq!(app.row.geometry().position, snap);
+        assert!(
+            app.row.is_overflow_transitioning(),
+            "{mode:?}: return transition runs"
+        );
+        assert!(
+            app.row.blocks_interaction(),
+            "{mode:?}: rebuild exit blocks interaction"
+        );
+    }
+}
+
+#[test]
 fn hide_mode_move_entry_and_exit_skip_mode_transition() {
     let mut app = app("move-hide-direct");
     app.set_screen_size(1440.0, 900.0);
