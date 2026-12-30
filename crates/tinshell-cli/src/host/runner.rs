@@ -19,6 +19,7 @@ pub(super) fn serve_host(
         outputs: Vec::new(),
         claim_retry_at: None,
         restoring_lazy: false,
+        shutdown_requested: false,
         quit: false,
         wake: None,
     };
@@ -293,6 +294,7 @@ pub(super) fn serve_loop(
 pub(super) fn poll_services(state: &mut HostState, lazy: &mut LazyHost<HostState>, now_ms: u64) {
     let resident = state.resident;
     let dock_owns_process = state.instance == "dock";
+    let shutdown_requested = state.shutdown_requested;
     let mut unload_requests = Vec::new();
     let mut quit_requested = false;
     for (name, service) in state.services.iter_mut() {
@@ -300,7 +302,7 @@ pub(super) fn poll_services(state: &mut HostState, lazy: &mut LazyHost<HostState
         if service.take_unload_request() {
             unload_requests.push(name.clone());
         }
-        if service.take_quit_request() && (!resident || dock_owns_process) {
+        if service.take_quit_request() && (!resident || dock_owns_process || shutdown_requested) {
             quit_requested = true;
         }
     }
@@ -349,7 +351,9 @@ pub(super) fn handle_ipc(state: &mut HostState, lazy: &mut LazyHost<HostState>, 
         }
         Call::Quit => {
             let _ = responder.respond_reply(Reply::text("ok"));
-            state.quit = true;
+            if !state.begin_shutdown() {
+                state.quit = true;
+            }
         }
         Call::Invoke { argv } => {
             handle_invoke(state, lazy, request, &argv, responder);
@@ -395,7 +399,9 @@ pub(super) fn handle_invoke(
         && command == Some("quit")
     {
         let _ = responder.respond_reply(Reply::text("quitting"));
-        state.quit = true;
+        if !state.begin_shutdown() {
+            state.quit = true;
+        }
         return;
     }
     if namespace == state.instance

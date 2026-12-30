@@ -703,6 +703,7 @@ fn empty_host_state(paths: &Paths) -> HostState {
         outputs: Vec::new(),
         claim_retry_at: None,
         restoring_lazy: false,
+        shutdown_requested: false,
         quit: false,
         wake: None,
     }
@@ -1469,6 +1470,39 @@ fn restart_units_run_in_order_and_keep_going_after_failure() {
     assert_eq!(rc, 1);
     assert_eq!(seen, vec!["a", "b", "c"]);
     assert_eq!(restart_units(&targets, |_| Ok(())), 0);
+}
+
+#[test]
+fn restart_shuts_down_live_targets_before_restarting() {
+    let targets = vec!["shell".to_string(), "extra".to_string()];
+    let mut requested = Vec::new();
+    let mut probes = 0u32;
+    shutdown_live_targets_with(
+        &targets,
+        |target| {
+            requested.push(target.to_string());
+            target == "shell"
+        },
+        |target| {
+            probes += 1;
+            target == "shell" && probes >= 3
+        },
+        Duration::from_millis(200),
+    );
+    assert_eq!(requested, vec!["shell", "extra"]);
+    assert_eq!(probes, 3);
+
+    let mut limited = 0u32;
+    shutdown_live_targets_with(
+        &targets,
+        |_| true,
+        |_| {
+            limited += 1;
+            false
+        },
+        Duration::ZERO,
+    );
+    assert_eq!(limited, 2);
 }
 
 #[test]

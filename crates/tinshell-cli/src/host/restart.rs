@@ -7,6 +7,7 @@ pub(super) const RESTART_LOCK_FILE: &str = "restart-shell.lock";
 pub(super) const RESTART_SKIP_WARM_FILE: &str = "restart-skip-warm";
 pub(super) const RESTART_SKIP_WARM_TTL_SECS: u64 = 10;
 pub(super) const RESTART_SKIP_WARM_CONSUME_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const RESTART_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) fn restart_targets(live: &[LiveInstance], requested: Option<&str>) -> Vec<String> {
     match requested {
@@ -147,6 +148,32 @@ pub(super) fn restart_units(
     rc
 }
 
+pub(super) fn shutdown_live_targets_with(
+    targets: &[String],
+    mut request: impl FnMut(&str) -> bool,
+    mut gone: impl FnMut(&str) -> bool,
+    timeout: Duration,
+) {
+    for target in targets {
+        if !request(target) {
+            continue;
+        }
+        let deadline = Instant::now() + timeout;
+        while !gone(target) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn shutdown_live_targets(paths: &Paths, targets: &[String]) {
+    shutdown_live_targets_with(
+        targets,
+        |target| super::lifecycle::send_quit(paths, target),
+        |target| crate::common::probe_namespaces(paths, target).is_none(),
+        RESTART_SHUTDOWN_TIMEOUT,
+    );
+}
+
 pub(crate) fn run_restart(instance: Option<&str>) -> i32 {
     let paths = match Paths::from_env() {
         Ok(paths) => paths,
@@ -176,6 +203,7 @@ pub(crate) fn run_restart(instance: Option<&str>) -> i32 {
         eprintln!("tinshell-host: no live instance to restart");
         return 1;
     }
+    shutdown_live_targets(&paths, &targets);
     let shell_restart = targets.iter().any(|target| target == "shell");
     let skip_warm_path = restart_skip_warm_path(&paths.runtime_dir, paths.deployment);
     let marked = shell_restart && mark_restart_skip_warm(&skip_warm_path);

@@ -226,6 +226,13 @@ fn build_shell_primary_service(
                 .on_window_fingerprints(|app: &DockApp| app.scene_window_fingerprints())
                 .on_command(|app: &mut DockApp, _now_ms| app.mark_scene_dirty())
                 .on_quit(|app: &mut DockApp| app.quit_requested)
+                .on_shutdown_request(|app: &mut DockApp, now_ms| {
+                    if app.quit_requested {
+                        return false;
+                    }
+                    app.begin_shutdown(now_ms);
+                    true
+                })
                 .hook_deadline(false);
             Ok(boxed.into_host())
         }

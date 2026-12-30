@@ -334,7 +334,7 @@ pub(super) fn send_quit(paths: &Paths, instance: &str) -> bool {
 /// Stop an instance through its IPC quit call, then stop its unit.
 pub fn stop_instance(paths: &Paths, instance: &str) {
     if send_quit(paths, instance) {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + super::restart::RESTART_SHUTDOWN_TIMEOUT;
         while Instant::now() < deadline {
             if crate::common::probe_namespaces(paths, instance).is_none() {
                 break;

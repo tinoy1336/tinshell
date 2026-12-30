@@ -69,6 +69,7 @@ pub use options::{
 pub use service::{PERSISTENT_RESTORE_ORDER, persistent_restore_order};
 type BoolCallback<A> = Box<dyn FnMut(&mut A) -> bool>;
 type ShutdownCallback<A> = Box<dyn FnMut(&mut A)>;
+type ShutdownStartCallback<A> = Box<dyn FnMut(&mut A, u64) -> bool>;
 type WindowsCallback<A> = Box<dyn Fn(&A) -> Vec<WindowBinding>>;
 type WindowEventCallback<A> = Box<dyn FnMut(&mut A, &str, &WindowEvent)>;
 type RenderCallback<A> =
@@ -100,6 +101,7 @@ struct HostState {
     outputs: Vec<OutputInfo>,
     claim_retry_at: Option<Instant>,
     restoring_lazy: bool,
+    shutdown_requested: bool,
     quit: bool,
     wake: Option<RuntimeControl>,
 }
@@ -229,6 +231,19 @@ impl HostState {
         self.services.get_mut(&key)
     }
 
+    fn begin_shutdown(&mut self) -> bool {
+        let mut delayed = false;
+        for service in self.services.values_mut() {
+            if service.begin_shutdown() {
+                delayed = true;
+            }
+        }
+        if delayed {
+            self.shutdown_requested = true;
+        }
+        delayed
+    }
+
     fn shutdown_all(&mut self, lazy: &mut LazyHost<HostState>) {
         lazy.unload_all(self);
         for service in self.services.values_mut() {
@@ -250,6 +265,7 @@ struct HostServiceBox<A> {
     take_unload: Option<BoolCallback<A>>,
     take_quit: Option<BoolCallback<A>>,
     shutdown: Option<ShutdownCallback<A>>,
+    begin_shutdown: Option<ShutdownStartCallback<A>>,
     restore: Option<RestoreCallback<A>>,
     windows: Option<WindowsCallback<A>>,
     window_event: Option<WindowEventCallback<A>>,
@@ -286,6 +302,7 @@ impl<A: 'static> HostServiceBox<A> {
             take_unload: None,
             take_quit: None,
             shutdown: None,
+            begin_shutdown: None,
             restore: None,
             windows: None,
             window_event: None,
@@ -463,6 +480,11 @@ impl<A: 'static> HostServiceBox<A> {
         self
     }
 
+    fn on_shutdown_request(mut self, callback: impl FnMut(&mut A, u64) -> bool + 'static) -> Self {
+        self.begin_shutdown = Some(Box::new(callback));
+        self
+    }
+
     fn on_restore(mut self, callback: impl FnOnce(&mut A) + 'static) -> Self {
         self.restore = Some(Box::new(callback));
         self
@@ -491,6 +513,9 @@ trait HostService {
     fn take_unload_request(&mut self) -> bool;
     fn take_quit_request(&mut self) -> bool;
     fn shutdown(&mut self);
+    fn begin_shutdown(&mut self) -> bool {
+        false
+    }
     fn restore_session(&mut self) {}
     fn window_bindings(&self) -> Vec<WindowBinding> {
         Vec::new()
@@ -691,6 +716,13 @@ impl<A: 'static> HostService for HostServiceBox<A> {
         if let Some(callback) = &mut self.shutdown {
             callback(&mut self.service.state);
         }
+    }
+
+    fn begin_shutdown(&mut self) -> bool {
+        let now_ms = self.service.runtime.now_ms();
+        self.begin_shutdown
+            .as_mut()
+            .is_some_and(|callback| callback(&mut self.service.state, now_ms))
     }
 
     fn restore_session(&mut self) {
