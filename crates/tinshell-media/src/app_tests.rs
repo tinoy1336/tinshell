@@ -1230,7 +1230,7 @@ fn external_preview_store_change_updates_settings_and_render_fingerprint() {
     let mut external = PreviewStore::for_paths(&state.env.paths);
     external.set_width(340);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while state.preview_settings().width != 340 && std::time::Instant::now() < deadline {
+    while state.render_fingerprint() == before && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert_eq!(state.preview_settings().width, 340);
