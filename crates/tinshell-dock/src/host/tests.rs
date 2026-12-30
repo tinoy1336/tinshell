@@ -12500,6 +12500,128 @@ fn hide_to_show_waiting_queues_until_user_close_then_blocks_input() {
 }
 
 #[test]
+fn overflow_mode_request_waits_for_panel_close_and_pointer_leave() {
+    let t0 = 1_000u64;
+    let mut panel = app("mode-request-panel-idle");
+    panel.backend = tinshell_applets::Backend::empty();
+    panel.set_screen_size(1440.0, 900.0);
+    panel.apply_overflow_mode(OverflowMode::Show);
+    panel.commit_position("bottom-middle");
+    panel.sync_model_visibility();
+    panel.register_window(WindowId(1), DockWindowRole::Pill);
+    panel.router.note_geometry_commit(-1000.0);
+    panel.tick(t0);
+    panel.open_panel_from_route(
+        "volume",
+        crate::input::PanelOrigin::Pointer,
+        t0 as f64,
+        true,
+    );
+    assert!(panel.panel_hub.is_open());
+    assert!(panel.live.panel_open("volume"));
+
+    panel.apply_overflow_mode_at(OverflowMode::Hide, t0);
+    assert_eq!(panel.state.overflow_mode(), "hide");
+    assert_eq!(
+        panel.pending_overflow_transition,
+        Some(OverflowMode::Hide),
+        "mode request waits for an open applet panel"
+    );
+    assert_eq!(panel.row.mode(), OverflowMode::Show);
+    assert!(!panel.row.is_overflow_transitioning());
+    assert!(
+        panel.live.panel_open("volume"),
+        "queued request leaves panel open"
+    );
+    assert!(!panel.live.is_closing("volume"));
+
+    let mut t = t0 + 10;
+    panel.handle_window_event(
+        &WindowEvent::Key {
+            window: WindowId(1),
+            keycode: 0,
+            keysym: Some(0xff1b),
+            utf8: None,
+            pressed: true,
+            modifiers: tinshell_app::KeyModifiers::default(),
+        },
+        t,
+    );
+    let mut saw_motion = false;
+    for _ in 0..2_000 {
+        let deadline = panel.next_deadline_ms().unwrap_or(t + 16);
+        t = deadline.max(t + 1);
+        panel.tick(t);
+        if panel.row.is_overflow_transitioning() {
+            saw_motion = true;
+            assert!(!panel.panel_hub.is_open());
+            assert!(panel.live.panel_growths().is_empty());
+            assert!(panel.row.panel_open_set().is_empty());
+            break;
+        }
+    }
+    assert!(saw_motion, "mode motion starts after the panel closes");
+
+    let mut hovered = app("mode-request-hover-idle");
+    hovered.backend = tinshell_applets::Backend::empty();
+    hovered.set_screen_size(1440.0, 900.0);
+    hovered.apply_overflow_mode(OverflowMode::Show);
+    hovered.commit_position("bottom-middle");
+    hovered.sync_model_visibility();
+    hovered.register_window(WindowId(1), DockWindowRole::Pill);
+    hovered.router.note_geometry_commit(-1000.0);
+    hovered.tick(t0);
+    let (x, y) = point_for(&hovered, "volume");
+    hovered.handle_window_event(
+        &WindowEvent::Pointer {
+            window: WindowId(1),
+            kind: PointerKind::Enter,
+            source: RuntimeInputSource::Pointer,
+            x,
+            y,
+            modifiers: Default::default(),
+            serial: None,
+        },
+        t0,
+    );
+    assert!(hovered.router.hover_target.is_some());
+    hovered.apply_overflow_mode_at(OverflowMode::Hide, t0);
+    assert_eq!(
+        hovered.pending_overflow_transition,
+        Some(OverflowMode::Hide),
+        "mode request waits while the pointer is on the dock"
+    );
+    assert_eq!(hovered.row.mode(), OverflowMode::Show);
+    assert!(!hovered.row.is_overflow_transitioning());
+    hovered.handle_window_event(
+        &WindowEvent::Pointer {
+            window: WindowId(1),
+            kind: PointerKind::Leave,
+            source: RuntimeInputSource::Pointer,
+            x: 0.0,
+            y: 0.0,
+            modifiers: Default::default(),
+            serial: None,
+        },
+        t0 + 10,
+    );
+    assert!(hovered.router.hover_target.is_none());
+    assert!(hovered.router.last_pointer.is_none());
+    let mut t = t0 + 10;
+    let mut saw_motion = false;
+    for _ in 0..2_000 {
+        let deadline = hovered.next_deadline_ms().unwrap_or(t + 16);
+        t = deadline.max(t + 1);
+        hovered.tick(t);
+        if hovered.row.is_overflow_transitioning() {
+            saw_motion = true;
+            break;
+        }
+    }
+    assert!(saw_motion, "mode motion starts after the pointer leaves");
+}
+
+#[test]
 fn auto_and_reverse_transitions_wait_for_overflow_close_and_interrupt_to_target() {
     let make_app = app;
     // Hide -> Auto queues while the overflow panel and reveal fan are open.

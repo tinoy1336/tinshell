@@ -531,7 +531,7 @@ impl DockApp {
         if self.row.is_overflow_transitioning() || self.pending_overflow_transition.is_some() {
             return;
         }
-        if self.overflow_panel_busy() || self.row.is_revealed() || self.row.is_revealing() {
+        if !self.dock_interaction_idle() {
             self.pending_overflow_transition = Some(mode);
             self.scene_dirty = true;
             self.deadline_cache = Some(0);
@@ -576,6 +576,30 @@ impl DockApp {
         self.live.panel_open(APPLET_OVERFLOW)
             || self.live.is_closing(APPLET_OVERFLOW)
             || self.row.is_overflow_panel_open()
+    }
+    /// True once no applet panel is opening, open or closing, no menu is
+    /// visible, and the pointer or touch is not interacting with the dock.
+    pub(super) fn dock_interaction_idle(&self) -> bool {
+        !self.overflow_panel_busy()
+            && !self.row.is_revealed()
+            && !self.row.is_revealing()
+            && !self.panel_hub.is_open()
+            && self.live.panel.name.is_none()
+            && self.live.closing_panels.is_empty()
+            && self.row.panel_open_set().is_empty()
+            && self.menus.active_kind().is_none()
+            && self.menus.text_drag.is_none()
+            && self.models.pointer_drag.is_none()
+            && self.router.hover_target.is_none()
+            && self.router.last_pointer.is_none()
+            && self.router.enter_open.is_none()
+            && self.router.pending_open.is_none()
+            && self.row.cursor_inside().is_empty()
+            && self.touch_holds.is_empty()
+            && !self.panel_auto_close.touch_held()
+            && !self.move_pointer_down
+            && self.move_drag_origin.is_none()
+            && !self.row.is_move_mode()
     }
     pub(super) fn clear_input_for_transition(&mut self, now: f64) {
         self.clear_hover_state(now);
@@ -639,7 +663,7 @@ impl DockApp {
             self.pending_overflow_transition = None;
             return;
         }
-        if self.overflow_panel_busy() || self.row.is_revealed() || self.row.is_revealing() {
+        if !self.dock_interaction_idle() {
             return;
         }
         self.start_overflow_transition_motion(target, now.max(0.0).round() as u64);

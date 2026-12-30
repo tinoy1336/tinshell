@@ -2145,14 +2145,15 @@ deferred wait tablet activation reveals changed applets under the disc while
 deactivation hides them at their slots before parking them in overflow. Reverse
 transitions evaluate the same geometry and curves backward in time.
 
-The request persists the target `overflowMode` immediately. If the overflow
-panel or hide reveal fan is open or animating, the request queues while the dock
-stays interactive so the user's normal close path (Escape, corner cancel,
-outside press, panel toggle or close, auto-close) closes and settles the
-overflow applet; no forced panel close or fan collapse runs. Once closed and
-settled,
-input is blocked on the pill, menu and corner layers, hover, touch, panel and
-overflow deadlines clear, and motion starts immediately.
+The request persists the target `overflowMode` immediately. While an applet
+panel is opening, open or closing, a menu is open or fading, the overflow panel
+or hide reveal fan is open or animating, or the pointer, touch or move drag is
+interacting with the dock, the request queues while the dock stays interactive
+so the user's normal close path (Escape, corner cancel, outside press, panel
+toggle or close, auto-close, pointer leave) closes and settles everything; no
+forced panel close or fan collapse runs. Once the dock is left alone, input is
+blocked on the pill, menu and corner layers, hover, touch, panel and overflow
+deadlines clear, and motion starts immediately.
 
 Forward reveal phase 1 grows the pill toward the target layout with a quartic
 ease-out curve (`timing.pillAnim`, skipped at zero distance): Hide transitions
