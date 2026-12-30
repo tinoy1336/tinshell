@@ -144,6 +144,7 @@ pub(crate) struct HostShared {
     session_lock_manager: Option<ext_session_lock_manager_v1::ExtSessionLockManagerV1>,
     background_effect_manager:
         Option<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>,
+    shm_dir: PathBuf,
     cursor_shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     cursor_shape: CursorShapeState,
@@ -414,6 +415,7 @@ pub(crate) fn bind_globals(
         wm_base: Some(wm_base),
         session_lock_manager,
         background_effect_manager,
+        shm_dir: std::env::temp_dir().join(format!("v2-shm-{}", std::process::id())),
         cursor_shape_manager,
         cursor_shape_device: None,
         cursor_shape: CursorShapeState::default(),
@@ -868,6 +870,8 @@ pub(crate) fn update_window_spec(
 ) -> Result<bool, HostError> {
     let compositor = shared.compositor.clone();
     let background_effect_manager = shared.background_effect_manager.clone();
+    let shm = shared.shm.clone();
+    let shm_dir = shared.shm_dir.clone();
     let Some(window) = shared.windows.get_mut(&id) else {
         return Err(HostError::UnknownWindow(id));
     };
@@ -891,7 +895,9 @@ pub(crate) fn update_window_spec(
     else {
         return Ok(false);
     };
-    if !layer_update_in_place(old_layer, new_layer) {
+    let new_layer = new_layer.clone();
+    let old_layer = old_layer.clone();
+    if !layer_update_in_place(&old_layer, &new_layer) {
         return Ok(false);
     }
     let Some(layer_surface) = window.layer_surface.clone() else {
@@ -901,13 +907,35 @@ pub(crate) fn update_window_spec(
     let size_changed = old_layer.width != new_layer.width || old_layer.height != new_layer.height;
     let pending_before = window.size_pending;
     let has_buffer = window.current_buffer().is_some();
-    let defer_margins = defer_layer_margins(
-        margins_changed,
-        size_changed,
-        pending_before,
-        window.configured,
-        has_buffer,
-    );
+    let (width, height) = new_layer.wire_size();
+    let preview_staged = size_changed
+        && window.configured
+        && has_buffer
+        && shm.as_ref().is_some_and(|shm| {
+            stage_resized_preview(
+                window,
+                shm,
+                qh,
+                &shm_dir,
+                ResizePreview {
+                    id,
+                    old_size: old_layer.wire_size(),
+                    new_size: (width, height),
+                    anchors: new_layer.anchors,
+                    old_margins: old_layer.margins,
+                    new_margins: new_layer.margins,
+                },
+            )
+            .unwrap_or(false)
+        });
+    let defer_margins = !preview_staged
+        && defer_layer_margins(
+            margins_changed,
+            size_changed,
+            pending_before,
+            window.configured,
+            has_buffer,
+        );
     let defer_regions = defer_layer_regions(size_changed, pending_before);
     if margins_changed {
         if defer_margins {
@@ -923,15 +951,25 @@ pub(crate) fn update_window_spec(
         }
     }
     if size_changed {
-        let (width, height) = new_layer.wire_size();
         let old_width = window.width;
         let old_height = window.height;
         layer_surface.set_size(width, height);
         window.size_pending = true;
-        // Keep the old buffer and old margin for the resize commit so the
-        // anchored screen content stays put; the new-size present applies the
-        // pending margin, regions and buffer atomically after configure.
-        if window.configured
+        // Keep a frame matching the new extent for the resize commit so the
+        // compositor never stretches the old frame over the new rectangle. A
+        // preview buffer carries the old pixels shifted onto the new band; the
+        // new-size present then applies pending regions and the real frame.
+        if preview_staged {
+            if let Some(buffer) = window.current_buffer() {
+                let (damage_width, damage_height) = window
+                    .current_slot
+                    .and_then(|index| window.slots.get(index))
+                    .map(|slot| (slot.geometry.width as i32, slot.geometry.height as i32))
+                    .unwrap_or((width as i32, height as i32));
+                window.surface.attach(Some(buffer), 0, 0);
+                window.surface.damage(0, 0, damage_width, damage_height);
+            }
+        } else if window.configured
             && let Some(buffer) = window.current_buffer()
         {
             window.surface.attach(Some(buffer), 0, 0);

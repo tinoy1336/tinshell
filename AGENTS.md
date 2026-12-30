@@ -167,9 +167,12 @@ paths, names or machine state.
   `destroy_window` cover map, input region, keyboard mode, buffer scale and
   teardown. A session-lock surface skips the null-buffer commit and waits for
   `ack_configure` before attaching a buffer. `WindowEvent` reports configure and
-  close events. Layer size changes commit the new extent with the old buffer and
-  staged start margin, then apply the pending margin with the new-size buffer
-  after configure. XDG toplevel configure sizes are adopted after the initial
+  close events. Layer size changes stage a preview buffer at the new extent
+  with old pixels shifted for the new margins and anchor, so Hyprland never
+  stretches the old frame across the new rectangle; the new-size present then
+  applies pending regions and the real frame after configure. Smaller fallback
+  resizes keep the old buffer with staged margins. XDG toplevel configure sizes
+  are adopted after the initial
   pinned map size. An XDG configure acknowledges the serial and forces the next
   present to commit even when the rendered frame is unchanged; the host clears
   the duplicate-frame signature and the bridge calls `force_next_frame`, so
@@ -2238,10 +2241,10 @@ or IPC request) settle immediately to the pending or active target mode and
 clear the request and block.
 
 The pill layer anchors the row axis at its start edge and places the band with
-the live start margin on every placement. A band resize keeps the old buffer and
-margin for the resize commit and applies the new margin with the configured-size
-buffer, so overflow reveal keeps its content anchor without a stale-buffer
-frame.
+the live start margin on every placement. A band resize commits a preview frame
+at the configured-size extent with the old pixels shifted onto the new band and
+the new margin, then replaces it with the real frame after configure, so the
+content anchor holds without a stretched stale-buffer frame.
 
 Every active overflow transition blocks dock input: mode transitions and applet
 visibility transitions (single and multiple overflow moves, and tablet

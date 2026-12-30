@@ -83,6 +83,48 @@ impl ShmMapping {
     }
 
     #[allow(unsafe_code)]
+    pub(super) fn copy_shifted_from(
+        &mut self,
+        source: &ShmMapping,
+        source_geometry: SlotGeometry,
+        destination_geometry: SlotGeometry,
+        dx: i32,
+        dy: i32,
+    ) {
+        // SAFETY: destination_geometry.len bounds this mapping and all row
+        // copies stay within the source and destination slot extents.
+        unsafe {
+            std::ptr::write_bytes(self.ptr, 0, self.len);
+            let source_width = i64::from(source_geometry.width);
+            let source_height = i64::from(source_geometry.height);
+            let destination_width = i64::from(destination_geometry.width);
+            let destination_height = i64::from(destination_geometry.height);
+            let start_x = 0i64.max(i64::from(dx));
+            let end_x = destination_width.min(source_width + i64::from(dx));
+            let start_y = 0i64.max(i64::from(dy));
+            let end_y = destination_height.min(source_height + i64::from(dy));
+            if end_x <= start_x || end_y <= start_y {
+                return;
+            }
+            let row_bytes = ((end_x - start_x) * 4) as usize;
+            let source_x = (start_x - i64::from(dx)) as usize;
+            let destination_x = start_x as usize;
+            let source_stride = source_geometry.stride as usize;
+            let destination_stride = destination_geometry.stride as usize;
+            for y in start_y..end_y {
+                let source_y = (y - i64::from(dy)) as usize;
+                let destination_y = y as usize;
+                std::ptr::copy_nonoverlapping(
+                    source.ptr.add(source_y * source_stride + source_x * 4),
+                    self.ptr
+                        .add(destination_y * destination_stride + destination_x * 4),
+                    row_bytes,
+                );
+            }
+        }
+    }
+
+    #[allow(unsafe_code)]
     pub(super) fn write_signature(
         &mut self,
         data: &[u8],
@@ -275,6 +317,89 @@ pub(super) fn create_slot(
         geometry,
         current: false,
     })
+}
+
+/// Build a new-extent preview buffer from the current frame so the compositor
+/// never stretches an old frame across a resize commit. The preview commits
+/// with the new margins already applied; the next present replaces it.
+pub(super) struct ResizePreview {
+    pub(super) id: WindowId,
+    pub(super) old_size: (u32, u32),
+    pub(super) new_size: (u32, u32),
+    pub(super) anchors: tinshell_window::Anchors,
+    pub(super) old_margins: tinshell_window::Margins,
+    pub(super) new_margins: tinshell_window::Margins,
+}
+
+pub(super) fn stage_resized_preview(
+    window: &mut HostWindow,
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<LoopData>,
+    shm_dir: &Path,
+    request: ResizePreview,
+) -> Result<bool, HostError> {
+    let ResizePreview {
+        id,
+        old_size,
+        new_size,
+        anchors,
+        old_margins,
+        new_margins,
+    } = request;
+    let Some(old_index) = window.current_slot else {
+        return Ok(false);
+    };
+    let Some(old_slot) = window.slots.get(old_index) else {
+        return Ok(false);
+    };
+    let scale = window.buffer_scale.max(1);
+    let width = new_size.0.saturating_mul(scale as u32);
+    let height = new_size.1.saturating_mul(scale as u32);
+    if width == 0 || height == 0 {
+        return Ok(false);
+    }
+    let geometry = SlotGeometry {
+        width,
+        height,
+        stride: width as i32 * 4,
+        len: width as usize * 4 * height as usize,
+    };
+    let old_geometry = old_slot.geometry;
+    let dx_logical = if anchors.contains(tinshell_window::Anchors::LEFT) {
+        old_margins.left - new_margins.left
+    } else if anchors.contains(tinshell_window::Anchors::RIGHT) {
+        new_margins.right + new_size.0 as i32 - old_margins.right - old_size.0 as i32
+    } else {
+        old_margins.left - new_margins.left
+    };
+    let dy_logical = if anchors.contains(tinshell_window::Anchors::TOP) {
+        old_margins.top - new_margins.top
+    } else if anchors.contains(tinshell_window::Anchors::BOTTOM) {
+        new_margins.bottom + new_size.1 as i32 - old_margins.bottom - old_size.1 as i32
+    } else {
+        old_margins.top - new_margins.top
+    };
+    let dx = dx_logical * scale;
+    let dy = dy_logical * scale;
+    window.buffer_generation += 1;
+    let mut slot = match create_slot(shm, qh, shm_dir, id, window.buffer_generation, geometry) {
+        Ok(slot) => slot,
+        Err(_) => return Ok(false),
+    };
+    let Some(source_slot) = window.slots.get(old_index) else {
+        slot.buffer.destroy();
+        let _ = fs::remove_file(&slot.path);
+        return Ok(false);
+    };
+    slot.mapping
+        .copy_shifted_from(&source_slot.mapping, old_geometry, geometry, dx, dy);
+    window.slots[old_index].current = false;
+    slot.current = true;
+    slot.released.store(false, Ordering::Release);
+    window.slots.push(slot);
+    let index = window.slots.len() - 1;
+    window.current_slot = Some(index);
+    Ok(true)
 }
 
 /// Upload an ARGB32 Cairo surface to a wl_shm buffer and commit it.
@@ -493,4 +618,69 @@ pub(crate) fn destroy_window(shared: &mut HostShared, id: WindowId) -> Result<()
     }
     window.surface.destroy();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resized_preview_shifts_old_pixels_into_the_new_extent() {
+        let dir = tinshell_test_support::TempDir::new("preview-shift");
+        let source_path = dir.path().join("source.buf");
+        let destination_path = dir.path().join("destination.buf");
+        let source_geometry = SlotGeometry {
+            width: 4,
+            height: 3,
+            stride: 16,
+            len: 48,
+        };
+        let destination_geometry = SlotGeometry {
+            width: 6,
+            height: 5,
+            stride: 24,
+            len: 120,
+        };
+        let source_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&source_path)
+            .unwrap();
+        source_file.set_len(source_geometry.len as u64).unwrap();
+        let destination_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&destination_path)
+            .unwrap();
+        destination_file
+            .set_len(destination_geometry.len as u64)
+            .unwrap();
+        let mut source = ShmMapping::map(&source_file, source_geometry.len).unwrap();
+        let mut destination = ShmMapping::map(&destination_file, destination_geometry.len).unwrap();
+        let bytes: Vec<u8> = (0..source_geometry.len as u8).collect();
+        source.write(&bytes).unwrap();
+        destination.copy_shifted_from(&source, source_geometry, destination_geometry, 2, 1);
+        #[allow(unsafe_code)]
+        let read = |mapping: &ShmMapping, offset: usize| -> u8 {
+            // SAFETY: offsets are bounded by the slot geometry in this test.
+            unsafe { *mapping.ptr.add(offset) }
+        };
+        for y in 0..3usize {
+            for x in 0..4usize {
+                for channel in 0..4usize {
+                    assert_eq!(
+                        read(&destination, (y + 1) * 24 + (x + 2) * 4 + channel),
+                        read(&source, y * 16 + x * 4 + channel),
+                    );
+                }
+            }
+        }
+        assert_eq!(read(&destination, 0), 0);
+        assert_eq!(read(&destination, 96), 0);
+        let _ = dir;
+    }
 }
