@@ -323,6 +323,15 @@ impl DockApp {
     }
     /// Apply live hide/deactivate/attention rules from the applet models.
     pub fn sync_model_visibility(&mut self) -> Vec<RouteEvent> {
+        if self.shutdown_phase.is_some() || self.quit_requested {
+            self.sync_applet_visibility();
+            let now = self.host_now_ms as f64;
+            if self.row.is_animating() {
+                self.router
+                    .recompute_band(&self.row, &self.typed_config, now);
+            }
+            return Vec::new();
+        }
         if self.pending_overflow_transition.is_some() || self.row.defers_model_visibility() {
             if self.tablet_deactivation_changed() {
                 self.interrupt_overflow_transition(self.host_now_ms as f64);

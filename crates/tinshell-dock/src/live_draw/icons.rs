@@ -93,6 +93,7 @@ pub fn draw_step_icon(canvas: &Canvas, config: &DockConfig, spec: &StepIconSpec<
             caret_angle,
             clock,
             recording_pulse,
+            move_glyph_fade,
         } => {
             draw_overflow_icon(
                 canvas,
@@ -105,6 +106,7 @@ pub fn draw_step_icon(canvas: &Canvas, config: &DockConfig, spec: &StepIconSpec<
                     caret_angle: *caret_angle,
                     clock,
                     recording_pulse: *recording_pulse,
+                    move_glyph_fade: *move_glyph_fade,
                 },
             );
         }
@@ -622,6 +624,7 @@ pub struct OverflowIconSpec<'a> {
     pub caret_angle: f64,
     pub clock: &'a ClockState,
     pub recording_pulse: Option<f64>,
+    pub move_glyph_fade: f64,
 }
 
 pub fn draw_overflow_icon(canvas: &Canvas, config: &DockConfig, spec: &OverflowIconSpec<'_>) {
@@ -633,10 +636,14 @@ pub fn draw_overflow_icon(canvas: &Canvas, config: &DockConfig, spec: &OverflowI
         caret_angle,
         clock,
         recording_pulse,
+        move_glyph_fade,
     } = *spec;
     let (cx, cy) = (centre.x, centre.y);
     let rf = ring_fill.clamp(0.0, 1.0);
-    let clock_on = config.appearance.clock.enabled && clock_fade > 0.001 && rf > 0.001;
+    let move_fade = move_glyph_fade.clamp(0.0, 1.0);
+    let normal_fade = 1.0 - move_fade;
+    let clock_on =
+        config.appearance.clock.enabled && clock_fade > 0.001 && rf > 0.001 && normal_fade > 0.001;
     let caret_fade = if clock_on { 1.0 - clock_fade } else { 1.0 };
     crate::clock::draw_caret_glyph_pulse(
         config,
@@ -644,13 +651,32 @@ pub fn draw_overflow_icon(canvas: &Canvas, config: &DockConfig, spec: &OverflowI
         cx,
         cy,
         caret_angle,
-        rf * caret_fade,
+        rf * caret_fade * normal_fade,
         recording_pulse,
     );
     if clock_on {
         let mut state = clock.clone();
-        state.fade = clock_fade * rf;
+        state.fade = clock_fade * rf * normal_fade;
         state.recording_pulse = recording_pulse;
         draw_clock_face(config, canvas, cx, cy, size / 2.0, &state);
+    }
+    let move_alpha = rf * move_fade;
+    if move_alpha > 0.001 {
+        let gc = crate::render::step_colour_list(config, crate::config::APPLET_OVERFLOW)
+            .get(3)
+            .copied()
+            .unwrap_or(config.appearance.glyph_colour);
+        draw_glyph_centered(
+            config,
+            canvas,
+            &CenteredGlyph {
+                text: &config.appearance.icons.overflow_move,
+                centre: Point::new(cx, cy),
+                font_size: config.fonts.icon_size,
+                colour: [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * move_alpha],
+                shadow_alpha: config.appearance.text_shadow.alpha * move_alpha,
+                bold: false,
+            },
+        );
     }
 }

@@ -1014,10 +1014,14 @@ exists.
   0. When universal warm fails, the fleet starts per-app artifacts; a healthy
   boot spawns one universal host.
 - `tinshell-host restart` holds a runtime lock so overlapping invocations skip
-  an in-flight restart, clears the target unit's failed state with `systemctl
-  --user reset-failed` before restarting so repeated presses do not exhaust the
-  shell start limit, and targets the production shell when no live instance
-  answers. An explicit shell restart writes a ten-second `restart-skip-warm`
+  an in-flight restart, sends a graceful quit to each live target and waits up
+  to five seconds for its shutdown animation and process exit before restarting,
+  clears the target unit's failed state with `systemctl --user reset-failed`
+  before restarting so repeated presses do not exhaust the shell start limit,
+  and targets the production shell when no live instance answers. The SUPER+B
+  restart and SUPER+SHIFT+B rebuild-restart binds use this path, so the dock
+  shutdown animation plays before the shell restarts. `stop_instance` uses the
+  same five-second shutdown wait after sending quit. An explicit shell restart writes a ten-second `restart-skip-warm`
   runtime marker and waits for boot to consume it; `tinshell-boot` consumes that
   marker once so the single explicit restart skips the artifact check and warm,
   while normal boot, login and crash recovery still check stale stamps.
@@ -2135,7 +2139,9 @@ transition shares one parametrized implementation in
 `crates/tinshell-dock/src/row/transition.rs` (`OverflowTransition`): the six
 mode changes between Hide, Auto and Show, single or multiple applets leaving or
 returning overflow in Auto, and tablet applet activation and deactivation in
-Auto and Show.
+Auto and Show. Once the first matching pill configure arrives and an output is
+selected, the dock starts in the Hide layout in Auto or Show, fades its overflow
+applet in over the shared map fade, then runs the same Hide-to-mode transition.
 
 Mode transitions choose the revealed applet subset (all Show-visible applets for
 Show; only Auto-visible applets for Auto, leaving dial, auto-hidden and
@@ -2280,28 +2286,56 @@ active.
 #### Move mode
 
 Move mode uses absolute pointer reconstruction for drag and incremental touch
-motion; position and overflow mode persist in the state store. Exiting move mode
-clears any overflow panel growth, restores the overflow entry slot and requests
-the restored pill extent through the layer bridge. A layer `Configure` whose
-size does not match the current binding is stale: the bridge marks
-`awaiting_resize` and returns without presenting, and the dock updates
-`configured_pill_size` only on a matching configure, so a stale collapsed
-configure cannot clear the wait or present the expanded band early.
+motion; position and overflow mode persist in the state store. The movable disc
+sits at the Hide-layout overflow slot for each of the 12 placements, independent
+of the active display mode, so the corners share screen positions. Releasing or
+cancelling move mode in the same corner as the current placement toggles the
+corner orientation (`top-right` to `right-top` and back); reaching a corner from
+another placement selects the canonical `top-*`/`bottom-*` name. Selecting move blocks dock input immediately, closes open applet panels and
+menus with their normal animations, then contracts the overflow reveal fan
+without waiting for `overflowIdle`, and starts the move transition once the dock
+is ready. Input resumes only when move mode is entered. Leaving move mode into
+Auto or Show blocks input again during the Hide-to-mode animation; move to Hide
+needs no dock animation and accepts input immediately. Whenever input resumes
+after a block, the current cursor position (tracked during the block as screen
+coordinates) is replayed through the normal pointer motion capture route at the
+current layer origin. Entering move mode from
+Auto or Show plays that mode's transition to Hide before entering move mode;
+Hide enters directly. While move mode is active the overflow disc
+crossfades its caret or clock glyph to the configured move-option glyph. A
+queued display-mode switch waits until move mode exits: move entry prepares
+Hide from the currently displayed mode, and move exit plays Hide-to-queued-mode.
+Leaving move mode crossfades the move glyph back and, for Auto or Show, replays
+the Hide-to-mode transition to the queued or persisted mode. Exiting move mode
+clears any overflow panel growth, restores the overflow entry slot and requests the
+restored pill extent through the layer bridge. A layer `Configure` whose size
+does not match the current binding is stale: the bridge marks `awaiting_resize`
+and returns without presenting, and the dock updates `configured_pill_size`
+only on a matching configure, so a stale collapsed configure cannot clear the
+wait or present the expanded band early.
 
 Every move-mode exit path (touch or pointer drag-drop commit, touch double-press
 or pointer double-click cancel, timeout, corner or Escape cancel, and overflow
-mode toggle) synchronously clears move, panel growth, revealed fan and parked
-overflow state, rearms the clock tick deadline and repaints without waiting for
-a clock tick or clock reappear delay. Timeout and explicit cancels show the
-current clock immediately; touch and pointer exits restart the clock fade from
-its current state on frame deadlines. A pointer cancel over overflow re-arms
-normal pointer handling so the overflow panel opens there, while a cancel
-elsewhere and touch cancels keep the clock crossfade.
+mode toggle) clears move, panel growth, revealed fan and parked overflow state,
+rearms the clock tick deadline and starts the caret-to-clock crossfade on frame
+deadlines. Timeout, explicit cancels, touch and pointer exits all use the same
+fade rather than snapping the clock on. A pointer cancel over overflow in Hide
+mode keeps the normal pointer handling so the overflow panel opens there; Auto
+and Show exits run the reveal transition with input blocked until it settles.
 
 Pointer and touch double presses inside 400 ms cancel move mode; a motion past
-the drag dead zone clears the press for both inputs. Cancelling in place re-arms
-the router so the applet under the stationary cursor opens immediately instead
-of waiting for a leave and re-entry.
+the drag dead zone clears the press for both inputs.
+
+#### Shutdown
+
+Shutdown begins from the dock quit command or a host quit request. It blocks
+dock input immediately, starts the normal closing animations for open applet
+panels, menus and the overflow panel, then contracts the overflow reveal fan.
+In Auto or Show it then plays the shared transition to Hide so only the overflow
+applet remains, then fades the whole dock out over the map fade. Hide mode
+starts the fade once closures settle. The host keeps ticking and rendering
+until the fade completes, then tears down services and windows. Host quit
+requests wait for the dock shutdown timeline before ending the process.
 
 #### Dock interaction and menus
 

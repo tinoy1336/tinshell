@@ -152,7 +152,7 @@ impl DockRow {
     }
     pub fn overflow_disc_centre_for(&self, geometry: &DockGeometry) -> (f64, f64) {
         let size = self.config.layout.icon_size;
-        let offsets = self.compute_offsets_for(geometry, false);
+        let offsets = self.compute_offsets_for_visible_mode(geometry, OverflowMode::Hide, &[]);
         let slot = offsets.get(APPLET_OVERFLOW).copied().unwrap_or(0.0);
         let (w, h) = window_dims(geometry, &self.config);
         let margin = geometry.margin;
@@ -218,6 +218,22 @@ impl DockRow {
         self.move_x = self.move_drag_base_x + sx * kx;
         self.move_y = self.move_drag_base_y + sy * ky;
     }
+    fn corner_peer(position: &str) -> Option<&'static str> {
+        match position {
+            "top-right" => Some("right-top"),
+            "right-top" => Some("top-right"),
+            "top-left" => Some("left-top"),
+            "left-top" => Some("top-left"),
+            "bottom-right" => Some("right-bottom"),
+            "right-bottom" => Some("bottom-right"),
+            "bottom-left" => Some("left-bottom"),
+            "left-bottom" => Some("bottom-left"),
+            _ => None,
+        }
+    }
+    fn same_corner(left: &str, right: &str) -> bool {
+        left == right || Self::corner_peer(left) == Some(right)
+    }
     pub fn nearest_dock_point(&self, cx: f64, cy: f64) -> (String, (f64, f64), f64) {
         let mut best = self.geometry.position.clone();
         let mut best_centre = self.overflow_disc_centre_for(&self.geometry);
@@ -231,6 +247,14 @@ impl DockRow {
                 best = position.to_string();
                 best_centre = centre;
             }
+        }
+        if Self::same_corner(&best, &self.geometry.position)
+            && let Some(peer) = Self::corner_peer(&best)
+            && self.geometry.position == best
+        {
+            best = peer.to_string();
+            let geometry = dock_geometry(&best, &self.config.layout);
+            best_centre = self.overflow_disc_centre_for(&geometry);
         }
         (best, best_centre, best_dist)
     }
@@ -275,11 +299,13 @@ impl DockRow {
         }
         self.fly_from = None;
         self.fly_to = None;
-        if self
-            .move_snap_pos
-            .as_ref()
-            .is_some_and(|position| position != &self.geometry.position)
-        {
+        let target = self.move_snap_pos.clone().unwrap_or_else(|| {
+            Self::corner_peer(&self.geometry.position)
+                .map(str::to_string)
+                .unwrap_or_else(|| self.geometry.position.clone())
+        });
+        if target != self.geometry.position {
+            self.move_snap_pos = Some(target);
             self.move_exit_deadline_ms = None;
             self.move_mode = false;
             self.move_dragging = false;

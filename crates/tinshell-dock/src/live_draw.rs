@@ -2340,6 +2340,7 @@ mod tests {
                     caret_angle: 0.0,
                     clock: &clock,
                     recording_pulse: None,
+                    move_glyph_fade: 0.0,
                 },
             );
             surface.flush();
@@ -2350,5 +2351,42 @@ mod tests {
             bytes
         };
         assert_eq!(render(0.5), render(1.0));
+    }
+
+    #[test]
+    fn overflow_move_glyph_crossfades_over_the_caret() {
+        let config = DockConfig::default();
+        let render = |move_glyph_fade: f64| -> Vec<u8> {
+            let clock = ClockState::resting(crate::clock::DialTime::fixed(12, 0, 0));
+            let (surface, cr) = Canvas::new_surface(34, 34).unwrap();
+            let canvas = Canvas::new(&cr);
+            canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+            draw_overflow_icon(
+                &canvas,
+                &config,
+                &OverflowIconSpec {
+                    centre: Point::new(17.0, 17.0),
+                    size: 34.0,
+                    ring_fill: 1.0,
+                    clock_fade: 0.0,
+                    caret_angle: 0.0,
+                    clock: &clock,
+                    recording_pulse: None,
+                    move_glyph_fade,
+                },
+            );
+            surface.flush();
+            let mut bytes = Vec::new();
+            surface
+                .with_data(|data| bytes.extend_from_slice(data))
+                .unwrap();
+            bytes
+        };
+        let normal = render(0.0);
+        let mid = render(0.5);
+        let moving = render(1.0);
+        assert_ne!(normal, mid, "mid crossfade paints both glyphs");
+        assert_ne!(mid, moving, "move glyph replaces the caret");
+        assert_ne!(normal, moving);
     }
 }

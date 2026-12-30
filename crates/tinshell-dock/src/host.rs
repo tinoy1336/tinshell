@@ -451,6 +451,7 @@ impl DockApp {
                         self.configured_pill_size = Some((*width, *height));
                         let events = self.flush_deferred_pill_layout(now);
                         self.apply_route_events(events, now);
+                        self.maybe_start_startup_animation();
                     }
                 }
                 Vec::new()
@@ -536,10 +537,31 @@ impl DockApp {
         y: f64,
         now: f64,
     ) -> Vec<RouteEvent> {
-        if self.row.blocks_interaction() {
+        let role = self.window_role(window);
+        let blocked = self.row.blocks_interaction();
+        if runtime_source == RuntimeInputSource::Pointer {
+            if role == Some(DockWindowRole::Pill) {
+                match kind {
+                    PointerKind::Enter | PointerKind::Motion => {
+                        if let Some((ox, oy)) = self.pill_layer_origin() {
+                            self.cursor_screen = Some((x + ox, y + oy));
+                        }
+                    }
+                    PointerKind::Press(_) | PointerKind::Release(_) if !blocked => {
+                        if let Some((ox, oy)) = self.pill_layer_origin() {
+                            self.cursor_screen = Some((x + ox, y + oy));
+                        }
+                    }
+                    PointerKind::Leave => self.cursor_screen = None,
+                    _ => {}
+                }
+            } else if matches!(kind, PointerKind::Enter | PointerKind::Motion) {
+                self.cursor_screen = None;
+            }
+        }
+        if blocked {
             return Vec::new();
         }
-        let role = self.window_role(window);
         let source = match runtime_source {
             RuntimeInputSource::Pointer => InputSource::Pointer,
             RuntimeInputSource::Touch => InputSource::Touch,

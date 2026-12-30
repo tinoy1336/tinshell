@@ -475,7 +475,10 @@ fn draw_live_entry_local(
     }
 }
 
-fn step_colour_list<'a>(config: &'a DockConfig, key: &str) -> &'a [crate::config::ConfigColour] {
+pub(crate) fn step_colour_list<'a>(
+    config: &'a DockConfig,
+    key: &str,
+) -> &'a [crate::config::ConfigColour] {
     let colours = &config.appearance.step_colours;
     match key {
         APPLET_PERFORMANCE => &colours.performance,

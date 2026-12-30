@@ -1054,6 +1054,72 @@ fn move_mode_drag_touch_uses_increments_and_pointer_uses_absolute() {
 }
 
 #[test]
+fn move_mode_disc_centres_follow_each_dock_anchor() {
+    let config = DockConfig::default();
+    let expected = [
+        ("bottom-middle", (720.0, 875.0)),
+        ("bottom-left", (25.0, 875.0)),
+        ("bottom-right", (1415.0, 875.0)),
+        ("top-middle", (720.0, 25.0)),
+        ("top-left", (25.0, 25.0)),
+        ("top-right", (1415.0, 25.0)),
+        ("left-middle", (25.0, 450.0)),
+        ("left-top", (25.0, 25.0)),
+        ("left-bottom", (25.0, 875.0)),
+        ("right-middle", (1415.0, 450.0)),
+        ("right-top", (1415.0, 25.0)),
+        ("right-bottom", (1415.0, 875.0)),
+    ];
+    for mode in [OverflowMode::Hide, OverflowMode::Show, OverflowMode::Auto] {
+        for (position, centre) in expected {
+            let mut row = DockRow::new(config.clone(), position, mode, 1440.0, 900.0);
+            row.initial_layout();
+            row.enter_move_mode(0.0);
+            assert_eq!(
+                row.overflow_disc_centre_live(),
+                centre,
+                "{position} in {mode:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn move_mode_same_corner_toggles_dock_orientation() {
+    let config = DockConfig::default();
+    let mut row = DockRow::new(
+        config.clone(),
+        "top-right",
+        OverflowMode::Show,
+        1440.0,
+        900.0,
+    );
+    row.initial_layout();
+    row.enter_move_mode(0.0);
+    assert_eq!(row.nearest_dock_point(1415.0, 25.0).0, "right-top");
+    assert_eq!(row.commit_move(), RowAction::RebuildDock);
+    assert_eq!(row.move_snap_pos(), Some("right-top"));
+
+    let mut row = DockRow::new(
+        config.clone(),
+        "right-top",
+        OverflowMode::Show,
+        1440.0,
+        900.0,
+    );
+    row.initial_layout();
+    row.enter_move_mode(0.0);
+    assert_eq!(row.nearest_dock_point(1415.0, 25.0).0, "top-right");
+    assert_eq!(row.commit_move(), RowAction::RebuildDock);
+    assert_eq!(row.move_snap_pos(), Some("top-right"));
+
+    let mut row = DockRow::new(config, "bottom-middle", OverflowMode::Show, 1440.0, 900.0);
+    row.initial_layout();
+    row.enter_move_mode(0.0);
+    assert_eq!(row.nearest_dock_point(1415.0, 25.0).0, "top-right");
+}
+
+#[test]
 fn move_release_snaps_nearest_and_commit_reports_rebuild() {
     let config = DockConfig::default();
     let mut row = row(config, "bottom-middle", OverflowMode::Auto);

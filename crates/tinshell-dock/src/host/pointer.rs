@@ -139,6 +139,11 @@ impl DockApp {
             self.state.set_position(&position);
         }
         self.move_cancel_rearm = true;
+        if let (InputSource::Pointer, Some((x, y))) = (source, pointer)
+            && let Some((ox, oy)) = self.pill_layer_origin()
+        {
+            self.cursor_screen = Some((x + ox, y + oy));
+        }
         let cause = match source {
             InputSource::Pointer => {
                 let (x, y) = pointer.unwrap_or((0.0, 0.0));
@@ -158,15 +163,34 @@ impl DockApp {
             self.row.cursor_leave(&name, now);
         }
     }
-    pub(super) fn prepare_pointer_after_move(&mut self, x: f64, y: f64, now: f64) {
-        self.clear_hover_state(now);
-        self.router.clear_touch_press();
-        self.router.last_leave = None;
-        self.router.last_pointer = Some((x, y));
-        self.router.last_in_bounds_motion_ms = now;
-        self.router.now_ms = now;
+    pub(crate) fn enter_move_mode_now(
+        &mut self,
+        now_ms: u64,
+        return_mode: crate::state::OverflowMode,
+    ) {
+        let now = now_ms as f64;
+        self.move_pointer_down = false;
+        self.move_drag_origin = None;
+        self.move_last_press_ms = None;
+        self.close_overflow_panel(now);
+        self.row.set_interaction_blocked(false);
+        self.row.enter_move_mode(now);
+        self.move_return_mode = Some(return_mode);
+        self.router
+            .collapse_to_slot(&self.row, &self.typed_config, APPLET_OVERFLOW, now);
+        let dur = self.typed_config.timing.fade_anim.max(0.0);
+        let easing = self.typed_config.timing.fade_easing;
+        self.overflow_move_glyph.set_state(true, now, dur, easing);
+        self.scene_dirty = true;
+        self.deadline_cache = Some(0);
+        self.sync_applet_visibility();
+        self.refresh_live_samples();
     }
-    pub(super) fn clear_move_mode_state(&mut self, now_ms: u64) {
+    pub(super) fn clear_move_mode_state(
+        &mut self,
+        now_ms: u64,
+        return_mode: crate::state::OverflowMode,
+    ) {
         self.move_pointer_down = false;
         self.move_drag_origin = None;
         self.move_last_press_ms = None;
@@ -190,12 +214,15 @@ impl DockApp {
         self.row.end_reveal(now);
         self.clock.panel_toggled = false;
         self.clock.cursor_in_overflow = false;
-        let mode_step = match self.row.mode() {
+        let mode_step = match return_mode {
             crate::state::OverflowMode::Hide => 0,
             crate::state::OverflowMode::Show => 1,
             crate::state::OverflowMode::Auto => 2,
         };
         self.models.overflow.set_direct(mode_step);
+        let dur = self.typed_config.timing.fade_anim.max(0.0);
+        let easing = self.typed_config.timing.fade_easing;
+        self.overflow_move_glyph.set_state(false, now, dur, easing);
         self.router.clear_touch_press();
         self.router.set_band_frozen(false);
     }
@@ -212,17 +239,10 @@ impl DockApp {
         let config = self.typed_config.clone();
         let active = self.clock_is_active();
         let mut state = match cause {
-            MoveExitCause::Timeout | MoveExitCause::Explicit => {
-                self.clock_timeline.show_now(wall_dial_time())
+            MoveExitCause::Pointer { .. } if active => {
+                self.clock_timeline.advance(now, true, &config)
             }
-            MoveExitCause::Touch => self.clock_timeline.fade_in_now(now, &config),
-            MoveExitCause::Pointer { .. } => {
-                if active {
-                    self.clock_timeline.advance(now, true, &config)
-                } else {
-                    self.clock_timeline.fade_in_now(now, &config)
-                }
-            }
+            _ => self.clock_timeline.fade_in_now(now, &config),
         };
         state.panel_toggled = self.clock.panel_toggled;
         state.cursor_in_overflow = self.clock.cursor_in_overflow;
@@ -450,7 +470,7 @@ impl DockApp {
     pub(super) fn apply_row_action(&mut self, action: RowAction, now_ms: f64) {
         self.apply_row_action_with_exit(action, now_ms, MoveExitCause::Timeout);
     }
-    pub(super) fn pill_layer_origin(&self) -> Option<(f64, f64)> {
+    pub(crate) fn pill_layer_origin(&self) -> Option<(f64, f64)> {
         let spec = self.layer_specs().into_iter().next()?;
         let (width, height) = spec.wire_size();
         let width = f64::from(width);
@@ -471,32 +491,12 @@ impl DockApp {
         };
         Some((x, y))
     }
-    /// Move mode collapses the layer to the overflow disc; translate a pointer
-    /// coordinate into the restored full-band surface after the origin moves.
-    pub(super) fn moved_pointer(
-        &self,
-        old_origin: Option<(f64, f64)>,
-        x: f64,
-        y: f64,
-    ) -> (f64, f64) {
-        let Some(old) = old_origin else {
-            return (x, y);
-        };
-        let Some(new) = self.pill_layer_origin() else {
-            return (x, y);
-        };
-        (x + old.0 - new.0, y + old.1 - new.1)
-    }
     pub(super) fn apply_row_action_with_exit(
         &mut self,
         action: RowAction,
         now_ms: f64,
         cause: MoveExitCause,
     ) {
-        let old_origin = match cause {
-            MoveExitCause::Pointer { .. } => self.pill_layer_origin(),
-            _ => None,
-        };
         match action {
             RowAction::None => {}
             RowAction::Collapse => {
@@ -523,70 +523,73 @@ impl DockApp {
                 self.apply_route_events(events, now_ms);
             }
             RowAction::RebuildDock => {
+                let was_move = self.move_return_mode.is_some();
+                let return_mode = self
+                    .pending_overflow_transition
+                    .take()
+                    .or_else(|| self.move_return_mode.take())
+                    .unwrap_or_else(|| self.state.overflow_mode_value());
                 if let Some(position) = self.row.move_snap_pos().map(ToString::to_string) {
                     self.state.set_position(&position);
                 }
                 self.rebuild_row();
-                self.clear_move_mode_state(now_ms.max(0.0) as u64);
+                self.clear_move_mode_state(now_ms.max(0.0) as u64, return_mode);
                 self.clear_row_cursor_state(now_ms);
-                match cause {
-                    MoveExitCause::Pointer { x, y } => {
-                        let (x, y) = self.moved_pointer(old_origin, x, y);
-                        self.prepare_pointer_after_move(x, y, now_ms);
-                        let events =
-                            self.router
-                                .rearm_after_move(&self.row, &self.typed_config, now_ms);
-                        self.apply_route_events(events, now_ms);
-                    }
-                    MoveExitCause::Touch => {
-                        self.clear_hover_state(now_ms);
-                        self.router.forget_pointer();
-                        self.router.clear_touch_press();
-                    }
-                    MoveExitCause::Timeout | MoveExitCause::Explicit => {
-                        self.clear_hover_state(now_ms);
-                        self.router.forget_pointer();
-                        self.router.clear_touch_press();
-                    }
+                self.clear_hover_state(now_ms);
+                self.router.forget_pointer();
+                self.router.clear_touch_press();
+                let events = Vec::new();
+                if was_move
+                    && !self.suppress_move_return_transition
+                    && return_mode != crate::state::OverflowMode::Hide
+                {
+                    self.row
+                        .settle_to_mode_settled(crate::state::OverflowMode::Hide);
+                    self.start_mode_transition_motion(
+                        crate::state::OverflowMode::Hide,
+                        return_mode,
+                        now_ms.max(0.0) as u64,
+                    );
+                }
+                self.apply_route_events(events, now_ms);
+                if was_move {
+                    self.pending_cursor_route = true;
+                    self.sync_interaction_resume(now_ms.max(0.0) as u64);
                 }
                 self.rearm_clock_after_move(now_ms, cause);
             }
             RowAction::ExitMoveMode => {
-                self.clear_move_mode_state(now_ms.max(0.0) as u64);
+                let was_move = self.move_return_mode.is_some();
+                let return_mode = self
+                    .pending_overflow_transition
+                    .take()
+                    .or_else(|| self.move_return_mode.take())
+                    .unwrap_or_else(|| self.row.mode());
+                self.clear_move_mode_state(now_ms.max(0.0) as u64, return_mode);
                 self.clear_row_cursor_state(now_ms);
-                let events = match cause {
-                    MoveExitCause::Pointer { x, y } => {
-                        self.clear_hover_state(now_ms);
-                        self.router.forget_pointer();
-                        self.router.clear_touch_press();
-                        let mut events =
-                            self.router
-                                .settle_band(&self.row, &self.typed_config, now_ms);
-                        let (x, y) = self.moved_pointer(old_origin, x, y);
-                        self.prepare_pointer_after_move(x, y, now_ms);
-                        events.extend(self.router.rearm_after_move(
-                            &self.row,
-                            &self.typed_config,
-                            now_ms,
-                        ));
-                        events
-                    }
-                    MoveExitCause::Touch => {
-                        self.clear_hover_state(now_ms);
-                        self.router.forget_pointer();
-                        self.router.clear_touch_press();
-                        self.router
-                            .settle_band(&self.row, &self.typed_config, now_ms)
-                    }
-                    MoveExitCause::Timeout | MoveExitCause::Explicit => {
-                        self.clear_hover_state(now_ms);
-                        self.router.forget_pointer();
-                        self.router.clear_touch_press();
-                        self.router
-                            .settle_band(&self.row, &self.typed_config, now_ms)
-                    }
-                };
+                self.clear_hover_state(now_ms);
+                self.router.forget_pointer();
+                self.router.clear_touch_press();
+                let events = self
+                    .router
+                    .settle_band(&self.row, &self.typed_config, now_ms);
+                if was_move
+                    && !self.suppress_move_return_transition
+                    && return_mode != crate::state::OverflowMode::Hide
+                {
+                    self.row
+                        .settle_to_mode_settled(crate::state::OverflowMode::Hide);
+                    self.start_mode_transition_motion(
+                        crate::state::OverflowMode::Hide,
+                        return_mode,
+                        now_ms.max(0.0) as u64,
+                    );
+                }
                 self.apply_route_events(events, now_ms);
+                if was_move {
+                    self.pending_cursor_route = true;
+                    self.sync_interaction_resume(now_ms.max(0.0) as u64);
+                }
                 self.rearm_clock_after_move(now_ms, cause);
             }
         }

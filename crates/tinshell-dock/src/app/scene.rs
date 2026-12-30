@@ -227,11 +227,13 @@ impl DockApp {
         } else {
             None
         };
+        let move_glyph_fade = self.overflow_move_glyph_weight();
         let icon = crate::live::StepIcon::Overflow {
             clock_fade,
             caret_angle,
             clock: self.clock.clone(),
             recording_pulse,
+            move_glyph_fade,
         };
         crate::render::StepSample {
             key: APPLET_OVERFLOW.to_string(),
@@ -245,6 +247,13 @@ impl DockApp {
             icon,
             glyph_reveal: crate::render::StepGlyphReveal::Curved,
         }
+    }
+    fn overflow_move_glyph_weight(&self) -> f64 {
+        let Some(incoming) = self.overflow_move_glyph.incoming() else {
+            return 0.0;
+        };
+        let progress = self.overflow_move_glyph.progress();
+        if *incoming { progress } else { 1.0 - progress }
     }
     /// Seed the clock readout lanes from the current readings.
     pub fn seed_clock_lanes(&mut self) {
@@ -845,12 +854,14 @@ pub(super) fn hash_step_icon<H: Hasher>(hasher: &mut H, icon: &crate::live::Step
             caret_angle,
             clock,
             recording_pulse,
+            move_glyph_fade,
         } => {
             8u8.hash(hasher);
             hash_f64(hasher, *clock_fade);
             hash_f64(hasher, *caret_angle);
             hash_clock_state(hasher, clock);
             hash_option_f64(hasher, *recording_pulse);
+            hash_f64(hasher, *move_glyph_fade);
         }
         StepIcon::None => 9u8.hash(hasher),
     }

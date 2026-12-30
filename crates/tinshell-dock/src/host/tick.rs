@@ -61,6 +61,9 @@ impl DockApp {
         if let Some(deadline) = self.fade.next_frame_ms(now, framerate) {
             push_frame_deadline(earliest, deadline);
         }
+        if let Some(deadline) = self.overflow_move_glyph.next_frame_ms(now, framerate) {
+            push_frame_deadline(earliest, deadline);
+        }
         if let Some(deadline) = self.menus.next_frame_ms(now, framerate) {
             push_frame_deadline(earliest, deadline);
         }
@@ -121,6 +124,7 @@ impl DockApp {
         self.row.is_move_mode()
             || self.row.is_revealed()
             || self.row.is_revealing()
+            || self.pending_move_entry.is_some()
             || self.clock.panel_toggled
             || self.clock.cursor_in_overflow
     }
@@ -155,6 +159,7 @@ impl DockApp {
         self.host_now_ms = now_ms;
         self.host_anchor = std::time::Instant::now();
         self.host_anchor_ms = now_ms;
+        self.advance_startup_animation(now_ms);
         self.row.advance_visibility_timers(now);
         self.sync_applet_visibility();
         let capture_changed = self.tick_pending_capture(now_ms);
@@ -178,10 +183,15 @@ impl DockApp {
         let action = self.row.tick(now);
         let row_changed = !matches!(action, RowAction::None);
         self.apply_row_action(action, now);
+        self.advance_pending_move_request(now_ms);
+        self.advance_pending_move_entry(now_ms);
         self.advance_pending_overflow_transition(now);
+        self.advance_shutdown(now_ms);
+        self.overflow_move_glyph.advance(now);
         self.update_clock_readouts(now_ms);
         let settled = self.sync_model_visibility();
         self.apply_route_events(settled, now);
+        self.sync_interaction_resume(now_ms);
         let menu_fade_changed = self.menus.tick(now);
         let clock_changed = clock_before != self.clock_hash();
         if had_due_deadline

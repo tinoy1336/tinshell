@@ -74,13 +74,14 @@ impl OverflowTransition {
         };
         let from_frame = row.transition_frame_for_mode(from_mode);
         let to_frame = row.transition_frame_for_mode(to_mode);
-        Self::build_frames(row, from_frame, to_frame, reveal, to_mode, false)
+        Self::build_frames(row, from_frame, to_frame, from_mode, reveal, to_mode, false)
     }
 
     fn build_frames(
         row: &DockRow,
         temporal_start: TransitionFrame,
         temporal_target: TransitionFrame,
+        from_mode: OverflowMode,
         reveal: bool,
         end_mode: OverflowMode,
         visibility_change: bool,
@@ -142,7 +143,7 @@ impl OverflowTransition {
             .map(|slot| *slot + icon_size)
             .chain([final_overflow_slot + icon_size])
             .fold(f64::NEG_INFINITY, f64::max);
-        let hide_pair = end_mode == OverflowMode::Hide || row.mode == OverflowMode::Hide;
+        let hide_pair = end_mode == OverflowMode::Hide || from_mode == OverflowMode::Hide;
         let overflow_leading = reveal_order
             .first()
             .is_some_and(|(_, slot)| final_overflow_slot < *slot);
@@ -520,9 +521,15 @@ impl DockRow {
         {
             return false;
         }
-        let Some(mut transition) =
-            OverflowTransition::build_frames(self, start, target_frame, reveal, self.mode, true)
-        else {
+        let Some(mut transition) = OverflowTransition::build_frames(
+            self,
+            start,
+            target_frame,
+            self.mode,
+            reveal,
+            self.mode,
+            true,
+        ) else {
             return false;
         };
         self.pending_visible.clear();
@@ -594,6 +601,17 @@ impl DockRow {
     /// panel and reveal fan are closed and settled. Does not force-close an
     /// open overflow.
     pub fn begin_overflow_transition(&mut self, target_mode: OverflowMode, now_ms: f64) -> bool {
+        let from_mode = self.mode;
+        self.begin_overflow_transition_from(from_mode, target_mode, now_ms)
+    }
+
+    /// Begin a transition from an explicit source layout to `target_mode`.
+    pub fn begin_overflow_transition_from(
+        &mut self,
+        from_mode: OverflowMode,
+        target_mode: OverflowMode,
+        now_ms: f64,
+    ) -> bool {
         if self.strip || !self.include_overflow || !self.laid_out || self.move_mode {
             return false;
         }
@@ -604,7 +622,7 @@ impl DockRow {
             return false;
         }
         self.deferred_hidden_base.clear();
-        let Some(mut transition) = OverflowTransition::build(self, self.mode, target_mode) else {
+        let Some(mut transition) = OverflowTransition::build(self, from_mode, target_mode) else {
             return false;
         };
         self.pending_visible.clear();

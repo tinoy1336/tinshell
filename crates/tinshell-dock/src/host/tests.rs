@@ -59,6 +59,28 @@ fn app(name: &str) -> DockApp {
     app
 }
 
+fn settle_move_entry(app: &mut DockApp, mut t: u64) -> u64 {
+    let limit = t + 60_000;
+    while app.pending_move_request.is_some() || app.pending_move_entry.is_some() {
+        let deadline = app.next_deadline_ms().unwrap_or(t + 16).max(t + 1);
+        t = deadline;
+        app.tick(t);
+        assert!(t < limit, "move entry transition did not settle");
+    }
+    t
+}
+
+fn settle_move_entry_with_clock(app: &mut DockApp, mut t: u64) -> u64 {
+    let limit = t + 60_000;
+    while app.pending_move_request.is_some() || app.pending_move_entry.is_some() {
+        let deadline = app.next_deadline_ms().unwrap_or(t + 16).max(t + 1);
+        t = deadline;
+        app.tick_with_clock(t, Some(DialTime::fixed(8, 9, 10)));
+        assert!(t < limit, "move entry transition did not settle");
+    }
+    t
+}
+
 fn point_for(app: &DockApp, name: &str) -> (f64, f64) {
     let icon = app.typed_config.layout.icon_size;
     let geometry = app.row.geometry();
@@ -874,6 +896,7 @@ fn move_mode_drag_snaps_persists_and_double_click_rebuilds() {
     app.router.note_geometry_commit(-1000.0);
     let icon = app.typed_config.layout.icon_size;
     app.run_step_action("overflow", 3, 1_000);
+    let mut t = settle_move_entry(&mut app, 1_000);
     assert!(app.row.is_move_mode());
     assert_eq!(app.layer_specs()[0].wire_size().0 as f64, icon);
     let start_margins = app.layer_specs()[0].margins;
@@ -884,9 +907,9 @@ fn move_mode_drag_snaps_persists_and_double_click_rebuilds() {
         PointerKind::Press(PRIMARY_POINTER_BUTTON),
         x,
         y,
-        1_000,
+        t,
     );
-    send_pointer(&mut app, PointerKind::Motion, x, y - 700.0, 1_050);
+    send_pointer(&mut app, PointerKind::Motion, x, y - 700.0, t + 50);
     assert!(app.row.is_moving_drag());
     assert_ne!(app.layer_specs()[0].margins, start_margins);
     send_pointer(
@@ -894,36 +917,37 @@ fn move_mode_drag_snaps_persists_and_double_click_rebuilds() {
         PointerKind::Release(PRIMARY_POINTER_BUTTON),
         x,
         y - 700.0,
-        1_100,
+        t + 100,
     );
     let snap = app.row.move_snap_pos().expect("snap target").to_string();
     assert_ne!(snap, "bottom-middle");
     assert_eq!(app.state.position(), snap);
     assert!(app.row.is_move_mode());
-    let fly_end = 1_100 + app.typed_config.timing.move_snap.ceil() as u64 + 5;
+    let fly_end = t + 100 + app.typed_config.timing.move_snap.ceil() as u64 + 5;
     app.tick(fly_end);
     assert!(app.row.is_move_mode());
+    t = fly_end + 100;
 
     send_pointer(
         &mut app,
         PointerKind::Press(PRIMARY_POINTER_BUTTON),
         x,
         y,
-        2_000,
+        t,
     );
     send_pointer(
         &mut app,
         PointerKind::Release(PRIMARY_POINTER_BUTTON),
         x,
         y,
-        2_050,
+        t + 50,
     );
     send_pointer(
         &mut app,
         PointerKind::Press(PRIMARY_POINTER_BUTTON),
         x,
         y,
-        2_100,
+        t + 100,
     );
     assert!(!app.row.is_move_mode());
     assert_eq!(app.row.geometry().position, snap);
@@ -942,52 +966,55 @@ fn move_mode_double_click_cancels_and_timeout_rebuilds_at_committed_edge() {
     app.register_window(WindowId(1), DockWindowRole::Pill);
     let icon = app.typed_config.layout.icon_size;
     app.run_step_action("overflow", 3, 1_000);
+    let mut t = settle_move_entry(&mut app, 1_000);
     let (x, y) = point_for(&app, "overflow");
     send_pointer(
         &mut app,
         PointerKind::Press(PRIMARY_POINTER_BUTTON),
         x,
         y,
-        1_000,
+        t,
     );
     send_pointer(
         &mut app,
         PointerKind::Release(PRIMARY_POINTER_BUTTON),
         x,
         y,
-        1_050,
+        t + 50,
     );
     send_pointer(
         &mut app,
         PointerKind::Press(PRIMARY_POINTER_BUTTON),
         x,
         y,
-        1_100,
+        t + 100,
     );
     assert!(!app.row.is_move_mode());
     assert_eq!(app.row.geometry().position, "bottom-middle");
     assert_eq!(app.state.position(), "bottom-middle");
     assert!(app.layer_specs()[0].wire_size().0 as f64 > icon);
 
-    app.run_step_action("overflow", 3, 2_000);
+    t += 200;
+    app.run_step_action("overflow", 3, t);
+    t = settle_move_entry(&mut app, t);
     send_pointer(
         &mut app,
         PointerKind::Press(PRIMARY_POINTER_BUTTON),
         x,
         y,
-        2_000,
+        t,
     );
-    send_pointer(&mut app, PointerKind::Motion, x, y - 700.0, 2_050);
+    send_pointer(&mut app, PointerKind::Motion, x, y - 700.0, t + 50);
     send_pointer(
         &mut app,
         PointerKind::Release(PRIMARY_POINTER_BUTTON),
         x,
         y - 700.0,
-        2_100,
+        t + 100,
     );
     let snap = app.row.move_snap_pos().expect("snap target").to_string();
     let timeout = app.typed_config.timing.move_mode_timeout.ceil() as u64;
-    app.tick(2_100 + timeout + 1);
+    app.tick(t + 100 + timeout + 1);
     assert!(!app.row.is_move_mode());
     assert_eq!(app.row.geometry().position, snap);
     assert_eq!(app.state.position(), snap);
@@ -1014,6 +1041,7 @@ fn move_exit_waits_for_configured_pill_extent_before_presenting_larger_band() {
         let (mut bridge, mut presenter, pill, full_w, full_h) = configured_pill_bridge(&mut app);
         app.router.note_geometry_commit(-1_000.0);
         app.run_step_action("overflow", 3, t);
+        t = settle_move_entry(&mut app, t);
         assert!(app.row.is_move_mode());
         let (collapsed_w, collapsed_h) = app.layer_specs()[0].wire_size();
         assert_ne!((collapsed_w, collapsed_h), (full_w, full_h));
@@ -1047,6 +1075,17 @@ fn move_exit_waits_for_configured_pill_extent_before_presenting_larger_band() {
             app.tick(t);
         }
         assert!(!app.row.is_move_mode(), "{label}: exited move mode");
+        let (expanded_w, expanded_h) = app.layer_specs()[0].wire_size();
+        assert_eq!(
+            (expanded_w, expanded_h),
+            (full_w, full_h),
+            "{label}: exit requests restored extent"
+        );
+        while app.row.is_animating() {
+            t = app.next_deadline_ms().unwrap_or(t + 16).max(t + 1);
+            app.host_tick(t);
+            assert!(t < 60_000);
+        }
         let offsets = app.row.compute_offsets_for(app.row.geometry(), false);
         let overflow = app.row.entry("overflow").expect("overflow entry");
         assert_eq!(
@@ -1061,12 +1100,6 @@ fn move_exit_waits_for_configured_pill_extent_before_presenting_larger_band() {
         assert!(
             !app.live.panel_open("overflow") && app.live.panel_growths().is_empty(),
             "{label}: stale overflow panel growth cleared"
-        );
-        let (expanded_w, expanded_h) = app.layer_specs()[0].wire_size();
-        assert_eq!(
-            (expanded_w, expanded_h),
-            (full_w, full_h),
-            "{label}: exit requests restored extent"
         );
         bridge.sync(&mut presenter, &app).unwrap();
         assert_eq!(
@@ -1149,22 +1182,23 @@ fn move_mode_drag_clears_double_click_and_held_pointer_suspends_timeout() {
     app.sync_model_visibility();
     app.register_window(WindowId(1), DockWindowRole::Pill);
     app.run_step_action("overflow", 3, 1_000);
+    let t = settle_move_entry(&mut app, 1_000);
     let (x, y) = point_for(&app, "overflow");
     send_pointer(
         &mut app,
         PointerKind::Press(PRIMARY_POINTER_BUTTON),
         x,
         y,
-        1_000,
+        t,
     );
-    send_pointer(&mut app, PointerKind::Motion, x, y - 300.0, 1_040);
+    send_pointer(&mut app, PointerKind::Motion, x, y - 300.0, t + 40);
     assert!(app.row.is_moving_drag());
     send_pointer(
         &mut app,
         PointerKind::Release(PRIMARY_POINTER_BUTTON),
         x,
         y - 300.0,
-        1_100,
+        t + 100,
     );
     let snap = app.row.move_snap_pos().expect("snap target").to_string();
     send_pointer(
@@ -1172,22 +1206,22 @@ fn move_mode_drag_clears_double_click_and_held_pointer_suspends_timeout() {
         PointerKind::Press(PRIMARY_POINTER_BUTTON),
         x,
         y,
-        1_150,
+        t + 150,
     );
     assert!(app.row.is_move_mode());
     assert!(app.move_pointer_down);
     let timeout = app.typed_config.timing.move_mode_timeout.ceil() as u64;
-    app.tick(1_150 + timeout + 500);
+    app.tick(t + 150 + timeout + 500);
     assert!(app.row.is_move_mode(), "held pointer suspends timeout");
     send_pointer(
         &mut app,
         PointerKind::Release(PRIMARY_POINTER_BUTTON),
         x,
         y,
-        6_000,
+        t + 5_000,
     );
     assert!(app.row.is_move_mode());
-    app.tick(6_000 + timeout + 1);
+    app.tick(t + 5_000 + timeout + 1);
     assert!(!app.row.is_move_mode());
     assert_eq!(app.row.geometry().position, snap);
     assert_eq!(app.state.position(), snap);
@@ -1202,22 +1236,25 @@ fn move_mode_touch_double_tap_cancels_but_drag_clears_press() {
     app.sync_model_visibility();
     app.register_window(WindowId(1), DockWindowRole::Pill);
     app.run_step_action("overflow", 3, 1_000);
+    let mut t = settle_move_entry(&mut app, 1_000);
     assert!(app.row.is_move_mode());
     let (x, y) = point_for(&app, "overflow");
-    send_touch(&mut app, TouchPhase::Down, x, y, 1_000);
-    send_touch(&mut app, TouchPhase::Up, x, y, 1_040);
+    send_touch(&mut app, TouchPhase::Down, x, y, t);
+    send_touch(&mut app, TouchPhase::Up, x, y, t + 40);
     assert!(app.row.is_move_mode());
-    send_touch(&mut app, TouchPhase::Down, x, y, 1_100);
+    send_touch(&mut app, TouchPhase::Down, x, y, t + 80);
     assert!(!app.row.is_move_mode());
     assert_eq!(app.row.geometry().position, "bottom-middle");
     assert_eq!(app.state.position(), "bottom-middle");
     assert!(!app.move_pointer_down);
 
-    app.run_step_action("overflow", 3, 2_000);
-    send_touch(&mut app, TouchPhase::Down, x, y, 2_000);
-    send_touch(&mut app, TouchPhase::Motion, x, y + 40.0, 2_020);
-    send_touch(&mut app, TouchPhase::Up, x, y + 40.0, 2_060);
-    send_touch(&mut app, TouchPhase::Down, x, y, 2_200);
+    t += 200;
+    app.run_step_action("overflow", 3, t);
+    t = settle_move_entry(&mut app, t);
+    send_touch(&mut app, TouchPhase::Down, x, y, t);
+    send_touch(&mut app, TouchPhase::Motion, x, y + 40.0, t + 20);
+    send_touch(&mut app, TouchPhase::Up, x, y + 40.0, t + 60);
+    send_touch(&mut app, TouchPhase::Down, x, y, t + 200);
     assert!(app.row.is_move_mode(), "a touch drag is not a double tap");
 }
 
@@ -1230,6 +1267,7 @@ fn move_mode_drag_press_requires_the_overflow_disc() {
     app.sync_model_visibility();
     app.register_window(WindowId(1), DockWindowRole::Pill);
     app.run_step_action("overflow", 3, 1_000);
+    let t = settle_move_entry(&mut app, 1_000);
     assert!(app.row.is_move_mode());
     let icon = app.typed_config.layout.icon_size;
     send_pointer(
@@ -1237,10 +1275,10 @@ fn move_mode_drag_press_requires_the_overflow_disc() {
         PointerKind::Press(PRIMARY_POINTER_BUTTON),
         icon / 2.0,
         icon / 2.0,
-        1_010,
+        t + 10,
     );
     assert!(!app.move_pointer_down);
-    send_touch(&mut app, TouchPhase::Down, icon / 2.0, icon / 2.0, 1_020);
+    send_touch(&mut app, TouchPhase::Down, icon / 2.0, icon / 2.0, t + 20);
     assert!(!app.move_pointer_down);
     let (x, y) = point_for(&app, "overflow");
     send_pointer(
@@ -1248,7 +1286,7 @@ fn move_mode_drag_press_requires_the_overflow_disc() {
         PointerKind::Press(PRIMARY_POINTER_BUTTON),
         x,
         y,
-        1_030,
+        t + 30,
     );
     assert!(app.move_pointer_down);
 }
@@ -1270,11 +1308,8 @@ fn move_cancel_rearms_hover_on_the_stationary_overflow_applet() {
     assert!(app.row.is_overflow_panel_open());
 
     app.run_step_action("overflow", 3, 1_000);
+    let mut t = settle_move_entry(&mut app, 1_000);
     assert!(app.row.is_move_mode());
-    assert!(app.row.is_overflow_panel_open());
-    assert!(app.live.panel.closing);
-    app.tick(1_400);
-    assert!(!app.row.is_overflow_panel_open());
     let icon = app.typed_config.layout.icon_size;
     let x = icon / 2.0;
     let y = icon / 2.0;
@@ -1283,26 +1318,36 @@ fn move_cancel_rearms_hover_on_the_stationary_overflow_applet() {
         PointerKind::Press(PRIMARY_POINTER_BUTTON),
         x,
         y,
-        1_500,
+        t,
     );
     send_pointer(
         &mut app,
         PointerKind::Release(PRIMARY_POINTER_BUTTON),
         x,
         y,
-        1_540,
+        t + 40,
     );
     send_pointer(
         &mut app,
         PointerKind::Press(PRIMARY_POINTER_BUTTON),
         x,
         y,
-        1_580,
+        t + 80,
     );
     assert!(!app.row.is_move_mode());
+    assert!(app.row.is_overflow_transitioning());
+    while app.row.is_animating() {
+        t = app
+            .next_deadline_ms()
+            .expect("cancel reveal frame")
+            .max(t + 1);
+        app.tick(t);
+        assert!(t < 60_000);
+    }
+    pointer_enter(&mut app, "overflow", t + 100);
     assert!(
         app.row.is_overflow_panel_open(),
-        "the applet under the stationary cursor opens after cancel"
+        "the overflow applet opens again after cancel reveal settles"
     );
 }
 
@@ -1600,6 +1645,459 @@ fn output_transform_reflows_layers_offsets_and_input_end_to_end() {
 }
 
 #[test]
+fn startup_fades_overflow_then_runs_hide_to_mode_transition() {
+    for mode in [OverflowMode::Auto, OverflowMode::Show] {
+        let mut app = app(&format!("startup-intro-{mode:?}"));
+        app.backend = tinshell_applets::Backend::empty();
+        app.state.set_overflow_mode_value(mode);
+        app.apply_outputs(&[OutputInfo {
+            id: OutputId(1),
+            x: 0,
+            y: 0,
+            mode_width: 1440,
+            mode_height: 900,
+            scale: 1,
+            ..OutputInfo::default()
+        }]);
+        assert!(app.startup_phase.is_none());
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        let (width, height) = app.layer_specs()[0].wire_size();
+        app.handle_window_event(
+            &WindowEvent::Configure {
+                window: WindowId(1),
+                width,
+                height,
+            },
+            100,
+        );
+        assert_eq!(
+            app.startup_phase,
+            Some(crate::app::StartupPhase::Pending(mode))
+        );
+        assert_eq!(app.row.mode(), OverflowMode::Hide);
+        assert!(!app.row.entry("overflow").unwrap().hidden);
+        assert!(app.row.entry("volume").unwrap().hidden);
+
+        app.tick(100);
+        assert_eq!(
+            app.startup_phase,
+            Some(crate::app::StartupPhase::Fade(mode))
+        );
+        assert_eq!(app.opacity(100.0), 0.0);
+        app.tick(200);
+        assert!(app.opacity(200.0) > 0.0 && app.opacity(200.0) < 1.0);
+        assert!(app.row.entry("volume").unwrap().hidden);
+        app.tick(300);
+        assert!(app.startup_phase.is_none());
+        assert_eq!(app.row.mode(), mode);
+        assert!(app.row.is_overflow_transitioning());
+        assert!(app.row.entry("volume").unwrap().hidden);
+
+        let mut t = 300u64;
+        while app.row.is_animating() {
+            t = app.next_deadline_ms().expect("startup frame").max(t + 1);
+            app.tick(t);
+            assert!(t < 30_000);
+        }
+        assert_eq!(
+            app.row.entry("volume").unwrap().hidden,
+            mode == OverflowMode::Auto
+        );
+        assert!(!app.row.entry("performance").unwrap().hidden);
+        assert_eq!(app.opacity(t as f64), 1.0);
+    }
+}
+
+#[test]
+fn move_mode_entry_and_exit_play_mode_transition_and_crossfade_glyph() {
+    let mut app = app("move-transitions");
+    app.set_screen_size(1440.0, 900.0);
+    app.apply_overflow_mode(OverflowMode::Show);
+    app.commit_position("bottom-middle");
+    app.sync_model_visibility();
+    app.register_window(WindowId(1), DockWindowRole::Pill);
+    app.tick(1_000);
+
+    app.run_step_action("overflow", 3, 1_000);
+    assert_eq!(app.pending_move_entry, Some(OverflowMode::Show));
+    assert!(app.row.is_overflow_transitioning());
+    assert_eq!(app.row.mode(), OverflowMode::Hide);
+    assert!(!app.row.is_move_mode());
+    let t = settle_move_entry(&mut app, 1_000);
+    assert!(app.row.is_move_mode());
+    let frame = app.next_deadline_ms().expect("move glyph frame");
+    app.tick(frame);
+    let move_mid = overflow_move_glyph_fade(&app);
+    assert!(
+        move_mid > 0.0 && move_mid < 1.0,
+        "move glyph crossfade mid {move_mid}"
+    );
+    app.tick(t + 500);
+    assert!(overflow_move_glyph_fade(&app) > 0.999);
+
+    let exit_ms = t + 16 + 300 + 100;
+    app.commit_move_cancel(exit_ms as f64, InputSource::Pointer, Some((0.5, 0.5)));
+    assert!(!app.row.is_move_mode());
+    assert!(app.row.blocks_interaction());
+    assert!(app.row.is_overflow_transitioning());
+    assert_eq!(app.row.mode(), OverflowMode::Show);
+    assert!(app.row.entry("volume").unwrap().hidden);
+    let exit_frame = app.next_deadline_ms().expect("move exit glyph frame");
+    app.tick(exit_frame);
+    let exit_mid = overflow_move_glyph_fade(&app);
+    assert!(
+        exit_mid > 0.0 && exit_mid < 1.0,
+        "exit move glyph crossfade mid {exit_mid}"
+    );
+    let mut now = exit_frame;
+    while app.row.is_animating() || app.overflow_move_glyph.is_animating() {
+        now = app
+            .next_deadline_ms()
+            .expect("move exit frame")
+            .max(now + 1);
+        app.tick(now);
+        assert!(now < 60_000);
+    }
+    assert_eq!(app.row.mode(), OverflowMode::Show);
+    assert!(!app.row.entry("performance").unwrap().hidden);
+    assert!(!app.row.blocks_interaction());
+    assert_eq!(overflow_move_glyph_fade(&app), 0.0);
+}
+
+#[test]
+fn move_mode_from_open_overflow_panel_still_plays_hide_transition() {
+    for mode in [OverflowMode::Auto, OverflowMode::Show] {
+        let mut app = app(&format!("move-open-panel-{mode:?}"));
+        app.backend = tinshell_applets::Backend::empty();
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(mode);
+        app.commit_position("bottom-middle");
+        app.sync_model_visibility();
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1_000.0);
+        app.tick(1_000);
+        app.open_panel_from_route(
+            "overflow",
+            crate::input::PanelOrigin::Pointer,
+            1_000.0,
+            true,
+        );
+        let mut t = 1_000u64;
+        let limit = t + 30_000;
+        while app.row.is_revealing() || app.live.panel.is_animating() {
+            t = app.next_deadline_ms().unwrap_or(t + 16).max(t + 1);
+            app.tick(t);
+            assert!(t < limit, "{mode:?}: overflow panel reveal did not settle");
+        }
+        assert!(
+            app.live.panel_open("overflow"),
+            "{mode:?}: overflow panel open"
+        );
+        let was_revealed = app.row.is_revealed();
+        app.run_step_action("overflow", 3, t);
+        let request_ms = t;
+        assert_eq!(app.pending_move_request, Some(mode));
+        assert_eq!(app.pending_move_entry, None);
+        assert!(app.row.blocks_interaction());
+        assert!(app.live.is_closing("overflow"));
+        assert_eq!(app.live.panel_growth("overflow"), Some(1.0));
+        assert!(!app.row.is_overflow_transitioning());
+        assert!(!app.row.is_move_mode());
+        t = app
+            .next_deadline_ms()
+            .expect("panel close frame")
+            .max(t + 1);
+        app.tick(t);
+        let growth = app
+            .live
+            .panel_growth("overflow")
+            .expect("panel still closing");
+        assert!(
+            growth > 0.0 && growth < 1.0,
+            "{mode:?}: close growth {growth}"
+        );
+        let limit = t + 60_000;
+        let mut saw_collapse = false;
+        while app.pending_move_entry.is_none() {
+            t = app.next_deadline_ms().expect("move ready frame").max(t + 1);
+            app.tick(t);
+            if app.row.is_revealing() {
+                saw_collapse = true;
+            }
+            assert!(t < limit, "{mode:?}: move mode never became ready");
+        }
+        if was_revealed {
+            assert!(saw_collapse, "{mode:?}: overflow reveal did not contract");
+            assert!(
+                t - request_ms < 2_000,
+                "{mode:?}: move waited for overflow idle instead of collapsing"
+            );
+        }
+        assert_eq!(app.pending_move_request, None);
+        assert_eq!(app.pending_move_entry, Some(mode));
+        assert!(app.row.is_overflow_transitioning());
+        assert_eq!(app.row.mode(), OverflowMode::Hide);
+        assert!(!app.row.is_move_mode());
+        assert!(app.row.blocks_interaction());
+        let t = settle_move_entry(&mut app, t);
+        assert!(app.row.is_move_mode());
+        assert!(!app.row.blocks_interaction());
+        assert!(t > 1_000);
+    }
+}
+
+#[test]
+fn shutdown_collapses_to_hide_then_fades_with_input_blocked() {
+    for mode in [OverflowMode::Show, OverflowMode::Auto, OverflowMode::Hide] {
+        let mut app = app(&format!("shutdown-anim-{mode:?}"));
+        app.backend = tinshell_applets::Backend::empty();
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(mode);
+        app.commit_position("bottom-middle");
+        app.sync_model_visibility();
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1_000.0);
+        app.tick(1_000);
+        app.open_panel_from_route(
+            "overflow",
+            crate::input::PanelOrigin::Pointer,
+            1_000.0,
+            true,
+        );
+        let mut t = 1_000u64;
+        let limit = t + 30_000;
+        while app.row.is_revealing() || app.live.panel.is_animating() {
+            t = app.next_deadline_ms().unwrap_or(t + 16).max(t + 1);
+            app.tick(t);
+            assert!(t < limit);
+        }
+        app.begin_shutdown(t);
+        assert!(app.row.blocks_interaction(), "{mode:?}: input not blocked");
+        assert_eq!(app.shutdown_phase, Some(crate::app::ShutdownPhase::Closing));
+        assert!(app.live.is_closing("overflow"));
+        assert_eq!(app.live.panel_growth("overflow"), Some(1.0));
+        assert!(app.row.is_overflow_panel_open());
+        assert!(!app.quit_requested);
+        t = app
+            .next_deadline_ms()
+            .expect("shutdown close frame")
+            .max(t + 1);
+        app.tick(t);
+        let growth = app
+            .live
+            .panel_growth("overflow")
+            .expect("panel still closing");
+        assert!(
+            growth > 0.0 && growth < 1.0,
+            "{mode:?}: shutdown close growth {growth}"
+        );
+        assert!(app.row.blocks_interaction());
+        while app.shutdown_phase == Some(crate::app::ShutdownPhase::Closing) {
+            t = app
+                .next_deadline_ms()
+                .expect("shutdown closing frame")
+                .max(t + 1);
+            app.tick(t);
+            assert!(app.row.blocks_interaction());
+            assert!(!app.quit_requested);
+            assert!(t < limit, "{mode:?}: shutdown closing did not settle");
+        }
+        if mode != OverflowMode::Hide {
+            assert_eq!(
+                app.shutdown_phase,
+                Some(crate::app::ShutdownPhase::Collapse)
+            );
+            assert!(app.row.is_overflow_transitioning());
+            assert_eq!(app.row.mode(), OverflowMode::Hide);
+            assert_eq!(app.opacity(t as f64), 1.0);
+            while app.row.is_overflow_transitioning() {
+                t = app
+                    .next_deadline_ms()
+                    .expect("shutdown collapse frame")
+                    .max(t + 1);
+                app.tick(t);
+                assert!(app.row.blocks_interaction());
+                assert!(!app.quit_requested);
+                assert!(t < limit);
+            }
+            assert_eq!(app.shutdown_phase, Some(crate::app::ShutdownPhase::Fade));
+            assert_eq!(app.opacity(t as f64), 1.0);
+            let fade_start = t;
+            t = app
+                .next_deadline_ms()
+                .expect("shutdown fade frame")
+                .max(t + 1);
+            app.tick(t);
+            assert!(app.opacity(t as f64) < 1.0);
+            assert!(app.opacity(t as f64) > 0.0);
+            assert!(app.row.blocks_interaction());
+            assert!(!app.quit_requested);
+            assert!(t > fade_start);
+        } else {
+            assert_eq!(app.shutdown_phase, Some(crate::app::ShutdownPhase::Fade));
+            assert_eq!(app.opacity(t as f64), 1.0);
+        }
+        while !app.quit_requested {
+            t = app
+                .next_deadline_ms()
+                .expect("shutdown fade frame")
+                .max(t + 1);
+            app.tick(t);
+            assert!(app.row.blocks_interaction());
+            assert!(t < limit, "{mode:?}: shutdown did not finish");
+        }
+        assert_eq!(app.opacity(t as f64), 0.0);
+        assert_eq!(app.row.mode(), OverflowMode::Hide);
+        assert!(
+            app.row
+                .entries()
+                .iter()
+                .filter(|entry| entry.name != "overflow")
+                .all(|entry| entry.hidden),
+            "{mode:?}: only overflow applet should remain"
+        );
+        assert!(app.row.blocks_interaction());
+    }
+}
+
+#[test]
+fn queued_mode_switch_waits_for_move_exit() {
+    let mut dock = app("move-queued-mode");
+    dock.backend = tinshell_applets::Backend::empty();
+    dock.set_screen_size(1440.0, 900.0);
+    dock.apply_overflow_mode(OverflowMode::Auto);
+    dock.commit_position("bottom-middle");
+    dock.sync_model_visibility();
+    dock.register_window(WindowId(1), DockWindowRole::Pill);
+    dock.router.note_geometry_commit(-1_000.0);
+    dock.tick(1_000);
+    dock.open_panel_from_route(
+        "overflow",
+        crate::input::PanelOrigin::Pointer,
+        1_000.0,
+        true,
+    );
+    let mut t = 1_000u64;
+    let limit = t + 30_000;
+    while dock.row.is_revealing() || dock.live.panel.is_animating() {
+        t = dock.next_deadline_ms().unwrap_or(t + 16).max(t + 1);
+        dock.tick(t);
+        assert!(t < limit, "overflow reveal did not settle");
+    }
+    dock.run_step_action("overflow", 1, t);
+    assert_eq!(dock.state.overflow_mode(), "show");
+    assert_eq!(dock.pending_overflow_transition, Some(OverflowMode::Show));
+    assert_eq!(dock.row.mode(), OverflowMode::Auto);
+
+    dock.run_step_action("overflow", 3, t);
+    assert_eq!(dock.pending_overflow_transition, None);
+    assert_eq!(dock.pending_move_request, Some(OverflowMode::Show));
+    assert_eq!(dock.pending_move_entry, None);
+    assert!(dock.live.is_closing("overflow"));
+    assert!(!dock.row.is_overflow_transitioning());
+    let ready_limit = t + 60_000;
+    while dock.pending_move_entry.is_none() {
+        t = dock
+            .next_deadline_ms()
+            .expect("move ready frame")
+            .max(t + 1);
+        dock.tick(t);
+        assert!(t < ready_limit, "queued move never became ready");
+    }
+    assert_eq!(dock.pending_move_request, None);
+    assert_eq!(dock.pending_move_entry, Some(OverflowMode::Show));
+    assert_eq!(dock.row.mode(), OverflowMode::Hide);
+    assert!(dock.row.is_overflow_transitioning());
+    assert!(!dock.row.is_move_mode());
+
+    t = settle_move_entry(&mut dock, t);
+    assert!(dock.row.is_move_mode());
+    assert_eq!(dock.move_return_mode, Some(OverflowMode::Show));
+    assert_eq!(dock.state.overflow_mode(), "show");
+
+    dock.commit_move_cancel(t as f64, InputSource::Pointer, Some((0.5, 0.5)));
+    assert!(!dock.row.is_move_mode());
+    assert!(dock.row.is_overflow_transitioning());
+    assert_eq!(dock.row.mode(), OverflowMode::Show);
+    assert_eq!(dock.pending_overflow_transition, None);
+    let exit_limit = t + 30_000;
+    while dock.row.is_animating() {
+        t = dock.next_deadline_ms().unwrap_or(t + 16).max(t + 1);
+        dock.tick(t);
+        assert!(t < exit_limit, "move exit reveal did not settle");
+    }
+    assert_eq!(dock.row.mode(), OverflowMode::Show);
+    assert_eq!(dock.state.overflow_mode(), "show");
+
+    let mut during = app("move-queues-during");
+    during.backend = tinshell_applets::Backend::empty();
+    during.set_screen_size(1440.0, 900.0);
+    during.apply_overflow_mode(OverflowMode::Auto);
+    during.commit_position("bottom-middle");
+    during.sync_model_visibility();
+    during.register_window(WindowId(1), DockWindowRole::Pill);
+    during.tick(1_000);
+    during.run_step_action("overflow", 3, 1_000);
+    let mut t2 = settle_move_entry(&mut during, 1_000);
+    assert!(during.row.is_move_mode());
+    during.begin_overflow_transition_request(OverflowMode::Show, t2);
+    assert_eq!(during.pending_overflow_transition, Some(OverflowMode::Show));
+    assert_eq!(during.state.overflow_mode(), "show");
+    during.commit_move_cancel(t2 as f64, InputSource::Pointer, Some((0.5, 0.5)));
+    assert_eq!(during.pending_overflow_transition, None);
+    assert!(during.row.is_overflow_transitioning());
+    assert_eq!(during.row.mode(), OverflowMode::Show);
+    let limit = t2 + 30_000;
+    while during.row.is_animating() {
+        t2 = during.next_deadline_ms().unwrap_or(t2 + 16).max(t2 + 1);
+        during.tick(t2);
+        assert!(t2 < limit);
+    }
+    assert_eq!(during.row.mode(), OverflowMode::Show);
+}
+
+#[test]
+fn hide_mode_move_entry_and_exit_skip_mode_transition() {
+    let mut app = app("move-hide-direct");
+    app.set_screen_size(1440.0, 900.0);
+    app.apply_overflow_mode(OverflowMode::Hide);
+    app.commit_position("bottom-middle");
+    app.sync_model_visibility();
+    app.register_window(WindowId(1), DockWindowRole::Pill);
+    app.tick(1_000);
+    app.run_step_action("overflow", 3, 1_000);
+    assert!(app.row.is_move_mode());
+    assert!(!app.row.is_overflow_transitioning());
+    assert!(app.pending_move_entry.is_none());
+    app.commit_move_cancel(1_100.0, InputSource::Pointer, Some((0.5, 0.5)));
+    assert!(!app.row.is_move_mode());
+    assert!(!app.row.is_overflow_transitioning());
+    assert_eq!(app.row.mode(), OverflowMode::Hide);
+}
+
+#[test]
+fn move_exit_routes_the_current_cursor_through_normal_capture() {
+    let mut app = app("move-cursor-resume");
+    app.set_screen_size(1440.0, 900.0);
+    app.apply_overflow_mode(OverflowMode::Hide);
+    app.commit_position("bottom-middle");
+    app.sync_model_visibility();
+    app.register_window(WindowId(1), DockWindowRole::Pill);
+    app.tick(1_000);
+    app.run_step_action("overflow", 3, 1_000);
+    assert!(app.row.is_move_mode());
+    let (x, y) = point_for(&app, "overflow");
+    send_pointer(&mut app, PointerKind::Motion, x, y, 1_010);
+    assert!(app.cursor_screen.is_some());
+    app.cancel_move_mode(1_100);
+    assert!(!app.row.is_move_mode());
+    assert!(!app.row.blocks_interaction());
+    assert_eq!(app.router.hover_target.as_deref(), Some("overflow"));
+    assert!(app.row.is_overflow_panel_open());
+    assert!(app.live.panel_open("overflow"));
+}
+
+#[test]
 fn output_rotation_during_move_mode_resets_drag_offsets() {
     let mut app = app("move-output-rotate");
     app.apply_overflow_mode(OverflowMode::Show);
@@ -1622,6 +2120,7 @@ fn output_rotation_during_move_mode_resets_drag_offsets() {
         100,
     );
     app.run_step_action("overflow", 3, 200);
+    let t = settle_move_entry(&mut app, 200);
     assert!(app.row.is_move_mode());
     app.row.set_free_margins(120.0, 80.0);
     app.move_pointer_down = true;
@@ -1639,7 +2138,7 @@ fn output_rotation_during_move_mode_resets_drag_offsets() {
             },
             change: Default::default(),
         }),
-        300,
+        t + 100,
     );
     assert!(app.row.is_move_mode());
     assert_eq!(app.row.geometry().position, "top-right");
@@ -2092,7 +2591,7 @@ fn move_exit_paths_restore_overflow_clock() {
     assert!(!app.row.is_move_mode(), "timeout exits move mode");
     assert_eq!(app.row.geometry().position, snap_pos);
     assert_eq!(app.state.position(), snap_pos);
-    assert_overflow_clock_view_now(&app, "timeout after touch drag");
+    assert_overflow_clock_crossfades_and_stays(&mut app, completion, "timeout after touch drag");
 
     let mut app = move_clock_app("move-escape-clock");
     app.handle_window_event(
@@ -2107,12 +2606,12 @@ fn move_exit_paths_restore_overflow_clock() {
         1_800,
     );
     assert!(!app.row.is_move_mode(), "escape cancels move mode");
-    assert_overflow_clock_view_now(&app, "escape cancel");
+    assert_overflow_clock_crossfades_and_stays(&mut app, 1_800, "escape cancel");
 
     let mut app = move_clock_app("move-mode-toggle-clock");
     app.apply_overflow_mode(crate::state::OverflowMode::Auto);
     assert!(!app.row.is_move_mode(), "mode toggle exits move mode");
-    assert_overflow_clock_view_now(&app, "mode toggle");
+    assert_overflow_clock_crossfades_and_stays(&mut app, 1_700, "mode toggle");
 }
 
 #[test]
@@ -2122,17 +2621,9 @@ fn hide_mode_move_exit_paths_restore_clock_and_pointer_behavior() {
     let completion = 1_000 + timeout;
     app.tick_with_clock(completion, Some(DialTime::fixed(8, 9, 20)));
     assert!(!app.row.is_move_mode(), "hide timeout exits move mode");
-    assert_overflow_clock_view_now(&app, "hide timeout");
+    assert_overflow_clock_crossfades_and_stays(&mut app, completion, "hide timeout");
     assert!(app.router.last_pointer.is_none());
     assert!(app.router.hover_target.is_none());
-    let later = completion + 800;
-    app.tick_with_clock(later, Some(DialTime::fixed(8, 9, 21)));
-    app.tick_with_clock(
-        later + app.typed_config.appearance.clock.reappear_ms.ceil() as u64 + 20,
-        Some(DialTime::fixed(8, 9, 23)),
-    );
-    assert_eq!(app.clock.fade, 1.0);
-    assert_eq!(overflow_clock_fade(&app), 1.0);
     assert!(!app.row.is_revealed());
     assert!(!app.row.is_overflow_panel_open());
 
@@ -2576,38 +3067,47 @@ fn move_mode_cancel_and_completion_rearm_the_clock_timeline() {
     app.tick_with_clock(1_000, Some(DialTime::fixed(8, 9, 10)));
     assert!(app.clock.fade > 0.999);
     app.run_step_action("overflow", 3, 1_000);
+    let t = settle_move_entry_with_clock(&mut app, 1_000);
     assert!(app.row.is_move_mode());
-    app.tick_with_clock(1_000, Some(DialTime::fixed(8, 9, 10)));
-    app.tick_with_clock(1_700, Some(DialTime::fixed(8, 9, 11)));
+    app.tick_with_clock(t, Some(DialTime::fixed(8, 9, 10)));
+    app.tick_with_clock(t + 700, Some(DialTime::fixed(8, 9, 11)));
     assert!(app.clock.fade <= 0.001);
 
-    app.commit_move_cancel(1_880.0, InputSource::Pointer, Some((0.5, 0.5)));
+    let exit_ms = t + 1_000;
+    app.commit_move_cancel(exit_ms as f64, InputSource::Pointer, Some((0.5, 0.5)));
     assert!(!app.row.is_move_mode());
-    assert!(app.router.last_pointer.is_some());
     assert!(app.clock.fade < 0.01);
     assert!(app.next_deadline_ms().is_some());
-    app.tick(1_897);
+    app.tick(exit_ms + 17);
     assert!(app.clock.fade > 0.0 && app.clock.fade < 1.0);
-    app.tick(1_880 + app.typed_config.timing.pill_anim.ceil() as u64 + 2);
+    app.tick(exit_ms + app.typed_config.timing.pill_anim.ceil() as u64 + 2);
     assert!(app.clock.fade > 0.999, "pointer cancel fades clock in");
     assert!(!app.clock_timeline.reappear_pending());
     assert_eq!(overflow_clock_fade(&app), 1.0);
     let next = app.next_deadline_ms().expect("clock deadline after cancel");
-    assert!(next > 1_880);
+    assert!(next > exit_ms);
 
-    app.run_step_action("overflow", 3, 5_000);
-    app.tick_with_clock(5_000, Some(DialTime::fixed(8, 9, 15)));
-    app.tick_with_clock(5_800, Some(DialTime::fixed(8, 9, 16)));
+    let start = exit_ms + 1_000;
+    app.run_step_action("overflow", 3, start);
+    let t2 = settle_move_entry_with_clock(&mut app, start);
+    app.tick_with_clock(t2, Some(DialTime::fixed(8, 9, 15)));
+    app.tick_with_clock(t2 + 800, Some(DialTime::fixed(8, 9, 16)));
     assert!(app.row.is_move_mode());
     assert!(app.clock.fade <= 0.001);
     let timeout = app.typed_config.timing.move_mode_timeout.ceil() as u64;
-    let completion = 5_000 + timeout + 1;
+    let completion = t2 + timeout + 1;
     app.tick_with_clock(completion, Some(DialTime::fixed(8, 9, 20)));
     assert!(!app.row.is_move_mode());
+    assert!(app.clock.fade <= 0.01, "timeout starts the clock crossfade");
+    let frame = app.next_deadline_ms().expect("timeout crossfade frame");
+    app.tick(frame);
     assert!(
-        app.clock.fade > 0.999,
-        "timeout shows the clock immediately"
+        app.clock.fade > 0.0 && app.clock.fade < 1.0,
+        "timeout clock fade progressed: {}",
+        app.clock.fade
     );
+    app.tick(completion + app.typed_config.timing.pill_anim.ceil() as u64 + 2);
+    assert!(app.clock.fade > 0.999);
     assert!(!app.clock_timeline.reappear_pending());
     assert_eq!(overflow_clock_fade(&app), 1.0);
     assert!(app.next_deadline_ms().is_some());
@@ -5949,6 +6449,19 @@ fn overflow_clock_fade(app: &DockApp) -> f64 {
     }
 }
 
+fn overflow_move_glyph_fade(app: &DockApp) -> f64 {
+    let sample = app.samples.get("overflow").expect("overflow sample");
+    let Some(crate::render::LiveVisual::Step(step)) = sample.visual.as_ref() else {
+        panic!("overflow sample is a step visual");
+    };
+    match step.icon {
+        crate::live::StepIcon::Overflow {
+            move_glyph_fade, ..
+        } => move_glyph_fade,
+        ref other => panic!("overflow icon expected, got {other:?}"),
+    }
+}
+
 fn assert_overflow_clock_view_now(app: &DockApp, context: &str) {
     assert!(!app.row.is_move_mode(), "{context}: still in move mode");
     assert!(!app.row.is_revealed(), "{context}: overflow still revealed");
@@ -5999,6 +6512,11 @@ fn move_clock_app_with_mode(name: &str, mode: crate::state::OverflowMode) -> Doc
     app.router.note_geometry_commit(-1_000.0);
     app.tick_with_clock(1_000, Some(DialTime::fixed(8, 9, 10)));
     app.run_step_action("overflow", 3, 1_000);
+    if app.pending_move_entry.take().is_some() {
+        app.row
+            .settle_to_mode_settled(crate::state::OverflowMode::Hide);
+        app.enter_move_mode_now(1_000, mode);
+    }
     assert!(app.row.is_move_mode());
     app.tick_with_clock(1_000, Some(DialTime::fixed(8, 9, 10)));
     app.tick_with_clock(1_700, Some(DialTime::fixed(8, 9, 11)));

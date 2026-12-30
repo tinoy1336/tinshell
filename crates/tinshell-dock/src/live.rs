@@ -95,6 +95,7 @@ pub enum StepIcon {
         caret_angle: f64,
         clock: ClockState,
         recording_pulse: Option<f64>,
+        move_glyph_fade: f64,
     },
     None,
 }

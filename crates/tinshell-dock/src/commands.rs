@@ -104,7 +104,7 @@ fn handle_applets(app: &mut DockApp, args: &[String]) -> Reply {
 }
 
 fn command_quit(app: &mut DockApp, _args: &[String]) -> Reply {
-    app.quit_requested = true;
+    app.begin_shutdown(app.current_host_now_ms());
     Reply::text("quitting")
 }
 
@@ -1414,10 +1414,12 @@ mod tests {
     }
 
     #[test]
-    fn quit_sets_request_and_replies_quitting() {
+    fn quit_starts_shutdown_animation_and_replies_quitting() {
         let mut app = app();
         assert_eq!(invoke(&mut app, &["dock", "quit"]), Reply::text("quitting"));
-        assert!(app.quit_requested);
+        assert!(app.shutdown_phase.is_some());
+        assert!(!app.quit_requested);
+        assert!(app.row.blocks_interaction());
     }
 
     #[test]

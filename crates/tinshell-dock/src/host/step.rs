@@ -179,7 +179,7 @@ impl DockApp {
             _ => {}
         }
     }
-    fn apply_step_overflow_rule(&mut self, step: usize, now: f64, now_ms: u64) {
+    fn apply_step_overflow_rule(&mut self, step: usize, _now: f64, now_ms: u64) {
         match step {
             0 => {
                 self.apply_overflow_mode_at(crate::state::OverflowMode::Hide, now_ms);
@@ -194,16 +194,56 @@ impl DockApp {
                 self.models.overflow.set_direct(2);
             }
             3 => {
-                self.move_pointer_down = false;
-                self.move_drag_origin = None;
-                self.move_last_press_ms = None;
-                self.row.enter_move_mode(now_ms as f64);
-                self.router
-                    .collapse_to_slot(&self.row, &self.typed_config, APPLET_OVERFLOW, now);
-                self.close_overflow_panel(now);
+                self.begin_move_mode(now_ms);
             }
             _ => {}
         }
+    }
+    pub(super) fn begin_move_mode(&mut self, now_ms: u64) {
+        if self.row.is_move_mode()
+            || self.pending_move_request.is_some()
+            || self.pending_move_entry.is_some()
+        {
+            return;
+        }
+        self.cancel_startup_animation();
+        let queued = self.pending_overflow_transition.take();
+        let return_mode = queued.unwrap_or_else(|| self.row.mode());
+        self.pending_move_request = Some(return_mode);
+        let now = now_ms as f64;
+        self.row.set_interaction_blocked(true);
+        self.clear_input_for_transition(now);
+        if self.menus.open.is_some() {
+            self.close_menu(now_ms);
+        }
+        if self.panel_hub.is_open() {
+            self.begin_close_open_panel(now);
+        }
+        self.close_overflow_panel(now);
+        self.scene_dirty = true;
+        self.deadline_cache = Some(0);
+        self.advance_pending_move_request(now_ms);
+    }
+    pub(crate) fn start_move_mode_transition(
+        &mut self,
+        now_ms: u64,
+        return_mode: crate::state::OverflowMode,
+    ) {
+        if self.row.is_overflow_transitioning() {
+            return;
+        }
+        self.move_pointer_down = false;
+        self.move_drag_origin = None;
+        self.move_last_press_ms = None;
+        let current = self.row.mode();
+        self.close_overflow_panel(now_ms as f64);
+        if current != crate::state::OverflowMode::Hide
+            && self.start_mode_transition_motion(current, crate::state::OverflowMode::Hide, now_ms)
+        {
+            self.pending_move_entry = Some(return_mode);
+            return;
+        }
+        self.enter_move_mode_now(now_ms, return_mode);
     }
     pub(super) fn toggle_capture_menu(&mut self, video: bool, now_ms: u64) {
         if self.menus.open == Some(crate::app::MenuKind::ScreengrabCapture) {

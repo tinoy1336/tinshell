@@ -29,7 +29,7 @@ use tinshell_applets::socket::{
 };
 use tinshell_applets::{Applet, Backend, BackendUpdate};
 use tinshell_ipc::applets::AppletEnvelope;
-use tinshell_ui::{Key as UiKey, Modifiers as UiModifiers};
+use tinshell_ui::{InputSource, Key as UiKey, Modifiers as UiModifiers};
 
 use crate::applet_live::{
     ClockLaneState, ClockTransient, LiveCommitQueue, LiveModels, poll_interval_ms,
@@ -267,6 +267,22 @@ pub struct PendingCapture {
     pub started_ms: f64,
 }
 
+/// Startup reveal stage: wait for the first tick, then fade the overflow applet
+/// in before playing the mode transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StartupPhase {
+    Pending(crate::state::OverflowMode),
+    Fade(crate::state::OverflowMode),
+}
+
+/// Shutdown stages: collapse to Hide view, then fade the whole dock out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShutdownPhase {
+    Closing,
+    Collapse,
+    Fade,
+}
+
 /// One dock instance: config, runtime state, applet backend, row model and
 /// command registry.
 pub struct DockApp {
@@ -288,6 +304,17 @@ pub struct DockApp {
     pub clock_lanes: ClockLaneState,
     pub clock_notch_fade: ElementFade<NotchRunState>,
     pub clock_text_fade: ElementFade<DialTextState>,
+    pub overflow_move_glyph: ElementFade<bool>,
+    pub(super) startup_phase: Option<StartupPhase>,
+    pub(super) shutdown_phase: Option<ShutdownPhase>,
+    pub(super) startup_checked: bool,
+    pub(super) pending_move_request: Option<crate::state::OverflowMode>,
+    pub(super) pending_move_entry: Option<crate::state::OverflowMode>,
+    pub(super) move_return_mode: Option<crate::state::OverflowMode>,
+    pub(super) suppress_move_return_transition: bool,
+    pub(super) cursor_screen: Option<(f64, f64)>,
+    pub(super) pending_cursor_route: bool,
+    pub(super) interaction_blocked_prev: bool,
     pub menu_spinner: crate::live::SpinnerState,
     pub scene_fingerprint: u64,
     pub pill_fingerprint: u64,
@@ -377,6 +404,8 @@ impl DockApp {
             .iter()
             .filter_map(|key| tinshell_applets::from_key(key))
             .collect();
+        let mut overflow_move_glyph = ElementFade::new();
+        overflow_move_glyph.replace_state(false);
         let mut app = Self {
             env,
             config,
@@ -396,6 +425,17 @@ impl DockApp {
             clock_lanes: ClockLaneState::default(),
             clock_notch_fade: ElementFade::new(),
             clock_text_fade: ElementFade::new(),
+            overflow_move_glyph,
+            startup_phase: None,
+            shutdown_phase: None,
+            startup_checked: false,
+            pending_move_request: None,
+            pending_move_entry: None,
+            move_return_mode: None,
+            suppress_move_return_transition: false,
+            cursor_screen: None,
+            pending_cursor_route: false,
+            interaction_blocked_prev: false,
             menu_spinner: crate::live::SpinnerState::new(),
             scene_fingerprint: 0,
             pill_fingerprint: 0,
@@ -471,6 +511,172 @@ impl DockApp {
         self.update_clock_dial(0.0);
         self.refresh_live_samples();
     }
+    pub(super) fn maybe_start_startup_animation(&mut self) {
+        if self.startup_checked || self.startup_phase.is_some() || self.selected_output.is_none() {
+            return;
+        }
+        self.startup_checked = true;
+        let target = self.state.overflow_mode_value();
+        if !matches!(
+            target,
+            crate::state::OverflowMode::Auto | crate::state::OverflowMode::Show
+        ) {
+            return;
+        }
+        self.row
+            .settle_to_mode_settled(crate::state::OverflowMode::Hide);
+        self.startup_phase = Some(StartupPhase::Pending(target));
+        self.scene_dirty = true;
+        self.deadline_cache = Some(0);
+        self.sync_applet_visibility();
+    }
+    pub(crate) fn advance_startup_animation(&mut self, now_ms: u64) {
+        let Some(phase) = self.startup_phase else {
+            return;
+        };
+        let now = now_ms as f64;
+        match phase {
+            StartupPhase::Pending(target) => {
+                self.fade = Fade::fade_in(0.0, now, FADE_MS);
+                self.startup_phase = Some(StartupPhase::Fade(target));
+                self.scene_dirty = true;
+                self.deadline_cache = Some(0);
+            }
+            StartupPhase::Fade(target) => {
+                if !self.fade.is_done(now) {
+                    return;
+                }
+                self.fade.settle(now);
+                self.startup_phase = None;
+                let from = self.row.mode();
+                if !self.start_mode_transition_motion(from, target, now_ms) {
+                    self.row.settle_to_mode_settled(target);
+                }
+                self.scene_dirty = true;
+                self.deadline_cache = Some(0);
+            }
+        }
+    }
+    pub(super) fn cancel_startup_animation(&mut self) {
+        self.startup_phase = None;
+        self.startup_checked = true;
+    }
+    pub fn begin_shutdown(&mut self, now_ms: u64) {
+        if self.shutdown_phase.is_some() || self.quit_requested {
+            return;
+        }
+        let now = now_ms as f64;
+        self.cancel_startup_animation();
+        self.pending_move_request = None;
+        self.pending_move_entry = None;
+        self.pending_overflow_transition = None;
+        self.pending_cursor_route = false;
+        self.row.set_interaction_blocked(true);
+        self.clear_input_for_transition(now);
+        if self.menus.open.is_some() {
+            self.close_menu(now_ms);
+        }
+        if self.panel_hub.is_open() {
+            self.begin_close_open_panel(now);
+        }
+        self.close_overflow_panel(now);
+        if self.row.is_move_mode() {
+            self.move_pointer_down = false;
+            self.move_drag_origin = None;
+            self.move_last_press_ms = None;
+            self.row.exit_move_mode();
+            self.move_return_mode = None;
+        }
+        let easing = self.typed_config.timing.fade_easing;
+        self.overflow_move_glyph.set_state(false, now, 0.0, easing);
+        self.row.set_interaction_blocked(true);
+        self.shutdown_phase = Some(ShutdownPhase::Closing);
+        self.scene_dirty = true;
+        self.deadline_cache = Some(0);
+        self.sync_applet_visibility();
+        self.refresh_live_samples();
+        self.advance_shutdown(now_ms);
+    }
+    pub(crate) fn advance_shutdown(&mut self, now_ms: u64) {
+        let Some(phase) = self.shutdown_phase else {
+            return;
+        };
+        let now = now_ms as f64;
+        match phase {
+            ShutdownPhase::Closing => {
+                self.row.set_interaction_blocked(true);
+                let panels_ready = !self.overflow_panel_busy()
+                    && !self.panel_hub.is_open()
+                    && self.live.panel.name.is_none()
+                    && self.live.closing_panels.is_empty()
+                    && self.row.panel_open_set().is_empty()
+                    && self.menus.active_kind().is_none()
+                    && !self.row.is_overflow_transitioning();
+                if !panels_ready {
+                    return;
+                }
+                if self.row.is_revealed()
+                    && !self.row.is_revealing()
+                    && !self.row.is_animating()
+                    && self.row.collapse(now)
+                {
+                    self.scene_dirty = true;
+                    self.deadline_cache = Some(0);
+                    self.router
+                        .recompute_band(&self.row, &self.typed_config, now);
+                    self.refresh_live_samples();
+                    return;
+                }
+                if self.row.is_revealed()
+                    || self.row.is_revealing()
+                    || self.row.is_animating()
+                    || self.row.is_overflow_transitioning()
+                {
+                    return;
+                }
+                let mode = self.row.mode();
+                if mode != crate::state::OverflowMode::Hide
+                    && self.start_mode_transition_motion(
+                        mode,
+                        crate::state::OverflowMode::Hide,
+                        now_ms,
+                    )
+                {
+                    self.row.set_interaction_blocked(true);
+                    self.shutdown_phase = Some(ShutdownPhase::Collapse);
+                } else {
+                    if mode != crate::state::OverflowMode::Hide {
+                        self.row
+                            .settle_to_mode_settled(crate::state::OverflowMode::Hide);
+                        self.row.set_interaction_blocked(true);
+                    }
+                    self.fade_out(now);
+                    self.shutdown_phase = Some(ShutdownPhase::Fade);
+                }
+                self.scene_dirty = true;
+                self.deadline_cache = Some(0);
+            }
+            ShutdownPhase::Collapse => {
+                self.row.set_interaction_blocked(true);
+                if !self.row.is_overflow_transitioning() && !self.row.is_animating() {
+                    self.fade_out(now);
+                    self.shutdown_phase = Some(ShutdownPhase::Fade);
+                    self.scene_dirty = true;
+                    self.deadline_cache = Some(0);
+                }
+            }
+            ShutdownPhase::Fade => {
+                self.row.set_interaction_blocked(true);
+                if self.fade.is_done(now) {
+                    self.fade.settle(now);
+                    self.shutdown_phase = None;
+                    self.quit_requested = true;
+                    self.scene_dirty = true;
+                    self.deadline_cache = Some(0);
+                }
+            }
+        }
+    }
     /// Wrap the dock state in the shared app service loop with its host hooks.
     pub fn service(mut self) -> Result<Service<Self>, ServiceError> {
         let registry = self.register_commands();
@@ -545,11 +751,21 @@ impl DockApp {
         &mut self,
         mode: crate::state::OverflowMode,
         now_ms: u64,
-    ) {
+    ) -> bool {
+        let from = self.row.mode();
+        self.start_mode_transition_motion(from, mode, now_ms)
+    }
+    pub(super) fn start_mode_transition_motion(
+        &mut self,
+        from: crate::state::OverflowMode,
+        mode: crate::state::OverflowMode,
+        now_ms: u64,
+    ) -> bool {
         let now = now_ms as f64;
         self.pending_overflow_transition = None;
-        let started = self.row.begin_overflow_transition(mode, now);
-        if started || self.row.is_overflow_transitioning() {
+        let started = self.row.begin_overflow_transition_from(from, mode, now);
+        let running = started || self.row.is_overflow_transitioning();
+        if running {
             self.row.set_interaction_blocked(true);
             self.clear_input_for_transition(now);
             if self.menus.open.is_some() {
@@ -571,11 +787,27 @@ impl DockApp {
         self.deadline_cache = Some(0);
         self.sync_applet_visibility();
         self.refresh_live_samples();
+        running
     }
     pub(super) fn overflow_panel_busy(&self) -> bool {
         self.live.panel_open(APPLET_OVERFLOW)
             || self.live.is_closing(APPLET_OVERFLOW)
             || self.row.is_overflow_panel_open()
+    }
+    fn dock_ready_for_move(&self) -> bool {
+        !self.overflow_panel_busy()
+            && !self.row.is_revealed()
+            && !self.row.is_revealing()
+            && !self.panel_hub.is_open()
+            && self.live.panel.name.is_none()
+            && self.live.closing_panels.is_empty()
+            && self.row.panel_open_set().is_empty()
+            && self.menus.active_kind().is_none()
+            && self.models.pointer_drag.is_none()
+            && !self.panel_auto_close.touch_held()
+            && !self.move_pointer_down
+            && !self.row.is_animating()
+            && !self.row.is_overflow_transitioning()
     }
     /// True once no applet panel is opening, open or closing, no menu is
     /// visible, and the pointer or touch is not interacting with the dock.
@@ -600,6 +832,47 @@ impl DockApp {
             && !self.move_pointer_down
             && self.move_drag_origin.is_none()
             && !self.row.is_move_mode()
+    }
+    pub(super) fn route_current_cursor(&mut self, now_ms: u64) {
+        if self.row.is_move_mode() || self.row.blocks_interaction() {
+            return;
+        }
+        let Some((sx, sy)) = self.cursor_screen else {
+            return;
+        };
+        let Some((ox, oy)) = self.pill_layer_origin() else {
+            return;
+        };
+        let now = now_ms as f64;
+        let events = self.router.route_motion(
+            &self.row,
+            &self.typed_config,
+            sx - ox,
+            sy - oy,
+            InputSource::Pointer,
+            now,
+        );
+        self.apply_route_events(events, now);
+    }
+    pub(super) fn sync_interaction_resume(&mut self, now_ms: u64) {
+        if self.shutdown_phase.is_some() || self.quit_requested {
+            self.pending_cursor_route = false;
+            return;
+        }
+        let blocked = self.row.blocks_interaction();
+        if self.interaction_blocked_prev && !blocked {
+            self.pending_cursor_route = true;
+        }
+        self.interaction_blocked_prev = blocked;
+        if self.row.is_move_mode() {
+            self.pending_cursor_route = false;
+            return;
+        }
+        if blocked || !self.pending_cursor_route {
+            return;
+        }
+        self.pending_cursor_route = false;
+        self.route_current_cursor(now_ms);
     }
     pub(super) fn clear_input_for_transition(&mut self, now: f64) {
         self.clear_hover_state(now);
@@ -652,7 +925,56 @@ impl DockApp {
         self.sync_applet_visibility();
         self.refresh_live_samples();
     }
+    pub(super) fn advance_pending_move_request(&mut self, now_ms: u64) {
+        let Some(return_mode) = self.pending_move_request else {
+            return;
+        };
+        if self.row.is_move_mode() {
+            self.pending_move_request = None;
+            return;
+        }
+        let now = now_ms as f64;
+        if !self.overflow_panel_busy()
+            && !self.panel_hub.is_open()
+            && self.live.panel.name.is_none()
+            && self.live.closing_panels.is_empty()
+            && self.row.panel_open_set().is_empty()
+            && !self.row.is_overflow_transitioning()
+            && self.menus.active_kind().is_none()
+            && self.row.is_revealed()
+            && !self.row.is_revealing()
+            && self.row.collapse(now)
+        {
+            self.scene_dirty = true;
+            self.deadline_cache = Some(0);
+            self.router
+                .recompute_band(&self.row, &self.typed_config, now);
+            self.refresh_live_samples();
+        }
+        if !self.dock_ready_for_move() {
+            return;
+        }
+        self.pending_move_request = None;
+        let return_mode = self
+            .pending_overflow_transition
+            .take()
+            .unwrap_or(return_mode);
+        self.start_move_mode_transition(now_ms, return_mode);
+    }
+    pub(super) fn advance_pending_move_entry(&mut self, now_ms: u64) {
+        let Some(return_mode) = self.pending_move_entry else {
+            return;
+        };
+        if self.row.is_overflow_transitioning() {
+            return;
+        }
+        self.pending_move_entry = None;
+        self.enter_move_mode_now(now_ms, return_mode);
+    }
     pub(super) fn advance_pending_overflow_transition(&mut self, now: f64) {
+        if self.pending_move_request.is_some() || self.pending_move_entry.is_some() {
+            return;
+        }
         let Some(target) = self.pending_overflow_transition else {
             return;
         };
@@ -997,12 +1319,18 @@ impl DockApp {
     /// Apply the row's overflow mode and persist it, settling immediately.
     pub fn apply_overflow_mode(&mut self, mode: crate::state::OverflowMode) {
         let now = self.host_now_ms as f64;
+        self.cancel_startup_animation();
+        self.pending_move_request = None;
         if self.pending_overflow_transition.is_some() || self.row.is_overflow_transitioning() {
             self.interrupt_overflow_transition(now);
         }
+        self.pending_move_request = None;
+        self.pending_move_entry = None;
         let exited_move = self.row.is_move_mode();
         if exited_move {
+            self.suppress_move_return_transition = true;
             self.cancel_move_mode(self.host_now_ms);
+            self.suppress_move_return_transition = false;
         }
         self.row.set_mode(mode, now);
         self.row.settle_animations();
@@ -1018,6 +1346,8 @@ impl DockApp {
     /// Apply an overflow mode change with the animated transition.
     pub fn apply_overflow_mode_at(&mut self, mode: crate::state::OverflowMode, now_ms: u64) {
         let now = now_ms as f64;
+        self.cancel_startup_animation();
+        self.pending_move_request = None;
         if self.row.is_overflow_transitioning() {
             let target = self
                 .row
@@ -1042,9 +1372,13 @@ impl DockApp {
             self.scene_dirty = true;
             self.deadline_cache = Some(0);
         }
+        self.pending_move_request = None;
+        self.pending_move_entry = None;
         let exited_move = self.row.is_move_mode();
         if exited_move {
+            self.suppress_move_return_transition = true;
             self.cancel_move_mode(now_ms);
+            self.suppress_move_return_transition = false;
         }
         if !self.row.is_move_mode()
             && crate::row::is_overflow_transition_pair(self.row.mode(), mode)
