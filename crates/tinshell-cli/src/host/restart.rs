@@ -117,7 +117,7 @@ pub(super) fn try_lock_restart(path: &Path) -> Result<Option<fs::File>, String> 
 pub(super) fn restart_unit(target: &str) -> Result<(), String> {
     let reset_args = systemd::reset_failed_args(target);
     let reset_refs: Vec<&str> = reset_args.iter().map(String::as_str).collect();
-    let _ = status_timeout("systemctl", &reset_refs, RESTART_RESET_TIMEOUT);
+    let _ = crate::common::output_timeout("systemctl", &reset_refs, RESTART_RESET_TIMEOUT);
     let unit = systemd::unit_name(target);
     match status_timeout(
         "systemctl",

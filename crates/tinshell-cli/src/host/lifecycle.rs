@@ -154,7 +154,7 @@ fn submit_transient_unit(
     host_binary: &Path,
     mut env_pairs: Vec<(String, String)>,
 ) -> i32 {
-    let _ = status_timeout(
+    let _ = crate::common::output_timeout(
         "systemctl",
         &[
             "--user",
@@ -348,7 +348,7 @@ pub fn stop_instance(paths: &Paths, instance: &str) {
         &["--user", "stop", &unit],
         Duration::from_secs(5),
     );
-    let _ = status_timeout(
+    let _ = crate::common::output_timeout(
         "systemctl",
         &["--user", "reset-failed", &unit],
         Duration::from_secs(5),
