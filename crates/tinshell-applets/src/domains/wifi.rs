@@ -484,4 +484,73 @@ mod tests {
         }
         assert!(saw_77, "watcher signal did not refresh wifiStatus");
     }
+
+    #[test]
+    fn repeated_enable_mutations_queue_in_order_and_report_latest_status() {
+        struct ToggleWifi {
+            enabled: std::sync::Arc<std::sync::Mutex<bool>>,
+            log: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+        }
+
+        impl WifiProvider for ToggleWifi {
+            fn status(&mut self) -> WifiStatus {
+                WifiStatus {
+                    enabled: *self.enabled.lock().unwrap(),
+                    connected: false,
+                    signal: 0,
+                    connectivity: "none".to_string(),
+                }
+            }
+            fn active_ssid(&mut self) -> Option<String> {
+                None
+            }
+            fn set_enabled(&mut self, on: bool) {
+                self.log.lock().unwrap().push(on);
+                *self.enabled.lock().unwrap() = on;
+            }
+            fn scan_networks(&mut self) -> Vec<WifiNetwork> {
+                Vec::new()
+            }
+            fn connect(&mut self, _ssid: &str, _password: Option<&str>) -> WifiActionResult {
+                WifiActionResult::ok()
+            }
+            fn rescan(&mut self) {}
+            fn saved_ssids(&mut self) -> Vec<String> {
+                Vec::new()
+            }
+            fn forget(&mut self, _ssid: &str) -> WifiActionResult {
+                WifiActionResult::ok()
+            }
+            fn disconnect(&mut self) -> WifiActionResult {
+                WifiActionResult::ok()
+            }
+        }
+
+        let enabled = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut domain = WifiDomain::with_background_provider(Box::new(ToggleWifi {
+            enabled: std::sync::Arc::clone(&enabled),
+            log: std::sync::Arc::clone(&log),
+        }));
+        assert_eq!(
+            domain.call("setWifiEnabled", &[json!(true)]).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            domain.call("setWifiEnabled", &[json!(false)]).unwrap(),
+            Value::Null
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_final = false;
+        while !saw_final && std::time::Instant::now() < deadline {
+            for event in domain.take_events() {
+                if event.member == "wifiStatus" && event.value["enabled"] == false {
+                    saw_final = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(log.lock().unwrap().as_slice(), &[true, false]);
+        assert!(saw_final, "latest enabled status event missing");
+    }
 }

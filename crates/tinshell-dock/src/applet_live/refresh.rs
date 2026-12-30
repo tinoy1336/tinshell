@@ -653,7 +653,7 @@ impl LiveModels {
     }
     pub(super) fn refresh_wifi(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
         if let AppletEnvelope::Ok(value) = backend.call(APPLET_WIFI, "wifiStatus", &[]) {
-            self.apply_wifi_status_fields(&value);
+            self.apply_wifi_status_fields(&value, false);
         }
         self.finish_wifi_refresh(backend, config, now);
     }
@@ -852,7 +852,7 @@ impl LiveModels {
             && let AppletEnvelope::Ok(value) = backend.call(APPLET_WIFI, "wifiStatus", &[])
             && let Some(enabled) = value.get("enabled").and_then(Value::as_bool)
         {
-            self.apply_wifi_status_fields(&value);
+            self.apply_wifi_status_fields(&value, false);
             let _ = enabled;
         }
         if !self.wifi.enabled {

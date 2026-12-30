@@ -227,7 +227,7 @@ pub fn execute_step_action_result(ctx: &mut StepActionCtx<'_>) -> Result<(), Str
         APPLET_PERFORMANCE => step_action_performance_result(ctx.backend, ctx.models, ctx.step),
         APPLET_MEDIA => step_action_media(ctx.backend, ctx.models, ctx.external, ctx.step),
         APPLET_WIFI => {
-            step_action_wifi(ctx.backend, ctx.models, ctx.step, now);
+            step_action_wifi(ctx.backend, ctx.models, ctx.config, ctx.step, now);
             Ok(())
         }
         APPLET_BLUETOOTH => {
@@ -407,13 +407,32 @@ fn step_action_media(
     Ok(())
 }
 
-fn step_action_wifi(backend: &mut Backend, models: &mut LiveModels, step: usize, now: f64) {
+fn step_action_wifi(
+    backend: &mut Backend,
+    models: &mut LiveModels,
+    config: &DockConfig,
+    step: usize,
+    now: f64,
+) {
     match step {
-        0 => {
-            let _ = backend.call(APPLET_WIFI, "setWifiEnabled", &[Value::Bool(false)]);
-        }
-        1 => {
-            let _ = backend.call(APPLET_WIFI, "setWifiEnabled", &[Value::Bool(true)]);
+        0 | 1 => {
+            let enable = step == 1;
+            if models.wifi.pending_toggle == Some(enable) {
+                return;
+            }
+            if models.wifi.pending_toggle.is_none() {
+                models.wifi.pending_toggle_previous = Some(models.wifi.enabled);
+            }
+            models.wifi.pending_toggle = Some(enable);
+            models.wifi.enabled = enable;
+            models.wifi.menu_error = None;
+            models.finish_wifi_refresh(backend, config, now);
+            let result = backend.call(APPLET_WIFI, "setWifiEnabled", &[Value::Bool(enable)]);
+            if let AppletEnvelope::Error(error) = result {
+                models.wifi.rollback_toggle();
+                models.wifi.menu_error = Some(error.message);
+                models.refresh_wifi(backend, config, now);
+            }
         }
         2 if models.wifi.enabled => {
             if models.wifi.scanning {

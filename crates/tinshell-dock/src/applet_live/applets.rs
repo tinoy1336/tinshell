@@ -278,6 +278,8 @@ impl MediaLive {
 #[derive(Debug, Clone)]
 pub struct WifiLive {
     pub enabled: bool,
+    pub pending_toggle: Option<bool>,
+    pub pending_toggle_previous: Option<bool>,
     pub connected: bool,
     pub signal: i64,
     pub connectivity: String,
@@ -312,6 +314,8 @@ impl Default for WifiLive {
     fn default() -> Self {
         Self {
             enabled: false,
+            pending_toggle: None,
+            pending_toggle_previous: None,
             connected: false,
             signal: 0,
             connectivity: "none".to_string(),
@@ -345,6 +349,43 @@ impl Default for WifiLive {
 }
 
 impl WifiLive {
+    /// Apply a status value unless a pending toggle still holds a different
+    /// state. Only a pushed status event confirms and clears the pending
+    /// toggle; ordinary polls never do.
+    pub fn apply_status(&mut self, value: &Value, confirm_toggle: bool) -> bool {
+        if let Some(enabled) = value.get("enabled").and_then(Value::as_bool) {
+            if let Some(desired) = self.pending_toggle {
+                if enabled != desired {
+                    return false;
+                }
+                if confirm_toggle {
+                    self.pending_toggle = None;
+                    self.pending_toggle_previous = None;
+                }
+            }
+            self.enabled = enabled;
+        }
+        if let Some(connected) = value.get("connected").and_then(Value::as_bool) {
+            self.connected = connected;
+        }
+        if let Some(signal) = value.get("signal").and_then(Value::as_i64) {
+            self.signal = signal;
+        }
+        if let Some(connectivity) = value.get("connectivity").and_then(Value::as_str) {
+            self.connectivity = connectivity.to_string();
+        }
+        true
+    }
+
+    pub fn rollback_toggle(&mut self) -> Option<bool> {
+        self.pending_toggle = None;
+        let previous = self.pending_toggle_previous.take();
+        if let Some(previous) = previous {
+            self.enabled = previous;
+        }
+        previous
+    }
+
     pub fn menu_view(&self) -> crate::menu::WifiMenuView {
         crate::menu::WifiMenuView {
             enabled: self.enabled,

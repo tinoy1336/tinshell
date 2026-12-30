@@ -408,7 +408,7 @@ impl BackgroundWifi {
     }
 
     pub(super) fn queue(&mut self, op: &'static str, job: WifiJob) -> bool {
-        if !self.pending.insert(op) {
+        if !matches!(job, WifiJob::SetEnabled(_)) && !self.pending.insert(op) {
             return false;
         }
         if matches!(job, WifiJob::Scan) {

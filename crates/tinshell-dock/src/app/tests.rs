@@ -325,6 +325,134 @@ fn lock_session_inhibit_pending_holds_intent_and_confirms_or_rolls_back() {
     assert_eq!(app.models.lock_session.pending_inhibit(), None);
 }
 
+#[test]
+fn wifi_toggle_keeps_pending_state_and_ignores_stale_status() {
+    let mut script = ScriptBackend::new();
+    script.set(
+        "wifiStatus",
+        serde_json::json!({"enabled": false, "connected": false, "signal": 0, "connectivity": "none"}),
+    );
+    script.set("setWifiEnabled", Value::Null);
+    script.set("netState", serde_json::json!({"downRing": 0, "upRing": 0}));
+    script.set(
+        "wifiSnapshot",
+        serde_json::json!({
+            "status": {"enabled": false, "connected": false, "signal": 0, "connectivity": "none"},
+            "networks": [],
+            "saved": [],
+            "scanning": false,
+            "pendingAction": null
+        }),
+    );
+    script.set("scanWifiNetworks", serde_json::json!([]));
+    script.set("savedSsidList", serde_json::json!([]));
+    let mut app = app("wifi-toggle-bounce");
+    app.backend = script.backend(&[
+        (
+            "wifi",
+            &[
+                "wifiStatus",
+                "setWifiEnabled",
+                "wifiSnapshot",
+                "scanWifiNetworks",
+                "savedSsidList",
+            ],
+        ),
+        ("network", &["netState"]),
+    ]);
+    hold_all_poll_deadlines(&mut app, 30_000);
+    app.models.wifi.enabled = false;
+    app.models.wifi.hidden = true;
+    app.models.wifi.pending_toggle = None;
+    app.models.wifi.pending_toggle_previous = None;
+
+    // Off -> on: the immediate stale poll must not snap the applet back.
+    app.run_step_action("wifi", 1, 100);
+    assert_eq!(app.models.wifi.pending_toggle, Some(true));
+    assert!(app.models.wifi.enabled);
+    assert!(!app.models.wifi.hidden);
+    assert_eq!(app.models.wifi.step.target, 1.0);
+
+    script.push(
+        "wifi",
+        "wifiStatus",
+        serde_json::json!({"enabled": false, "connected": false, "signal": 0, "connectivity": "none"}),
+    );
+    app.tick(200);
+    assert_eq!(app.models.wifi.pending_toggle, Some(true));
+    assert!(app.models.wifi.enabled);
+    assert_eq!(app.models.wifi.step.target, 1.0);
+    let config = app.typed_config.clone();
+    app.models
+        .refresh_group(&mut app.backend, &config, "wifi", 250, None, None);
+    assert!(app.models.wifi.enabled);
+    assert_eq!(app.models.wifi.pending_toggle, Some(true));
+
+    script.push(
+        "wifi",
+        "wifiStatus",
+        serde_json::json!({"enabled": true, "connected": false, "signal": 40, "connectivity": "full"}),
+    );
+    app.tick(300);
+    assert!(app.models.wifi.enabled);
+    assert_eq!(app.models.wifi.pending_toggle, None);
+    assert_eq!(app.models.wifi.pending_toggle_previous, None);
+
+    // On -> off: stale true values must not snap the applet back either.
+    script.set(
+        "wifiStatus",
+        serde_json::json!({"enabled": true, "connected": false, "signal": 40, "connectivity": "full"}),
+    );
+    app.run_step_action("wifi", 0, 500);
+    assert_eq!(app.models.wifi.pending_toggle, Some(false));
+    assert!(!app.models.wifi.enabled);
+    assert!(app.models.wifi.hidden);
+    assert_eq!(app.models.wifi.step.target, 0.0);
+    script.push(
+        "wifi",
+        "wifiStatus",
+        serde_json::json!({"enabled": true, "connected": false, "signal": 40, "connectivity": "full"}),
+    );
+    app.tick(550);
+    assert_eq!(app.models.wifi.pending_toggle, Some(false));
+    assert!(!app.models.wifi.enabled);
+    script.push(
+        "wifi",
+        "wifiStatus",
+        serde_json::json!({"enabled": false, "connected": false, "signal": 0, "connectivity": "none"}),
+    );
+    app.tick(600);
+    assert!(!app.models.wifi.enabled);
+    assert_eq!(app.models.wifi.pending_toggle, None);
+
+    // Rapid repeat clicks keep the latest desired state and ignore the
+    // earlier status event.
+    let before_repeat = script.calls_for("setWifiEnabled");
+    app.run_step_action("wifi", 1, 700);
+    assert_eq!(app.models.wifi.pending_toggle, Some(true));
+    assert!(app.models.wifi.enabled);
+    app.run_step_action("wifi", 0, 710);
+    assert_eq!(app.models.wifi.pending_toggle, Some(false));
+    assert!(!app.models.wifi.enabled);
+    assert!(script.calls_for("setWifiEnabled") >= before_repeat + 2);
+    script.push(
+        "wifi",
+        "wifiStatus",
+        serde_json::json!({"enabled": true, "connected": false, "signal": 40, "connectivity": "full"}),
+    );
+    app.tick(750);
+    assert_eq!(app.models.wifi.pending_toggle, Some(false));
+    assert!(!app.models.wifi.enabled);
+    script.push(
+        "wifi",
+        "wifiStatus",
+        serde_json::json!({"enabled": false, "connected": false, "signal": 0, "connectivity": "none"}),
+    );
+    app.tick(800);
+    assert_eq!(app.models.wifi.pending_toggle, None);
+    assert!(!app.models.wifi.enabled);
+}
+
 struct FakeWifiDomain {
     connected: std::sync::Arc<std::sync::Mutex<bool>>,
     events: std::sync::Arc<std::sync::Mutex<Vec<tinshell_applets::domains::DomainEvent>>>,

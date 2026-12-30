@@ -238,18 +238,9 @@ impl LiveModels {
             }
         }
     }
-    pub(super) fn apply_wifi_status_fields(&mut self, value: &Value) {
-        if let Some(enabled) = value.get("enabled").and_then(Value::as_bool) {
-            self.wifi.enabled = enabled;
-        }
-        if let Some(connected) = value.get("connected").and_then(Value::as_bool) {
-            self.wifi.connected = connected;
-        }
-        if let Some(signal) = value.get("signal").and_then(Value::as_i64) {
-            self.wifi.signal = signal;
-        }
-        if let Some(connectivity) = value.get("connectivity").and_then(Value::as_str) {
-            self.wifi.connectivity = connectivity.to_string();
+    pub(super) fn apply_wifi_status_fields(&mut self, value: &Value, confirm_toggle: bool) {
+        if !self.wifi.apply_status(value, confirm_toggle) {
+            return;
         }
         if !self.wifi.enabled {
             self.wifi.networks.clear();
@@ -363,9 +354,9 @@ impl LiveModels {
     }
     pub(super) fn apply_wifi_snapshot_fields(&mut self, value: &Value) {
         if let Some(status) = value.get("status").filter(|status| status.is_object()) {
-            self.apply_wifi_status_fields(status);
+            self.apply_wifi_status_fields(status, false);
         } else {
-            self.apply_wifi_status_fields(value);
+            self.apply_wifi_status_fields(value, false);
         }
         if !self.wifi.enabled {
             return;
@@ -409,7 +400,7 @@ impl LiveModels {
         now_ms: u64,
     ) {
         self.now_ms = now_ms as f64;
-        self.apply_wifi_status_fields(value);
+        self.apply_wifi_status_fields(value, true);
         self.finish_wifi_refresh(backend, config, now_ms as f64);
     }
     /// Apply a pushed Bluetooth status without another backend query.

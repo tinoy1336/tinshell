@@ -2103,6 +2103,12 @@ while the pointer stays over overflow.
   the new state, and rolls back to the real backend state with the mutation
   error on failure; rapid repeated toggles queue as separate mutations and
   settle on the last selection.
+- Wi-Fi toggles: selecting the on or off step holds the intended enabled state
+  and disc position while the background mutation is in flight, ignores stale
+  cached status polls, menu snapshots and mismatched pushed status events until
+  a matching pushed `wifiStatus` confirms the new state, and rolls back on an
+  immediate mutation error; rapid repeated toggles queue as separate enable
+  jobs and settle on the last selection.
 - Bluetooth throughput sampling reads the first controller's `HCIGETDEVINFO`
   `byte_rx` and `byte_tx` counters on the `bluetoothRate` member. The tracker
   treats an upper-half to lower-half counter drop as 32-bit wrap, re-seeds the
