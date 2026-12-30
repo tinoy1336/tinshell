@@ -2039,6 +2039,78 @@ fn reverse_transitions_match_forward_frames_with_swapped_curves() {
     }
 }
 
+#[test]
+fn end_aligned_auto_hide_sweep_keeps_pill_edge_flush_with_overflow() {
+    let icon = DockConfig::default().layout.icon_size;
+    let probe = auto_subset_row("bottom-right", OverflowMode::Auto);
+    let visible = probe.visible_names();
+    let auto_targets = probe.compute_offsets_for(probe.geometry(), false);
+    let auto_overflow = auto_targets["overflow"];
+    let auto_b = visible
+        .iter()
+        .map(|name| auto_targets[name] + icon)
+        .fold(auto_overflow + icon, f64::max);
+    let hide_slot = auto_subset_row("bottom-right", OverflowMode::Hide)
+        .entry("overflow")
+        .unwrap()
+        .slot;
+    assert_close(hide_slot, auto_b - icon, "hide slot at auto b-edge");
+    assert!(
+        auto_overflow < hide_slot,
+        "end-aligned auto places overflow at the leading edge"
+    );
+
+    let mut reverse = auto_subset_row("bottom-right", OverflowMode::Auto);
+    reverse.set_mode(OverflowMode::Hide, 1_000.0);
+    let mut t = 1_000.0;
+    loop {
+        if !reverse.is_animating() {
+            assert_eq!(reverse.transition_pill_span(), None);
+            break;
+        }
+        let span = reverse.transition_pill_span().expect("reverse sweep span");
+        let disc = reverse.entry("overflow").unwrap().slot;
+        assert_close(span.0, disc, "reverse pill edge flush with overflow");
+        assert_close(span.1, auto_b, "reverse pill b-edge fixed");
+        t = reverse.next_deadline_ms(t).expect("reverse frame");
+        reverse.tick(t);
+    }
+    assert_eq!(reverse.entry("overflow").unwrap().slot, hide_slot);
+    for name in &visible {
+        assert!(reverse.entry(name).unwrap().hidden);
+    }
+
+    let mut forward = auto_subset_row("bottom-right", OverflowMode::Hide);
+    forward.set_mode(OverflowMode::Auto, 1_000.0);
+    let mut t = 1_000.0;
+    let mut saw_revealed = false;
+    loop {
+        if !forward.is_animating() {
+            assert_eq!(forward.transition_pill_span(), None);
+            break;
+        }
+        let span = forward.transition_pill_span().expect("forward sweep span");
+        let disc = forward.entry("overflow").unwrap().slot;
+        assert_close(span.0, disc, "forward pill edge flush with overflow");
+        assert_close(span.1, auto_b, "forward pill b-edge fixed");
+        if visible
+            .iter()
+            .any(|name| !forward.entry(name).unwrap().hidden)
+        {
+            saw_revealed = true;
+        }
+        t = forward.next_deadline_ms(t).expect("forward frame");
+        forward.tick(t);
+    }
+    assert!(saw_revealed, "forward sweep reveals applets under the disc");
+    assert_eq!(forward.entry("overflow").unwrap().slot, auto_overflow);
+    for name in &visible {
+        let entry = forward.entry(name).unwrap();
+        assert!(!entry.hidden);
+        assert_eq!(entry.slot, auto_targets[name]);
+    }
+}
+
 fn pill_edges(offsets: &BTreeMap<String, f64>, icon: f64) -> (f64, f64) {
     let start = offsets.values().copied().fold(f64::INFINITY, f64::min);
     let end = offsets

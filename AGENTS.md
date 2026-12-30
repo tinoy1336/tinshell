@@ -2179,9 +2179,12 @@ grown empty area paints as the pill backdrop.
 
 Phase 2 sweeps overflow with a cubic ease-out curve. When the target puts
 overflow trailing it starts at the target a-edge and moves toward its trailing
-slot; when the target is end-aligned Auto with overflow leading at the a-edge,
-phase 1 holds overflow at the hide b-side while the a-edge grows, then phase 2
-sweeps back toward the leading overflow slot. Applets taking a dock slot or
+slot. When the target is end-aligned Auto with overflow leading at the a-edge,
+the grow phase is skipped and one sweep carries overflow from the hide b-side
+back to the leading overflow slot with the pill a-edge flush with the overflow
+disc and the b-edge fixed at the Auto target edge; Auto -> Hide mirrors that
+sweep so the a-edge stays flush as the disc contracts to the hide slot instead
+of chasing it in a second phase. Applets taking a dock slot or
 leaving one stay stationary at their final slot while the overflow applet moves
 across the sweep: expansion reveals each stationary applet under the eclipse
 mask as the disc passes its slot, and contraction hides each one under the disc

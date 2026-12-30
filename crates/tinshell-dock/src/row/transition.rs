@@ -53,6 +53,7 @@ pub(super) struct OverflowTransition {
     grow_dur_ms: f64,
     sweep_start_ms: f64,
     sweep_dur_ms: f64,
+    sweep_tracks_overflow: bool,
     pill_span: Option<(f64, f64)>,
     icon_size: f64,
     temporal_start: TransitionFrame,
@@ -147,6 +148,7 @@ impl OverflowTransition {
         let overflow_leading = reveal_order
             .first()
             .is_some_and(|(_, slot)| final_overflow_slot < *slot);
+        let sweep_tracks_overflow = hide_pair && overflow_leading && !reveal_order.is_empty();
         let (a_from, a_to, grow_b_from, grow_b_to, overflow_from, sweep_from) = if hide_pair {
             let sweep_from = if overflow_leading && !reveal_order.is_empty() {
                 final_b_edge - icon_size
@@ -202,7 +204,7 @@ impl OverflowTransition {
         .into_iter()
         .fold(0.0_f64, f64::max);
         let sweep_dist = (final_overflow_slot - sweep_from).abs();
-        let grow_dur_ms = if grow_dist >= 0.5 && pill_anim > 0.0 {
+        let grow_dur_ms = if !sweep_tracks_overflow && grow_dist >= 0.5 && pill_anim > 0.0 {
             pill_anim
         } else {
             0.0
@@ -233,6 +235,7 @@ impl OverflowTransition {
             grow_dur_ms,
             sweep_start_ms: 0.0,
             sweep_dur_ms,
+            sweep_tracks_overflow,
             pill_span: None,
             icon_size,
             temporal_start,
@@ -328,10 +331,17 @@ impl OverflowTransition {
             entry.suppressed = false;
             entry.slot = s;
         }
-        let b_edge = (s + self.icon_size)
-            .max(self.grow_b_to)
-            .min(self.final_b_edge);
-        self.pill_span = Some((self.a_to, b_edge));
+        let (a_edge, b_edge) = if self.sweep_tracks_overflow {
+            (s, self.final_b_edge)
+        } else {
+            (
+                self.a_to,
+                (s + self.icon_size)
+                    .max(self.grow_b_to)
+                    .min(self.final_b_edge),
+            )
+        };
+        self.pill_span = Some((a_edge, b_edge));
         for (name, (_, final_slot)) in &self.moving_offsets {
             if let Some(entry) = row.entry_mut(name) {
                 entry.slot = *final_slot;
