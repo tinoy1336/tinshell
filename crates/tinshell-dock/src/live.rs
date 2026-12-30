@@ -298,10 +298,15 @@ impl LiveApplet {
         if !self.visible {
             self.external = None;
             self.settle.cancel();
+            self.eased.adopt(self.reading);
             self.eased_next_ms = None;
             self.readout_until_ms = None;
             self.face_fade
                 .set_state(LiveFace::Glyph, now_ms, 0.0, config.timing.fade_easing);
+            let value = self.current_value(false);
+            self.ring_fade.replace_state(self.ring_colour_state(config));
+            self.glyph_fade
+                .replace_state(self.glyph_state(value, config));
             return;
         }
         if panel_closing {
@@ -1729,6 +1734,38 @@ mod tests {
         assert_eq!(zero_target.value(), 0.0);
         assert_eq!(zero_target.display_value(), Some(0.0));
         assert!(!zero_target.is_running());
+    }
+
+    #[test]
+    fn hidden_volume_reading_adopts_before_overflow_reveal() {
+        use tinshell_applets::domains::volume::no_sink_state;
+        let config = DockConfig::default();
+        let geometry = crate::layout::dock_geometry("bottom-middle", &config.layout);
+        let mut applet = LiveApplet::from_volume(&no_sink_state(), 0.0, &config);
+        applet.visible = false;
+        applet.apply_reading(&ReadingUpdate {
+            reading: 33.0,
+            muted: false,
+            available: true,
+            kind: "speaker",
+            now_ms: 100.0,
+            config: &config,
+            panel_open: false,
+            panel_closing: false,
+        });
+        assert!(applet.next_deadline_ms(100.0, &config).is_none());
+        let sample = applet.sample(false, 0.0, 34.0, &config, &geometry);
+        assert!(sample.available);
+        assert_eq!(sample.value, 33.0);
+        assert_eq!(sample.ring_layers.len(), 1);
+        assert_eq!(sample.ring_layers[0].1, 1.0);
+
+        applet.visible = true;
+        applet.advance(120.0, &config, false, false, false);
+        let revealed = applet.sample(false, 0.0, 34.0, &config, &geometry);
+        assert_eq!(revealed.value, 33.0);
+        assert_eq!(revealed.glyph_layers.len(), 1);
+        assert_eq!(revealed.glyph_layers[0].1, 1.0);
     }
 
     #[test]

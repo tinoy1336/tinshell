@@ -2282,9 +2282,12 @@ Applet visual activity follows rendered row visibility
 (`DockRow::applet_activity_visible`, `LiveModels::sync_activity_visibility` and
 `LiveState::sync_activity_visibility`). An applet moving into hiding keeps its
 visual animation, easing and frame or progress deadlines until its row entry is
-hidden, then pauses with no model or live deadlines; an applet leaving overflow
-stays paused while hidden and resumes activity and deadlines on the frame it
-becomes painted. Mode transitions, single and multiple overflow moves, and
+hidden, then pauses with no model or live deadlines; a hidden continuous
+applet adopts its latest reading and replaces its ring and glyph state without
+arming an easing deadline, so an applet spawned into overflow reveals its
+current value instead of an empty ring; an applet leaving overflow stays paused
+while hidden and resumes activity and deadlines on the frame it becomes painted.
+Mode transitions, single and multiple overflow moves, and
 tablet activation and deactivation share this gating in the dock host and the
 shared greeter engine, while background backend polling and state updates stay
 active.
