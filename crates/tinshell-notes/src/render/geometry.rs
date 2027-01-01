@@ -326,7 +326,11 @@ pub(crate) fn caret_rect_model(
     let local_byte = display_char_to_byte(&display.text, display_char);
     let layout = ctx.ensure_layout(model, index);
     let pos = layout.index_to_pos(local_byte as i32);
-    let x = line.spec.indent + f64::from(pos.x()) / scale;
+    let x = if local_char == 0 && line.spec.marker_hidden {
+        0.0
+    } else {
+        line.spec.indent + f64::from(pos.x()) / scale
+    };
     let y = line.top + f64::from(pos.y()) / scale;
     let height = f64::from(pos.height()) / scale;
     Rect::new(x, y, CARET_WIDTH, line_height.max(height))
@@ -643,6 +647,9 @@ fn current_visual_position(
         .cursor
         .saturating_sub(line.start_char)
         .min(line.end_char - line.start_char);
+    if local_char == 0 && line.spec.marker_hidden {
+        return (0, 0.0);
+    }
     let display_char = raw_to_display_local(line, local_char);
     let Some(display) = line.display.as_ref() else {
         return (0, line.spec.indent * scale);
@@ -670,6 +677,9 @@ fn visual_target_char(
     let target_line = &model.lines[target_line_index];
     if let Some(image) = &target_line.image {
         return Some(image_start_char(target_line, image));
+    }
+    if target_line.spec.marker_hidden && x < target_line.spec.indent * scale {
+        return Some(target_line.start_char);
     }
     let Some(target_display) = target_line.display.as_ref() else {
         return Some(target_line.start_char);

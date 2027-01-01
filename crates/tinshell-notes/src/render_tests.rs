@@ -929,6 +929,49 @@ fn visual_up_at_first_line_moves_to_line_start_including_wrapped_rows() {
 }
 
 #[test]
+fn hidden_list_marker_caret_at_line_start_renders_left_of_bullet() {
+    let style = style();
+    let mut start = input("- item");
+    start.cursor = 0;
+    let start_caret = note_geometry(&style, &start, 250.0, 250.0).caret.unwrap();
+    let mut content = input("- item");
+    content.cursor = 2;
+    let content_caret = note_geometry(&style, &content, 250.0, 250.0).caret.unwrap();
+    assert_eq!(start_caret.x, 8.0);
+    assert!(start_caret.x < content_caret.x);
+
+    let mut quote = input("> quoted");
+    quote.cursor = 0;
+    assert_eq!(
+        note_geometry(&style, &quote, 250.0, 250.0).caret.unwrap().x,
+        8.0
+    );
+    let mut checkbox = input("- [ ] task");
+    checkbox.cursor = 0;
+    assert_eq!(
+        note_geometry(&style, &checkbox, 250.0, 250.0)
+            .caret
+            .unwrap()
+            .x,
+        8.0
+    );
+}
+
+#[test]
+fn vertical_move_reaches_line_start_left_of_hidden_list_marker() {
+    let style = style();
+    let text = "- item\nplain";
+    assert_eq!(
+        visual_caret_move(&style, text, 0, 250.0, 250.0, false),
+        Some(7)
+    );
+    assert_eq!(
+        visual_caret_move(&style, text, 7, 250.0, 250.0, true),
+        Some(0)
+    );
+}
+
+#[test]
 fn visual_down_at_last_line_moves_to_line_end_including_wrapped_rows() {
     let style = style();
     let text = "alpha\nbeta gamma";
