@@ -906,6 +906,29 @@ fn visual_up_down_moves_across_wrapped_rows_and_keeps_column() {
 }
 
 #[test]
+fn visual_up_at_first_line_moves_to_line_start_including_wrapped_rows() {
+    let style = style();
+    let text = "alpha\nbeta gamma";
+    assert_eq!(
+        visual_caret_move(&style, text, 2, 250.0, 250.0, true),
+        Some(0)
+    );
+    assert_eq!(
+        visual_caret_move(&style, text, 0, 250.0, 250.0, true),
+        Some(0)
+    );
+    let long = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau omega";
+    let second_row = visual_caret_move(&style, long, 0, 250.0, 250.0, false).unwrap();
+    assert!(second_row > 0);
+    let first_row = visual_caret_move(&style, long, second_row, 250.0, 250.0, true).unwrap();
+    assert!(first_row < second_row);
+    assert_eq!(
+        visual_caret_move(&style, long, first_row, 250.0, 250.0, true),
+        Some(0)
+    );
+}
+
+#[test]
 fn visual_down_at_last_line_moves_to_line_end_including_wrapped_rows() {
     let style = style();
     let text = "alpha\nbeta gamma";

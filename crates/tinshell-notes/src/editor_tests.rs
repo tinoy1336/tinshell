@@ -392,6 +392,31 @@ fn multiline_navigation_typing_and_unicode_history_round_trip() {
 }
 
 #[test]
+fn up_on_first_line_moves_caret_to_line_start_and_shift_extends() {
+    let mut scratch = scratch("up-first");
+    let mut editor = editor_at(&scratch, "lines.md", "alpha\nbeta gamma");
+    let style = crate::style::NotesStyle::from_store(&scratch.store);
+    editor.buffer_mut().set_cursor(2);
+    assert_eq!(
+        editor.handle_key_in_view(Key::Up, Modifiers::default(), 1000, &style, 250.0, 250.0),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(editor.buffer().cursor(), 0);
+    editor.buffer_mut().set_cursor(2);
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    assert_eq!(
+        editor.handle_key_in_view(Key::Up, shift, 1000, &style, 250.0, 250.0),
+        NoteKeyAction::Handled
+    );
+    assert_eq!(editor.buffer().selection(), Some((0, 2)));
+    editor.teardown(&mut scratch.state, 1100);
+    let _ = std::fs::remove_dir_all(scratch.dir);
+}
+
+#[test]
 fn down_on_last_line_moves_caret_to_line_end_and_shift_extends() {
     let mut scratch = scratch("down-last");
     let mut editor = editor_at(&scratch, "lines.md", "alpha\nbeta gamma");

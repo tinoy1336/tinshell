@@ -1373,6 +1373,7 @@ unique timestamped paths against open and on-disk notes so repeated `notes
 fresh` opens new windows immediately alongside existing notes. Up/Down move one
 wrapped visual line and preserve horizontal offset across wraps and paragraph
 boundaries; Down on the last visual line moves the caret to the end of that
+line, and Up on the first visual line moves the caret to the start of that
 line. Dragging a primary selection past the top or bottom of the text viewport
 auto-scrolls on frame deadlines in proportion to the pointer distance beyond the
 edge, extends the selection as content scrolls, clamps at the content bounds and

@@ -615,7 +615,7 @@ pub(crate) fn visual_move_with_cache(
                 let last_visual = line_visual_count(&model.lines[previous]).saturating_sub(1);
                 (previous, last_visual)
             } else {
-                return None;
+                return Some(line.start_char);
             }
         } else if current_visual + 1 < current_count {
             (line_index, current_visual + 1)
