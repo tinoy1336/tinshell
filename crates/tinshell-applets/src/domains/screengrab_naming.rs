@@ -156,9 +156,9 @@ mod tests {
         });
         assert_eq!(taken, format!("{path}/cap-2026-2.png"));
 
-        fs::write(dir.join("cap-2026.png"), b"x").unwrap();
-        let on_disk = render_capture_path(path, "cap-%Y", "png");
         let stem = render_current_stem("cap-%Y");
+        fs::write(dir.join(format!("{stem}.png")), b"x").unwrap();
+        let on_disk = render_capture_path(path, "cap-%Y", "png");
         assert!(on_disk.ends_with(&format!("{stem}-1.png")));
         let _ = fs::remove_dir_all(&dir);
     }
